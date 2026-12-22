@@ -2421,10 +2421,18 @@ fn obs_client<'a>(
     http: &'a dyn geectl::http::HttpClient,
     url: &str,
     credentials: &Option<Credentials>,
-) -> Result<geectl::obs::ObsClient<'a>, GeectlError> {
+) -> Result<freshcrab::credential_policy::SshObsClient<'a>, GeectlError> {
     match credentials {
-        Some(creds) => geectl::obs::ObsClient::with_base_and_credentials(http, url, creds.clone()),
-        None => geectl::obs::ObsClient::with_base_and_credentials(http, url, Credentials::None),
+        Some(creds) => freshcrab::credential_policy::SshObsClient::with_base_and_credentials(
+            http,
+            url,
+            creds.clone(),
+        ),
+        None => freshcrab::credential_policy::SshObsClient::with_base_and_credentials(
+            http,
+            url,
+            Credentials::None,
+        ),
     }
 }
 
@@ -2448,7 +2456,7 @@ fn obs_client<'a>(
 /// `scmsync_endpoint` and `bind_scmsync_endpoint`), so a package
 /// syncing from another server still reads UNREADABLE.
 fn forward_check_gateway<'a>(
-    obs: &'a geectl::obs::ObsClient<'a>,
+    obs: &'a freshcrab::credential_policy::SshObsClient<'a>,
     gitea: Option<&'a geectl::gitea::GiteaClient<'a>>,
 ) -> GeectlObsGateway<'a> {
     let mut gateway = GeectlObsGateway::new(obs);
@@ -2470,7 +2478,7 @@ fn forward_check_obs_client<'a>(
     http: &'a dyn geectl::http::HttpClient,
     instance: &Instance,
     credentials: &Credentials,
-) -> Result<geectl::obs::ObsClient<'a>, GeectlError> {
+) -> Result<freshcrab::credential_policy::SshObsClient<'a>, GeectlError> {
     obs_client(http, &instance.url, &Some(credentials.clone())).and_then(|obs| {
         with_devel_gitea_credentials(obs, instance.devel_gitea_credentials.as_ref())
     })
@@ -3083,9 +3091,9 @@ mod tests {
             "https://api.suse.example/source/openSUSE:Factory/foo/foo.spec",
             "suse spec",
         );
-        let creds = Some(geectl::auth::Credentials::Basic {
+        let creds = Some(geectl::auth::Credentials::Signature {
             username: "suse-user".to_string(),
-            password: "secret".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         });
         let obs = obs_client(&http, "https://api.suse.example", &creds).expect("client builds");
         // The read reaches the custom base, not production: the
@@ -3344,9 +3352,9 @@ mod tests {
                     alias: "default".to_string(),
                     alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
-                    obs_credentials: Some(Credentials::Basic {
+                    obs_credentials: Some(Credentials::Signature {
                         username: "alice".to_string(),
-                        password: "secret".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     }),
                     gitea_credentials: None,
                     obs_descriptor: None,
@@ -3375,9 +3383,9 @@ mod tests {
         let obs = obs_client(
             &http,
             "https://api.opensuse.org",
-            &Some(Credentials::Basic {
+            &Some(Credentials::Signature {
                 username: "alice".to_string(),
-                password: "secret".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             }),
         )
         .expect("the OBS client builds");
@@ -3412,9 +3420,9 @@ mod tests {
             "alias-token",
             "foo devel:bar\n",
         );
-        let credentials = Credentials::Basic {
+        let credentials = Credentials::Signature {
             username: "alice".to_string(),
-            password: freshcrab::test_support::fake_password(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
         let instance = Instance {
             alias: "dual".to_string(),
@@ -3457,9 +3465,9 @@ mod tests {
                 alias: "default".to_string(),
                 alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
-                obs_credentials: Some(Credentials::Basic {
+                obs_credentials: Some(Credentials::Signature {
                     username: "alice".to_string(),
-                    password: "secret".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 }),
                 gitea_credentials: None,
                 obs_descriptor: None,
@@ -3473,9 +3481,9 @@ mod tests {
         let obs = obs_client(
             &http,
             "https://api.opensuse.org",
-            &Some(Credentials::Basic {
+            &Some(Credentials::Signature {
                 username: "alice".to_string(),
-                password: "secret".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             }),
         )
         .expect("the OBS client builds");

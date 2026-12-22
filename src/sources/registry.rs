@@ -365,6 +365,12 @@ impl ForgeSource for ObsSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        // The OBS arm is judged on the SSH-only policy before
+        // any search presents it: this source polls through
+        // geectl's unified client directly, so the gate lives
+        // here, not only in the review queue's source impl.
+        crate::credential_policy::require_signature_pull_request(self.client)
+            .map_err(|e| SourceError::NotConfigured(e.to_string()))?;
         let queries = obs_poll_queries(scope);
         if queries.is_empty() {
             return Ok(PollPage::empty());
@@ -2103,6 +2109,40 @@ mod tests {
         assert!(page.items.is_empty());
         assert!(page.truncated, "searched nothing, never complete");
         assert!(source.poll(&named).is_err());
+    }
+
+    #[test]
+    fn obs_poll_refuses_a_refused_obs_credential() {
+        // The OBS source polls through geectl's unified
+        // client directly: a Basic, Bearer, or blank-Signature
+        // OBS arm refuses on the SSH-only policy before any
+        // search presents it, naming the refusal as the
+        // not-configured reason and echoing no secret.
+        for credentials in [
+            geectl::auth::Credentials::Basic {
+                username: "alice".to_string(),
+                password: "probe-secret".to_string(),
+            },
+            geectl::auth::Credentials::Bearer {
+                token: "probe-secret".to_string(),
+            },
+            geectl::auth::Credentials::Signature {
+                username: "  ".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+        ] {
+            let http = FakeHttpClient::new();
+            let obs = geectl::obs::ObsClient::with_credentials(&http, credentials).unwrap();
+            let client = PullRequestClient::new(Some(&obs), None);
+            let source = ObsSource::new(&client, "default");
+            let err = source.poll(&PollScope::default()).unwrap_err();
+            assert!(matches!(err, SourceError::NotConfigured(_)), "{err:?}");
+            assert!(format!("{err:?}").contains("SSH"), "{err:?}");
+            assert!(!format!("{err:?}").contains("probe-secret"), "{err:?}");
+            assert!(http.gets().is_empty(), "presented: {:?}", http.gets());
+            assert!(http.authed_gets().is_empty());
+            assert!(http.bearer_gets().is_empty());
+        }
     }
 
     #[test]

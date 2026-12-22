@@ -447,7 +447,10 @@ fn spawn_search_leg(
     // to a leg error and the view warns instead of dying.
     if let Err(e) = std::thread::Builder::new().spawn(move || {
         let clients = instance_clients(&*http, &instance);
-        let client = PullRequestClient::new(clients.obs.as_ref(), clients.gitea.as_ref());
+        let client = PullRequestClient::new(
+            clients.obs.as_ref().map(|obs| obs.as_obs()),
+            clients.gitea.as_ref(),
+        );
         // Creator-scope to the acting login, resolved inside the
         // deadline (the Gitea `whoami` is a server read): an
         // unscoped search reads every creator's open and
@@ -1131,7 +1134,10 @@ fn run_status_on_to(
             let spawned = std::thread::Builder::new().spawn(move || {
                 let clients = instance_clients(&*http, &thread_instance);
                 let obs = &clients.obs;
-                let client = PullRequestClient::new(obs.as_ref(), clients.gitea.as_ref());
+                let client = PullRequestClient::new(
+                    obs.as_ref().map(|obs| obs.as_obs()),
+                    clients.gitea.as_ref(),
+                );
                 let no_heads = NoHeads;
                 let heads: &dyn SourceHead = match obs {
                     Some(obs) => obs,
@@ -3054,9 +3060,9 @@ mod tests {
                 alias: "default".to_string(),
                 alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
-                obs_credentials: Some(geectl::auth::Credentials::Basic {
+                obs_credentials: Some(geectl::auth::Credentials::Signature {
                     username: "freshcrab".to_string(),
-                    password: "p".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 }),
                 gitea_credentials: None,
                 obs_descriptor: None,
@@ -3234,9 +3240,9 @@ mod tests {
                 alias: "default".to_string(),
                 alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
-                obs_credentials: Some(geectl::auth::Credentials::Basic {
+                obs_credentials: Some(geectl::auth::Credentials::Signature {
                     username: "freshcrab".to_string(),
-                    password: "secret".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 }),
                 gitea_credentials: None,
                 obs_descriptor: None,
@@ -3365,9 +3371,9 @@ mod tests {
                 alias: "default".to_string(),
                 alias_configured: false,
                 url: "not a url".to_string(),
-                obs_credentials: Some(geectl::auth::Credentials::Basic {
+                obs_credentials: Some(geectl::auth::Credentials::Signature {
                     username: "freshcrab".to_string(),
-                    password: "secret".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 }),
                 gitea_credentials: None,
                 obs_descriptor: None,
@@ -3607,8 +3613,8 @@ mod tests {
     #[test]
     fn run_status_unresolved_acting_login_refuses_unbounded_search() {
         // No acting login, no search: the OBS fixture carries
-        // a refused form naming no username (enumeration
-        // refuses it before any client is built) and a Gitea
+        // a refused form (the SSH-only client refuses it at
+        // construction, so the arm is unavailable) and a Gitea
         // `whoami` that fails leaves the creator unknown, so
         // both legs fail closed
         // instead of reading every creator's history (the OBS
@@ -3665,13 +3671,14 @@ mod tests {
         assert_eq!(view.matches("0 row(s)").count(), 2, "view was: {view}");
         assert_eq!(
             view.matches("refusing an unbounded search").count(),
-            8,
+            4,
             "view was: {view}"
         );
-        // The failure reason rides the warning: a bare unknown
-        // cannot tell a missing username from a failed `whoami`.
+        // The failure reason rides the warning: the OBS arm
+        // names the SSH-only refusal, the Gitea legs the
+        // unresolved login.
         assert!(
-            view.contains("the OBS credentials name no username"),
+            view.contains("OBS authentication is SSH-only"),
             "view was: {view}"
         );
     }
@@ -3967,9 +3974,9 @@ mod tests {
                 alias: "default".to_string(),
                 alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
-                obs_credentials: Some(geectl::auth::Credentials::Basic {
+                obs_credentials: Some(geectl::auth::Credentials::Signature {
                     username: "freshcrab".to_string(),
-                    password: "secret".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 }),
                 gitea_credentials: Some(geectl::auth::Credentials::Bearer {
                     token: "token".to_string(),

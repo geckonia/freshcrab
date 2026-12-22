@@ -37,6 +37,7 @@
 //! user can ask about.
 
 use crate::config::Config;
+use crate::credential_policy::SshObsClient;
 use crate::dry_run::DryRun;
 use crate::hygiene::{
     AMBIGUOUS_TARGET_PROJECT_REASON, BROKEN_DURATION_DAYS, HygieneReport, ObsoleteRepository,
@@ -44,7 +45,7 @@ use crate::hygiene::{
 };
 use crate::queue::HygieneFirstSeen;
 use geectl::error::{ErrorKind, GeectlError};
-use geectl::obs::{DeletePackageOptions, ObsClient};
+use geectl::obs::DeletePackageOptions;
 use std::collections::{BTreeMap, HashMap};
 
 /// What triggered a cleanup run.
@@ -694,9 +695,13 @@ fn delete_message() -> String {
 /// call them). A failure on one entry is recorded and the rest
 /// still run. Packages are deleted with `force` off: geectl
 /// refuses a delete with open submit requests, and a hygiene
-/// delete must never override that guard.
+/// delete must never override that guard. The client is
+/// freshcrab's SSH-only `SshObsClient`; the live path still
+/// re-checks the credential policy before presenting, and a
+/// refusal is recorded as a failure per due entry with
+/// nothing presented.
 pub fn execute_cleanup(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     partition: &HygienePartition,
     dry_run: &DryRun,
 ) -> ExecutionReport {
@@ -712,6 +717,21 @@ pub fn execute_cleanup(
                 &obsolete.project,
                 &obsolete.repository,
             ));
+        }
+        return report;
+    }
+    if let Err(refusal) = crate::credential_policy::require_signature_obs(obs.as_obs()) {
+        for stale in &partition.due_packages {
+            report.failures.push(ExecutionFailure {
+                key: stale_package_key(&stale.project, &stale.package),
+                error: refusal.to_string(),
+            });
+        }
+        for obsolete in &partition.due_repositories {
+            report.failures.push(ExecutionFailure {
+                key: obsolete_repository_key(&obsolete.project, &obsolete.repository),
+                error: refusal.to_string(),
+            });
         }
         return report;
     }
@@ -785,7 +805,7 @@ pub fn execute_cleanup(
 /// flag and make no mutations. A read failure fails loudly instead
 /// of reporting a partial list.
 pub fn run_sweeps(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     projects: &[String],
     now_unix: u64,
 ) -> Result<HygieneReport, GeectlError> {
@@ -1492,5 +1512,49 @@ mod tests {
         assert!(partition.due_repositories.is_empty());
         assert!(partition.newly_qualified.is_empty());
         assert!(partition.stale_keys.is_empty());
+    }
+
+    #[test]
+    fn refused_forms_cannot_build_a_cleanup_client() {
+        // Live enforcement presents the client's credential
+        // (the delete's open-request search, the repository
+        // removal), so a refused form must never reach it:
+        // construction of the SSH-only client refuses Basic,
+        // Bearer, and a blank-username Signature before any
+        // call, presenting nothing and echoing no secret. The
+        // live path re-checks the policy as defense in depth
+        // and records a refusal per due entry; dry-run listing
+        // presents nothing and stands.
+        let _ = crate::error::take_auth_rejection();
+        for credentials in [
+            geectl::auth::Credentials::Basic {
+                username: "alice".to_string(),
+                password: "probe-secret".to_string(),
+            },
+            geectl::auth::Credentials::Bearer {
+                token: "probe-secret".to_string(),
+            },
+            geectl::auth::Credentials::Signature {
+                username: "  ".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+        ] {
+            let http = crate::http::FakeHttpClient::new();
+            let err = match SshObsClient::with_base_and_credentials(
+                &http,
+                "https://api.opensuse.org",
+                credentials,
+            ) {
+                Ok(_) => panic!("refused form built a client"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("SSH"), "{err}");
+            assert!(!err.to_string().contains("probe-secret"), "{err}");
+            assert!(http.gets().is_empty(), "presented: {:?}", http.gets());
+            assert!(http.authed_gets().is_empty());
+            assert!(http.bearer_gets().is_empty());
+            assert!(http.deletes().is_empty());
+        }
+        let _ = crate::error::take_auth_rejection();
     }
 }

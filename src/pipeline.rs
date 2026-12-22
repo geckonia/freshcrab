@@ -3396,7 +3396,7 @@ pub fn filing_obs_client_from_scan<'a>(
     http: &'a dyn geectl::http::HttpClient,
     scan: &InstanceScan,
     filing_url: &str,
-) -> Option<geectl::obs::ObsClient<'a>> {
+) -> Option<crate::credential_policy::SshObsClient<'a>> {
     let instance = filing_instance_for(&scan.instances, filing_url)?;
     instance_clients(http, instance).obs
 }
@@ -3408,7 +3408,7 @@ pub fn filing_obs_client_from_scan<'a>(
 /// as no filing client, never as another instance's client.
 pub fn filing_obs_client<'a>(
     http: &'a dyn geectl::http::HttpClient,
-) -> Option<geectl::obs::ObsClient<'a>> {
+) -> Option<crate::credential_policy::SshObsClient<'a>> {
     let scan = match enumerate_instances() {
         Ok(scan) => scan,
         Err(e) => {
@@ -3551,7 +3551,7 @@ fn scoped_report_only_drain(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drain_in_flight(
     geectl_http: &geectl::http::UreqClient,
-    obs: &geectl::obs::ObsClient,
+    obs: &crate::credential_policy::SshObsClient,
     config: &Config,
     queue: &mut Queue,
     observer: &mut Observer,
@@ -3586,7 +3586,7 @@ pub(crate) fn drain_in_flight(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_cancellations_only(
     geectl_http: &geectl::http::UreqClient,
-    obs: &geectl::obs::ObsClient,
+    obs: &crate::credential_policy::SshObsClient,
     config: &Config,
     queue: &mut Queue,
     observer: &mut Observer,
@@ -3613,7 +3613,7 @@ pub(crate) fn reconcile_cancellations_only(
 #[allow(clippy::too_many_arguments)]
 fn collect_only(
     geectl_http: &geectl::http::UreqClient,
-    obs: &geectl::obs::ObsClient,
+    obs: &crate::credential_policy::SshObsClient,
     config: &Config,
     queue: &mut Queue,
     observer: &mut Observer,
@@ -3714,7 +3714,7 @@ fn poll_or_reconcile<T>(
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
     http: &dyn crate::http::HttpClient,
-    obs: &geectl::obs::ObsClient,
+    obs: &crate::credential_policy::SshObsClient,
     factory: &FactoryClient,
     watcher: &Watcher,
     config: &Config,
@@ -4917,7 +4917,7 @@ pub fn run_pipeline_once(
         }
     };
     // The worker drives OBS through the gateway (geectl behind it);
-    // the Factory collector keeps the raw ObsClient (its public
+    // the Factory collector keeps the SshObsClient (its public
     // reads are geectl calls, not freshcrab OBS logic). The gateway
     // also carries the Gitea client for the maintenance Gitea arm
     // (built above, before discovery, so own filings can key Gitea
@@ -4947,11 +4947,13 @@ pub fn run_pipeline_once(
     // scanned. An instance with no client fails the gate closed
     // for its records (see `gate_input`), never reads on the
     // filing instance's client.
-    let gate_instance_obs: std::collections::HashMap<String, &geectl::obs::ObsClient<'_>> =
-        delta_obs
-            .iter()
-            .map(|(alias, (_url, obs))| (alias.clone(), obs))
-            .collect();
+    let gate_instance_obs: std::collections::HashMap<
+        String,
+        &crate::credential_policy::SshObsClient<'_>,
+    > = delta_obs
+        .iter()
+        .map(|(alias, (_url, obs))| (alias.clone(), obs))
+        .collect();
     // The submitter runs after dispatch, on the same run: it files
     // on the filing instance, so the alias is cloned here before
     // the gate source takes it. Each filing and forward judges
@@ -5516,7 +5518,7 @@ fn queued_package_set(
 /// failure past it falls back to unscoped discovery in the
 /// caller instead of re-issuing inline.
 fn devel_project_lookup(
-    obs: &geectl::obs::ObsClient,
+    obs: &crate::credential_policy::SshObsClient,
     project: &str,
     package: &str,
 ) -> Result<Option<DevelRecord>, GeectlError> {
@@ -6078,7 +6080,7 @@ fn run_reviewer_discovery_with(
                 break;
             }
         }
-        let obs_client = PullRequestClient::new(obs.as_ref(), None);
+        let obs_client = PullRequestClient::new(obs.as_ref().map(|obs| obs.as_obs()), None);
         let gitea_client = PullRequestClient::new(None, gitea.as_ref());
         let obs_user = members
             .iter()
@@ -6952,7 +6954,10 @@ fn run_delta_watch(
     identities: &InstanceIdentities,
     refresh_failed_obs: &std::collections::HashSet<String>,
     refresh_failed_gitea: &std::collections::HashSet<String>,
-    instance_obs: &std::collections::HashMap<String, (String, geectl::obs::ObsClient<'_>)>,
+    instance_obs: &std::collections::HashMap<
+        String,
+        (String, crate::credential_policy::SshObsClient<'_>),
+    >,
     dry_run: &DryRun,
 ) -> bool {
     // A failed baseline save leaves the baseline in memory only:
@@ -7864,7 +7869,7 @@ impl PreparedGateReviews {
 /// instance is that instance's own client credentials, resolved
 /// per entry like the gateway resolves a filing.
 struct PipelineGateSource<'h, 'o> {
-    obs: &'o geectl::obs::ObsClient<'h>,
+    obs: &'o crate::credential_policy::SshObsClient<'h>,
     identities: InstanceIdentities,
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
     /// The discovery record prepared for per-entry gate
@@ -7909,7 +7914,7 @@ struct PipelineGateSource<'h, 'o> {
     /// client, the filing instance's client for an untagged
     /// entry, the pipeline's own `obs` client only when no
     /// filing instance is known.
-    instance_obs: std::collections::HashMap<String, &'o geectl::obs::ObsClient<'h>>,
+    instance_obs: std::collections::HashMap<String, &'o crate::credential_policy::SshObsClient<'h>>,
     /// The filing instance's alias, for the reviewer-role
     /// self-filter: only the filing instance's acting identity
     /// proves a role holder is self. None when the run could not
@@ -7920,7 +7925,7 @@ struct PipelineGateSource<'h, 'o> {
 /// The username an OBS client authenticates as, if any: Basic
 /// and Signature credentials carry one; Bearer-only and
 /// anonymous clients name no login.
-fn username_of_obs_client(client: &geectl::obs::ObsClient<'_>) -> Option<String> {
+fn username_of_obs_client(client: &crate::credential_policy::SshObsClient<'_>) -> Option<String> {
     client.credentials().username().map(str::to_string)
 }
 
@@ -7996,7 +8001,7 @@ struct PollMaintainedScope {
 /// token — the same threading as the CLI `--maintainer` path.
 fn resolve_poll_maintained_packages_for_obs(
     factory: &FactoryClient<'_>,
-    obs: &geectl::obs::ObsClient<'_>,
+    obs: &crate::credential_policy::SshObsClient<'_>,
     gitea: Option<&geectl::gitea::GiteaClient<'_>>,
     gitea_error: Option<&str>,
     config: &Config,
@@ -8107,7 +8112,7 @@ fn git_failure_affected_packages<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_updates(
-    obs: &geectl::obs::ObsClient,
+    obs: &crate::credential_policy::SshObsClient,
     factory: &FactoryClient,
     watcher: &Watcher,
     config: &Config,
@@ -8607,10 +8612,13 @@ fn log_discovery_coverage(coverage: &WatchCoverage) {
 
 impl<'h, 'o> PipelineGateSource<'h, 'o> {
     fn new(
-        obs: &'o geectl::obs::ObsClient<'h>,
+        obs: &'o crate::credential_policy::SshObsClient<'h>,
         identities: InstanceIdentities,
         reviewer_discovery: Option<ReviewerDiscoveryRecord>,
-        instance_obs: std::collections::HashMap<String, &'o geectl::obs::ObsClient<'h>>,
+        instance_obs: std::collections::HashMap<
+            String,
+            &'o crate::credential_policy::SshObsClient<'h>,
+        >,
         filing_alias: Option<String>,
     ) -> Self {
         if reviewer_discovery.is_none() {
@@ -8676,7 +8684,7 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
         &self,
         entry: &QueueEntry,
         package: &str,
-        obs: &geectl::obs::ObsClient<'_>,
+        obs: &crate::credential_policy::SshObsClient<'_>,
     ) -> Result<Option<(String, String)>, geectl::error::GeectlError> {
         let alias = if entry.instance.is_empty() {
             self.filing_alias.clone().unwrap_or_default()
@@ -8711,7 +8719,10 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
     /// own (default) client. A tagged entry with no client is an
     /// error: the gate fails closed for that entry instead of
     /// reading on the default client.
-    fn obs_for_entry(&self, entry: &QueueEntry) -> Result<&'o geectl::obs::ObsClient<'h>, String> {
+    fn obs_for_entry(
+        &self,
+        entry: &QueueEntry,
+    ) -> Result<&'o crate::credential_policy::SshObsClient<'h>, String> {
         if entry.instance.is_empty() {
             if let Some(alias) = &self.filing_alias
                 && let Some(client) = self.instance_obs.get(alias)
@@ -9871,17 +9882,17 @@ mod delta_watch_tests {
                 "<request id=\"42\" creator=\"alice\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\" /></request>",
             ),
         ));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "test".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http_api,
             "https://api.opensuse.org",
             creds.clone(),
         )
         .unwrap();
-        let obs_other = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_other = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http_other,
             "https://api.example.org",
             creds,
@@ -9973,11 +9984,11 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "test".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -10061,11 +10072,11 @@ mod delta_watch_tests {
             FakeHttpClient::new()
                 .with("https://api.example.org/request/1400001?withhistory=1", xml),
         ));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "secret".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_other = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_other = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http_other,
             "https://api.example.org",
             creds,
@@ -10161,17 +10172,17 @@ mod delta_watch_tests {
             FakeHttpClient::new()
                 .with("https://api.example.org/request/1400001?withhistory=1", xml),
         ));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "secret".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http_api,
             "https://api.opensuse.org",
             creds.clone(),
         )
         .unwrap();
-        let obs_other = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_other = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http_other,
             "https://api.example.org",
             creds,
@@ -10310,11 +10321,11 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "secret".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -10439,13 +10450,13 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        // Bearer credentials, like the production instance: they
-        // yield no acting login, so the identities map carries
-        // none for this instance.
-        let creds = Credentials::Bearer {
-            token: "test-token".to_string(),
+        // The identities map carries no acting login for this
+        // instance, whatever the client credential names.
+        let creds = Credentials::Signature {
+            username: "freshcrab".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -10469,7 +10480,7 @@ mod delta_watch_tests {
         // The decline was recorded on the filed evidence despite
         // the missing login, and the entry escalated once.
         assert_eq!(
-            http.bearer_gets(),
+            http.authed_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -10501,7 +10512,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         assert_eq!(
-            http.bearer_gets(),
+            http.authed_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -10581,10 +10592,11 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400002?withhistory=1",
             xml,
         )));
-        let creds = Credentials::Bearer {
-            token: "test-token".to_string(),
+        let creds = Credentials::Signature {
+            username: "freshcrab".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -10607,7 +10619,7 @@ mod delta_watch_tests {
         );
         // The foreign decline was read once and recorded nowhere.
         assert_eq!(
-            http.bearer_gets(),
+            http.authed_gets(),
             vec!["https://api.opensuse.org/request/1400002?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -10624,7 +10636,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         assert_eq!(
-            http.bearer_gets(),
+            http.authed_gets(),
             vec!["https://api.opensuse.org/request/1400002?withhistory=1".to_string()]
         );
         drop(queue);
@@ -10728,10 +10740,11 @@ mod delta_watch_tests {
         // Bearer credentials: the identities map below carries the
         // acting login explicitly, so the client auth is irrelevant
         // here; the fake records Bearer reads as plain GETs.
-        let creds = Credentials::Bearer {
-            token: "test-token".to_string(),
+        let creds = Credentials::Signature {
+            username: "freshcrab".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -10756,7 +10769,7 @@ mod delta_watch_tests {
         // busy. The handle is retained and the filing deferred,
         // so the worker's completion cannot re-file it blind.
         assert_eq!(
-            http.bearer_gets(),
+            http.authed_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -10807,7 +10820,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         assert_eq!(
-            http.bearer_gets(),
+            http.authed_gets(),
             vec![
                 "https://api.opensuse.org/request/1400001?withhistory=1".to_string(),
                 "https://api.opensuse.org/request/1400001?withhistory=1".to_string(),
@@ -10947,10 +10960,11 @@ mod delta_watch_tests {
         // Bearer credentials: the identities map below carries the
         // acting login explicitly; the fake records Bearer reads
         // as plain GETs.
-        let creds = Credentials::Bearer {
-            token: "test-token".to_string(),
+        let creds = Credentials::Signature {
+            username: "freshcrab".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -10974,7 +10988,7 @@ mod delta_watch_tests {
         // One final-state read; the decline records nowhere and
         // the handle resolves away — no wasted re-read per poll.
         assert_eq!(
-            http.bearer_gets(),
+            http.authed_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -11003,7 +11017,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         assert_eq!(
-            http.bearer_gets(),
+            http.authed_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         drop(queue);
@@ -11085,11 +11099,11 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "test".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -11214,11 +11228,11 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "test".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -11306,11 +11320,11 @@ mod delta_watch_tests {
             }),
         ));
         let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new()));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "secret".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -11425,11 +11439,11 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let creds = Credentials::Basic {
+        let creds = Credentials::Signature {
             username: "freshcrab".to_string(),
-            password: "secret".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         };
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
             creds,
@@ -11531,12 +11545,12 @@ mod delta_watch_tests {
             500,
             "",
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "<redacted>".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -11568,12 +11582,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "<redacted>".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -11669,12 +11683,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml_review,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -11712,12 +11726,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -11918,11 +11932,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Bearer {
-                token: "tok".to_string(),
+            Credentials::Signature {
+                username: "freshcrab".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -12058,11 +12073,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Bearer {
-                token: "tok".to_string(),
+            Credentials::Signature {
+                username: "freshcrab".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -12191,11 +12207,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Bearer {
-                token: "tok".to_string(),
+            Credentials::Signature {
+                username: "freshcrab".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -12308,11 +12325,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Bearer {
-                token: "test-token".to_string(),
+            Credentials::Signature {
+                username: "freshcrab".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -12776,12 +12794,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml_review,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -12816,12 +12834,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -12936,12 +12954,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml_review,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -12975,12 +12993,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -13071,8 +13089,10 @@ mod delta_watch_tests {
         identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
         // Run 1: no OBS client for the instance — the read never
         // happens, but the disappearance is not resolved away.
-        let instance_obs: std::collections::HashMap<String, (String, geectl::obs::ObsClient<'_>)> =
-            std::collections::HashMap::new();
+        let instance_obs: std::collections::HashMap<
+            String,
+            (String, crate::credential_policy::SshObsClient<'_>),
+        > = std::collections::HashMap::new();
         run_delta_watch(
             &mut queue,
             &identities,
@@ -13097,12 +13117,12 @@ mod delta_watch_tests {
             "https://api.opensuse.org/request/1400001?withhistory=1",
             xml,
         )));
-        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+        let obs_api = crate::credential_policy::SshObsClient::with_base_and_credentials(
             http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "<redacted>".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -14554,9 +14574,9 @@ mod discovery_tests {
             alias: alias.to_string(),
             alias_configured: true,
             url: url.to_string(),
-            obs_credentials: Some(Credentials::Basic {
+            obs_credentials: Some(Credentials::Signature {
                 username: "test".to_string(),
-                password: crate::test_support::fake_password(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             }),
             gitea_credentials: devel_token.map(|token| Credentials::Bearer {
                 token: token.to_string(),
@@ -15032,7 +15052,6 @@ mod discovery_tests {
         for (case, expected) in [
             ("excluded", Outcome::OutsideScope),
             ("no-gitea-client", Outcome::ScopeFailed),
-            ("missing-login", Outcome::ScopeFailed),
             ("skip: disabled", Outcome::Overridden),
             ("track:\n      registry: pypi", Outcome::Failed),
             ("pin: 1.9", Outcome::Overridden),
@@ -15086,7 +15105,7 @@ mod discovery_tests {
                 dry_run: false,
                 ..Config::default()
             };
-            if !matches!(case, "missing-login" | "no-gitea-client") {
+            if case != "no-gitea-client" {
                 config.packages.push("foo".into());
             }
             if case == "excluded" {
@@ -15128,17 +15147,7 @@ mod discovery_tests {
             } else {
                 fake
             };
-            let obs = if case == "missing-login" {
-                geectl::obs::ObsClient::with_credentials(
-                    &fake,
-                    Credentials::Bearer {
-                        token: "fixture".into(),
-                    },
-                )
-                .unwrap()
-            } else {
-                crate::test_support::test_obs_client(&fake)
-            };
+            let obs = crate::test_support::test_obs_client(&fake);
             let factory = FactoryClient::new(&obs);
             let watcher = Watcher::new(&fake, factory, None, &dry);
             let sweep = if case == "scheduled" {
@@ -15159,12 +15168,7 @@ mod discovery_tests {
                 None,
                 &[],
             );
-            assert_eq!(
-                result.is_err(),
-                case == "missing-login",
-                "{case}: {:?}",
-                result.err()
-            );
+            assert!(result.is_ok(), "{case}: {:?}", result.err());
             if case == "no-gitea-client" {
                 assert_eq!(result.as_ref().unwrap().maintained, Some(BTreeSet::new()));
             }
@@ -15598,9 +15602,9 @@ mod discovery_tests {
             alias: alias.to_string(),
             alias_configured: false,
             url: url.to_string(),
-            obs_credentials: Some(Credentials::Basic {
+            obs_credentials: Some(Credentials::Signature {
                 username: "scarabeusiv".to_string(),
-                password: "test-password".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             }),
             gitea_credentials: None,
             obs_descriptor: None,
@@ -16046,9 +16050,9 @@ mod discovery_tests {
                     alias: "default".to_string(),
                     alias_configured: false,
                     url: "https://staging.opensuse.org".to_string(),
-                    obs_credentials: Some(Credentials::Basic {
+                    obs_credentials: Some(Credentials::Signature {
                         username: "scarabeusiv".to_string(),
-                        password: "test-password".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     }),
                     gitea_credentials: None,
                     obs_descriptor: None,
@@ -16163,9 +16167,9 @@ mod discovery_tests {
                     alias: "default".to_string(),
                     alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
-                    obs_credentials: Some(Credentials::Basic {
+                    obs_credentials: Some(Credentials::Signature {
                         username: "scarabeusiv".to_string(),
-                        password: "secret".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     }),
                     gitea_credentials: None,
                     obs_descriptor: None,
@@ -16258,9 +16262,9 @@ mod discovery_tests {
                     alias: "default".to_string(),
                     alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
-                    obs_credentials: Some(Credentials::Basic {
+                    obs_credentials: Some(Credentials::Signature {
                         username: "scarabeusiv".to_string(),
-                        password: "secret".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     }),
                     gitea_credentials: None,
                     obs_descriptor: None,
@@ -17576,9 +17580,9 @@ mod discovery_tests {
                     alias: "default".to_string(),
                     alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
-                    obs_credentials: Some(Credentials::Basic {
+                    obs_credentials: Some(Credentials::Signature {
                         username: "scarabeusiv".to_string(),
-                        password: "secret".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     }),
                     gitea_credentials: None,
                     obs_descriptor: None,
@@ -17829,9 +17833,9 @@ mod discovery_tests {
                 alias: "default".to_string(),
                 alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
-                obs_credentials: Some(Credentials::Basic {
+                obs_credentials: Some(Credentials::Signature {
                     username: "scarabeusiv".to_string(),
-                    password: "secret".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 }),
                 gitea_credentials: None,
                 obs_descriptor: None,
@@ -17896,9 +17900,9 @@ mod discovery_tests {
                 alias: "default".to_string(),
                 alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
-                obs_credentials: Some(Credentials::Basic {
+                obs_credentials: Some(Credentials::Signature {
                     username: "scarabeusiv".to_string(),
-                    password: "secret".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 }),
                 gitea_credentials: None,
                 obs_descriptor: None,
@@ -17960,9 +17964,9 @@ mod discovery_tests {
                 alias: "default".to_string(),
                 alias_configured: false,
                 url: "https://api.opensuse.org".to_string(),
-                obs_credentials: Some(Credentials::Basic {
+                obs_credentials: Some(Credentials::Signature {
                     username: "scarabeusiv".to_string(),
-                    password: "secret".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 }),
                 gitea_credentials: None,
                 obs_descriptor: None,
@@ -18031,9 +18035,9 @@ mod discovery_tests {
                     alias: "api".to_string(),
                     alias_configured: false,
                     url: "https://api.opensuse.org".to_string(),
-                    obs_credentials: Some(Credentials::Basic {
+                    obs_credentials: Some(Credentials::Signature {
                         username: "scarabeusiv".to_string(),
-                        password: "secret".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     }),
                     gitea_credentials: None,
                     obs_descriptor: None,
@@ -19597,7 +19601,7 @@ mod gate_tests {
     /// An OBS client over canned reads for package `foo`: devel
     /// `devel:foo/foo` at Version 1.0, a scmsync devel project,
     /// and no reviewer role.
-    fn gate_obs() -> &'static geectl::obs::ObsClient<'static> {
+    fn gate_obs() -> &'static crate::credential_policy::SshObsClient<'static> {
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -19626,7 +19630,7 @@ mod gate_tests {
     /// An OBS client over canned reads for Factory package `foo`
     /// whose package has no devel project: the `_meta` carries no
     /// `<devel>` element, so the devel lookup reads `Ok(None)`.
-    fn no_devel_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
+    fn no_devel_gate_obs() -> &'static crate::credential_policy::SshObsClient<'static> {
         let http = FakeHttpClient::new().with(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title></package>",
@@ -19637,7 +19641,7 @@ mod gate_tests {
 
     /// An OBS client whose devel lookup fails: the `_meta` read
     /// answers 500, so the devel lookup reads `Err`.
-    fn broken_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
+    fn broken_gate_obs() -> &'static crate::credential_policy::SshObsClient<'static> {
         let http = FakeHttpClient::new().with_status(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             500,
@@ -19854,7 +19858,7 @@ mod gate_tests {
     /// pair cans `GET /request/{id}?withhistory=1`.
     fn gate_obs_with_requests(
         requests: &[(&str, &str)],
-    ) -> &'static geectl::obs::ObsClient<'static> {
+    ) -> &'static crate::credential_policy::SshObsClient<'static> {
         let mut http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -19895,7 +19899,7 @@ mod gate_tests {
     /// reads, as [`gate_obs_with_requests`].
     fn renamed_gate_obs_full(
         requests: &[(&str, &str)],
-    ) -> &'static geectl::obs::ObsClient<'static> {
+    ) -> &'static crate::credential_policy::SshObsClient<'static> {
         let mut http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -20155,7 +20159,7 @@ mod gate_tests {
                 "unauthorized",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let obs: &'static geectl::obs::ObsClient<'static> = Box::leak(Box::new(
+        let obs: &'static crate::credential_policy::SshObsClient<'static> = Box::leak(Box::new(
             crate::test_support::test_obs_client_as(http, "freshcrab"),
         ));
         let mut identities = InstanceIdentities::new();
@@ -20614,21 +20618,21 @@ mod gate_tests {
         // client has no login — its records read as foreign,
         // never as the default user's.
         let http = FakeHttpClient::new();
-        let root = geectl::obs::ObsClient::with_base_and_credentials(
+        let root = crate::credential_policy::SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            geectl::auth::Credentials::Basic {
+            geectl::auth::Credentials::Signature {
                 username: "root-user".to_string(),
-                password: "secret".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
-        let suse = geectl::obs::ObsClient::with_base_and_credentials(
+        let suse = crate::credential_policy::SshObsClient::with_base_and_credentials(
             &http,
             "https://api.suse.example",
-            geectl::auth::Credentials::Basic {
+            geectl::auth::Credentials::Signature {
                 username: "suse-user".to_string(),
-                password: "secret".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -21141,7 +21145,7 @@ mod gate_tests {
     /// with a failed build cell for the renamed name. The client
     /// carries a Signature credential: the build-results read
     /// refuses unauthenticated calls before any request.
-    fn renamed_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
+    fn renamed_gate_obs() -> &'static crate::credential_policy::SshObsClient<'static> {
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -21931,7 +21935,7 @@ mod gate_tests {
     /// An OBS client over canned reads for Factory package `foo`
     /// whose devel spec body is the caller's: the landed check's
     /// macro-`Version:` case reads the version from this spec.
-    fn gate_obs_with_spec(spec: &str) -> &'static geectl::obs::ObsClient<'static> {
+    fn gate_obs_with_spec(spec: &str) -> &'static crate::credential_policy::SshObsClient<'static> {
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -22123,12 +22127,12 @@ mod gate_tests {
         );
         let other_http: &'static FakeHttpClient = Box::leak(Box::new(other_http));
         let other_obs = Box::leak(Box::new(
-            geectl::obs::ObsClient::with_base_and_credentials(
+            crate::credential_policy::SshObsClient::with_base_and_credentials(
                 other_http,
                 "https://api.example.org",
-                Credentials::Basic {
+                Credentials::Signature {
                     username: "freshcrab".to_string(),
-                    password: "secret".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                 },
             )
             .unwrap(),

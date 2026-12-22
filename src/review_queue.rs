@@ -264,6 +264,7 @@
 //! failed re-check leaves the record as it is.
 
 use crate::config::{Config, PreparedWatchScope, Priority};
+use crate::credential_policy::SshObsClient;
 use crate::discovery::{
     GroupDirectory, GroupMembershipCache, TeamMembershipCache, expand_maintainer_logins,
 };
@@ -299,7 +300,7 @@ use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaClient, GiteaUser};
 use geectl::obs::{
     BuildResults, CveId, DevelGuardBypass, DirectoryListing, ExpandedLink, NamedRole, OBS_API_BASE,
-    ObsClient, Request, RequestAction, ResultsQuery, RevisionSpec,
+    Request, RequestAction, ResultsQuery, RevisionSpec,
 };
 use geectl::pull_request::{
     OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
@@ -1846,7 +1847,7 @@ fn stamp_key(kind: &str, payload: serde_json::Value) -> String {
 ///
 /// The forge reads that feed it — the source listing's srcmd5 and
 /// file md5s at the pinned rev, and the target's file md5s — come
-/// from geectl: `ObsClient::list_files` carries the file md5s and,
+/// from geectl: `SshObsClient::list_files` carries the file md5s and,
 /// since geectl 0.3.5, the listing's srcmd5, so a refresh can hold
 /// the inputs (see `ObsStampInputs`) and the router can re-derive
 /// the key from them. The listing is unexpanded, while the key
@@ -6385,7 +6386,7 @@ pub fn own_filings(
 /// The OBS URL the update pipeline files submit requests to.
 /// That is the configured effective `obs_url` (the production
 /// API base when none is configured): the pipeline builds its
-/// `ObsClient` for that URL (`with_base_and_credentials`), so a
+/// `SshObsClient` for that URL (`with_base_and_credentials`), so a
 /// custom `obs_url` IS where the pipeline files — keying filings,
 /// or the filing alias, by the production base points them at
 /// the wrong instance while the SRs land on the custom default,
@@ -6781,7 +6782,7 @@ pub trait PullRequestSource {
     fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError>;
     /// The maintainers of `project` itself, as `(name, role)`
     /// pairs (persons and groups flattened), through geectl's
-    /// `ObsClient::project_maintainers` — the project owners
+    /// `SshObsClient::project_maintainers` — the project owners
     /// filtered to role `maintainer`. No package entry is in
     /// the list, so a name here maintains the project or an
     /// ancestor project.
@@ -6815,14 +6816,14 @@ pub trait PullRequestSource {
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewOpinion>, GeectlError>;
     /// The raw OBS submit request for an OBS id, through geectl's
-    /// `ObsClient::show_request` — the full action list, not the
+    /// `SshObsClient::show_request` — the full action list, not the
     /// unified first-action view. The signal readers fail closed
     /// on a request with anything but exactly one supported
     /// submit action (see `read_signals`).
     fn obs_request(&self, id: u64) -> Result<Request, GeectlError>;
     /// The files of `package` in `project` at revision `rev`
     /// (`None` reads the latest), through geectl's
-    /// `ObsClient::list_files`: the listing's srcmd5 and each
+    /// `SshObsClient::list_files`: the listing's srcmd5 and each
     /// file's md5, in server order. The listing is unexpanded: a
     /// package that is a link carries its linkinfo, so the caller
     /// never mistakes the unexpanded files for the expanded ones
@@ -6838,7 +6839,7 @@ pub trait PullRequestSource {
     /// One source file's content, at a revision when given
     /// (`None` reads the current files), bounded to
     /// `max_bytes` encoded bytes through geectl's
-    /// `ObsClient::cat_capped`: the read the validator signal
+    /// `SshObsClient::cat_capped`: the read the validator signal
     /// builds its effective packages through —
     /// `.spec`/`.changes` contents ride the registry run, every
     /// other file is present by name only. A file over the cap
@@ -6859,7 +6860,7 @@ pub trait PullRequestSource {
     ) -> Result<String, GeectlError>;
     /// The expanded file set of `package` in `project` at
     /// revision `rev` (`None` reads the latest), through geectl's
-    /// `ObsClient::expand_link`: the link target resolved, the
+    /// `SshObsClient::expand_link`: the link target resolved, the
     /// branch base merged, with the per-level listings the merge
     /// walked, so a caller that needs a file's effective content
     /// reads it from the level that provides it instead of
@@ -6884,7 +6885,7 @@ pub trait PullRequestSource {
     /// fails closed.
     fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError>;
     /// The member logins of OBS group `group`, through geectl's
-    /// `ObsClient::group_members`. The caller checks whether the
+    /// `SshObsClient::group_members`. The caller checks whether the
     /// acting login is in the list; a failed read is an error
     /// and the caller fails closed.
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError>;
@@ -6964,6 +6965,7 @@ fn search_summaries(
 
 impl<'a> PullRequestSource for PullRequestClient<'a> {
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| search_summaries(PullRequestClient::search(self, query)?))
     }
 
@@ -6972,6 +6974,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         query: &PullRequestSearch,
         reviewer_groups: &[String],
     ) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             search_summaries(PullRequestClient::search_with_reviewer_groups(
                 self,
@@ -6982,14 +6985,17 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| PullRequestClient::show(self, reference))
     }
 
     fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| PullRequestClient::diff(self, reference, false))
     }
 
     fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7009,6 +7015,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7021,6 +7028,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7038,12 +7046,14 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         body: &str,
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewComment>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             PullRequestClient::comment(self, reference, body, None, dry_run)
         })
     }
 
     fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| PullRequestClient::comments(self, reference))
     }
 
@@ -7054,12 +7064,14 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         commit: Option<&str>,
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewOpinion>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             PullRequestClient::request_changes(self, reference, None, message, commit, dry_run)
         })
     }
 
     fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7077,6 +7089,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         package: &str,
         rev: Option<&str>,
     ) -> Result<DirectoryListing, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7097,6 +7110,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         rev: Option<&str>,
         max_bytes: usize,
     ) -> Result<String, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7115,6 +7129,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         package: &str,
         rev: Option<&str>,
     ) -> Result<ExpandedLink, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7156,6 +7171,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7168,6 +7184,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -8762,7 +8779,7 @@ macro_rules! review_stage_reports {
 pub(crate) struct InstanceClients<'a> {
     /// The OBS client, when the instance carries OBS credentials
     /// and the client built.
-    pub obs: Option<ObsClient<'a>>,
+    pub obs: Option<SshObsClient<'a>>,
     /// The Gitea client, when the instance carries Gitea
     /// credentials and the client built.
     pub gitea: Option<GiteaClient<'a>>,
@@ -8778,7 +8795,7 @@ pub(crate) struct InstanceClients<'a> {
 /// Owned, so the caller can hold it while the `PullRequestClient`
 /// borrowing it runs the arm's work.
 enum ArmClient<'a> {
-    Obs(ObsClient<'a>),
+    Obs(SshObsClient<'a>),
     Gitea(GiteaClient<'a>),
 }
 
@@ -8805,15 +8822,17 @@ fn build_arm_client<'a>(
         return Ok(None);
     };
     match backend {
-        PullRequestBackend::Obs => ObsClient::with_base_and_credentials(http, &instance.url, creds)
-            .and_then(|obs| {
-                crate::obs_gateway::with_devel_gitea_credentials(
-                    obs,
-                    instance.devel_gitea_credentials.as_ref(),
-                )
-            })
-            .map(|obs| Some(ArmClient::Obs(obs)))
-            .map_err(|e| e.to_string()),
+        PullRequestBackend::Obs => {
+            SshObsClient::with_base_and_credentials(http, &instance.url, creds)
+                .and_then(|obs| {
+                    crate::obs_gateway::with_devel_gitea_credentials(
+                        obs,
+                        instance.devel_gitea_credentials.as_ref(),
+                    )
+                })
+                .map(|obs| Some(ArmClient::Obs(obs)))
+                .map_err(|e| e.to_string())
+        }
         PullRequestBackend::Gitea => GiteaClient::with_base(http, &instance.url, creds)
             .map(|gitea| Some(ArmClient::Gitea(gitea)))
             .map_err(|e| e.to_string()),
@@ -9261,7 +9280,7 @@ fn read_signals_prepared(
     let is_own = own_filings.matches(&reference, &record.instance_url);
     // The author maintains the target package when their login is
     // among its maintainers (OBS arm, via geectl's
-    // `ObsClient::maintainers`), groups expanded to their members
+    // `SshObsClient::maintainers`), groups expanded to their members
     // by the shared query (`maintainer_logins`, the same expansion
     // `user_maintains_package` runs): a group-member author reads
     // as a maintainer here too. Membership can only be proven,
@@ -19326,7 +19345,7 @@ fn validate_follow_up_inputs(
 /// never a newer revision that landed between the listing and
 /// the read.
 fn resolve_write_revision(
-    client: &ObsClient,
+    client: &SshObsClient,
     project: &str,
     package: &str,
     recorded: Option<RevisionSpec>,
@@ -19364,7 +19383,7 @@ fn resolve_write_revision(
 /// authority. A listing read that fails is a `Commit` (the
 /// server, not the record, is at fault).
 fn check_follow_up_file_sizes(
-    client: &ObsClient,
+    client: &SshObsClient,
     project: &str,
     package: &str,
     rev: &RevisionSpec,
@@ -19399,7 +19418,7 @@ fn check_follow_up_file_sizes(
 /// `.changes` file reads without a fallback path — the commit
 /// normalizes legacy bytes downstream.
 fn read_follow_up_file(
-    client: &ObsClient,
+    client: &SshObsClient,
     project: &str,
     package: &str,
     file: &str,
@@ -19468,7 +19487,7 @@ fn follow_up_write_obs(
         ));
     };
     let inputs = validate_follow_up_inputs(ForgeKind::Obs, binding, files)?;
-    let client = ObsClient::with_base_and_credentials(http, &instance.url, creds.clone())
+    let client = SshObsClient::with_base_and_credentials(http, &instance.url, creds.clone())
         .and_then(|obs| {
             crate::obs_gateway::with_devel_gitea_credentials(
                 obs,
@@ -50253,12 +50272,12 @@ mod tests {
     fn resolve_write_revision_uses_the_recorded_revision() {
         // A recorded revision is used as-is: no server read.
         let http = FakeHttpClient::new();
-        let client = ObsClient::with_base_and_credentials(
+        let client = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -50285,12 +50304,12 @@ mod tests {
             "https://api.opensuse.org/source/devel:foo/foo",
             "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"/>",
         );
-        let client = ObsClient::with_base_and_credentials(
+        let client = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -50313,12 +50332,12 @@ mod tests {
             "https://api.opensuse.org/source/devel:foo/foo",
             "<directory/>",
         );
-        let client = ObsClient::with_base_and_credentials(
+        let client = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -50338,12 +50357,12 @@ mod tests {
             404,
             "not found",
         );
-        let client = ObsClient::with_base_and_credentials(
+        let client = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -50362,12 +50381,12 @@ mod tests {
             "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
             "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"1048577\"/></directory>",
         );
-        let client = ObsClient::with_base_and_credentials(
+        let client = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -50395,12 +50414,12 @@ mod tests {
             "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
             "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"100\"/><entry name=\"bar.changes\"/></directory>",
         );
-        let client = ObsClient::with_base_and_credentials(
+        let client = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -50437,12 +50456,12 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/small.changes?rev=0123456789abcdef0123456789abcdef",
                 "small",
             );
-        let client = ObsClient::with_base_and_credentials(
+        let client = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "secret".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();
@@ -50474,12 +50493,12 @@ mod tests {
             .with_invalid_utf8(
                 "https://api.opensuse.org/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
             );
-        let client = ObsClient::with_base_and_credentials(
+        let client = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
-            Credentials::Basic {
+            Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "secret".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         )
         .unwrap();

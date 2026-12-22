@@ -535,7 +535,7 @@ pub fn record_gate_run(
 /// target-resolution precedence lives in geectl's
 /// `resolve_changelog_target` leaf, which resolves from a
 /// directory (`.osc` checkout, git config, working copy) plus
-/// an `ObsClient` handle. The worktree-less daemon has neither,
+/// an `SshObsClient` handle. The worktree-less daemon has neither,
 /// so the daemon's changelog target comes from geectl's
 /// `resolve_changelog_target_server` through the gateway (the
 /// server-side half of that leaf), and the precedence is never
