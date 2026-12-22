@@ -37,9 +37,9 @@
 
 use crate::notify::strip_newlines;
 use crate::scope::{
-    CellBuildState, CellParity, MaintenanceSide, Scope, cell_is_settled_evidence, cell_key,
-    cell_parity, flavor_suffix, is_off, maintenance_repository_key, repository_carries_no_evidence,
-    repository_is_settled_evidence,
+    CellBuildState, CellParity, MaintenanceSide, Scope, ValidationContext,
+    cell_is_settled_evidence, cell_key, cell_parity, flavor_suffix, is_off,
+    maintenance_repository_key, repository_carries_no_evidence, repository_is_settled_evidence,
 };
 #[cfg(test)]
 use geectl::obs::BuildResult;
@@ -207,6 +207,86 @@ fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>>
         }
     }
     cells
+}
+
+/// The settled build state of one package in one matrix, for
+/// judges that read build evidence without a previous-version
+/// comparison (the daemon gate's build legs): the same
+/// evidence discipline as the parity and 1:1 judges, never a
+/// raw scan of the matrix. `Succeeded` is an in-scope settled
+/// succeeded cell for the package (multibuild flavors count);
+/// `Failed` is an in-scope settled failed/unresolvable/broken
+/// cell with none succeeded; anything else — foreign-project
+/// cells, another package's statuses, dirty cells, a
+/// repository outside the settled allowlist (broken, locked,
+/// excluded, disabled, unknown), an out-of-scope repository
+/// or arch — is `Unsettled`, no evidence either way. A mixed
+/// matrix reads `Succeeded`: parity (devel) and the 1:1
+/// comparison (maintenance) remain the filing authority over
+/// the broken cells, so a pre-existing broken cell is not
+/// re-judged stricter here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettledBuildState {
+    Succeeded,
+    Failed,
+    Unsettled,
+}
+
+/// Extract [`SettledBuildState`] for `package` from `matrix`
+/// under `context`: the devel arm reads the judged subset
+/// ([`judge_cells`]: Factory/Leap 16 scope, off and
+/// no-evidence repositories skipped); the maintenance arm
+/// reads every arch and flavor of the specified repository
+/// only ([`maintenance_cells`], exact-shape candidate side),
+/// so a success in any other repository — the devel subset
+/// included — earns no maintenance credit. A maintenance
+/// matrix with no specified repository named reads
+/// `Unsettled`: the specified repository is the evidence
+/// identity, and without it no cell can be credited.
+pub fn settled_build_state(
+    matrix: &BuildMatrix,
+    package: &str,
+    context: ValidationContext,
+    specified_repository: Option<&str>,
+) -> SettledBuildState {
+    let (succeeded, failed) = match context {
+        ValidationContext::Devel => {
+            let cells = judge_cells(matrix, package);
+            (
+                cells.iter().any(|cell| cell.state == CellBuildState::Green),
+                cells
+                    .iter()
+                    .any(|cell| cell.state == CellBuildState::Broken),
+            )
+        }
+        ValidationContext::Maintenance => {
+            let Some(repository) = specified_repository else {
+                return SettledBuildState::Unsettled;
+            };
+            let cells = maintenance_cells(
+                MaintenanceSide::Candidate,
+                matrix,
+                package,
+                Some(repository),
+            );
+            (
+                cells
+                    .values()
+                    .any(|cell| cell.settled && cell.code == "succeeded"),
+                cells.values().any(|cell| {
+                    cell.settled
+                        && matches!(cell.code.as_str(), "failed" | "unresolvable" | "broken")
+                }),
+            )
+        }
+    };
+    if succeeded {
+        SettledBuildState::Succeeded
+    } else if failed {
+        SettledBuildState::Failed
+    } else {
+        SettledBuildState::Unsettled
+    }
 }
 
 /// Judge a candidate build with no previous-version matrix: a

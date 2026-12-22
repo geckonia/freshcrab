@@ -69,9 +69,10 @@ use crate::queue::{
     HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
     Queue, QueueEntry, SpawnRecord, UpdateKind, now_unix,
 };
-use crate::scope::specified_repository;
+use crate::scope::{ValidationContext, specified_repository};
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::landed_at_or_past;
+use crate::waits::BuildMatrix;
 use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
@@ -3691,20 +3692,37 @@ impl<'a> Worker<'a> {
         };
         // Daemon-computed gate: the build leg reads OBS build
         // state through the gateway (candidate project for the
-        // Gitea arm, branch project otherwise), the spec legs run
-        // the pinned spec-cleaner over the verified snapshot, and
-        // the typed validators judge the exact listing. The
-        // worker's claimed steps decide only the two attested
-        // legs. An auth failure on the build read propagates: it
-        // aborts the run, it does not escalate one package.
+        // Gitea arm, branch project otherwise) and judges it
+        // with the shared evidence discipline — the devel
+        // subset for a Factory submission, the specified
+        // repository only for a maintenance incident — the
+        // spec legs run the pinned spec-cleaner over the
+        // verified snapshot, and the typed validators judge
+        // the exact listing. The worker's claimed steps decide
+        // only the two attested legs. An auth failure on the
+        // build read propagates: it aborts the run, it does
+        // not escalate one package.
         let build = match plan.branch_project.as_deref() {
             Some(candidate_project) => {
                 let build_package = match maintenance_target {
                     Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
                     _ => branch_package,
                 };
+                let (context, specified) = match maintenance_target {
+                    Some(_) => (
+                        ValidationContext::Maintenance,
+                        maintenance_release_project(&plan.target)
+                            .map(|release| specified_repository(&release)),
+                    ),
+                    None => (ValidationContext::Devel, None),
+                };
                 match gateway.build_results(candidate_project, build_package) {
-                    Ok(results) => build_gate_outcome(&results),
+                    Ok(results) => build_gate_outcome(
+                        &BuildMatrix::new(candidate_project, results),
+                        build_package,
+                        context,
+                        specified.as_deref(),
+                    ),
                     Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
                     Err(e) => CheckOutcome::Unknown {
                         reason: format!("daemon build-state read failed for {}: {e}", plan.package),

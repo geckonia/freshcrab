@@ -99,6 +99,8 @@ use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry};
+use crate::scope::ValidationContext;
+use crate::waits::{BuildMatrix, SettledBuildState, settled_build_state};
 #[cfg(test)]
 use geectl::changelog::validate::ValidationReport;
 use geectl::changelog::validate::{ExpectedRefs, Rule};
@@ -1111,63 +1113,56 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             ),
         };
     }
-    let matched = generated
-        .iter()
-        .any(|file| !geectl::changelog::files::needs_no_source_line(file));
-    if matched {
-        return CheckOutcome::Pass;
-    }
-    // No matched generated download output: proven only when
-    // every spec source already resolves in the expanded view
-    // (the source-files validator's own judgement).
+    // A spec source resolving to no file in the expanded view
+    // is an incomplete download whatever generated output
+    // matched beside it: Source0 generated and referenced
+    // with Source1 missing proves nothing about Source1.
     let unresolved = findings
         .iter()
         .any(|finding| finding.rule == "source-entry-unresolved");
     if unresolved {
-        CheckOutcome::Unknown {
-            reason: "service definition present but no download_files output in the branch listing covers a source that resolves to no file".to_string(),
-        }
-    } else {
-        CheckOutcome::Pass
+        return CheckOutcome::Unknown {
+            reason: "a spec source resolves to no file in the branch listing, so the download the filing depends on is not proven".to_string(),
+        };
     }
+    // Every spec source resolves in the expanded view (the
+    // source-files validator's own judgement), and every
+    // generated download output above names a spec source.
+    CheckOutcome::Pass
 }
 
 /// The build legs' outcome from the OBS build state the daemon
-/// read itself through the gateway: a non-dirty succeeded cell
-/// proves the spec parsed, `%prep` ran and the build summary is
-/// determined; every settled cell failed, unresolvable or broken
-/// with none succeeded is Fail, whatever the worker claimed; no
-/// cells, or only unsettled (scheduled, building, dirty) cells,
-/// is Unknown — not proven, never filed on. A mixed matrix passes
-/// this leg: the submitter's parity (devel) and 1:1 (maintenance)
+/// read itself through the gateway, judged with the shared
+/// evidence discipline ([`settled_build_state`]): an in-scope
+/// settled succeeded cell for `package` in the candidate
+/// project the matrix was read for proves the spec parsed,
+/// `%prep` ran and the build summary is determined; settled
+/// failed/unresolvable/broken cells with none succeeded are
+/// Fail, whatever the worker claimed; anything else — no
+/// cells, only unsettled (scheduled, building, dirty) cells,
+/// foreign-project or other-package statuses, stale statuses
+/// in a broken/locked/excluded repository, successes only
+/// outside the judged scope (the devel subset, or the
+/// maintenance specified repository) — is Unknown: not
+/// proven, never filed on. A mixed matrix passes this leg:
+/// the submitter's parity (devel) and 1:1 (maintenance)
 /// judges remain the filing authority over broken cells, so a
 /// pre-existing broken cell is not re-judged stricter here.
-pub fn build_gate_outcome(results: &geectl::obs::BuildResults) -> CheckOutcome {
-    let mut succeeded = false;
-    let mut settled_failed = false;
-    for cell in &results.results {
-        if cell.dirty {
-            continue;
-        }
-        for status in &cell.statuses {
-            match status.code.as_str() {
-                "succeeded" => succeeded = true,
-                "failed" | "unresolvable" | "broken" => settled_failed = true,
-                _ => {}
-            }
-        }
-    }
-    if succeeded {
-        CheckOutcome::Pass
-    } else if settled_failed {
-        CheckOutcome::Fail {
+pub fn build_gate_outcome(
+    matrix: &BuildMatrix,
+    package: &str,
+    context: ValidationContext,
+    specified_repository: Option<&str>,
+) -> CheckOutcome {
+    match settled_build_state(matrix, package, context, specified_repository) {
+        SettledBuildState::Succeeded => CheckOutcome::Pass,
+        SettledBuildState::Failed => CheckOutcome::Fail {
             reason: "OBS build state read by the daemon: no succeeded cell, settled cells failed"
                 .to_string(),
-        }
-    } else {
-        CheckOutcome::Unknown {
-            reason: "OBS build state read by the daemon carries no settled cell".to_string(),
-        }
+        },
+        SettledBuildState::Unsettled => CheckOutcome::Unknown {
+            reason: "OBS build state read by the daemon carries no settled in-scope cell for the package".to_string(),
+        },
     }
 }
 
@@ -1186,15 +1181,19 @@ pub trait SpecCleanerRunner {
 /// --suse-copyright` over a temp copy of the exact snapshot spec,
 /// byte-compared after. The spec name is reduced to its file name
 /// inside a fresh temp dir, so a crafted name cannot escape it.
-/// The exec is pinned and scrubbed: the daemon image's
-/// `/usr/local/bin/spec-cleaner` when present, else the name
-/// resolved through a fixed PATH — never the daemon's inherited
-/// PATH — with the environment cleared except that fixed PATH
-/// and a HOME inside the temp dir, so no credential-bearing
-/// variable, user config, or `PYTHON*` injection reaches the
-/// tool. Stderr is discarded, never piped unread: a tool
-/// filling an unread pipe would block until the bound kills it,
-/// and the reason string never uses stderr.
+/// The exec is pinned and scrubbed: only the daemon image's
+/// `/usr/local/bin/spec-cleaner` symlink (the pinned version,
+/// verified in the image build) ever runs — off-image, with
+/// the symlink absent, the leg reads Unknown, never an
+/// unpinned tool resolved through PATH stamping proven. The
+/// environment is cleared except a fixed PATH and a HOME
+/// inside the temp dir, the working directory is the staging
+/// dir, and stdin/stdout/stderr are null, so no
+/// credential-bearing variable, user config, `PYTHON*`
+/// injection, or daemon working directory reaches the tool.
+/// Stderr is discarded, never piped unread: a tool filling an
+/// unread pipe would block until the bound kills it, and the
+/// reason string never uses stderr.
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 pub struct SystemSpecCleaner;
 
@@ -1208,22 +1207,24 @@ pub static SYSTEM_SPEC_CLEANER: SystemSpecCleaner = SystemSpecCleaner;
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const SPEC_CLEANER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-/// The spec-cleaner program: the daemon image's pinned symlink
-/// by absolute path when present, else the bare name resolved
-/// through [`SPEC_CLEANER_PATH`] at spawn.
+/// The pinned spec-cleaner program: the daemon image's
+/// symlink by absolute path, or `None` off-image. There is
+/// no PATH fallback: an unpinned tool's verdict must never
+/// stamp proven.
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn spec_cleaner_program() -> std::path::PathBuf {
+fn spec_cleaner_program() -> Option<std::path::PathBuf> {
     let pinned = std::path::Path::new("/usr/local/bin/spec-cleaner");
-    if pinned.is_file() {
-        pinned.to_path_buf()
-    } else {
-        std::path::PathBuf::from("spec-cleaner")
-    }
+    pinned.is_file().then(|| pinned.to_path_buf())
 }
 
 impl SpecCleanerRunner for SystemSpecCleaner {
     fn check(&self, spec_name: &str, spec_text: &str) -> CheckOutcome {
-        run_spec_cleaner(&spec_cleaner_program(), spec_name, spec_text)
+        match spec_cleaner_program() {
+            Some(program) => run_spec_cleaner(&program, spec_name, spec_text),
+            None => CheckOutcome::Unknown {
+                reason: "pinned spec-cleaner (/usr/local/bin/spec-cleaner) is absent on this host; off-image the leg is not proven, never judged by an unpinned tool".to_string(),
+            },
+        }
     }
 }
 
@@ -1257,6 +1258,7 @@ fn run_spec_cleaner(program: &std::path::Path, spec_name: &str, spec_text: &str)
     let mut child = match std::process::Command::new(program)
         .args(["-i", "--remove-groups", "--suse-copyright"])
         .arg(&path)
+        .current_dir(dir.path())
         .env_clear()
         .env("PATH", SPEC_CLEANER_PATH)
         .env("HOME", dir.path())
@@ -1787,23 +1789,31 @@ mod tests {
         // Worker claims every step; the daemon build-state read
         // says settled-failed. The claim is not evidence: RED.
         let (listing, local) = clean_listing_and_snapshot();
-        let build = build_gate_outcome(&geectl::obs::BuildResults {
-            state: None,
-            results: vec![geectl::obs::BuildResult {
-                project: "home:u:branches:foo-2.0".to_string(),
-                repository: "openSUSE_Factory".to_string(),
-                arch: "x86_64".to_string(),
-                code: "published".to_string(),
-                state: "published".to_string(),
-                dirty: false,
-                details: None,
-                statuses: vec![geectl::obs::PackageBuildStatus {
-                    package: "foo".to_string(),
-                    code: "failed".to_string(),
-                    details: None,
-                }],
-            }],
-        });
+        let build = build_gate_outcome(
+            &BuildMatrix::new(
+                "home:u:branches:foo-2.0",
+                geectl::obs::BuildResults {
+                    state: None,
+                    results: vec![geectl::obs::BuildResult {
+                        project: "home:u:branches:foo-2.0".to_string(),
+                        repository: "openSUSE_Factory".to_string(),
+                        arch: "x86_64".to_string(),
+                        code: "published".to_string(),
+                        state: "published".to_string(),
+                        dirty: false,
+                        details: None,
+                        statuses: vec![geectl::obs::PackageBuildStatus {
+                            package: "foo".to_string(),
+                            code: "failed".to_string(),
+                            details: None,
+                        }],
+                    }],
+                },
+            ),
+            "foo",
+            ValidationContext::Devel,
+            None,
+        );
         assert!(matches!(build, CheckOutcome::Fail { .. }), "{build:?}");
         let run = evaluate_gate(daemon_gate_outcomes(
             daemon_evidence(&listing, Some(&local), build, CheckOutcome::Pass),
@@ -1900,47 +1910,256 @@ mod tests {
 
     #[test]
     fn build_gate_outcome_settled_states() {
-        let cell = |code: &str, dirty: bool| geectl::obs::BuildResults {
-            state: None,
-            results: vec![geectl::obs::BuildResult {
-                project: "p".to_string(),
-                repository: "openSUSE_Factory".to_string(),
-                arch: "x86_64".to_string(),
-                code: "published".to_string(),
-                state: "published".to_string(),
-                dirty,
-                details: None,
-                statuses: vec![geectl::obs::PackageBuildStatus {
-                    package: "foo".to_string(),
-                    code: code.to_string(),
-                    details: None,
-                }],
-            }],
+        let cell = |code: &str, dirty: bool| {
+            BuildMatrix::new(
+                "p",
+                geectl::obs::BuildResults {
+                    state: None,
+                    results: vec![geectl::obs::BuildResult {
+                        project: "p".to_string(),
+                        repository: "openSUSE_Factory".to_string(),
+                        arch: "x86_64".to_string(),
+                        code: "published".to_string(),
+                        state: "published".to_string(),
+                        dirty,
+                        details: None,
+                        statuses: vec![geectl::obs::PackageBuildStatus {
+                            package: "foo".to_string(),
+                            code: code.to_string(),
+                            details: None,
+                        }],
+                    }],
+                },
+            )
         };
-        assert_eq!(
-            build_gate_outcome(&cell("succeeded", false)),
-            CheckOutcome::Pass
-        );
+        let outcome = |matrix: &BuildMatrix| {
+            build_gate_outcome(matrix, "foo", ValidationContext::Devel, None)
+        };
+        assert_eq!(outcome(&cell("succeeded", false)), CheckOutcome::Pass);
         assert!(matches!(
-            build_gate_outcome(&cell("unresolvable", false)),
+            outcome(&cell("unresolvable", false)),
             CheckOutcome::Fail { .. }
         ));
         assert!(matches!(
-            build_gate_outcome(&cell("scheduled", false)),
+            outcome(&cell("scheduled", false)),
             CheckOutcome::Unknown { .. }
         ));
         // A dirty succeeded cell is the previous build's state.
         assert!(matches!(
-            build_gate_outcome(&cell("succeeded", true)),
+            outcome(&cell("succeeded", true)),
             CheckOutcome::Unknown { .. }
         ));
         assert!(matches!(
-            build_gate_outcome(&geectl::obs::BuildResults {
-                state: None,
-                results: vec![],
-            }),
+            outcome(&BuildMatrix::new(
+                "p",
+                geectl::obs::BuildResults {
+                    state: None,
+                    results: vec![],
+                },
+            )),
             CheckOutcome::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn build_gate_outcome_foreign_and_stale_cells_earn_no_credit() {
+        // The build leg judges the package's own settled cells
+        // in the candidate project, nothing else: a foreign
+        // project's success, another package's success, a stale
+        // success in a broken or locked repository, and a
+        // success only outside the judged scope prove nothing
+        // about this package, and a foreign settled failure
+        // does not fail it either.
+        let cell = |project: &str, repo: &str, repo_code: &str, package: &str, code: &str| {
+            geectl::obs::BuildResults {
+                state: None,
+                results: vec![geectl::obs::BuildResult {
+                    project: project.to_string(),
+                    repository: repo.to_string(),
+                    arch: "x86_64".to_string(),
+                    code: repo_code.to_string(),
+                    state: repo_code.to_string(),
+                    dirty: false,
+                    details: None,
+                    statuses: vec![geectl::obs::PackageBuildStatus {
+                        package: package.to_string(),
+                        code: code.to_string(),
+                        details: None,
+                    }],
+                }],
+            }
+        };
+        for (label, results) in [
+            (
+                "foreign project",
+                cell(
+                    "home:other:branches:bar-1.0",
+                    "openSUSE_Factory",
+                    "published",
+                    "foo",
+                    "succeeded",
+                ),
+            ),
+            (
+                "other package",
+                cell(
+                    "home:u:branches:foo-2.0",
+                    "openSUSE_Factory",
+                    "published",
+                    "bar",
+                    "succeeded",
+                ),
+            ),
+            (
+                "broken repository",
+                cell(
+                    "home:u:branches:foo-2.0",
+                    "openSUSE_Factory",
+                    "broken",
+                    "foo",
+                    "succeeded",
+                ),
+            ),
+            (
+                "locked repository",
+                cell(
+                    "home:u:branches:foo-2.0",
+                    "openSUSE_Factory",
+                    "locked",
+                    "foo",
+                    "succeeded",
+                ),
+            ),
+            (
+                "out of scope repository",
+                cell(
+                    "home:u:branches:foo-2.0",
+                    "openSUSE_Leap_15.6_Update",
+                    "published",
+                    "foo",
+                    "succeeded",
+                ),
+            ),
+            (
+                "foreign failure",
+                cell(
+                    "home:other:branches:bar-1.0",
+                    "openSUSE_Factory",
+                    "published",
+                    "foo",
+                    "failed",
+                ),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    build_gate_outcome(
+                        &BuildMatrix::new("home:u:branches:foo-2.0", results),
+                        "foo",
+                        ValidationContext::Devel,
+                        None,
+                    ),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{label}: no settled in-scope cell for foo, Unknown"
+            );
+        }
+        // The maintenance arm credits only the specified
+        // repository: the same Leap 15.6 Update success that
+        // is out of devel scope passes there, a Factory-only
+        // success earns no maintenance credit, and no named
+        // specified repository credits nothing.
+        let specified = cell(
+            "home:u:branches:OBS_Maintained:foo",
+            "openSUSE_Leap_15.6_Update",
+            "published",
+            "foo.openSUSE_Leap_15.6_Update",
+            "succeeded",
+        );
+        assert_eq!(
+            build_gate_outcome(
+                &BuildMatrix::new("home:u:branches:OBS_Maintained:foo", specified.clone()),
+                "foo.openSUSE_Leap_15.6_Update",
+                ValidationContext::Maintenance,
+                Some("openSUSE_Leap_15.6_Update"),
+            ),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            build_gate_outcome(
+                &BuildMatrix::new("home:u:branches:OBS_Maintained:foo", specified),
+                "foo.openSUSE_Leap_15.6_Update",
+                ValidationContext::Maintenance,
+                None,
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        let factory_only = cell(
+            "home:u:branches:OBS_Maintained:foo",
+            "openSUSE_Factory",
+            "published",
+            "foo.openSUSE_Leap_15.6_Update",
+            "succeeded",
+        );
+        assert!(matches!(
+            build_gate_outcome(
+                &BuildMatrix::new("home:u:branches:OBS_Maintained:foo", factory_only),
+                "foo.openSUSE_Leap_15.6_Update",
+                ValidationContext::Maintenance,
+                Some("openSUSE_Leap_15.6_Update"),
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn download_files_matched_output_with_unresolved_second_source_is_unknown() {
+        // Source0's generated download output is present and
+        // referenced, but Source1 resolves to no file: the
+        // download the filing depends on is incomplete, so the
+        // leg reads Unknown, never Pass on the matched output.
+        let spec = "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nSource1:        bar.tar.gz\n\n%description\nFoo.\n";
+        let listing = BTreeMap::from([
+            ("foo.spec".to_string(), "a".repeat(32)),
+            ("foo.changes".to_string(), "b".repeat(32)),
+            ("_service".to_string(), "d".repeat(32)),
+            (
+                "_service:download_files:foo-2.0.tar.gz".to_string(),
+                "e".repeat(32),
+            ),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([
+                ("foo.spec".to_string(), spec.to_string()),
+                ("foo.changes".to_string(), "entry".to_string()),
+            ]),
+        };
+        let outcome = download_files_outcome(&daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        ));
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "unresolved Source1 beside matched generated output: {outcome:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spec_cleaner_exec_runs_in_the_staging_dir() {
+        // The tool runs with the staging dir as its working
+        // directory, never the daemon's: a scripted tool that
+        // rewrites only when the staged spec is in its cwd
+        // proves the pin.
+        let (_dir, program) =
+            scripted_spec_cleaner("test -f foo.spec && echo rewritten >> \"$4\"\nexit 0");
+        let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\n");
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { .. }),
+            "cwd is the staging dir, so the tool saw foo.spec: {outcome:?}"
+        );
     }
 
     #[test]
