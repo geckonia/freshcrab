@@ -3746,6 +3746,18 @@ impl<'a> Worker<'a> {
             matches!(maintenance_target, Some(MaintenanceTarget::Gitea { .. })),
             &plan.target,
         );
+        // Sibling source packages beyond the branch package:
+        // the gate evidence binds one tree, so a payload
+        // naming more stays NOT-PROVEN naming them (the
+        // payload builders construct single-package filings;
+        // a multi-package payload must not stamp proven over
+        // trees the daemon never judged).
+        let sibling_packages: Vec<String> = match maintenance_target {
+            Some(MaintenanceTarget::Obs(payload)) => {
+                payload.source_packages().get(1..).unwrap_or(&[]).to_vec()
+            }
+            _ => Vec::new(),
+        };
         let outcomes = daemon_gate_outcomes(
             DaemonGateEvidence {
                 listing: &files,
@@ -3755,6 +3767,7 @@ impl<'a> Worker<'a> {
                 changelog,
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
+                sibling_packages: &sibling_packages,
             },
             steps.adversarial_audit,
             steps.rpmcrab,
@@ -5064,8 +5077,8 @@ mod tests {
     use crate::obs_gateway::FakeObsGateway;
     use crate::queue::DedupChecks;
     use crate::test_support::{
-        gateway_for_foo, gateway_for_leap_16_foo, gateway_for_leap_foo, leap_15_5_instance,
-        leap_15_6_instance,
+        build_matrix, gateway_for_foo, gateway_for_leap_16_foo, gateway_for_leap_foo,
+        leap_15_5_instance, leap_15_6_instance,
     };
     use geectl::obs::SourceUpdate;
 
@@ -6250,6 +6263,164 @@ mod tests {
                 );
             }
             other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+    }
+
+    /// An executor claiming every step: the forged GREEN claim
+    /// the daemon gate must recompute from its own evidence.
+    struct AllStepsExecutor;
+    impl UpdateExecutor for AllStepsExecutor {
+        fn execute(
+            &self,
+            _plan: &UpdatePlan,
+            _gateway: &dyn ObsGateway,
+            _dry_run: &DryRun,
+            _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            _handoff: Option<&HandoffRecord>,
+            _handoff_decision: Option<&HandoffDecision>,
+        ) -> Result<Execution, String> {
+            Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+        }
+    }
+
+    /// The clean Factory branch fixture the forged-claim
+    /// probes mutate one daemon leg at a time: listing and
+    /// snapshot bytes agree, the target snapshot judges, and
+    /// only the mutated leg can redden the run.
+    fn forged_claim_gateway() -> FakeObsGateway {
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.source_files = Ok(gate_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes(None),
+        ));
+        for (project, name, text) in [
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo.spec",
+                changelog_spec("2.0"),
+            ),
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo.changes",
+                changelog_branch_changes(None),
+            ),
+            ("devel:languages:python", "foo.spec", changelog_spec("1.9")),
+            (
+                "devel:languages:python",
+                "foo.changes",
+                changelog_target_changes(),
+            ),
+        ] {
+            gateway.source_file_by_key.insert(
+                (project.to_string(), "foo".to_string(), name.to_string()),
+                text,
+            );
+        }
+        gateway
+    }
+
+    fn run_forged_claim(
+        gateway: &FakeObsGateway,
+        worker: &Worker<'_>,
+        dry: &DryRun,
+    ) -> WorkerOutcome {
+        let mut queue = test_queue();
+        queue
+            .add(entry("foo"), DedupChecks::none(), dry)
+            .expect("queue add");
+        let _ = gateway;
+        worker.run(&entry("foo"), &mut queue)
+    }
+
+    #[test]
+    fn run_forged_claim_daemon_failed_build_escalates() {
+        // Full claim, daemon build-state read settled-failed
+        // for the branch project/package: RED naming the build
+        // legs, and the read addressed the candidate pair —
+        // the fake's default green cell never decides.
+        let dry = DryRun::new(false);
+        let mut gateway = forged_claim_gateway();
+        gateway.build_results_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+            ),
+            Ok(build_matrix(
+                "home:scarabeus_iv:branches:foo-2.0",
+                "openSUSE_Factory",
+                "foo",
+                "failed",
+            )),
+        );
+        let executor = AllStepsExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match run_forged_claim(&gateway, &worker, &dry) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("RED"), "{reason}");
+                assert!(reason.contains("build-summary"), "{reason}");
+                assert!(reason.contains("rpmspec"), "{reason}");
+            }
+            other => panic!("expected Escalated on daemon-failed build, got {other:?}"),
+        }
+        assert!(
+            gateway.build_results_calls.borrow().contains(&(
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+            )),
+            "build read addressed the candidate project/package: {:?}",
+            gateway.build_results_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn run_forged_claim_rewriting_spec_cleaner_escalates() {
+        // Full claim, injected daemon spec-cleaner would
+        // rewrite the snapshot spec: RED naming the cleaner
+        // family. The injected runner is the daemon leg; the
+        // test-support clean default never decides here.
+        struct RewritingCleaner;
+        impl SpecCleanerRunner for RewritingCleaner {
+            fn check(&self, _spec_name: &str, _spec_text: &str) -> CheckOutcome {
+                CheckOutcome::Fail {
+                    reason: "would rewrite".to_string(),
+                }
+            }
+        }
+        let dry = DryRun::new(false);
+        let gateway = forged_claim_gateway();
+        let executor = AllStepsExecutor;
+        let cleaner = RewritingCleaner;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_spec_cleaner_runner(&cleaner);
+        match run_forged_claim(&gateway, &worker, &dry) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("RED"), "{reason}");
+                assert!(reason.contains("spec-cleaner"), "{reason}");
+                assert!(reason.contains("patch-tags"), "{reason}");
+            }
+            other => panic!("expected Escalated on rewriting cleaner, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_forged_claim_unresolved_source_escalates() {
+        // Full claim, branch listing carries no tarball the
+        // spec sources: the daemon source validator fails the
+        // run RED despite the claim.
+        let dry = DryRun::new(false);
+        let mut gateway = forged_claim_gateway();
+        let mut listing =
+            gate_tree_files_for(&changelog_spec("2.0"), &changelog_branch_changes(None));
+        listing.remove("foo-2.0.tar.gz");
+        gateway.source_files = Ok(listing);
+        let executor = AllStepsExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match run_forged_claim(&gateway, &worker, &dry) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("RED"), "{reason}");
+                assert!(reason.contains("source_validator"), "{reason}");
+            }
+            other => panic!("expected Escalated on unresolved source, got {other:?}"),
         }
     }
 
@@ -8406,6 +8577,17 @@ mod tests {
             }
             other => panic!("expected ReadyToFile, got {other:?}"),
         }
+        // The daemon build leg read the branch project and
+        // the dotted branch package, the pair whose specified
+        // repository carries the evidence.
+        assert!(
+            gateway.build_results_calls.borrow().contains(&(
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+            )),
+            "maintenance build read key: {:?}",
+            gateway.build_results_calls.borrow()
+        );
     }
 
     #[test]
@@ -8686,6 +8868,16 @@ mod tests {
             }
             other => panic!("expected ReadyToFile, got {other:?}"),
         }
+        // The daemon build leg read the candidate build
+        // project and the plain package on the Gitea arm.
+        assert!(
+            gateway.build_results_calls.borrow().contains(&(
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+            )),
+            "gitea build read key: {:?}",
+            gateway.build_results_calls.borrow()
+        );
     }
 
     #[test]

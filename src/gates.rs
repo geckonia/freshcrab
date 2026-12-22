@@ -845,6 +845,16 @@ pub struct DaemonGateEvidence<'a> {
     /// The daemon-run pinned spec-cleaner outcome
     /// ([`spec_cleaner_outcome`]).
     pub spec_cleaner: CheckOutcome,
+    /// Filing source packages beyond the branch package this
+    /// evidence binds (a multi-package maintenance payload):
+    /// their source, download, spec-cleaner, changelog,
+    /// build and branch-tree legs were not daemon-computed
+    /// and their trees are not stamp-bound, so every
+    /// per-package leg reads Unknown naming them — the run
+    /// stays NOT-PROVEN, never a proven GREEN over unjudged
+    /// siblings. Empty for the single-package filings the
+    /// payload builders construct.
+    pub sibling_packages: &'a [String],
 }
 
 /// The plain name a service-generated listing entry carries in
@@ -1360,7 +1370,12 @@ pub fn spec_cleaner_outcome(
 /// executor's attested step and carry `attested`; unattested they
 /// read Unknown and the run stays NOT-PROVEN. `branch-attestation`
 /// is proven by construction here: the daemon itself read the
-/// exact branch tree this evidence binds.
+/// exact branch tree this evidence binds. A filing naming
+/// sibling source packages beyond the branch package
+/// ([`DaemonGateEvidence::sibling_packages`]) is a named
+/// NOT-PROVEN residual, not a third attested leg: the
+/// per-package legs read Unknown naming the siblings, so no
+/// proven GREEN stamps over trees the daemon never judged.
 pub fn daemon_gate_outcomes(
     evidence: DaemonGateEvidence<'_>,
     adversarial_audit_attested: bool,
@@ -1403,18 +1418,39 @@ pub fn daemon_gate_outcomes(
     };
     let changelog = guard_partial(evidence.changelog);
     let spec_cleaner = guard_partial(evidence.spec_cleaner);
+    // Sibling source packages the evidence does not bind: a
+    // per-package Pass over the branch package proves nothing
+    // about them, so it reads Unknown naming them. A Fail on
+    // the branch package's exact bytes stays Fail.
+    let guard_siblings = |outcome: CheckOutcome| {
+        if evidence.sibling_packages.is_empty() || matches!(outcome, CheckOutcome::Fail { .. }) {
+            outcome
+        } else {
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "filing names sibling source packages the daemon gate did not judge: {}",
+                    evidence.sibling_packages.join(", ")
+                ),
+            }
+        }
+    };
+    let build = guard_siblings(evidence.build);
+    let spec_cleaner = guard_siblings(spec_cleaner);
     vec![
         GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass),
         GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
         GateOutcome::proven(GateCheck::SkillScripts, CheckOutcome::Pass),
         GateOutcome::proven(GateCheck::ParseSurface, CheckOutcome::Pass),
-        GateOutcome::proven(GateCheck::SourceValidator, source_validator),
-        GateOutcome::proven(GateCheck::DownloadFiles, download_files),
-        GateOutcome::proven(GateCheck::Rpmspec, evidence.build.clone()),
-        GateOutcome::proven(GateCheck::Prep, evidence.build.clone()),
+        GateOutcome::proven(GateCheck::SourceValidator, guard_siblings(source_validator)),
+        GateOutcome::proven(GateCheck::DownloadFiles, guard_siblings(download_files)),
+        GateOutcome::proven(GateCheck::Rpmspec, build.clone()),
+        GateOutcome::proven(GateCheck::Prep, build.clone()),
         GateOutcome::proven(GateCheck::SpecCleaner, spec_cleaner.clone()),
-        GateOutcome::proven(GateCheck::ChangelogValidate, changelog),
-        GateOutcome::proven(GateCheck::BranchAttestation, CheckOutcome::Pass),
+        GateOutcome::proven(GateCheck::ChangelogValidate, guard_siblings(changelog)),
+        GateOutcome::proven(
+            GateCheck::BranchAttestation,
+            guard_siblings(CheckOutcome::Pass),
+        ),
         attested_or_unknown(
             GateCheck::AdversarialAudit,
             adversarial_audit_attested,
@@ -1426,7 +1462,7 @@ pub fn daemon_gate_outcomes(
                 detail: "one entry".to_string(),
             },
         ),
-        GateOutcome::proven(GateCheck::BuildSummary, evidence.build),
+        GateOutcome::proven(GateCheck::BuildSummary, build),
         attested_or_unknown(GateCheck::SpecNotices, rpmcrab_attested, "rpmcrab step"),
         GateOutcome::proven(GateCheck::SpecHeader, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
@@ -1741,6 +1777,7 @@ mod tests {
             changelog: CheckOutcome::Pass,
             build,
             spec_cleaner,
+            sibling_packages: &[],
         }
     }
 
@@ -1906,6 +1943,62 @@ mod tests {
         }
         let run = evaluate_gate(outcomes);
         assert!(matches!(run.verdict, GateVerdict::NotProven { .. }));
+    }
+
+    #[test]
+    fn daemon_gate_sibling_packages_stay_not_proven() {
+        // A multi-package filing whose branch package is clean:
+        // the per-package legs read Unknown naming the sibling
+        // the daemon never judged, so the run stays NOT-PROVEN
+        // — never a proven GREEN over an unjudged sibling tree.
+        // A proven red on the branch package stays RED.
+        let (listing, local) = clean_listing_and_snapshot();
+        let siblings = vec!["bar.openSUSE_Leap_15.6_Update".to_string()];
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.sibling_packages = &siblings;
+        let outcomes = daemon_gate_outcomes(evidence, true, true);
+        for result in &outcomes {
+            if matches!(
+                result.check,
+                GateCheck::SourceValidator
+                    | GateCheck::DownloadFiles
+                    | GateCheck::Rpmspec
+                    | GateCheck::BuildSummary
+                    | GateCheck::SpecCleaner
+                    | GateCheck::ChangelogValidate
+                    | GateCheck::BranchAttestation
+            ) {
+                match &result.outcome {
+                    CheckOutcome::Unknown { reason } => assert!(
+                        reason.contains("bar.openSUSE_Leap_15.6_Update"),
+                        "{:?} names the sibling: {reason}",
+                        result.check
+                    ),
+                    other => panic!("{:?} must read Unknown, got {other:?}", result.check),
+                }
+            }
+        }
+        let run = evaluate_gate(outcomes);
+        assert!(
+            matches!(run.verdict, GateVerdict::NotProven { .. }),
+            "{run:?}"
+        );
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Fail {
+                reason: "settled failed".to_string(),
+            },
+            CheckOutcome::Pass,
+        );
+        evidence.sibling_packages = &siblings;
+        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        assert!(matches!(run.verdict, GateVerdict::Red { .. }), "{run:?}");
     }
 
     #[test]

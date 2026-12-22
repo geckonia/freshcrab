@@ -238,8 +238,10 @@ contract; the daemon validates them, it does not guess:
 - `steps` — the six steps you attest you ran, one boolean each:
   `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`,
   `adversarial_audit`. Attest only what you ran: a step you did
-  not run stays `false`, and the daemon reads its checks Unknown —
-  the run stays NOT-PROVEN and escalates instead of filing.
+  not run stays `false` and collection refuses the incomplete
+  claim; the daemon recomputes its gate legs from the exact tree
+  regardless of the claim, and only the adversarial-audit and
+  rpmcrab spec-notices legs read the attested step.
 - `gate_stamp_tree` — the tree key from step 7 (the skill's gate.sh stamp).
 - `branch_project` — the branch project the package lives in.
 - `pending_filing` — the filing for the submitter agent run:
@@ -499,7 +501,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 
 - `run_id` — the run id from the context file (the same id as this brief).
 - `package` — the package name.
-- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false`, and the daemon reads its checks Unknown — the run stays NOT-PROVEN and escalates instead of filing.
+- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim, and only the adversarial-audit and rpmcrab spec-notices legs read the attested step.
 - `gate_stamp_tree` — the tree key from step 7 (the skill's gate.sh stamp).
 - `branch_project` — the branch project the package lives in.
 - `pending_filing` — the filing for the submitter agent run, as in the container brief; or `null` when no filing is pending (the run escalated before step 7).
@@ -547,7 +549,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 
 - `run_id` — the run id from the context file (the same id as this brief).
 - `package` — the package name.
-- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false`, and the daemon reads its checks Unknown — the run stays NOT-PROVEN and escalates instead of filing.
+- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim, and only the adversarial-audit and rpmcrab spec-notices legs read the attested step.
 - `gate_stamp_tree` — the tree key from step 7 (gate.sh `key()`).
 - `branch_project` — the branch project the package lives in.
 - `pending_filing` — the filing for the submitter agent run, as in the container brief; or `null` when no filing is pending (the run escalated before step 7).

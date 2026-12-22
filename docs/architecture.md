@@ -1000,8 +1000,18 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   arm classifies by the Leap release project against the pool
   base snapshot, and no target kind reads UNKNOWN in the
   source leg, never a proven Pass over an unjudged downgrade.
-  The spec-cleaner exec is pinned (image symlink, fixed PATH)
-  with a scrubbed environment and discarded stderr.
+  The spec-cleaner exec runs only the pinned image symlink
+  (off-image, with the symlink absent, the leg reads UNKNOWN,
+  never an unpinned tool resolved through PATH) with a
+  scrubbed environment, the staging dir as working
+  directory, and discarded stderr. A filing naming sibling
+  source packages beyond the branch package the gate binds
+  stays NOT-PROVEN naming them: their legs were not
+  daemon-computed and their trees are not stamp-bound, so no
+  proven GREEN stamps over unjudged siblings. Collect still
+  requires all six steps attested as a completeness contract
+  — a missing step blocks filing — but no claimed step
+  proves a daemon-computable leg.
   `changelog-validate` also
   verifies the validated snapshot bytes against the stamped
   listing hashes, so a branch that moved between the reads reads
@@ -1011,8 +1021,13 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   skipped. A check that ends UNKNOWN (host
   limits) is "not proven on this host", never green.
 - `rpmspec` and `%prep` are judged from the OBS build state the
-  daemon reads: a succeeded cell proves the server parsed the
-  spec and ran `%prep`; no settled cell reads UNKNOWN, never
+  daemon reads, with the shared evidence discipline: an
+  in-scope settled succeeded cell for the package in the
+  candidate project (the devel subset, or the maintenance
+  specified repository only) proves the server parsed the
+  spec and ran `%prep`; foreign, other-package, stale
+  (broken/locked-repository) and out-of-scope cells earn no
+  credit, and no settled in-scope cell reads UNKNOWN, never
   GREEN. The submitter parity (devel) and 1:1 (maintenance)
   judges remain the filing authority over broken cells.
 - A GREEN pre-submit check stamps the exact tree; a red run deletes
