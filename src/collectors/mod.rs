@@ -232,20 +232,45 @@ type Probe = (&'static str, Result<VersionOutcome, HttpError>);
 const MAX_CANDIDATE_VERSION_BYTES: usize = 256;
 
 /// True for a candidate version sane enough to leave the
-/// collector boundary: non-empty, within the cap, and
-/// carrying no whitespace, control character, macro `%`
-/// or path separator (`/` or `\`). Hyphen, epoch colon,
-/// plus and tilde are version spelling and stay allowed,
-/// as do the other separators rpmvercmp skips. This is
-/// the one check every collector's candidate passes, in
-/// `probe` below and in the discovery probe, so no
-/// collector's own parse has to restate it.
+/// collector boundary: non-empty, within the cap, carrying
+/// an alphanumeric character, and spelled only with the
+/// characters a version carries — alphanumerics and
+/// `. _ + ~ ^ -`, plus a colon as the epoch separator
+/// alone (digits before it, a version after it, one colon
+/// in all, and an epoch the comparator can order (RPM
+/// `epoch:` or PEP 440 `epoch!`): past
+/// `u64` it saturates, so the ordering is unproven).
+/// Anything else — whitespace, a control character, a
+/// macro `%`, a path separator, a shell/spec/URL
+/// metacharacter — is a garbage answer, not a version.
+/// This is the one check every collector's candidate
+/// passes, in `probe` below and in the discovery probe,
+/// so no collector's own parse has to restate it.
 pub(crate) fn sane_candidate_version(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() <= MAX_CANDIDATE_VERSION_BYTES
-        && !version
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '%' | '/' | '\\'))
+    if version.is_empty() || version.len() > MAX_CANDIDATE_VERSION_BYTES {
+        return false;
+    }
+    // One epoch separator: RPM `epoch:version` or the PEP 440
+    // `epoch!version` the PyPI collector deliberately emits.
+    // Either way the epoch is u64-orderable digits and the rest
+    // carries no second separator.
+    let rest = match version.split_once([':', '!']) {
+        Some((epoch, rest)) => {
+            if epoch.is_empty()
+                || !epoch.bytes().all(|b| b.is_ascii_digit())
+                || epoch.parse::<u64>().is_err()
+                || rest.contains([':', '!'])
+            {
+                return false;
+            }
+            rest
+        }
+        None => version,
+    };
+    rest.bytes().any(|b| b.is_ascii_alphanumeric())
+        && rest.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'~' | b'^' | b'-')
+        })
 }
 
 pub(crate) fn probe(collector: &dyn Collector, package: &str) -> Probe {
@@ -1389,7 +1414,10 @@ mod tests {
     fn collect_outcomes_rejects_insane_candidate_versions() {
         // A candidate is written into specs, URLs and queue
         // items downstream: whitespace, control characters, a
-        // macro `%`, a path separator, an empty version or a
+        // macro `%`, a path separator, a shell/spec/URL
+        // metacharacter, a colon that is not an epoch
+        // separator, an epoch past u64, a version with no
+        // alphanumeric character, an empty version or a
         // version past the cap is a garbage answer and reads
         // Lost, never a candidate -- even multi-source.
         for version in [
@@ -1404,6 +1432,32 @@ mod tests {
             "1.0\u{a0}",
             "1.0%{version}",
             "1.0/foo",
+            "1.0;evil",
+            "1.0$(evil)",
+            "1.0&evil",
+            "1.0|evil",
+            "1.0<evil>",
+            "1.0#evil",
+            "1.0?evil=1",
+            "1.0*",
+            "1.0,2",
+            "1.0@evil",
+            "1.0!evil",
+            "1!1!1.0",
+            "18446744073709551616!1.0",
+            "1!1:1.0",
+            "1.0[evil]",
+            "1.0{evil}",
+            "foo:1.0",
+            "1:2:3",
+            ":1.0",
+            "1:",
+            "1.0:2",
+            "18446744073709551616:1.0",
+            "...",
+            "---",
+            "~",
+            "^",
             "1.0\\foo",
         ] {
             let collectors: Vec<Box<dyn Collector + '_>> = vec![Box::new(CannedCollector {
@@ -1432,6 +1486,9 @@ mod tests {
             "1.0~rc1".to_string(),
             "1.0^git1".to_string(),
             "v2.0".to_string(),
+            "18446744073709551615:1.0".to_string(),
+            "2:1.0~rc1+git_1".to_string(),
+            "1!1.0".to_string(),
             "1".repeat(256),
         ] {
             let collectors: Vec<Box<dyn Collector + '_>> = vec![Box::new(CannedCollector {
