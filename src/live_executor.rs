@@ -2855,7 +2855,11 @@ mod tests {
         );
         // Absent agent: the flag is omitted and the default agent runs.
         let plain = opencode_agent(std::path::Path::new("/tmp"));
-        assert!(!LiveExecutor::agent_command(&plain, "run-1").contains(&"--agent".to_string()));
+        assert!(
+            !LiveExecutor::agent_command(&plain, "run-1")
+                .iter()
+                .any(|i| i == "--agent")
+        );
     }
 
     #[test]

@@ -3706,10 +3706,8 @@ mod tests {
             vec!["alice", "bob", "@pkg1-maintainers"]
         );
         assert!(
-            http.bearer_gets().contains(
-                &"https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/_maintainership.json"
-                    .to_string()
-            ),
+            http.bearer_gets().iter().any(|i| i
+                == "https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/_maintainership.json"),
             "expected a GET to the literal-colon URL, got {:?}",
             http.bearer_gets()
         );
@@ -3743,10 +3741,10 @@ mod tests {
             vec!["alice".to_string(), "bob".to_string()]
         );
         assert!(
-            http.bearer_gets().contains(
-                &"https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/workflow.config"
-                    .to_string()
-            ),
+            http.bearer_gets()
+                .iter()
+                .any(|i| i
+                    == "https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/workflow.config"),
             "expected a GET to the literal-colon URL, got {:?}",
             http.bearer_gets()
         );
@@ -3785,7 +3783,8 @@ mod tests {
         );
         assert!(
             http.bearer_gets()
-                .contains(&"https://src.opensuse.org/api/v1/repos/devel:foo/foo".to_string()),
+                .iter()
+                .any(|i| i == "https://src.opensuse.org/api/v1/repos/devel:foo/foo"),
             "expected the fallback repo GET, got {:?}",
             http.bearer_gets()
         );

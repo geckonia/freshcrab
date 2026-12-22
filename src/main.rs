@@ -3033,9 +3033,9 @@ mod tests {
             "suse spec"
         );
         assert!(
-            http.authed_gets().contains(
-                &"https://api.suse.example/source/openSUSE:Factory/foo/foo.spec".to_string()
-            ),
+            http.authed_gets()
+                .iter()
+                .any(|i| i == "https://api.suse.example/source/openSUSE:Factory/foo/foo.spec"),
             "expected the credentialed read on the custom base, got {:?}",
             http.authed_gets()
         );

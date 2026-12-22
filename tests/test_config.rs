@@ -8,9 +8,9 @@ fn repo_config_loads_with_broad_defaults() {
     let cfg = load_config("config.yaml").unwrap();
     // Broad defaults: no package list, gcc/qemu/kernel excluded.
     assert!(cfg.packages.is_empty());
-    assert!(cfg.exclusions.contains(&"gcc".to_string()));
-    assert!(cfg.exclusions.contains(&"qemu".to_string()));
-    assert!(cfg.exclusions.contains(&"kernel".to_string()));
+    assert!(cfg.exclusions.iter().any(|i| i == "gcc"));
+    assert!(cfg.exclusions.iter().any(|i| i == "qemu"));
+    assert!(cfg.exclusions.iter().any(|i| i == "kernel"));
     assert!(cfg.report_only);
     assert!(!cfg.kill_switch);
     // Dry-run is the default.
