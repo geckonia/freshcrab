@@ -29,7 +29,7 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::validate::{is_gitlab_host, is_gitlab_project, is_owner_repo};
-use crate::version::{parse_rfc3339_to_epoch, rpmvercmp, strip_version_prefix};
+use crate::version::{compare_versions, parse_rfc3339_to_epoch, strip_version_prefix};
 use serde::Deserialize;
 use std::cmp::Ordering;
 
@@ -121,7 +121,8 @@ impl TagFilter {
                 _ => return false,
             },
         };
-        rpmvercmp(strip_version_prefix(rest), strip_version_prefix(version)) == Ordering::Equal
+        compare_versions(strip_version_prefix(rest), strip_version_prefix(version))
+            == Ordering::Equal
     }
 }
 
@@ -161,7 +162,7 @@ fn truncated_error(kind: &str) -> HttpError {
 /// release as `2.0`, whichever side carries the prefix —
 /// compared with RPM comparison.
 fn tag_matches(tag: &str, version: &str) -> bool {
-    rpmvercmp(strip_version_prefix(tag), strip_version_prefix(version)) == Ordering::Equal
+    compare_versions(strip_version_prefix(tag), strip_version_prefix(version)) == Ordering::Equal
 }
 
 /// An upstream check that confirms nothing.
@@ -801,7 +802,7 @@ mod tests {
 
     #[test]
     fn tag_separator_equivalence_is_pinned() {
-        // rpmvercmp skips separators, so `v1-0` and `v1_0` name
+        // compare_versions skips separators, so `v1-0` and `v1_0` name
         // version 1.0. Pin it: a future exact-string compare
         // must change this deliberately, not by accident.
         for tag in ["v1-0", "v1_0", "v1.0"] {

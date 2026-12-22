@@ -48,7 +48,7 @@
 use crate::collectors::Candidate;
 use crate::collectors::repology_limiter::utc_date_string;
 use crate::http::{HttpClient, HttpError, StreamIdentity};
-use crate::version::{rpmvercmp, strip_version_prefix};
+use crate::version::{compare_versions, strip_version_prefix};
 use fs2::FileExt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -526,7 +526,7 @@ impl ProjectAgg {
         let version = strip_version_prefix(&version).to_string();
         if versionclass == VERSIONCLASS_NEWEST {
             match &self.newest_best {
-                Some(best) => match rpmvercmp(&version, best) {
+                Some(best) => match compare_versions(&version, best) {
                     Ordering::Greater => {
                         self.newest_best = Some(version);
                         self.newest_repo = Some(repo);
@@ -549,7 +549,7 @@ impl ProjectAgg {
             }
         } else if RELEASE_CLASSES.contains(&versionclass) {
             let better = match &self.release_best {
-                Some(best) => rpmvercmp(&version, best) == Ordering::Greater,
+                Some(best) => compare_versions(&version, best) == Ordering::Greater,
                 None => true,
             };
             if better {
@@ -2102,6 +2102,39 @@ mod tests {
         std::fs::write(&path, compress(&fixture_sql())).unwrap();
         let map = scan_file(&path).unwrap();
         assert_eq!(map.get("tmux").unwrap().version, "3.8a");
+    }
+
+    #[test]
+    fn dump_cache_poison_recovers_for_later_lookup() {
+        // Poison the scan-cache guard in a controlled way,
+        // then a later lookup must still use the cached map
+        // instead of reading Lost for the rest of the sweep.
+        let http = FakeHttpClient::new();
+        let dump = RepologyDump::new(&http, None);
+        {
+            let mut cache = lock_cache(&dump.cache);
+            let mut map = HashMap::new();
+            map.insert(
+                "tmux".to_string(),
+                Candidate {
+                    collector: "repology-dump",
+                    version: "3.8a".to_string(),
+                    multi_source: false,
+                },
+            );
+            cache.map = Some((dump_generation_date_now(), Arc::new(map)));
+        }
+        let cache = dump.cache.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _guard = lock_cache(&cache);
+            panic!("garbage answer");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(
+            dump.lookup("tmux").unwrap().unwrap().version,
+            "3.8a",
+            "dump cache poisoned by panicking lookup"
+        );
     }
 
     #[test]

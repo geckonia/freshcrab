@@ -387,5 +387,8 @@ mod tests {
         // release: newer than 1.9, not older by its prefix.
         assert!(policy.needs_update("1.9", "v2.0"));
         assert!(!policy.needs_update("2.0", "V2.0"));
+        // A PEP 440 epoch candidate orders by its epoch, not
+        // as epoch zero against a higher plain version.
+        assert!(policy.needs_update("2.0", "1!1.0"));
     }
 }

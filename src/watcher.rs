@@ -45,7 +45,7 @@ use crate::factory::{FactoryClient, parse_spec_version};
 use crate::http::{HttpClient, HttpError};
 use crate::queue::{SourceState, UpdateKind};
 use crate::target::{FactoryPolicy, Target, UpdatePolicy};
-use crate::version::{rpmvercmp, strip_version_prefix};
+use crate::version::{compare_versions, strip_version_prefix};
 use geectl::error::GeectlError;
 use serde::Serialize;
 use std::cmp::Ordering;
@@ -574,7 +574,7 @@ impl<'a> Watcher<'a> {
         // candidate the track also passed over.
         let corroborated = |version: &str| {
             candidates.iter().any(|tracked| {
-                rpmvercmp(
+                compare_versions(
                     strip_version_prefix(&tracked.version),
                     strip_version_prefix(version),
                 ) == Ordering::Equal
@@ -888,7 +888,8 @@ impl<'a> Watcher<'a> {
             // `v2.0` caps at 2.0, and the plain candidate at
             // the pin does not read as newer than it.
             if let Some(pin) = package_override.and_then(|entry| entry.pin.as_ref())
-                && rpmvercmp(&upstream_version, strip_version_prefix(pin)) == Ordering::Greater
+                && compare_versions(&upstream_version, strip_version_prefix(pin))
+                    == Ordering::Greater
             {
                 let note = WatcherNote {
                     package: package.to_string(),
@@ -1350,7 +1351,7 @@ fn tag_rejection_note(
     }
 }
 
-/// The newest candidate by `rpmvercmp`, priority order breaking
+/// The newest candidate by `compare_versions`, priority order breaking
 /// ties. Notes name this candidate, never merely the first in
 /// priority order: a stale primary beside a newer candidate is not
 /// the suppression worth reporting.
@@ -1360,7 +1361,7 @@ fn newest_candidate<'a>(
     let mut newest: Option<&Candidate> = None;
     for candidate in candidates {
         if newest.is_none_or(|current| {
-            rpmvercmp(
+            compare_versions(
                 strip_version_prefix(&candidate.version),
                 strip_version_prefix(&current.version),
             ) == Ordering::Greater
