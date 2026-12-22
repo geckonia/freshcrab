@@ -276,13 +276,23 @@ incomplete instead of reporting nothing pending.
   Gitea search has no bounded result set and no per-package
   relevance. The search plan derives from what an arm can admit:
   the broad default (no `packages` list) searches globally; a
-  qualified watch list scopes the Gitea arm to its `owner/repo`
-  entries while the OBS arm keeps the global search (geectl's
-  pull-request search carries no target filter); a bare package
-  list admits nothing by name, so the Gitea arm searches nothing
-  and the OBS arm searches only while a queued repository can
-  admit a contributor submission. The same admit-nothing state
-  covers a list whose qualified entries are all excluded, a
+  qualified watch list scopes the OBS arm to searches over
+  the exact `project/package` target pairs it and the queued
+  repositories name, in bounded batches (one search carrying
+  every pair outgrows the request line), and the Gitea arm
+  to one search per `owner/repo` entry (per-repo and
+  per-batch, so a failing unit keeps the units that
+  answered); a bare package list admits nothing by name, so
+  the Gitea arm searches nothing and the OBS arm searches
+  only the queued repositories' pairs. The registry OBS poll
+  scopes a named scope to its exact target pairs in the same
+  batches, with the client-side scope filter as backstop. A
+  multi-action request targeting pairs in different batches
+  is listed by each batch search; the collect dedups that
+  cross-batch repeat by reference identity (expected
+  overlap), while a repeat within one search still
+  truncates the poll / counts unresolved.
+  The same admit-nothing state covers a list whose qualified entries are all excluded, a
   nested GitLab path on the one-slash arms, and an OBS-only
   colon entry on the Gitea arm; the registry OBS/Gitea poll
   derives its scope from the same entries and searches nothing
