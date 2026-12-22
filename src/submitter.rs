@@ -8654,6 +8654,34 @@ mod tests {
         )
     }
 
+
+    #[test]
+    fn direct_exact_open_sr_without_acting_login_is_not_adopted() {
+        // Identity fail-closed: with no acting login the
+        // creator leg cannot prove the open SR is ours, so an
+        // otherwise-exact request is never adopted as filed.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(true);
+        gateway.acting_login = None;
+        gateway.open_requests_for_package = Ok(vec!["1407813".to_string()]);
+        gateway.show_request = Ok(exact_open_submit_request("1407813"));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "loginless adoption must not file");
+        assert!(
+            report.outcomes.iter().all(|o| o.outcome != "filed"),
+            "{:?}",
+            report.outcomes
+        );
+    }
+
     #[test]
     fn direct_exact_open_sr_is_adopted_as_filed() {
         // The SR was filed outside the submitter from the
