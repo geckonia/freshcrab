@@ -9444,6 +9444,7 @@ impl Queue {
         let Some((spawn, _)) = self.take_spawn_for(package, instance, dry_run)? else {
             return Ok(None);
         };
+        crate::worker_broker::abandon(&spawn.run_id);
         if self.lock_file.is_some()
             && let Some(entry) = self.find_for(package, instance)
         {

@@ -476,7 +476,12 @@ mod tests {
         // `heartbeat`, `event`, `claim`, `forward-check` and
         // `record-tokens` each add their own page plus a help page:
         // twenty-five, plus the freshcrab-ui page: twenty-six.
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 26);
+        // `worker-obs` adds its page, its help page, the
+        // `help worker-obs` page, and per operation (thirteen) an
+        // operation page, a `help worker-obs <op>` page and a
+        // `worker-obs help <op>` page, plus `worker-obs help help`:
+        // forty-three more, sixty-nine in all.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 69);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
         assert!(root.join("man").join("freshcrab-ui.1").exists());
         assert!(root.join("completions").join("freshcrab-ui.bash").exists());
@@ -555,6 +560,49 @@ mod tests {
             "freshcrab-help-claim.1",
             "freshcrab-help-forward-check.1",
             "freshcrab-help-record-tokens.1",
+            "freshcrab-help-worker-obs-branch.1",
+            "freshcrab-help-worker-obs-build-display.1",
+            "freshcrab-help-worker-obs-build-log.1",
+            "freshcrab-help-worker-obs-checkout.1",
+            "freshcrab-help-worker-obs-commit.1",
+            "freshcrab-help-worker-obs-download-rpms.1",
+            "freshcrab-help-worker-obs-ensure-specified-repository.1",
+            "freshcrab-help-worker-obs-list-repositories.1",
+            "freshcrab-help-worker-obs-maintenance-branch.1",
+            "freshcrab-help-worker-obs-prjconf-set.1",
+            "freshcrab-help-worker-obs-prjconf-show.1",
+            "freshcrab-help-worker-obs-rebuild.1",
+            "freshcrab-help-worker-obs-source-files.1",
+            "freshcrab-help-worker-obs.1",
+            "freshcrab-worker-obs-branch.1",
+            "freshcrab-worker-obs-build-display.1",
+            "freshcrab-worker-obs-build-log.1",
+            "freshcrab-worker-obs-checkout.1",
+            "freshcrab-worker-obs-commit.1",
+            "freshcrab-worker-obs-download-rpms.1",
+            "freshcrab-worker-obs-ensure-specified-repository.1",
+            "freshcrab-worker-obs-help-branch.1",
+            "freshcrab-worker-obs-help-build-display.1",
+            "freshcrab-worker-obs-help-build-log.1",
+            "freshcrab-worker-obs-help-checkout.1",
+            "freshcrab-worker-obs-help-commit.1",
+            "freshcrab-worker-obs-help-download-rpms.1",
+            "freshcrab-worker-obs-help-ensure-specified-repository.1",
+            "freshcrab-worker-obs-help-help.1",
+            "freshcrab-worker-obs-help-list-repositories.1",
+            "freshcrab-worker-obs-help-maintenance-branch.1",
+            "freshcrab-worker-obs-help-prjconf-set.1",
+            "freshcrab-worker-obs-help-prjconf-show.1",
+            "freshcrab-worker-obs-help-rebuild.1",
+            "freshcrab-worker-obs-help-source-files.1",
+            "freshcrab-worker-obs-help.1",
+            "freshcrab-worker-obs-list-repositories.1",
+            "freshcrab-worker-obs-maintenance-branch.1",
+            "freshcrab-worker-obs-prjconf-set.1",
+            "freshcrab-worker-obs-prjconf-show.1",
+            "freshcrab-worker-obs-rebuild.1",
+            "freshcrab-worker-obs-source-files.1",
+            "freshcrab-worker-obs.1",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -565,7 +613,7 @@ mod tests {
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 26);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 69);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
     }
 }

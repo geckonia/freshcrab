@@ -7,10 +7,17 @@ submitter agent run — you never file in this run. A human reviews only on exce
 
 ## Tools in the container
 
-geectl, rpmcrab, spec-cleaner and
+rpmcrab, spec-cleaner and
 open-code-review are pinned to defined versions (see the
 Dockerfile pins). Invoke them by name; do not build them from
-source.
+source. OBS operations go through `freshcrab worker-obs`: the
+daemon broker authorizes each operation against this run's
+stamped assignment (package, devel project, branch project,
+instance). You hold no OBS credential, no geectl config, and
+no agent socket, and no operation names a project or package
+— the broker resolves every coordinate from the assignment.
+A broker refusal is final for that operation: escalate with
+the refusal text instead of improvising a direct OBS path.
 
 - `rpmcrab` — the linter. Run it over the built RPMs with
   `--format json`: `rpmcrab --format json <rpm>`; keep its
@@ -18,9 +25,15 @@ source.
   0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final
   step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
-- `geectl` — the OBS client. Branch, build, and commit with it (see
-  below). You never file a submit request in this run — a separate
-  submitter agent run files (step 7).
+- `freshcrab worker-obs` — the daemon-mediated OBS surface.
+  Branch, prjconf, checkout, commit, build display/log,
+  rebuild, RPM download, repository and source-file reads run
+  through it (see below); each prints JSON. `geectl` is in the
+  image for local, credential-less leaves only (the precommit
+  gate, changelog validation): it holds no credential here and
+  every authenticated OBS leaf fails closed. You never file a
+  submit request in this run — a separate submitter agent run
+  files (step 7), and the broker offers no filing operation.
 - Bugzilla access is not in this image: bugwarden runs as an
   independent container and the daemon polls its API. For
   bug-involved items, escalate the bug-reading/posting part
@@ -47,7 +60,10 @@ step in that record, with its decision applied, instead of starting cold.
    `home:<user>:branches:<devel project>` subproject: sibling branched
    packages and shared config in either can leak into the build. Branch
    with the target project and the source repositories:
-   `geectl branch branch-package --project <devel project> --package <package> --target-project <branch project> --add-repositories --live`.
+   `freshcrab worker-obs branch`, then
+   `freshcrab worker-obs checkout` — the branch package lands
+   under `/work/checkout/<branch project>/<package>`; edit
+   files there.
    Then inject the rpmcrab stanza into the subproject's prjconf,
    conditioned per repository: rpmcrab is the default linter only where
    `rpmcrab-rpmlint-compat` resolves (the Factory/Tumbleweed
@@ -56,15 +72,16 @@ step in that record, with its decision applied, instead of starting cold.
    Do NOT pass `--with-rpmcrab`: it injects the stanza unconditionally,
    which breaks the older releases. Do NOT add a `devel:tools` path to
    force the compat package everywhere. Read the subproject's current
-   prjconf (`geectl prjconf show <branch project>`). The stanza counts
+   prjconf (`freshcrab worker-obs prjconf-show`, the `config`
+   field). The stanza counts
    as present when the prjconf holds the `%if` line below together with
    the three directive lines, matched line by line ignoring whitespace
    and comments. When the three directive lines are present without
    that `%if` line, remove the bare directives and append the
    conditioned block instead: an unconditioned stanza breaks the older
    releases. Otherwise append the block and write the prjconf back
-   with geectl: save the edited config to a file and run
-   `geectl prjconf set <branch project> --from-file <file> --live`.
+   through the broker: save the edited config to a file and run
+   `freshcrab worker-obs prjconf-set --from-file <file>`.
    The leaf validates the candidate locally before any request (a
    parse error refuses with nothing written), writes nothing when
    the candidate is unchanged, and refuses only when the config
@@ -72,7 +89,7 @@ step in that record, with its decision applied, instead of starting cold.
    its re-read. It does not compare against your earlier
    `prjconf show`: an edit landing between that show and the
    set would be silently overwritten by a stale candidate. Re-run
-   `geectl prjconf show <branch project>` immediately before the
+   `freshcrab worker-obs prjconf-show` immediately before the
    set and compare it with the config as you first read it,
    before the stanza edit — not with the edited candidate, which
    differs by the stanza itself. If the fresh show differs from
@@ -80,8 +97,8 @@ step in that record, with its decision applied, instead of starting cold.
    instead of setting the stale candidate, and repeat the
    re-show and compare until it matches, immediately before the
    set. Never write the prjconf with a raw HTTP
-   request and never handle the OBS credentials yourself — geectl
-   reads them from the environment:
+   request: the broker is the only OBS path and you hold no
+   OBS credential to write with:
    ```
    # Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros,
    # but only where the compat package resolves (the Factory/Tumbleweed
@@ -105,8 +122,14 @@ step in that record, with its decision applied, instead of starting cold.
 3. **Clean the spec.** Run spec-cleaner in full mode as the final
    step. If its output is wrong, fix spec-cleaner
    — never hand-pick parts of its diff.
-4. **Build in OBS.** Build with `geectl local-build build`, commit with
-   `geectl commit`, and wait for the server build.
+4. **Build in OBS.** Run the local precommit gate in the
+   checkout (`geectl local-build precommit <checkout dir>
+   --live` — a local, credential-less leaf), commit through
+   the broker with `freshcrab worker-obs commit --message
+   <text>`, and wait for the server build. The broker commit
+   skips the local service gate daemon-side (it would execute
+   package scripts in the daemon), so the precommit run here
+   is the gate; server services still run on commit.
 
    For dashboard display, atomically replace `obs-build.json` in the
    per-run workdir after each successful commit. Use the assigned run
@@ -117,9 +140,14 @@ step in that record, with its decision applied, instead of starting cold.
    `{"run_id":"run-1","instance":"default","project":"home:me:branches:foo","package":"foo","revision":"0123456789abcdef0123456789abcdef","observed_at":1700000000}`.
    Before leaving the wait (including failure), replace it with
    the same identity, fresh `observed_at` and `rows` from the last
-   geectl results, e.g. `"rows":[{"repository":"standard","arch":"x86_64","state":"failed","revision_bound":true}]`.
-   Read the rows with geectl against the assigned OBS instance only:
-   `geectl build display <branch project> <package> --revision <srcmd5>`.
+   broker results, e.g. `"rows":[{"repository":"standard","arch":"x86_64","state":"failed","revision_bound":true}]`.
+   Read the rows through the broker only:
+   `freshcrab worker-obs build-display --revision <srcmd5>`.
+   Read a failed cell log with `freshcrab worker-obs
+   build-log --repository <repo> --arch <arch>` and fetch the
+   built RPMs for validation with `freshcrab worker-obs
+   download-rpms --repository <repo> --arch <arch>` (they land
+   under `/work/rpms`).
    Keep `revision` unexpanded; the leaf expands linked branches
    itself and binds each row to that revision. Copy its `rows` into
    the display file as-is: each row already carries `repository`,
@@ -129,13 +157,13 @@ step in that record, with its decision applied, instead of starting cold.
    the latest completed job built the expanded sources of the
    revision; `scheduled` and `building` are confirmed branch
    activity with `revision_bound:false`, never revision proof;
-   dirty, missing or unproven cells are `unknown`. Copy the leaf's
+   dirty, missing or unproven cells are `unknown`. Copy the broker result's
    `incomplete` flag into the file too: it is `true` for a partial
-   read or a moved source head (which reports no rows). If the leaf
+   read or a moved source head (which reports no rows). If the broker call
    itself fails — authentication unavailable, a timeout — write the
    identity with `"incomplete":true` and no rows. Never read build
-   state with raw HTTP requests and never handle the OBS credentials
-   yourself. This optional display file is never gate evidence.
+   state with raw HTTP requests. This optional display file
+   is never gate evidence.
 5. **Validate.** Run rpmcrab over the built RPMs with
    `--format json`; keep its `summary.metrics` object for the
    completion file. Target: 0 errors / 0 warnings. Fix findings;
@@ -372,16 +400,17 @@ change, not in the gates:
   no repositories, so a fresh candidate project builds nowhere
   until this step runs; a candidate `standard` or
   alias-spelled repository is never that evidence. After branching, read both projects with
-  `geectl build list-repositories <project>`: the candidate must
+  `freshcrab worker-obs list-repositories --project branch`
+  and `--project release`: the candidate must
   carry the specified repository building against
   `<release project>/standard` for exactly the architectures the
   release project's `standard` carries, with no other
   definition fields (no rebuild/block/linkedbuild mode,
   download-on-demand source, release target or hostsystem).
   When it is absent, add
-  it with `geectl remote repo-add --live --arch <arch>... --path
-  <release project>/standard <candidate project> <specified
-  repository>` (one `--arch` per baseline architecture), then
+  it with `freshcrab worker-obs ensure-specified-repository`
+  (the broker derives the definition from the release
+  project's `standard` architectures daemon-side), then
   re-read and verify the definition. When a same-named
   repository exists with any other definition, or the release
   project carries no `standard`, escalate — never overwrite
@@ -415,8 +444,10 @@ change, not in the gates:
 - One concern per SR; one `.changes` entry per package per SR.
 - Never push directly to a devel project or to Factory. The SR is the
   only way in.
-- Never read credentials from the repo. OBS credentials come from the
-  environment / a mounted secret.
+- Never read credentials from the repo. The container holds
+  no OBS credential: OBS operations go through the daemon
+  broker, and the broker token in the environment authorizes
+  only this run's stamped assignment.
 ## Muse variant (Muse backend only)
 
 The daemon renders the Muse worker's brief from this file: the same 7
@@ -432,7 +463,7 @@ You work in a fresh clone on the configured worker host; run cargo, `gh`, `geect
 
 - `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
-- `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
+- `geectl` — the OBS client. Branch, build, and commit with it (see below). The steps name `freshcrab worker-obs` operations (the container broker surface); on this trusted host run the geectl equivalents for the same coordinates: `branch` = `geectl branch branch-package --project <devel> --package <package> --target-project <branch> --add-repositories --live`, `prjconf-show/set` = `geectl prjconf show/set <branch>`, `checkout`/`commit` = the geectl working copy, `build-display` = `geectl build display <branch> <package> --revision <srcmd5>`, `build-log`/`download-rpms`/`list-repositories`/`ensure-specified-repository` = the matching geectl build/remote leaves. You never file a submit request in this run — a separate submitter agent run files (step 7).
 - Bugzilla access is not on the host or in the worker image: bugwarden runs as an independent container and the daemon polls its API. For bug-involved items, escalate the bug-reading/posting part instead of improvising it.
 - opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
 - Heartbeat via the worktree (no `freshcrab` binary on the host): `CARGO_PROFILE_DEV_DEBUG=0 cargo run --quiet --manifest-path '<worktree-quoted>/Cargo.toml' --target-dir '<worktree-quoted>/target' --bin freshcrab -- --queue '<queue-path-quoted>' --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile once per run.
@@ -480,7 +511,7 @@ You work inside the watcher container; run cargo, `gh`, `geectl`, `rpmcrab`, and
 
 - `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
-- `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
+- `geectl` — the OBS client. Branch, build, and commit with it (see below). The steps name `freshcrab worker-obs` operations (the opencode container broker surface); in this watcher container run the geectl equivalents for the same coordinates (branch/prjconf/checkout/commit/build-display/build-log/download/list-repositories/repo-add leaves). You never file a submit request in this run — a separate submitter agent run files (step 7).
 - Bugzilla access is not in this container: bugwarden runs as an independent container and the daemon polls its API. For bug-involved items, escalate the bug-reading/posting part instead of improvising it.
 - opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
 - Heartbeat via the `freshcrab` binary on PATH: `freshcrab --config '<config-path-quoted>' --queue '<queue-path-quoted>' --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — the config and queue paths are the daemon's, mounted into the container at those paths.

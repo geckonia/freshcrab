@@ -10,12 +10,10 @@
 # - the volumes are the daemon's: state (queue store), memory,
 #   toolstate, scratch — plus a tmpfs for cache and a read-only
 #   config volume;
-# - the secrets enter the daemon process as its environment; the
-#   live executor passes only the winning OBS credential form
-#   and the provider key on to worker containers (forge tokens
-#   stay daemon-only), mounting only that form's credential
-#   file, companion private key, or agent socket read-only
-#   into the worker sandbox (see README.md).
+# - the secrets enter the daemon process as its environment;
+#   worker containers receive only the provider key and a
+#   per-run broker token (OBS operations go through the
+#   daemon broker; forge tokens stay daemon-only).
 #   The skill's human-run `secrets` provisioning flow does not
 #   transfer: the operator creates the podman secrets.
 #   Podman keeps secrets unencrypted under the home directory
@@ -44,9 +42,9 @@ Pull=never
 # the freshcrab-ui unit, at http://127.0.0.1:8080.
 Network=host
 # Credentials entering the daemon process as its environment
-# (the executor passes only the OBS/provider subset to workers;
-# forge tokens, the Gitea token, source keys and webhook URLs
-# stay daemon-only):
+# (workers receive only the provider key and a broker token;
+# OBS credentials, forge tokens, the Gitea token, source keys
+# and webhook URLs stay daemon-only):
 # the OBS login (GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD) and
 # the Gitea token (GEECTL_GITEA_TOKEN) geectl reads, the source
 # keys (BUGZILLA_API_KEY, REDMINE_API_KEY, GITHUB_TOKEN,

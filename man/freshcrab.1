@@ -82,6 +82,9 @@ print the autoforward gate verdict and the forward verdict for one package, from
 freshcrab\-record\-tokens(1)
 record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry\-run by default, pass \-\-live before record\-tokens to write (\-\-live is a top\-level flag, not a record\-tokens flag)
 .TP
+freshcrab\-worker\-obs(1)
+run one daemon\-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON
+.TP
 freshcrab\-help(1)
 Print this message or the help of the given subcommand(s)
 .SH VERSION

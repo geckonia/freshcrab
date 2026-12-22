@@ -10,19 +10,21 @@
 //! when agent config is present.
 //!
 //! The agent runs as `opencode run` inside the worker container,
-//! reading the brief the spawner rendered. Secrets never land in
-//! the image, the command line, or a file the agent reads: the
-//! spawner passes credential env var *names* through (`podman
-//! run -e NAME`), and podman reads the values from the daemon's
-//! own environment at spawn time — a name absent from the daemon
-//! env is skipped, never passed empty.
+//! reading the brief the spawner rendered. The container holds
+//! no OBS credential, no geectl config and no agent socket: OBS
+//! operations go through the daemon broker (see
+//! `worker_broker`), authorized by a per-run scoped token. The
+//! one secret that passes is the model provider key, by name
+//! (`podman run -e NAME`); podman reads the value from the
+//! daemon's own environment at spawn time — a name absent from
+//! the daemon env is skipped, never passed empty.
 
 use crate::api_dto::RpmcrabMetricsDto;
 use crate::atomic::atomic_write_private;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::handover::{new_run_id_with_prefix, strip_handover_variant_appendices};
-use crate::obs_gateway::{ObsGateway, ResolvedInstance};
+use crate::obs_gateway::ObsGateway;
 use crate::observer::{TokenSplit, TokenUsage};
 use crate::queue::{
     HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, QueueEntry, SpawnRecord,
@@ -40,17 +42,6 @@ const WORKER_BRIEF_MD: &str = include_str!("../worker/brief.md");
 /// container: the brief, the context file, and the completion
 /// file all live here, on both sides of the mount.
 pub const WORK_MOUNT: &str = "/work";
-
-/// The geectl config path inside the worker container: HOME is
-/// [`WORK_MOUNT`] there, and the config file lives under it.
-pub const GEECTL_CONFIG_MOUNT: &str = "/work/.config/geectl/config.toml";
-
-/// The directory host-path OBS credential files mount under
-/// inside the worker container, one file per variable, named by
-/// the lowercased variable name: the SSH key file and the
-/// `_FILE` secret files. Outside [`WORK_MOUNT`], so the agent's
-/// writable home never holds the credential file.
-pub const CREDENTIAL_FILE_MOUNT_DIR: &str = "/run/secrets/freshcrab";
 
 /// The worker container's pids limit: generous for
 /// an agent run — cargo-scale process trees stay well under it —
@@ -817,171 +808,6 @@ fn env_value_present_and_nonblank(value: Option<&std::ffi::OsStr>) -> bool {
     }
 }
 
-/// The descriptor of the OBS credential the worker will
-/// resolve, from geectl's own resolution over the spawn
-/// snapshot: the resolved URL (the default URL when the
-/// gateway pinned none), the configured default URL, and the
-/// `[instances]` table from the same config file the worker
-/// mounts. Scope selection and form precedence are geectl's
-/// alone — Signature, then Bearer, then Basic, a password
-/// beside an SSH key refused — so the passthrough and the
-/// mount select exactly the credential the worker's resolver
-/// reads, never a shadowed scope's or a losing form's.
-/// `None` when nothing is configured; a half-configured,
-/// conflicting, or malformed set fails the spawn with
-/// geectl's refusal. A non-UTF-8 value in a variable the
-/// resolution reads fails naming the variable, never
-/// silently absent.
-fn worker_descriptor(
-    resolved: &ResolvedInstance,
-    env: &WorkerEnv,
-) -> Result<Option<geectl::auth::ResolvedCredential>, String> {
-    if let Some(error) = &env.config_error {
-        return Err(format!(
-            "cannot resolve the worker credential: geectl config is unusable: {error}"
-        ));
-    }
-    let url = if resolved.url.is_empty() {
-        env.default_obs_url.as_str()
-    } else {
-        resolved.url.as_str()
-    };
-    let non_utf8: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
-    let vars = |name: &str| -> Option<String> {
-        match env.get(name) {
-            None => None,
-            Some(value) => match value.to_str() {
-                Some(value) => Some(value.to_string()),
-                None => {
-                    let mut slot = non_utf8.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(name.to_string());
-                    }
-                    Some(String::new())
-                }
-            },
-        }
-    };
-    let descriptor = geectl::auth::resolve_obs_for_url_optional_descriptor(
-        url,
-        &env.default_obs_url,
-        &env.instances,
-        &vars,
-        &geectl::auth::read_secret_file_production,
-        &geectl::auth::open_secret_file_production,
-    );
-    if let Some(name) = non_utf8.into_inner() {
-        return Err(format!("{name} is not valid UTF-8"));
-    }
-    descriptor.map_err(|e| e.to_string())
-}
-
-/// The credential env selection for a model and one resolved
-/// credential descriptor, split by origin: process-environment
-/// variables pass through by name (`-e NAME`, podman reads the
-/// daemon's environment), `.env`-supplied variables materialize
-/// by value into the podman child's environment (they are not
-/// in the process environment to forward). The names are the
-/// descriptor's `passthrough_vars`, plus the provider key for
-/// the configured model (see [`provider_api_key_env`]). A
-/// file-backed source variable does not pass: its value is a
-/// host path, and the file mounts instead with the variable
-/// set to the mount path (see `credential_file_mounts_in`) —
-/// only the username passes beside it. The agent socket
-/// variable does not pass either: the socket mounts and the
-/// variable is set to the mount path. A blank `.env` value
-/// does not materialize: materializing `NAME=''` would shadow
-/// the image value, where the same blank in the process
-/// environment is filtered from the passthrough — the
-/// provider key is the reachable case, since a blank winning
-/// geectl variable refuses resolution before selection. No
-/// descriptor passes no
-/// OBS variable, and no forge token ever passes: the plan
-/// names no forge host to scope one to, and no brief step
-/// reads a GitHub, GitLab, Gitea, Bugzilla, Redmine, or Jira
-/// token or a notification webhook (forge polling runs in the
-/// daemon).
-/// The env selection split by origin: passthrough names and
-/// materialized name/value pairs.
-type EnvSelection = (Vec<String>, Vec<(String, String)>);
-
-fn credential_env_selection(
-    model: &str,
-    descriptor: Option<&geectl::auth::ResolvedCredential>,
-    env: &WorkerEnv,
-) -> Result<EnvSelection, String> {
-    let mut names: Vec<String> = descriptor
-        .map(|descriptor| {
-            descriptor
-                .passthrough_vars()
-                .into_iter()
-                .map(|var| var.name().to_string())
-                .filter(|name| {
-                    name != geectl::auth::SSH_AGENT_SOCKET_VAR
-                        && (descriptor.file_path().is_none() || name != descriptor.source_var())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(provider_key) = provider_api_key_env(model)
-        && !names.contains(&provider_key)
-    {
-        names.push(provider_key);
-    }
-    let mut passthrough = Vec::new();
-    let mut materialized = Vec::new();
-    for name in names {
-        if env.dotenv_names.contains(&name) {
-            let value = env
-                .get(&name)
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| format!("{name} is not valid UTF-8"))?;
-            if !value.trim().is_empty() {
-                materialized.push((name, value.to_string()));
-            }
-        } else {
-            passthrough.push(name);
-        }
-    }
-    Ok((passthrough, materialized))
-}
-
-/// One host-path OBS credential file mounted into the worker:
-/// the SSH key file (`GEECTL_OBS_SSH_KEY[_<ALIAS>]`) or a
-/// `_FILE` secret file. The host path never reaches the
-/// container; the variable is set to the mount path instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CredentialFileMount {
-    /// The credential variable set to the mount path inside
-    /// the worker, when one names this file. `None` for the
-    /// companion private key beside a public-key file: no
-    /// variable names it, geectl finds it beside the public
-    /// mount.
-    pub env_name: Option<String>,
-    /// The host file (or agent socket) to mount read-only.
-    pub host_path: PathBuf,
-    /// The mount path inside the worker when it is not the
-    /// derived one: a public-key file mounts with its `.pub`
-    /// suffix so the companion derivation works in-container.
-    pub container_path_override: Option<String>,
-}
-
-impl CredentialFileMount {
-    /// The file's path inside the worker container.
-    pub fn container_path(&self) -> String {
-        if let Some(path) = &self.container_path_override {
-            return path.clone();
-        }
-        format!(
-            "{CREDENTIAL_FILE_MOUNT_DIR}/{}",
-            self.env_name
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-        )
-    }
-}
-
 /// Validate one host path as a `-v` mount source. The source
 /// renders into the mount spec as text, so it must be absolute
 /// (a relative source is a named volume to podman), valid
@@ -1005,167 +831,6 @@ fn validate_mount_source(what: &str, path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Validate and build one credential file mount: the host file
-/// must exist and be a file, its canonical path must be a
-/// valid mount source (see [`validate_mount_source`]), and the
-/// variable name must derive a container path with no
-/// separator either (the alias is not sanitized by geectl's
-/// name derivation, so this is the check that keeps a
-/// separator out of the mount spec's container side).
-fn credential_file_mount(env_name: &str, host_value: &Path) -> Result<CredentialFileMount, String> {
-    if !env_name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(format!(
-            "{env_name} cannot mount into the worker: the variable name contains a mount-spec separator"
-        ));
-    }
-    // Geectl's secret-file opener refuses symlinks; mounting
-    // the canonical target would bypass that guard and hand
-    // the worker a file the daemon itself rejects.
-    if std::fs::symlink_metadata(host_value)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err(format!(
-            "{env_name} names a credential file that cannot be mounted into the worker: the path is a symlink"
-        ));
-    }
-    // Canonicalizing resolves intermediate links too, so the
-    // result can be non-UTF-8 even when the named path is not:
-    // validate the canonical path that actually mounts.
-    let host_path = std::fs::canonicalize(host_value).map_err(|e| {
-        format!("{env_name} names a credential file that cannot be mounted into the worker: {e}")
-    })?;
-    validate_mount_source(
-        &format!("{env_name} names a credential file that"),
-        &host_path,
-    )?;
-    if !host_path.is_file() {
-        return Err(format!(
-            "{env_name} names a credential file that cannot be mounted into the worker: not a file"
-        ));
-    }
-    Ok(CredentialFileMount {
-        env_name: Some(env_name.to_string()),
-        host_path,
-        container_path_override: None,
-    })
-}
-
-/// The agent socket mount for a Signature credential whose
-/// private half lives in an agent (a public-key file with no
-/// companion, or an agent fingerprint): the socket named by
-/// `SSH_AUTH_SOCK` in the snapshot mounts read-only and the
-/// variable is set to the mount path, so the worker's geectl
-/// signs through the same agent the daemon would. No socket
-/// in the snapshot, or a path that is not a socket, fails the
-/// spawn naming both variables instead of spawning a worker
-/// whose signing cannot work.
-fn agent_socket_mount(source_var: &str, env: &WorkerEnv) -> Result<CredentialFileMount, String> {
-    let socket_var = geectl::auth::SSH_AGENT_SOCKET_VAR;
-    let Some(value) = env.get(socket_var).and_then(|value| value.to_str()) else {
-        return Err(format!(
-            "{source_var} names an SSH key whose private half lives in an agent, but {socket_var} is not set; set {socket_var} to the agent socket or set {source_var} to a private key file path"
-        ));
-    };
-    if value.trim().is_empty() {
-        return Err(format!(
-            "{source_var} names an SSH key whose private half lives in an agent, but {socket_var} is blank; set {socket_var} to the agent socket or set {source_var} to a private key file path"
-        ));
-    }
-    let host_path = std::fs::canonicalize(value).map_err(|e| {
-        format!("{socket_var} names an agent socket that cannot be mounted into the worker: {e}")
-    })?;
-    validate_mount_source(
-        &format!("{socket_var} names an agent socket that"),
-        &host_path,
-    )?;
-    use std::os::unix::fs::FileTypeExt as _;
-    let is_socket = std::fs::metadata(&host_path)
-        .map(|meta| meta.file_type().is_socket())
-        .unwrap_or(false);
-    if !is_socket {
-        return Err(format!(
-            "{socket_var} names a path that is not an agent socket; set {socket_var} to the agent socket or set {source_var} to a private key file path"
-        ));
-    }
-    Ok(CredentialFileMount {
-        env_name: Some(socket_var.to_string()),
-        host_path,
-        container_path_override: None,
-    })
-}
-
-/// The host-path OBS credential files to mount into the
-/// worker for one resolved credential descriptor: the winning
-/// form's file (`file_path`), named by its source variable.
-/// Exactly what the worker's resolver reads mounts, nothing
-/// else. A named file that is missing or not a file fails the
-/// spawn instead of silently dropping the credential. The
-/// Signature key kind decides the private half's route: a
-/// private-key file mounts alone; a public-key file mounts
-/// with its companion private key when one exists beside it
-/// (the public mount keeps its `.pub` suffix so the in-worker
-/// companion derivation finds the private mount), and with
-/// the agent socket when no companion exists; an agent
-/// fingerprint mounts the agent socket alone.
-fn credential_file_mounts_in(
-    descriptor: Option<&geectl::auth::ResolvedCredential>,
-    env: &WorkerEnv,
-) -> Result<Vec<CredentialFileMount>, String> {
-    let Some(descriptor) = descriptor else {
-        return Ok(Vec::new());
-    };
-    let name = descriptor.source_var();
-    match descriptor.key_kind() {
-        Some(geectl::auth::SshKeyKind::AgentFingerprint) => {
-            Ok(vec![agent_socket_mount(name, env)?])
-        }
-        Some(geectl::auth::SshKeyKind::PublicKeyFile) => {
-            let path = descriptor.file_path().expect("public-key file path");
-            let mut public_mount = credential_file_mount(name, path)?;
-            public_mount.container_path_override =
-                Some(format!("{}.pub", public_mount.container_path()));
-            let companion = descriptor
-                .companion_private_key_path()
-                .filter(|companion| companion.is_file());
-            match companion {
-                Some(companion) => {
-                    // The companion is the private half: it
-                    // must not be group/other-readable, or the
-                    // worker's geectl refuses it mid-run.
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let mode = std::fs::metadata(&companion)
-                        .map(|meta| meta.permissions().mode())
-                        .unwrap_or(0o777);
-                    if mode & 0o077 != 0 {
-                        return Err(format!(
-                            "{name} names a public key file whose companion private key {} is readable by group or other (mode {:o}); run `chmod 600 {}`",
-                            companion.display(),
-                            mode & 0o777,
-                            companion.display()
-                        ));
-                    }
-                    let mut companion_mount = credential_file_mount(name, &companion)?;
-                    companion_mount.env_name = None;
-                    companion_mount.container_path_override = Some(format!(
-                        "{CREDENTIAL_FILE_MOUNT_DIR}/{}",
-                        name.to_ascii_lowercase()
-                    ));
-                    Ok(vec![public_mount, companion_mount])
-                }
-                None => Ok(vec![public_mount, agent_socket_mount(name, env)?]),
-            }
-        }
-        _ => match descriptor.file_path() {
-            Some(path) => Ok(vec![credential_file_mount(name, path)?]),
-            None => Ok(Vec::new()),
-        },
-    }
 }
 
 /// One detached worker container: everything the spawner needs
@@ -1204,16 +869,6 @@ pub struct ContainerSpec {
     /// in the podman child's environment and passes `-e NAME`
     /// like a passthrough — the value never enters the argv.
     pub env_materialized: Vec<(String, String)>,
-    /// The host geectl config file, mounted read-only at the
-    /// container's config path when present: the worker's geectl
-    /// reads the same `[instances]` table the daemon scanned.
-    /// None when the host carries no config file — the worker
-    /// falls back to the defaults.
-    pub geectl_config: Option<PathBuf>,
-    /// Host-path OBS credential files mounted read-only under
-    /// [`CREDENTIAL_FILE_MOUNT_DIR`], each variable set to its
-    /// mount path (see `credential_file_mounts_in`).
-    pub credential_files: Vec<CredentialFileMount>,
     /// The agent command inside the container.
     pub command: Vec<String>,
 }
@@ -1235,8 +890,6 @@ impl std::fmt::Debug for ContainerSpec {
                     .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>(),
             )
-            .field("geectl_config", &self.geectl_config)
-            .field("credential_files", &self.credential_files)
             .field("command", &self.command)
             .finish()
     }
@@ -1261,12 +914,11 @@ pub trait ContainerSpawner {
 /// The `podman run` argv for a spec, as a pure function so the
 /// shape is pinned by a unit test: detached, removed on exit,
 /// named, confined (read-only root filesystem, tmpfs scratch),
-/// one read-write workdir mount,
-/// an optional read-only geectl config mount, read-only
-/// credential file mounts with their variables set to the
-/// mount paths, env passthrough
-/// by name only plus the explicit env assignments, then the image
-/// and the agent command.
+/// one read-write workdir mount (the broker socket lives in
+/// it), env passthrough by name only plus the explicit env
+/// assignments, then the image and the agent command. No OBS
+/// credential, geectl config, or agent socket mounts: the
+/// broker is the worker's only OBS path.
 pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
     let mut argv = vec![
         "run".to_string(),
@@ -1301,22 +953,6 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         "-e".to_string(),
         format!("HOME={WORK_MOUNT}"),
     ]);
-    if let Some(config) = &spec.geectl_config {
-        argv.push("-v".to_string());
-        argv.push(format!("{}:{GEECTL_CONFIG_MOUNT}:ro", config.display()));
-    }
-    for mount in &spec.credential_files {
-        argv.push("-v".to_string());
-        argv.push(format!(
-            "{}:{}:ro",
-            mount.host_path.display(),
-            mount.container_path()
-        ));
-        if let Some(env_name) = &mount.env_name {
-            argv.push("-e".to_string());
-            argv.push(format!("{env_name}={}", mount.container_path()));
-        }
-    }
     for name in &spec.env_passthrough {
         argv.push("-e".to_string());
         argv.push(name.clone());
@@ -1344,11 +980,9 @@ pub fn podman_kill_argv(container_id: &str) -> Vec<String> {
 
 /// The production spawner: `podman run` from [`podman_run_argv`].
 /// A detached run prints the container id on stdout; a failure
-/// surfaces podman's stderr, never the credential values: the
-/// argv carries credential names, the OBS URL, and host
-/// credential file paths as mount sources with their mount-path
-/// assignments — paths only, never a secret value, though
-/// podman's stderr on failure may echo a host path.
+/// surfaces podman's stderr. The argv carries the provider key
+/// name and the broker socket/token assignments, never an OBS
+/// credential value.
 pub struct PodmanSpawner;
 
 impl ContainerSpawner for PodmanSpawner {
@@ -1404,20 +1038,6 @@ impl ContainerSpawner for PodmanSpawner {
 /// or config file.
 struct WorkerEnv {
     vars: Vec<(String, std::ffi::OsString)>,
-    geectl_config: Option<PathBuf>,
-    /// The `[instances]` table from the geectl config, for the
-    /// descriptor resolution: the same table the worker reads
-    /// from the mounted config file.
-    instances: Vec<(String, String)>,
-    /// The configured default OBS URL (environment, config
-    /// file, or built-in default), for the descriptor
-    /// resolution.
-    default_obs_url: String,
-    /// Why the geectl config could not be read, when it could
-    /// not: the descriptor resolution fails the spawn with it
-    /// instead of selecting a credential against a guessed
-    /// config.
-    config_error: Option<String>,
     /// Names whose snapshot value came from the opt-in `.env`
     /// file, not the process environment: podman cannot
     /// forward them by name (`-e NAME` reads the process
@@ -1428,61 +1048,24 @@ struct WorkerEnv {
 
 impl WorkerEnv {
     fn from_process() -> Self {
-        let (instances, default_obs_url, config_error) = match geectl::config::load_config()
-            .and_then(|file_config| {
-                let instances = file_config.instances.clone();
-                geectl::config::effective_config(&file_config).map(|effective| {
-                    (
-                        instances,
-                        effective
-                            .config
-                            .obs_url
-                            .unwrap_or_else(|| geectl::obs::OBS_API_BASE.to_string()),
-                    )
-                })
-            }) {
-            Ok((instances, default_obs_url)) => (instances, default_obs_url, None),
-            Err(e) => (
-                Vec::new(),
-                geectl::obs::OBS_API_BASE.to_string(),
-                Some(e.to_string()),
-            ),
-        };
         let mut vars: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
             .filter_map(|(name, value)| name.into_string().ok().map(|name| (name, value)))
             .collect();
         // The opt-in `.env` file fills names the process
-        // environment leaves unset, exactly as geectl's own
-        // snapshot merge does: a dotenv-supplied credential is
-        // the daemon's credential, so the worker selection
-        // must see it — with its origin, since it cannot pass
+        // environment leaves unset: a dotenv-supplied provider
+        // key is the daemon's key, so the worker selection must
+        // see it — with its origin, since it cannot pass
         // through by name.
         let mut dotenv_names = Vec::new();
-        let mut config_error = config_error;
-        match geectl::auth::load_dotenv() {
-            Ok(Some(dotenv)) => {
-                for (name, value) in dotenv {
-                    if !vars.iter().any(|(candidate, _)| candidate == &name) {
-                        dotenv_names.push(name.clone());
-                        vars.push((name, std::ffi::OsString::from(value)));
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                if config_error.is_none() {
-                    config_error = Some(e.to_string());
+        if let Ok(Some(dotenv)) = geectl::auth::load_dotenv() {
+            for (name, value) in dotenv {
+                if !vars.iter().any(|(candidate, _)| candidate == &name) {
+                    dotenv_names.push(name.clone());
+                    vars.push((name, std::ffi::OsString::from(value)));
                 }
             }
         }
-        WorkerEnv {
-            vars,
-            geectl_config: LiveExecutor::geectl_config_file(),
-            instances,
-            default_obs_url,
-            config_error,
-            dotenv_names,
-        }
+        WorkerEnv { vars, dotenv_names }
     }
 
     fn get(&self, name: &str) -> Option<&std::ffi::OsStr> {
@@ -1519,7 +1102,7 @@ impl LiveExecutor {
     }
 
     /// An executor over a canned environment snapshot: tests
-    /// pin the variables and config file the spec selects from,
+    /// pin the variables the spec selects from,
     /// isolated from the operator environment.
     #[cfg(test)]
     fn with_env(
@@ -1532,10 +1115,6 @@ impl LiveExecutor {
             spawner,
             env: Box::new(move || WorkerEnv {
                 vars: env.vars.clone(),
-                geectl_config: env.geectl_config.clone(),
-                instances: env.instances.clone(),
-                default_obs_url: env.default_obs_url.clone(),
-                config_error: env.config_error.clone(),
                 dotenv_names: env.dotenv_names.clone(),
             }),
         }
@@ -1579,85 +1158,85 @@ impl LiveExecutor {
         command
     }
 
-    /// The host geectl config file, when it exists: the worker
-    /// container mounts it read-only so the worker's geectl reads
-    /// the same `[instances]` table the daemon scanned. No file
-    /// means no mount — the worker falls back to the defaults,
-    /// exactly as a daemon with no config file does.
-    fn geectl_config_file() -> Option<PathBuf> {
-        geectl::config::config_path()
-            .ok()
-            .filter(|path| path.is_file())
-    }
-
     /// The container spec for a run, prepared before the
     /// workdir exists: the configured image, a
-    /// `freshcrab-worker-<run_id>` name, the credential env
-    /// names and credential files selected from the
-    /// environment snapshot, and the agent command. Preparing
-    /// validates the selected credential file, so a missing or
-    /// unmountable file fails before anything is reported or
-    /// written; only the workdir owner (`run_as`) is read
-    /// after creation, in [`PreparedSpec::into_spec`].
+    /// `freshcrab-worker-<run_id>` name, the provider key name
+    /// selected from the environment snapshot, the broker
+    /// socket/token assignments, and the agent command. No OBS
+    /// credential name, file, config, or agent socket is
+    /// selected: the broker token is the worker's only
+    /// OBS-adjacent credential. Only the workdir owner
+    /// (`run_as`) is read after creation, in
+    /// [`PreparedSpec::into_spec`].
     fn prepare_spec(
         &self,
         agent: &AgentSettings,
         run_id: &str,
-        resolved: &ResolvedInstance,
+        broker_token: &str,
         env: &WorkerEnv,
     ) -> Result<PreparedSpec, String> {
-        // The descriptor is resolved once, over this snapshot,
-        // and both the passthrough and the mount select from
-        // it: the two can never select different credentials.
-        let descriptor = worker_descriptor(resolved, env)?;
-        let (env_passthrough, env_materialized) =
-            credential_env_selection(&agent.model, descriptor.as_ref(), env)?;
-        let env_passthrough: Vec<String> = env_passthrough
+        let (env_passthrough, mut env_materialized) = provider_env_selection(&agent.model, env)?;
+        let mut env_passthrough: Vec<String> = env_passthrough
             .into_iter()
             .filter(|name| env_value_present_and_nonblank(env.get(name)))
             .collect();
-        // Pin the worker to the URL the daemon resolved: the
-        // daemon's environment carries no `GEECTL_OBS_URL`
-        // passthrough, so without this the in-container geectl
-        // would resolve the alias from the config file alone —
-        // and a daemon running on a custom URL would file to
-        // that URL while its worker filed to production. The
-        // alias still resolves from the mounted config file, so
-        // the pin and the file agree; the pin covers the
-        // default-resolution divergence. No URL resolved means
-        // nothing to pin: an empty value would shadow the config
-        // file's URL, so the pin is omitted instead.
-        let env_values: Vec<(String, String)> = if resolved.url.is_empty() {
-            Vec::new()
-        } else {
-            vec![(
-                geectl::config::OBS_URL_VAR.to_string(),
-                resolved.url.clone(),
-            )]
-        };
-        // Every `-v` source in the argv must render as the
-        // path it names: the workdir (from the configured
-        // root) and the geectl config file validate here,
-        // before anything is reported or created, like the
-        // credential files below.
+        // The broker token travels like a materialized secret:
+        // in the podman child's environment, passed by name, so
+        // the scoped credential never appears in the podman argv.
+        env_passthrough.push(crate::worker_broker::BROKER_TOKEN_ENV.to_string());
+        env_materialized.push((
+            crate::worker_broker::BROKER_TOKEN_ENV.to_string(),
+            broker_token.to_string(),
+        ));
+        let env_values = vec![(
+            crate::worker_broker::BROKER_SOCKET_ENV.to_string(),
+            format!("{WORK_MOUNT}/{}", crate::worker_broker::BROKER_SOCKET_FILE),
+        )];
         validate_mount_source(
             "the run workdir",
             &Path::new(&agent.workdir_root).join(run_id),
         )?;
-        if let Some(config) = &env.geectl_config {
-            validate_mount_source("the geectl config file", config)?;
-        }
         Ok(PreparedSpec {
             image: agent.container_image.clone(),
             container_name: format!("freshcrab-worker-{run_id}"),
             env_passthrough,
             env_values,
             env_materialized,
-            geectl_config: env.geectl_config.clone(),
-            credential_files: credential_file_mounts_in(descriptor.as_ref(), env)?,
             command: Self::agent_command(agent, run_id),
         })
     }
+}
+
+/// The provider-key env selection for a model, split by
+/// origin: a process-environment variable passes through by
+/// name (`-e NAME`, podman reads the daemon's environment), a
+/// `.env`-supplied variable materializes by value into the
+/// podman child's environment. This is the only secret name
+/// the worker receives: OBS operations go through the broker,
+/// and no forge, Gitea, Bugzilla, Redmine, Jira, or webhook
+/// credential passes either. A blank `.env` value does not
+/// materialize: materializing `NAME=''` would shadow the
+/// image value, where the same blank in the process
+/// environment is filtered from the passthrough.
+/// The provider-key selection split by origin: passthrough
+/// names and materialized name/value pairs.
+type EnvSelection = (Vec<String>, Vec<(String, String)>);
+
+fn provider_env_selection(model: &str, env: &WorkerEnv) -> Result<EnvSelection, String> {
+    let Some(name) = provider_api_key_env(model) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    if env.dotenv_names.contains(&name) {
+        let value = env
+            .get(&name)
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| format!("{name} is not valid UTF-8"))?;
+        if value.trim().is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        return Ok((Vec::new(), vec![(name, value.to_string())]));
+    }
+    Ok((vec![name], Vec::new()))
 }
 
 /// A container spec validated before the run workdir exists:
@@ -1669,8 +1248,6 @@ struct PreparedSpec {
     env_passthrough: Vec<String>,
     env_values: Vec<(String, String)>,
     env_materialized: Vec<(String, String)>,
-    geectl_config: Option<PathBuf>,
-    credential_files: Vec<CredentialFileMount>,
     command: Vec<String>,
 }
 
@@ -1690,8 +1267,6 @@ impl PreparedSpec {
             env_passthrough: self.env_passthrough,
             env_values: self.env_values,
             env_materialized: self.env_materialized,
-            geectl_config: self.geectl_config,
-            credential_files: self.credential_files,
             command: self.command,
         })
     }
@@ -1812,12 +1387,11 @@ impl UpdateExecutor for LiveExecutor {
             ));
         }
         // Resolve the entry's instance through the gateway before
-        // reporting or writing anything: the worker URL and its
-        // credentials select together from the resolved client,
-        // never from the raw entry label. A label with no client
-        // fails the spawn here, so the entry escalates instead of
-        // running on another instance's credentials — and nothing
-        // is written for a run that never spawns.
+        // reporting or writing anything: the broker scope stamps
+        // the resolved URL, never the raw entry label. A label
+        // with no client fails the spawn here, so the entry
+        // escalates instead of running against another instance
+        // — and nothing is written for a run that never spawns.
         let resolved = gateway.resolve_instance(&plan.instance).map_err(|e| {
             format!(
                 "cannot resolve the worker instance for {}: {e}",
@@ -1826,17 +1400,38 @@ impl UpdateExecutor for LiveExecutor {
         })?;
         let run_id = new_run_id_with_prefix("opencode");
         let workdir = Path::new(&agent.workdir_root).join(&run_id);
-        // Validate everything that can fail on the selected
-        // credential file, the brief, and the context before
-        // reporting or creating anything: a missing or
-        // unmountable credential file fails the spawn here,
-        // with no workdir, brief, or context left behind and
-        // no spawn reported for a run that never starts. The
-        // environment snapshot is taken once, so passthrough
-        // names and the credential-file winner select from the
-        // same environment.
+        // Stamp the broker scope before reporting or creating
+        // anything: an unresolved branch project fails the
+        // spawn here, with no workdir, brief, or context left
+        // behind and no spawn reported for a run that never
+        // starts. The worker receives no OBS credential to
+        // resolve a branch project with, so the daemon stamps
+        // the one the plan resolved.
+        let Some(branch_project) = plan.branch_project.clone() else {
+            return Err(format!(
+                "cannot spawn worker for {}: no branch project resolved, so no broker scope can be stamped",
+                plan.package
+            ));
+        };
+        let release_project = match plan.target.maintenance_route() {
+            crate::target::MaintenanceRoute::Obs { update_project } => Some(update_project),
+            crate::target::MaintenanceRoute::Gitea => Some(plan.target.obs_project()),
+            crate::target::MaintenanceRoute::NotMaintained => None,
+        };
+        let scope = crate::worker_broker::BrokerScope {
+            run_id: run_id.clone(),
+            package: plan.package.clone(),
+            devel_project: plan.devel_project.clone(),
+            devel_package: plan.devel_package.clone(),
+            branch_project,
+            release_project,
+            instance_alias: resolved.alias.clone(),
+            obs_url: resolved.url.clone(),
+        };
+        scope.validate()?;
+        let broker_token = crate::worker_broker::mint_token()?;
         let env = (self.env)();
-        let prepared = self.prepare_spec(agent, &run_id, &resolved, &env)?;
+        let prepared = self.prepare_spec(agent, &run_id, &broker_token, &env)?;
         let brief_text = render_opencode_brief(WORKER_BRIEF_MD, plan, &run_id, &resolved.alias);
         let context = WorkerContext {
             run_id: run_id.clone(),
@@ -1880,6 +1475,20 @@ impl UpdateExecutor for LiveExecutor {
         let mut spec = prepared.into_spec(&workdir).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&workdir);
         })?;
+        // Serve the broker before spawning: a bind failure
+        // fails the spawn closed instead of stranding a worker
+        // with no OBS path. The broker thread lives for the
+        // run deadline and stops on collect/abandon.
+        let broker = crate::worker_broker::serve(
+            &workdir,
+            scope,
+            broker_token,
+            std::time::Duration::from_secs(agent.max_run_secs),
+            Box::new(crate::worker_broker::GeectlBrokerOps::new(workdir.clone())),
+        )
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&workdir);
+        })?;
         // The socket buffers early reports; failed launches never consume a slot.
         let reports = crate::worker_log::bind(&workdir);
         if reports.is_some() {
@@ -1890,6 +1499,7 @@ impl UpdateExecutor for LiveExecutor {
         // bare podman error omits both, while the neighboring
         // wrappers name theirs.
         let container_id = self.spawner.spawn_detached(&spec).map_err(|e| {
+            broker.stop();
             if reports.is_some() {
                 crate::worker_log::unlink(&workdir);
             }
@@ -1898,6 +1508,7 @@ impl UpdateExecutor for LiveExecutor {
                 workdir.display()
             )
         })?;
+        crate::worker_broker::register(&run_id, &broker);
         if let Some(socket) = reports {
             crate::worker_log::register(&run_id, socket);
         }
@@ -1920,6 +1531,7 @@ impl UpdateExecutor for LiveExecutor {
     /// is already on an error path. A Muse spawn carries no
     /// container id, so there is nothing to stop for it.
     fn stop_spawn(&self, spawn: &SpawnRecord) {
+        crate::worker_broker::abandon(&spawn.run_id);
         crate::worker_log::abandon(&spawn.run_id);
         let Some(container_id) = &spawn.container_id else {
             return;
@@ -1941,6 +1553,7 @@ impl UpdateExecutor for LiveExecutor {
 mod tests {
     use super::*;
     use crate::config::AgentBackend;
+    use crate::obs_gateway::ResolvedInstance;
     use crate::queue::UpdateKind;
     use crate::target::Target;
     use crate::test_support::FakeObsGateway;
@@ -1957,14 +1570,13 @@ mod tests {
         agent: Option<AgentSettings>,
         spawner: Box<dyn ContainerSpawner>,
     ) -> LiveExecutor {
-        test_executor_with_env(agent, spawner, &[], None)
+        test_executor_with_env(agent, spawner, &[])
     }
 
     fn test_executor_with_env(
         agent: Option<AgentSettings>,
         spawner: Box<dyn ContainerSpawner>,
         vars: &[(&str, &str)],
-        geectl_config: Option<PathBuf>,
     ) -> LiveExecutor {
         LiveExecutor::with_env(
             agent,
@@ -1974,10 +1586,6 @@ mod tests {
                     .iter()
                     .map(|(name, value)| (name.to_string(), std::ffi::OsString::from(value)))
                     .collect(),
-                geectl_config,
-                instances: Vec::new(),
-                default_obs_url: "https://api.opensuse.org".to_string(),
-                config_error: None,
                 dotenv_names: Vec::new(),
             },
         )
@@ -2147,105 +1755,30 @@ mod tests {
         assert_eq!(provider_api_key_env("Bugzilla/model"), None);
     }
 
-    /// A canned snapshot: the given variables, the given
-    /// `[instances]` table, the production default URL.
-    fn canned_env(pairs: &[(&str, &str)], instances: &[(&str, &str)]) -> WorkerEnv {
+    /// A canned snapshot: the given variables only.
+    fn canned_env(pairs: &[(&str, &str)]) -> WorkerEnv {
         WorkerEnv {
             vars: pairs
                 .iter()
                 .map(|(name, value)| (name.to_string(), std::ffi::OsString::from(value)))
                 .collect(),
-            geectl_config: None,
-            instances: instances
-                .iter()
-                .map(|(alias, url)| (alias.to_string(), url.to_string()))
-                .collect(),
-            default_obs_url: "https://api.opensuse.org".to_string(),
-            config_error: None,
             dotenv_names: Vec::new(),
         }
     }
 
-    fn resolved(
-        alias: &str,
-        alias_configured: bool,
-        is_default: bool,
-        url: &str,
-    ) -> ResolvedInstance {
-        ResolvedInstance {
-            alias: alias.to_string(),
-            alias_configured,
-            is_default,
-            url: url.to_string(),
-        }
-    }
-
-    fn default_resolved() -> ResolvedInstance {
-        resolved("default", false, true, "https://api.opensuse.org")
-    }
-
-    fn configured_default_resolved() -> ResolvedInstance {
-        resolved("default", true, true, "https://api.opensuse.org")
-    }
-
-    /// The passthrough names for one canned snapshot, through
-    /// the descriptor resolution the spawn runs.
-    fn passthrough(
-        pairs: &[(&str, &str)],
-        instances: &[(&str, &str)],
-        resolved: &ResolvedInstance,
-    ) -> Result<Vec<String>, String> {
-        let env = canned_env(pairs, instances);
-        let descriptor = worker_descriptor(resolved, &env)?;
-        let (passthrough, materialized) =
-            credential_env_selection("anthropic/claude-opus-4-1", descriptor.as_ref(), &env)?;
-        Ok(passthrough
-            .into_iter()
-            .chain(materialized.into_iter().map(|(name, _)| name))
-            .collect())
-    }
-
-    /// The credential file mounts for one canned snapshot,
-    /// through the same descriptor resolution.
-    fn mounts_for(
-        pairs: &[(&str, &str)],
-        instances: &[(&str, &str)],
-        resolved: &ResolvedInstance,
-    ) -> Result<Vec<CredentialFileMount>, String> {
-        let env = canned_env(pairs, instances);
-        let descriptor = worker_descriptor(resolved, &env)?;
-        credential_file_mounts_in(descriptor.as_ref(), &env)
-    }
-
-    fn write_private_key(path: &Path) {
-        std::fs::write(
-            path,
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nkey\n-----END OPENSSH PRIVATE KEY-----\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    fn write_secret_file(path: &Path, content: &str) {
-        std::fs::write(path, content).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
     #[test]
-    fn credential_env_names_rejects_daemon_only_provider_keys() {
+    fn provider_env_selection_rejects_daemon_only_provider_keys() {
         // The derived provider key is the one passthrough name
         // the model string controls: a `bugzilla/…` or
         // `redmine/…` model must not select the daemon's
         // Bugzilla/Redmine API key for the worker. A valid
         // provider still passes its own key.
         for model in ["bugzilla/model", "redmine/model"] {
-            let (names, _) = credential_env_selection(model, None, &canned_env(&[], &[])).unwrap();
+            let (names, _) = provider_env_selection(model, &canned_env(&[])).unwrap();
             assert!(names.is_empty(), "{model}: {names:?}");
         }
         assert_eq!(
-            credential_env_selection("anthropic/claude-opus-4-1", None, &canned_env(&[], &[]))
+            provider_env_selection("anthropic/claude-opus-4-1", &canned_env(&[]))
                 .unwrap()
                 .0,
             vec!["ANTHROPIC_API_KEY".to_string()]
@@ -2253,422 +1786,35 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_passthrough_winning_form_only() {
-        // Signature wins over Bearer: the username passes, the
-        // key file mounts (its variable does not pass by
-        // name), and the losing API key stays in the daemon.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let key = dir.path().join("obs-key");
-        write_private_key(&key);
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_SSH_KEY", key.to_str().unwrap()),
-            ("GEECTL_OBS_APIKEY", "token"),
-        ];
-        assert_eq!(
-            passthrough(&pairs, &[], &default_resolved()).unwrap(),
-            vec!["GEECTL_OBS_USERNAME", "ANTHROPIC_API_KEY"]
-        );
-        // Bearer wins over Basic.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD", "secret"),
-            ("GEECTL_OBS_APIKEY", "token"),
-        ];
-        assert_eq!(
-            passthrough(&pairs, &[], &default_resolved()).unwrap(),
-            vec!["GEECTL_OBS_APIKEY", "ANTHROPIC_API_KEY"]
-        );
-        // Basic alone passes the pair.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD", "secret"),
-        ];
-        assert_eq!(
-            passthrough(&pairs, &[], &default_resolved()).unwrap(),
-            vec![
-                "GEECTL_OBS_USERNAME",
-                "GEECTL_OBS_PASSWORD",
-                "ANTHROPIC_API_KEY"
-            ]
-        );
-        // A password beside an SSH key is refused, never
-        // described as either form.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD", "secret"),
-            ("GEECTL_OBS_SSH_KEY", key.to_str().unwrap()),
-        ];
-        let err = passthrough(&pairs, &[], &default_resolved()).unwrap_err();
-        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
-        // Nothing configured passes only the provider key.
-        assert_eq!(
-            passthrough(&[], &[], &default_resolved()).unwrap(),
-            vec!["ANTHROPIC_API_KEY"]
-        );
-        // Half-configured and ambiguous sets fail closed.
-        for pairs in [
-            vec![("GEECTL_OBS_USERNAME", "alice")],
-            vec![("GEECTL_OBS_PASSWORD", "secret")],
-            vec![
-                ("GEECTL_OBS_APIKEY", "token"),
-                ("GEECTL_OBS_APIKEY_FILE", "/nonexistent/apikey"),
-            ],
-            vec![
-                ("GEECTL_OBS_USERNAME", "alice"),
-                ("GEECTL_OBS_PASSWORD", "secret"),
-                ("GEECTL_OBS_PASSWORD_FILE", "/nonexistent/password"),
-            ],
-            // A blank winning variable fails closed instead of
-            // resurrecting the losing pair.
-            vec![
-                ("GEECTL_OBS_USERNAME", "alice"),
-                ("GEECTL_OBS_PASSWORD", "secret"),
-                ("GEECTL_OBS_APIKEY", "  "),
-            ],
-        ] {
-            assert!(
-                passthrough(&pairs, &[], &default_resolved()).is_err(),
-                "{pairs:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn descriptor_passthrough_alias_scope_shadows_plain() {
-        // A configured `default` alias carrying anything wins
-        // wholesale: the plain scope and every other alias stay
-        // out.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD", "secret"),
-            ("GEECTL_OBS_APIKEY_DEFAULT", "token"),
-            ("GEECTL_OBS_APIKEY_SUSE", "other"),
-        ];
-        let instances = [("default", "https://api.opensuse.org")];
-        assert_eq!(
-            passthrough(&pairs, &instances, &configured_default_resolved()).unwrap(),
-            vec!["GEECTL_OBS_APIKEY_DEFAULT", "ANTHROPIC_API_KEY"]
-        );
-        // A named instance on its own URL reads only its alias
-        // scope; the plain variables are never forwarded.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD", "secret"),
-            ("GEECTL_OBS_USERNAME_SUSE", "alice"),
-            ("GEECTL_OBS_PASSWORD_SUSE", "secret"),
-        ];
-        let instances = [("suse", "https://api.suse.example")];
-        let suse = resolved("suse", true, false, "https://api.suse.example");
-        assert_eq!(
-            passthrough(&pairs, &instances, &suse).unwrap(),
-            vec![
-                "GEECTL_OBS_USERNAME_SUSE",
-                "GEECTL_OBS_PASSWORD_SUSE",
-                "ANTHROPIC_API_KEY"
-            ]
-        );
-        // A synthesized `default` reads no `_DEFAULT`
-        // variables: a stray alias key neither passes nor
-        // shadows the plain pair.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD", "secret"),
-            ("GEECTL_OBS_APIKEY_DEFAULT", "stray"),
-        ];
-        assert_eq!(
-            passthrough(&pairs, &[], &default_resolved()).unwrap(),
-            vec![
-                "GEECTL_OBS_USERNAME",
-                "GEECTL_OBS_PASSWORD",
-                "ANTHROPIC_API_KEY"
-            ]
-        );
-        // An alias named `file` keeps its own variables.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME_FILE", "alice"),
-            ("GEECTL_OBS_PASSWORD_FILE", "secret"),
-        ];
-        let instances = [("file", "https://file.example")];
-        let file = resolved("file", true, false, "https://file.example");
-        assert_eq!(
-            passthrough(&pairs, &instances, &file).unwrap(),
-            vec![
-                "GEECTL_OBS_USERNAME_FILE",
-                "GEECTL_OBS_PASSWORD_FILE",
-                "ANTHROPIC_API_KEY"
-            ]
-        );
-    }
-
-    #[test]
-    fn descriptor_passthrough_never_passes_unscoped_secrets() {
-        // No forge token, webhook, or daemon secret passes:
-        // only the descriptor's source variables and the
-        // provider key do.
-        let pairs = [
-            ("GITHUB_TOKEN", "x"),
-            ("GEECTL_GITEA_TOKEN", "x"),
-            ("BUGZILLA_API_KEY", "x"),
-            ("FRESHCRAB_DISCORD_WEBHOOK_URL", "x"),
-            ("GEECTL_OBS_APIKEY", "token"),
-        ];
-        assert_eq!(
-            passthrough(&pairs, &[], &default_resolved()).unwrap(),
-            vec!["GEECTL_OBS_APIKEY", "ANTHROPIC_API_KEY"]
-        );
-    }
-
-    #[test]
-    fn credential_file_mounts_descriptor_file_only() {
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let key = dir.path().join("obs-key");
-        write_private_key(&key);
-        // Signature winning over Bearer mounts the key; the
-        // losing form has no file to mount or validate.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_SSH_KEY", key.to_str().unwrap()),
-            ("GEECTL_OBS_APIKEY_FILE", "/nonexistent/apikey"),
-            ("GEECTL_OBS_SSH_KEY_SUSE", "/nonexistent/suse-key"),
-        ];
-        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
-        assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].env_name.as_deref(), Some("GEECTL_OBS_SSH_KEY"));
-        assert_eq!(
-            mounts[0].container_path(),
-            "/run/secrets/freshcrab/geectl_obs_ssh_key"
-        );
-        assert_eq!(mounts[0].host_path, std::fs::canonicalize(&key).unwrap());
-        // A `_FILE` source mounts its file; the username is
-        // the only passthrough beside it.
-        let password_file = dir.path().join("password");
-        write_secret_file(&password_file, "secret");
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD_FILE", password_file.to_str().unwrap()),
-        ];
-        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
-        assert_eq!(mounts.len(), 1);
-        assert_eq!(
-            mounts[0].env_name.as_deref(),
-            Some("GEECTL_OBS_PASSWORD_FILE")
-        );
-        assert_eq!(
-            passthrough(&pairs, &[], &default_resolved()).unwrap(),
-            vec!["GEECTL_OBS_USERNAME", "ANTHROPIC_API_KEY"]
-        );
-        // An API-key file mounts with no username beside it.
-        let apikey_file = dir.path().join("apikey");
-        write_secret_file(&apikey_file, "token");
-        let pairs = [("GEECTL_OBS_APIKEY_FILE", apikey_file.to_str().unwrap())];
-        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
-        assert_eq!(mounts.len(), 1);
-        assert_eq!(
-            mounts[0].env_name.as_deref(),
-            Some("GEECTL_OBS_APIKEY_FILE")
-        );
-        assert_eq!(
-            passthrough(&pairs, &[], &default_resolved()).unwrap(),
-            vec!["ANTHROPIC_API_KEY"]
-        );
-    }
-
-    #[test]
-    fn credential_file_mounts_alias_scope_and_cross_scope_refusal() {
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let key = dir.path().join("default-key");
-        write_private_key(&key);
-        let instances = [("default", "https://api.opensuse.org")];
-        // The alias scope's key mounts; the plain scope's
-        // losing Bearer file is neither mounted nor validated.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME_DEFAULT", "alice"),
-            ("GEECTL_OBS_SSH_KEY_DEFAULT", key.to_str().unwrap()),
-            ("GEECTL_OBS_APIKEY_FILE", "/nonexistent/apikey"),
-        ];
-        let mounts = mounts_for(&pairs, &instances, &configured_default_resolved()).unwrap();
-        assert_eq!(mounts.len(), 1);
-        assert_eq!(
-            mounts[0].env_name.as_deref(),
-            Some("GEECTL_OBS_SSH_KEY_DEFAULT")
-        );
-        // A plain password beside the alias SSH key names the
-        // same instance (the alias URL is the default URL):
-        // refused across scopes, never silently ignored.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME_DEFAULT", "alice"),
-            ("GEECTL_OBS_SSH_KEY_DEFAULT", key.to_str().unwrap()),
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD", "secret"),
-        ];
-        let err = mounts_for(&pairs, &instances, &configured_default_resolved()).unwrap_err();
-        assert!(err.contains("GEECTL_OBS_SSH_KEY_DEFAULT"), "{err}");
-        // A named instance mounts only its alias file.
-        let suse_key = dir.path().join("suse-key");
-        write_private_key(&suse_key);
-        let pairs = [
-            ("GEECTL_OBS_USERNAME_SUSE", "alice"),
-            ("GEECTL_OBS_SSH_KEY_SUSE", suse_key.to_str().unwrap()),
-            ("GEECTL_OBS_SSH_KEY", "/nonexistent/default-key"),
-        ];
-        let instances = [("suse", "https://api.suse.example")];
-        let suse = resolved("suse", true, false, "https://api.suse.example");
-        let mounts = mounts_for(&pairs, &instances, &suse).unwrap();
-        assert_eq!(mounts.len(), 1);
-        assert_eq!(
-            mounts[0].env_name.as_deref(),
-            Some("GEECTL_OBS_SSH_KEY_SUSE")
-        );
-    }
-
-    #[test]
-    fn credential_file_mounts_agent_and_companion_routes() {
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let socket_path = dir.path().join("agent.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
-        let socket = socket_path.to_str().unwrap();
-        // An agent fingerprint mounts the agent socket; the
-        // fingerprint variable itself passes through.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            (
-                "GEECTL_OBS_SSH_KEY",
-                "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            ),
-            ("SSH_AUTH_SOCK", socket),
-        ];
-        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
-        assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].env_name.as_deref(), Some("SSH_AUTH_SOCK"));
-        assert_eq!(
-            mounts[0].host_path,
-            std::fs::canonicalize(&socket_path).unwrap()
-        );
-        assert_eq!(
-            passthrough(&pairs, &[], &default_resolved()).unwrap(),
-            vec![
-                "GEECTL_OBS_USERNAME",
-                "GEECTL_OBS_SSH_KEY",
-                "ANTHROPIC_API_KEY"
-            ]
-        );
-        // Without a socket the spawn fails naming both
-        // variables instead of spawning a worker that cannot
-        // sign.
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            (
-                "GEECTL_OBS_SSH_KEY",
-                "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            ),
-        ];
-        let err = mounts_for(&pairs, &[], &default_resolved()).unwrap_err();
-        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
-        assert!(err.contains("SSH_AUTH_SOCK"), "{err}");
-        // A public-key file with a companion private key
-        // mounts both, the public mount keeping its `.pub`
-        // suffix; no agent needed.
-        let public = dir.path().join("obs-key.pub");
-        std::fs::write(
-            &public,
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI alice@host\n",
-        )
-        .unwrap();
-        let companion = dir.path().join("obs-key");
-        write_private_key(&companion);
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_SSH_KEY", public.to_str().unwrap()),
-        ];
-        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
-        assert_eq!(mounts.len(), 2);
-        assert_eq!(mounts[0].env_name.as_deref(), Some("GEECTL_OBS_SSH_KEY"));
-        assert_eq!(
-            mounts[0].container_path(),
-            "/run/secrets/freshcrab/geectl_obs_ssh_key.pub"
-        );
-        assert_eq!(mounts[1].env_name, None);
-        assert_eq!(
-            mounts[1].container_path(),
-            "/run/secrets/freshcrab/geectl_obs_ssh_key"
-        );
-        assert_eq!(
-            mounts[1].host_path,
-            std::fs::canonicalize(&companion).unwrap()
-        );
-        // A public-key file with no companion mounts the
-        // agent socket beside it.
-        let orphan = dir.path().join("orphan.pub");
-        std::fs::write(
-            &orphan,
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI alice@host\n",
-        )
-        .unwrap();
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_SSH_KEY", orphan.to_str().unwrap()),
-            ("SSH_AUTH_SOCK", socket),
-        ];
-        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
-        assert_eq!(mounts.len(), 2);
-        assert_eq!(mounts[1].env_name.as_deref(), Some("SSH_AUTH_SOCK"));
-    }
-
-    #[test]
-    fn credential_env_selection_materializes_dotenv_values() {
-        // A `.env`-supplied credential is not in the process
+    fn provider_env_selection_materializes_dotenv_values() {
+        // A `.env`-supplied provider key is not in the process
         // environment: it materializes by value into the
         // podman child's environment, never passes by name,
-        // and never enters the argv. Process-environment
-        // variables beside it still pass by name.
-        let mut env = canned_env(
-            &[
-                ("GEECTL_OBS_USERNAME", "alice"),
-                ("GEECTL_OBS_PASSWORD", "secret"),
-                ("ANTHROPIC_API_KEY", "provider-key"),
-            ],
-            &[],
-        );
-        env.dotenv_names = vec!["GEECTL_OBS_PASSWORD".to_string()];
-        let descriptor = worker_descriptor(&default_resolved(), &env)
-            .unwrap()
-            .unwrap();
+        // and never enters the argv. OBS credential variables
+        // in the snapshot select nothing: the broker is the
+        // worker's only OBS path.
+        let mut env = canned_env(&[
+            ("GEECTL_OBS_USERNAME", "alice"),
+            ("GEECTL_OBS_PASSWORD", "secret"),
+            ("ANTHROPIC_API_KEY", "provider-key"),
+        ]);
+        env.dotenv_names = vec!["ANTHROPIC_API_KEY".to_string()];
         let (passthrough, materialized) =
-            credential_env_selection("anthropic/claude-opus-4-1", Some(&descriptor), &env).unwrap();
-        assert_eq!(
-            passthrough,
-            vec!["GEECTL_OBS_USERNAME", "ANTHROPIC_API_KEY"]
-        );
+            provider_env_selection("anthropic/claude-opus-4-1", &env).unwrap();
+        assert!(passthrough.is_empty(), "{passthrough:?}");
         assert_eq!(
             materialized,
-            vec![("GEECTL_OBS_PASSWORD".to_string(), "secret".to_string())]
+            vec![("ANTHROPIC_API_KEY".to_string(), "provider-key".to_string())]
         );
         // A blank `.env` provider key does not materialize as
         // `NAME=''`: the same blank in the process environment
         // is filtered from the passthrough, and materializing
         // it would shadow the image value.
-        let mut env = canned_env(
-            &[
-                ("GEECTL_OBS_USERNAME", "alice"),
-                ("GEECTL_OBS_PASSWORD", "secret"),
-                ("ANTHROPIC_API_KEY", "  "),
-            ],
-            &[],
-        );
+        let mut env = canned_env(&[("ANTHROPIC_API_KEY", "  ")]);
         env.dotenv_names = vec!["ANTHROPIC_API_KEY".to_string()];
-        let descriptor = worker_descriptor(&default_resolved(), &env)
-            .unwrap()
-            .unwrap();
         let (passthrough, materialized) =
-            credential_env_selection("anthropic/claude-opus-4-1", Some(&descriptor), &env).unwrap();
-        assert_eq!(
-            passthrough,
-            vec![
-                "GEECTL_OBS_USERNAME".to_string(),
-                "GEECTL_OBS_PASSWORD".to_string()
-            ]
-        );
+            provider_env_selection("anthropic/claude-opus-4-1", &env).unwrap();
+        assert!(passthrough.is_empty(), "{passthrough:?}");
         assert!(materialized.is_empty(), "{materialized:?}");
     }
 
@@ -2684,20 +1830,18 @@ mod tests {
             container_name: "freshcrab-worker-run-1".to_string(),
             workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
             run_as: "1001:1001".to_string(),
-            env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
+            env_passthrough: Vec::new(),
             env_values: Vec::new(),
             env_materialized: vec![(
-                "GEECTL_OBS_PASSWORD".to_string(),
+                "ANTHROPIC_API_KEY".to_string(),
                 "materialized-secret".to_string(),
             )],
-            geectl_config: None,
-            credential_files: Vec::new(),
             command: vec!["opencode".to_string(), "run".to_string()],
         };
         let argv = podman_run_argv(&spec);
         assert!(
             argv.windows(2)
-                .any(|pair| pair == ["-e", "GEECTL_OBS_PASSWORD"]),
+                .any(|pair| pair == ["-e", "ANTHROPIC_API_KEY"]),
             "{argv:?}"
         );
         assert!(
@@ -2705,153 +1849,13 @@ mod tests {
             "{argv:?}"
         );
         let debug = format!("{spec:?}");
-        assert!(debug.contains("GEECTL_OBS_PASSWORD"), "{debug}");
+        assert!(debug.contains("ANTHROPIC_API_KEY"), "{debug}");
         assert!(!debug.contains("materialized-secret"), "{debug}");
-    }
-
-    #[test]
-    fn credential_file_mounts_missing_and_symlinked_files_fail_closed() {
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_SSH_KEY", "/nonexistent/obs-key"),
-        ];
-        let err = mounts_for(&pairs, &[], &default_resolved()).unwrap_err();
-        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
-        // A symlinked secret file is refused by geectl's
-        // opener; mounting the canonical target would bypass
-        // that guard.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let target = dir.path().join("password");
-        std::fs::write(&target, "secret").unwrap();
-        let link = dir.path().join("password-link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD_FILE", link.to_str().unwrap()),
-        ];
-        let err = mounts_for(&pairs, &[], &default_resolved()).unwrap_err();
-        assert!(
-            err.contains("password-link") || err.contains("GEECTL_OBS_PASSWORD_FILE"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn credential_file_mounts_non_utf8_and_untrimmed_paths() {
-        // A non-UTF-8 value in a variable the resolution reads
-        // is an error naming the variable, never silently
-        // absent.
-        use std::os::unix::ffi::OsStrExt as _;
-        let mut env = canned_env(&[("GEECTL_OBS_USERNAME", "alice")], &[]);
-        env.vars.push((
-            "GEECTL_OBS_SSH_KEY".to_string(),
-            std::ffi::OsString::from(std::ffi::OsStr::from_bytes(b"/keys/\xff")),
-        ));
-        let err = worker_descriptor(&default_resolved(), &env).unwrap_err();
-        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
-        assert!(err.contains("UTF-8"), "{err}");
-        // A `_FILE` path is used untrimmed, as geectl reads
-        // it: a file whose name carries surrounding spaces
-        // mounts by that name.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let spaced = dir.path().join(" password ");
-        write_secret_file(&spaced, "secret");
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD_FILE", spaced.to_str().unwrap()),
-        ];
-        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
-        assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].host_path, std::fs::canonicalize(&spaced).unwrap());
     }
 
     // Non-UTF8 filenames cannot exist on macOS: APFS rejects
     // them with EILSEQ, so the canonical-target case only runs
     // where such names exist (Linux CI).
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn credential_file_mounts_non_utf8_canonical_target_fails_closed() {
-        // The named path is UTF-8 and its final component is
-        // no symlink, but an intermediate parent link
-        // canonicalizes into a non-UTF-8 directory: rendering
-        // that canonical path into the mount spec would change
-        // the source, so the spawn fails naming the variable.
-        use std::os::unix::ffi::OsStrExt as _;
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let real = dir.path().join(std::ffi::OsStr::from_bytes(b"real-\xff"));
-        std::fs::create_dir(&real).unwrap();
-        write_secret_file(&real.join("password"), "secret");
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let named = link.join("password");
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_PASSWORD_FILE", named.to_str().unwrap()),
-        ];
-        let err = mounts_for(&pairs, &[], &default_resolved()).unwrap_err();
-        assert!(err.contains("GEECTL_OBS_PASSWORD_FILE"), "{err}");
-        assert!(err.contains("UTF-8"), "{err}");
-    }
-
-    #[test]
-    fn credential_file_mounts_oversized_ssh_key_fails_closed() {
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let key = dir.path().join("obs-key");
-        std::fs::write(&key, "x".repeat(64 * 1024 + 1)).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let pairs = [
-            ("GEECTL_OBS_USERNAME", "alice"),
-            ("GEECTL_OBS_SSH_KEY", key.to_str().unwrap()),
-        ];
-        let err = mounts_for(&pairs, &[], &default_resolved()).unwrap_err();
-        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
-    }
-
-    #[test]
-    fn podman_argv_mounts_credential_files_read_only() {
-        let spec = ContainerSpec {
-            image: "localhost/freshcrab-worker:latest".to_string(),
-            container_name: "freshcrab-worker-run-1".to_string(),
-            workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
-            run_as: "1001:1001".to_string(),
-            env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
-            env_values: Vec::new(),
-            env_materialized: Vec::new(),
-            geectl_config: None,
-            credential_files: vec![CredentialFileMount {
-                env_name: Some("GEECTL_OBS_SSH_KEY".to_string()),
-                host_path: PathBuf::from("/srv/freshcrab/obs-key"),
-                container_path_override: None,
-            }],
-            command: vec!["opencode".to_string(), "run".to_string()],
-        };
-        let argv = podman_run_argv(&spec);
-        assert!(
-            argv.windows(2).any(|pair| pair
-                == [
-                    "-v",
-                    "/srv/freshcrab/obs-key:/run/secrets/freshcrab/geectl_obs_ssh_key:ro"
-                ]),
-            "{argv:?}"
-        );
-        assert!(
-            argv.windows(2).any(|pair| pair
-                == [
-                    "-e",
-                    "GEECTL_OBS_SSH_KEY=/run/secrets/freshcrab/geectl_obs_ssh_key"
-                ]),
-            "{argv:?}"
-        );
-        // The host path reaches podman only as the mount
-        // source, never as the variable's value.
-        assert!(
-            !argv
-                .iter()
-                .any(|arg| arg == "GEECTL_OBS_SSH_KEY=/srv/freshcrab/obs-key"),
-            "{argv:?}"
-        );
-    }
 
     #[test]
     fn agent_command_passes_configured_agent() {
@@ -2910,14 +1914,9 @@ mod tests {
             container_name: "freshcrab-worker-run-1".to_string(),
             workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
             run_as: "1001:1001".to_string(),
-            env_passthrough: vec![
-                "GEECTL_OBS_USERNAME".to_string(),
-                "ANTHROPIC_API_KEY".to_string(),
-            ],
+            env_passthrough: vec!["ANTHROPIC_API_KEY".to_string()],
             env_values: Vec::new(),
             env_materialized: Vec::new(),
-            geectl_config: None,
-            credential_files: Vec::new(),
             command: vec![
                 "opencode".to_string(),
                 "run".to_string(),
@@ -2947,8 +1946,6 @@ mod tests {
                 "-e",
                 "HOME=/work",
                 "-e",
-                "GEECTL_OBS_USERNAME",
-                "-e",
                 "ANTHROPIC_API_KEY",
                 "localhost/freshcrab-worker:latest",
                 "opencode",
@@ -2965,22 +1962,21 @@ mod tests {
     #[test]
     fn podman_argv_carries_explicit_env_values() {
         // Explicit assignments ride `-e NAME=VALUE`, after the
-        // name-only passthrough and before the image: the OBS URL
-        // pin must reach the container as a value, never as a
-        // name to look up in the daemon's environment.
+        // name-only passthrough and before the image: the
+        // broker socket path must reach the container as a
+        // value, never as a name to look up in the daemon's
+        // environment.
         let spec = ContainerSpec {
             image: "localhost/freshcrab-worker:latest".to_string(),
             container_name: "freshcrab-worker-run-1".to_string(),
             workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
             run_as: "1001:1001".to_string(),
-            env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
+            env_passthrough: Vec::new(),
             env_values: vec![(
-                "GEECTL_OBS_URL".to_string(),
-                "https://api.suse.example".to_string(),
+                "FRESHCRAB_OBS_BROKER".to_string(),
+                "/work/.obs-broker".to_string(),
             )],
             env_materialized: Vec::new(),
-            geectl_config: None,
-            credential_files: Vec::new(),
             command: vec!["opencode".to_string(), "run".to_string()],
         };
         assert_eq!(
@@ -3005,58 +2001,7 @@ mod tests {
                 "-e",
                 "HOME=/work",
                 "-e",
-                "GEECTL_OBS_USERNAME",
-                "-e",
-                "GEECTL_OBS_URL=https://api.suse.example",
-                "localhost/freshcrab-worker:latest",
-                "opencode",
-                "run",
-            ]
-            .into_iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn podman_argv_mounts_the_geectl_config_read_only() {
-        let spec = ContainerSpec {
-            image: "localhost/freshcrab-worker:latest".to_string(),
-            container_name: "freshcrab-worker-run-1".to_string(),
-            workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
-            run_as: "1001:1001".to_string(),
-            env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
-            env_values: Vec::new(),
-            env_materialized: Vec::new(),
-            geectl_config: Some(PathBuf::from("/srv/freshcrab/geectl/config.toml")),
-            credential_files: Vec::new(),
-            command: vec!["opencode".to_string(), "run".to_string()],
-        };
-        assert_eq!(
-            podman_run_argv(&spec),
-            vec![
-                "run",
-                "-d",
-                "--rm",
-                "--name",
-                "freshcrab-worker-run-1",
-                "--user",
-                "1001:1001",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--pids-limit=1024",
-                "--memory=8g",
-                "--read-only",
-                "--tmpfs=/tmp:rw,nosuid,nodev,size=2g",
-                "--tmpfs=/var/tmp:rw,nosuid,nodev,size=512m",
-                "-v",
-                "/srv/freshcrab/runs/run-1:/work:rw",
-                "-e",
-                "HOME=/work",
-                "-v",
-                "/srv/freshcrab/geectl/config.toml:/work/.config/geectl/config.toml:ro",
-                "-e",
-                "GEECTL_OBS_USERNAME",
+                "FRESHCRAB_OBS_BROKER=/work/.obs-broker",
                 "localhost/freshcrab-worker:latest",
                 "opencode",
                 "run",
@@ -3353,20 +2298,32 @@ mod tests {
             .collect::<Vec<_>>()
         );
         // Isolated from the operator environment: the canned
-        // snapshot is empty, so no passthrough name, credential
-        // file, or config mount is selected — whatever the
-        // operator's variables or config file carry.
-        assert!(
-            spec.env_passthrough.is_empty(),
-            "{:?}",
-            spec.env_passthrough
+        // snapshot is empty, so no provider passthrough name is
+        // selected. The broker token passes by name with its
+        // value materialized into the podman child's
+        // environment, never as an argv assignment; the socket
+        // path assignment is the worker's only OBS path.
+        assert_eq!(
+            spec.env_passthrough,
+            vec![crate::worker_broker::BROKER_TOKEN_ENV.to_string()]
         );
         assert!(
-            spec.credential_files.is_empty(),
+            spec.env_materialized.iter().any(|(name, value)| name
+                == crate::worker_broker::BROKER_TOKEN_ENV
+                && value.len() == 64),
             "{:?}",
-            spec.credential_files
+            spec.env_materialized
+                .iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
         );
-        assert_eq!(spec.geectl_config, None);
+        assert!(
+            spec.env_values
+                .iter()
+                .all(|(name, _)| name != crate::worker_broker::BROKER_TOKEN_ENV),
+            "{:?}",
+            spec.env_values
+        );
     }
 
     #[test]
@@ -3466,110 +2423,6 @@ mod tests {
     }
 
     #[test]
-    fn execute_live_pins_the_worker_to_the_resolved_obs_url() {
-        // The worker container is pinned to the URL the daemon
-        // resolved — the alias alone cannot select the server,
-        // because two instances can share an alias on different
-        // URLs. The pin rides `GEECTL_OBS_URL` in the spec, and
-        // the context carries the same URL. A context file from
-        // before the pin still parses, with an empty URL.
-        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
-        let agent = opencode_agent(workdir_root.path());
-        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
-        let executor = test_executor(Some(agent), Box::new(spawner));
-        let mut plan = factory_plan();
-        plan.instance = "suse".to_string();
-        plan.devel_package = Some("renamed".into());
-        let mut gateway = FakeObsGateway::new();
-        let mut suse = FakeObsGateway::new();
-        suse.resolved = Some(ResolvedInstance {
-            alias: "suse".to_string(),
-            alias_configured: true,
-            is_default: false,
-            url: "https://api.suse.example".to_string(),
-        });
-        gateway.by_instance.insert("suse".to_string(), suse);
-        gateway.default_alias = Some("suse".to_string());
-        let view = gateway.for_instance("suse").unwrap();
-        let dry = DryRun::new(false);
-        let execution = executor
-            .execute(&plan, view, &dry, &mut |_, _| Ok(()), None, None)
-            .unwrap();
-        let spawn = take_started(execution);
-        let workdir = Path::new(&spawn.workdir);
-        let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
-        let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
-        assert_eq!(context.instance, "suse");
-        assert_eq!(context.obs_url, "https://api.suse.example");
-        let target = serde_json::to_value(&spawn.build_target).unwrap();
-        assert_eq!(target["instance"], "suse");
-        assert_eq!(target["project"], "home:scarabeus_iv");
-        assert_eq!(target["package"], "renamed");
-        let specs = spawned.borrow();
-        assert_eq!(specs.len(), 1);
-        assert!(
-            specs[0].env_values.contains(&(
-                "GEECTL_OBS_URL".to_string(),
-                "https://api.suse.example".to_string()
-            )),
-            "the worker is pinned to the resolved URL: {:?}",
-            specs[0].env_values
-        );
-        // An old context file without the URL still parses.
-        let mut value: serde_json::Value = serde_json::from_str(&context_text).unwrap();
-        value.as_object_mut().unwrap().remove("obs_url");
-        let old: WorkerContext = serde_json::from_value(value).unwrap();
-        assert_eq!(old.obs_url, "");
-    }
-
-    #[test]
-    fn execute_live_keeps_a_default_alias_on_another_url_out_of_the_default_credentials() {
-        // An entry tagged `default` whose `default` view lives on
-        // another URL spawns with instance `default` — and the
-        // spec's env passthrough carries no plain OBS variables:
-        // the resolved instance is not the default instance.
-        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
-        let agent = opencode_agent(workdir_root.path());
-        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
-        let executor = test_executor(Some(agent), Box::new(spawner));
-        let plan = factory_plan();
-        assert_eq!(plan.instance, "default");
-        let mut gateway = FakeObsGateway::new();
-        gateway
-            .by_instance
-            .insert("suse".to_string(), FakeObsGateway::new());
-        gateway
-            .by_instance
-            .insert("default".to_string(), FakeObsGateway::new());
-        gateway.default_alias = Some("suse".to_string());
-        let dry = DryRun::new(false);
-        let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
-            .unwrap();
-        let spawn = take_started(execution);
-        let workdir = Path::new(&spawn.workdir);
-        let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
-        let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
-        assert_eq!(context.instance, "default");
-        let specs = spawned.borrow();
-        assert_eq!(specs.len(), 1);
-        assert!(
-            !specs[0].env_passthrough.iter().any(|name| {
-                matches!(
-                    name.as_str(),
-                    "GEECTL_OBS_USERNAME"
-                        | "GEECTL_OBS_PASSWORD"
-                        | "GEECTL_OBS_APIKEY"
-                        | "OSC_USERNAME"
-                        | "OSC_PASSWORD"
-                )
-            }),
-            "a default alias on another URL must not receive the plain pair: {:?}",
-            specs[0].env_passthrough
-        );
-    }
-
-    #[test]
     fn execute_live_carries_the_handoff_into_the_context() {
         // A re-spawned run carries the parked handoff record
         // (and the decision answering it) into the context file
@@ -3648,52 +2501,6 @@ mod tests {
     }
 
     #[test]
-    fn execute_live_missing_credential_file_writes_nothing() {
-        // The selected credential file is validated before the
-        // workdir, brief, and context are created and before
-        // the spawn is reported: a missing file fails the spawn
-        // with nothing written and nothing reported.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let agent = opencode_agent(dir.path());
-        let (spawner, spawned) = FakeSpawner::new("fake-id");
-        let executor = test_executor_with_env(
-            Some(agent),
-            Box::new(spawner),
-            &[
-                ("GEECTL_OBS_USERNAME", "alice"),
-                ("GEECTL_OBS_PASSWORD_FILE", "/nonexistent/password"),
-            ],
-            None,
-        );
-        let plan = factory_plan();
-        let gateway = FakeObsGateway::new();
-        let dry = DryRun::new(false);
-        let reports = std::cell::RefCell::new(0usize);
-        let err = executor
-            .execute(
-                &plan,
-                &gateway,
-                &dry,
-                &mut |_, _| {
-                    *reports.borrow_mut() += 1;
-                    Ok(())
-                },
-                None,
-                None,
-            )
-            .unwrap_err();
-        assert!(err.contains("/nonexistent/password"), "{err}");
-        assert!(spawned.borrow().is_empty());
-        assert_eq!(*reports.borrow(), 0, "validation precedes the report");
-        assert!(
-            crate::test_support::test_tempdir_unowned_entry_names(dir.path())
-                .unwrap()
-                .is_empty(),
-            "no workdir, brief, or context may be left behind"
-        );
-    }
-
-    #[test]
     fn write_run_files_removes_a_created_workdir_on_failure() {
         // A brief write that fails (the name is taken by a
         // directory) removes the workdir this spawn created,
@@ -3728,131 +2535,25 @@ mod tests {
     }
 
     #[test]
-    fn execute_live_selects_credentials_from_the_canned_env() {
-        // The canned snapshot drives the whole selection: the
-        // username passes by name, the password file mounts,
-        // its variable does not pass by name, and the canned
-        // geectl config mounts — none of it from the operator
-        // environment.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let password_file = dir.path().join("password");
-        write_secret_file(&password_file, "secret");
-        let config = dir.path().join("config.toml");
-        std::fs::write(&config, "[instances]\n").unwrap();
-        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
-        let agent = opencode_agent(workdir_root.path());
+    fn execute_live_unmountable_mount_sources_fail_closed() {
+        // The workdir `-v` source renders into the mount spec
+        // as text: a mount-spec separator would mount
+        // something other than the intended path, so the spawn
+        // fails before anything is created or spawned. The
+        // execute gate already refuses a relative or
+        // colon-carrying workdir root; a comma reaches the
+        // mount-source validation in `prepare_spec`.
+        let agent = opencode_agent(Path::new("/srv/runs,evil"));
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
-        let executor = test_executor_with_env(
-            Some(agent),
-            Box::new(spawner),
-            &[
-                ("GEECTL_OBS_USERNAME", "alice"),
-                ("GEECTL_OBS_PASSWORD_FILE", password_file.to_str().unwrap()),
-                ("ANTHROPIC_API_KEY", "provider-key"),
-            ],
-            Some(config.clone()),
-        );
-        let plan = factory_plan();
-        let gateway = FakeObsGateway::new();
-        let dry = DryRun::new(false);
-        let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
-            .unwrap();
-        let _spawn = take_started(execution);
-        let specs = spawned.borrow();
-        assert_eq!(specs.len(), 1);
-        let spec = &specs[0];
-        assert_eq!(
-            spec.env_passthrough,
-            vec![
-                "GEECTL_OBS_USERNAME".to_string(),
-                "ANTHROPIC_API_KEY".to_string()
-            ]
-        );
-        assert_eq!(spec.credential_files.len(), 1);
-        assert_eq!(
-            spec.credential_files[0].env_name.as_deref(),
-            Some("GEECTL_OBS_PASSWORD_FILE")
-        );
-        assert_eq!(
-            spec.credential_files[0].host_path,
-            std::fs::canonicalize(&password_file).unwrap()
-        );
-        assert_eq!(spec.geectl_config, Some(config));
-    }
-
-    #[test]
-    fn execute_live_blank_winning_credential_fails_closed() {
-        // A blank API key is set and winning: geectl's
-        // resolution refuses it, so the spawn fails naming the
-        // variable instead of passing the losing
-        // username/password pair the daemon's resolver never
-        // reads.
-        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
-        let agent = opencode_agent(workdir_root.path());
-        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
-        let executor = test_executor_with_env(
-            Some(agent),
-            Box::new(spawner),
-            &[
-                ("GEECTL_OBS_USERNAME", "alice"),
-                ("GEECTL_OBS_PASSWORD", "secret"),
-                ("GEECTL_OBS_APIKEY", "  "),
-                ("ANTHROPIC_API_KEY", "provider-key"),
-            ],
-            None,
-        );
+        let executor = test_executor(Some(agent), Box::new(spawner));
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
-        assert!(err.contains("GEECTL_OBS_APIKEY"), "{err}");
+        assert!(err.contains("separator"), "{err}");
         assert!(spawned.borrow().is_empty());
-    }
-
-    #[test]
-    fn execute_live_unmountable_mount_sources_fail_closed() {
-        // Every `-v` source renders into the mount spec as text:
-        // a source that is not valid UTF-8 or carries a
-        // mount-spec separator would mount something other than
-        // the intended path, so the spawn fails before anything
-        // is created or spawned — for the config mount and the
-        // workdir mount alike, not only credential files.
-        use std::os::unix::ffi::OsStrExt;
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let cases: Vec<(PathBuf, Option<PathBuf>, &str)> = vec![
-            (
-                dir.path().to_path_buf(),
-                Some(PathBuf::from(std::ffi::OsStr::from_bytes(
-                    b"/srv/geectl-\xff/config.toml",
-                ))),
-                "UTF-8",
-            ),
-            (
-                dir.path().to_path_buf(),
-                Some(PathBuf::from("/srv/geectl:evil/config.toml")),
-                "separator",
-            ),
-            // The execute gate already refuses a relative or
-            // colon-carrying workdir root; a comma reaches the
-            // mount-source validation in `prepare_spec`.
-            (PathBuf::from("/srv/runs,evil"), None, "separator"),
-        ];
-        for (workdir_root, config, needle) in cases {
-            let agent = opencode_agent(&workdir_root);
-            let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
-            let executor = test_executor_with_env(Some(agent), Box::new(spawner), &[], config);
-            let plan = factory_plan();
-            let gateway = FakeObsGateway::new();
-            let dry = DryRun::new(false);
-            let err = executor
-                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
-                .unwrap_err();
-            assert!(err.contains(needle), "{workdir_root:?}: {err}");
-            assert!(spawned.borrow().is_empty(), "{workdir_root:?}");
-        }
     }
 
     #[test]
