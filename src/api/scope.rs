@@ -189,8 +189,13 @@ fn edited(text: &str, before: &Config, edit: &ScopeEditDto) -> Option<(String, C
     (after == expected).then_some((updated, after, expands))
 }
 
-fn eligibility(queue: &Queue, config: &Config, entry: &QueueEntry) -> &'static str {
-    if !queue.watches_entry(config, entry, None) {
+fn eligibility(
+    queue: &Queue,
+    config: &Config,
+    scope: &crate::queue::PreparedEntryScope,
+    entry: &QueueEntry,
+) -> &'static str {
+    if !scope.watches(queue, entry, None, None) {
         "out of scope"
     } else if config.packages.is_empty() && !config.watch_all_packages {
         "requires maintainer check"
@@ -307,13 +312,17 @@ fn impact(
     shared: &BTreeSet<&str>,
 ) -> Result<Impact, UnknownEntryStatus> {
     let (before, after) = (old_scope.config, new_scope.config);
+    let reviews = crate::queue::ReviewIndex::prepare(queue);
+    // Entry scopes prepared once: eligibility asks per entry.
+    let before_scope = crate::queue::PreparedEntryScope::new(before).with_queue(queue);
+    let after_scope = crate::queue::PreparedEntryScope::new(after).with_queue(queue);
     let mut entries = Vec::new();
     for entry in queue.entries() {
         if entry.status == "done" && entry.pending_filing.is_none() {
             continue;
         }
         let (old, new) = if let crate::queue::EntryScope::Repository(target, record) =
-            queue.entry_scope(entry)
+            queue.entry_scope_indexed(entry, Some(&reviews))
             && record.backend == "obs"
         {
             // Preview the selector delta without treating the devel basename as a binding.
@@ -336,8 +345,8 @@ fn impact(
             }
             (old.0, new.0)
         } else {
-            let old = eligibility(queue, before, entry);
-            let new = eligibility(queue, after, entry);
+            let old = eligibility(queue, before, &before_scope, entry);
+            let new = eligibility(queue, after, &after_scope, entry);
             if old == new {
                 continue;
             }
@@ -543,14 +552,18 @@ fn impact(
             (row, identity)
         })
     });
+    // Acting scopes prepared once: eligibility asks per record.
+    let before_action =
+        crate::review_queue::PreparedReviewActionScope::new(before, queue.entries());
+    let after_action = crate::review_queue::PreparedReviewActionScope::new(after, queue.entries());
     let reviews = queue.reviews().iter().filter_map(|record| {
         // Own-change forwards surface above; contributor records
         // surface here when acting eligibility changes.
         if crate::submitter::forward_source_any_status(record).is_some() {
             return None;
         }
-        let old = crate::review_queue::review_action_in_scope(before, queue.entries(), record);
-        let new = crate::review_queue::review_action_in_scope(after, queue.entries(), record);
+        let old = before_action.in_scope(record);
+        let new = after_action.in_scope(record);
         if old == new {
             return None;
         }

@@ -789,8 +789,8 @@ fn run_status_on_to(
         all_summaries.push(Vec::new());
         all_warnings.push(Vec::new());
     }
-    let mut auth_failed_keys: Vec<u64> = Vec::new();
-    let mut search_orphaned_keys: Vec<u64> = Vec::new();
+    let mut auth_failed_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut search_orphaned_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
     // Legs grouped by credential: one representative per group
     // spawns in the first wave (all groups in parallel), the
     // rest in the second, so a rejected credential is never
@@ -839,14 +839,14 @@ fn run_status_on_to(
     // Open legs first across each credential group: terminal
     // history never queues ahead of another instance open leg.
     legs.sort_by_key(|leg| leg.2 != PullRequestStatus::Open);
-    let mut seen_keys: Vec<u64> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut representatives = Vec::new();
     let mut followers: Vec<(usize, PullRequestBackend, PullRequestStatus, u64)> = Vec::new();
     for leg in legs {
         if seen_keys.contains(&leg.3) {
             followers.push(leg);
         } else {
-            seen_keys.push(leg.3);
+            seen_keys.insert(leg.3);
             representatives.push(leg);
         }
     }
@@ -964,10 +964,10 @@ fn run_status_on_to(
                 }
                 Err(e) => {
                     if orphaned && !search_orphaned_keys.contains(&key) {
-                        search_orphaned_keys.push(key);
+                        search_orphaned_keys.insert(key);
                     }
                     if e.kind() == ErrorKind::AuthFailed && !auth_failed_keys.contains(&key) {
-                        auth_failed_keys.push(key);
+                        auth_failed_keys.insert(key);
                     }
                     let error = strip_newlines(&e.to_string());
                     eprintln!(
@@ -1040,7 +1040,8 @@ fn run_status_on_to(
     // lookups. The constant budget is unrepresentable only at
     // the `Instant` ceiling; there the budget reads as already
     // reached and rows render unchecked.
-    let mut detail_orphaned_keys: Vec<u64> = Vec::new();
+    let mut detail_orphaned_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let summary_filter = package_filter(packages);
     let detail_deadline = deadline_after(STATUS_DETAIL_BUDGET_SECS, "detail")
         .unwrap_or_else(|_| std::time::Instant::now());
     for (index, instance) in scan.instances.iter().enumerate() {
@@ -1065,14 +1066,14 @@ fn run_status_on_to(
                 reference,
             )
         });
-        if let Some(packages) = packages {
+        if let Some(filter) = &summary_filter {
             // Both legs here (OBS, Gitea) are strict one-slash
             // forges, so the OBS split reads both: a name fitting
             // no shape reads "" and is kept, never dropped on a
             // guessed segment.
             summaries.retain(|summary| {
                 let package = package_of_target(ForgeKind::Obs, &summary.target.repository);
-                package.is_empty() || packages.iter().any(|p| p == package)
+                package.is_empty() || filter.contains(package)
             });
         }
         let total = summaries.len();
@@ -1154,12 +1155,12 @@ fn run_status_on_to(
                 ) {
                     Ok((view, auth_rejected)) => {
                         if auth_rejected && !auth_failed_keys.contains(&obs_key) {
-                            auth_failed_keys.push(obs_key);
+                            auth_failed_keys.insert(obs_key);
                         }
                         view
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        detail_orphaned_keys.push(obs_key);
+                        detail_orphaned_keys.insert(obs_key);
                         fallback_view(
                             &fallback_summaries,
                             limit,
@@ -1427,13 +1428,18 @@ pub fn run_status_json(
 ) -> Result<(String, StatusVerdict), String> {
     let data = StatusData::load(queue_path, config_path);
     let now = crate::queue::now_unix();
+    // The `--packages` filter prepared once, like every other
+    // status section: the open list asks per entry.
+    let filter = package_filter(packages);
     let open: Vec<&QueueEntry> = match &data.queue {
         Some(queue) => queue
             .entries()
             .iter()
             .filter(|entry| {
                 entry.status != "done"
-                    && packages.is_none_or(|names| names.iter().any(|name| name == &entry.package))
+                    && filter
+                        .as_ref()
+                        .is_none_or(|filter| filter.contains(entry.package.as_str()))
             })
             .collect(),
         None => Vec::new(),
@@ -1721,17 +1727,24 @@ pub fn orphaned_records<'a>(
     orphaned
 }
 
+/// The `--packages` filter prepared for per-row questions:
+/// exact package-name membership, decided once per section
+/// instead of re-scanning the list per row.
+fn package_filter(packages: Option<&[String]>) -> Option<std::collections::HashSet<&str>> {
+    packages.map(|packages| packages.iter().map(String::as_str).collect())
+}
+
 fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> String {
     let mut out = String::new();
     let Some(queue) = data.queue.as_ref() else {
         return data.store_warning("held filings");
     };
+    let filter = package_filter(packages);
     let held: Vec<(&QueueEntry, &PendingFiling)> = held_filings(queue.entries())
         .into_iter()
         .filter(|(_, filing)| {
-            packages.is_none_or(|packages| {
-                held_target_package(filing)
-                    .is_some_and(|package| packages.iter().any(|p| p == package))
+            filter.as_ref().is_none_or(|filter| {
+                held_target_package(filing).is_some_and(|package| filter.contains(package))
             })
         })
         .collect();
@@ -1767,12 +1780,12 @@ fn held_forwards_section(data: &StatusData, packages: Option<&[String]>) -> Stri
     let Some(queue) = data.queue.as_ref() else {
         return data.store_warning("held forwards");
     };
+    let filter = package_filter(packages);
     let held: Vec<&ReviewRecord> = held_forwards(queue.reviews())
         .into_iter()
         .filter(|record| {
-            packages.is_none_or(|packages| {
-                held_forward_package(record)
-                    .is_some_and(|package| packages.iter().any(|p| p == package))
+            filter.as_ref().is_none_or(|filter| {
+                held_forward_package(record).is_some_and(|package| filter.contains(package))
             })
         })
         .collect();
@@ -2066,13 +2079,22 @@ fn jira_source_section(data: &StatusData) -> String {
 fn render_jira_source_section(config: &Config, credentials: &Option<(String, String)>) -> String {
     let mut out = String::new();
     out.push_str("== jira ==\n");
-    let health = JiraSource::health_for(
-        &config.jira_search,
-        &config.jira_projects,
-        &config.jira_assignees,
-        &config.jira_base_url,
-        credentials,
-    );
+    // The poll builds the source only for a `forges` entry:
+    // selection and credentials retained for re-enabling are
+    // not a configured source while the entry is absent.
+    let health = if config.has_forge(ForgeKind::Jira) {
+        JiraSource::health_for(
+            &config.jira_search,
+            &config.jira_projects,
+            &config.jira_assignees,
+            &config.jira_base_url,
+            credentials,
+        )
+    } else {
+        SourceHealth::NotConfigured {
+            reason: "jira is not listed in forges".to_string(),
+        }
+    };
     match health {
         // "configured", not "up": the health read is a pure config
         // check that never contacts Jira, so "up" would claim a
@@ -2118,8 +2140,15 @@ fn redmine_source_section(data: &StatusData) -> String {
 fn render_redmine_source_section(config: &Config, api_key: &Option<String>) -> String {
     let mut out = String::new();
     out.push_str("== redmine ==\n");
-    let health =
-        RedmineSource::health_for(&config.redmine_assignees, &config.redmine_base_url, api_key);
+    // As the Jira section: no `forges` entry, no poll, so
+    // retained assignees and key read not configured.
+    let health = if config.has_forge(ForgeKind::Redmine) {
+        RedmineSource::health_for(&config.redmine_assignees, &config.redmine_base_url, api_key)
+    } else {
+        SourceHealth::NotConfigured {
+            reason: "redmine is not listed in forges".to_string(),
+        }
+    };
     match health {
         // "configured", not "up": the health read is a pure
         // config check that never contacts Redmine, so "up"
@@ -2257,18 +2286,18 @@ fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
 fn unknown_items_section(data: &StatusData) -> String {
     let mut out = String::new();
     let Some(queue) = data.queue.as_ref() else {
-        return data.store_warning("items needing human review");
+        return data.store_warning("unknown items needing human review");
     };
     let items = queue.unknown_items();
     if items.is_empty() {
         out.push_str(&format!(
-            "== items needing human review (store-read from {}): none need human review\n",
+            "== unknown items needing human review (store-read from {}): none need human review\n",
             strip_newlines(&data.queue_path)
         ));
         return out;
     }
     out.push_str(&format!(
-        "== items needing human review (store-read from {}): {} need human review\n",
+        "== unknown items needing human review (store-read from {}): {} need human review\n",
         strip_newlines(&data.queue_path),
         items.len()
     ));
@@ -2300,10 +2329,13 @@ fn escalated_section(data: &StatusData, packages: Option<&[String]>) -> String {
     let Some(queue) = data.queue.as_ref() else {
         return data.store_warning("escalated entries");
     };
+    let filter = package_filter(packages);
     let escalated: Vec<&QueueEntry> = escalated_entries(queue.entries())
         .into_iter()
         .filter(|entry| {
-            packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package))
+            filter
+                .as_ref()
+                .is_none_or(|filter| filter.contains(entry.package.as_str()))
         })
         .collect();
     // Review records escalate in place too (see
@@ -2444,9 +2476,13 @@ fn in_progress_section(data: &StatusData, packages: Option<&[String]>) -> String
     let Some(queue) = data.queue.as_ref() else {
         return data.store_warning("in progress");
     };
+    let filter = package_filter(packages);
     let mut rows: Vec<String> = Vec::new();
     for (entry, lock) in in_progress_entries(queue.entries()) {
-        if packages.is_none_or(|packages| packages.iter().any(|p| p == &entry.package)) {
+        if filter
+            .as_ref()
+            .is_none_or(|filter| filter.contains(entry.package.as_str()))
+        {
             rows.push(in_progress_entry_row(entry, lock));
         }
     }
@@ -2725,8 +2761,13 @@ fn last_cycle_dispatch_section(data: &StatusData) -> String {
         return out;
     };
     let at = format_cycle_time(&record.at);
+    // The stored time is the last pass that changed the
+    // counts (`record_last_cycle_dispatch` keeps it while
+    // identical passes repeat), so the header says so: a
+    // bare "at" reads as the last cycle ran then, which a
+    // gated queue disproves by hours.
     out.push_str(&format!(
-        "== last cycle dispatch (store-read from {}) at {}\n",
+        "== last cycle dispatch (store-read from {}), counts last changed at {}\n",
         strip_newlines(&data.queue_path),
         strip_newlines(&at)
     ));
@@ -2785,6 +2826,10 @@ mod tests {
     #[test]
     fn jira_source_section_shows_health_and_projects_when_configured() {
         let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "jira".to_string(),
+                instance: "jira".to_string(),
+            }],
             jira_search: "issuetype = Bug".to_string(),
             jira_projects: vec!["FOO".to_string(), "BAR".to_string()],
             jira_assignees: vec!["abc123".to_string()],
@@ -2807,6 +2852,10 @@ mod tests {
     #[test]
     fn redmine_source_section_shows_health_and_assignees_when_configured() {
         let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "redmine".to_string(),
+                instance: "redmine".to_string(),
+            }],
             redmine_assignees: vec![7, 9],
             redmine_base_url: "https://progress.example.org".to_string(),
             ..Config::default()
@@ -2828,7 +2877,13 @@ mod tests {
 
     #[test]
     fn redmine_source_section_names_the_first_missing_piece() {
-        let config = Config::default();
+        let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "redmine".to_string(),
+                instance: "redmine".to_string(),
+            }],
+            ..Config::default()
+        };
         let section = render_redmine_source_section(&config, &None);
         assert!(
             section.contains("health: not configured (no redmine_assignees configured)\n"),
@@ -2845,7 +2900,13 @@ mod tests {
         // No search configured: the reason names it, whatever the
         // environment holds — the search check runs before the
         // credential check, so this pins without env vars.
-        let config = Config::default();
+        let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "jira".to_string(),
+                instance: "jira".to_string(),
+            }],
+            ..Config::default()
+        };
         let section = render_jira_source_section(&config, &None);
         assert!(
             section.contains("health: not configured (no jira_search configured)\n"),
@@ -2862,6 +2923,10 @@ mod tests {
         // Full selection, no credential: the reason names the
         // credential, not a selection piece.
         let config = Config {
+            forges: vec![crate::config::ForgeEntry {
+                forge: "jira".to_string(),
+                instance: "jira".to_string(),
+            }],
             jira_search: "issuetype = Bug".to_string(),
             jira_projects: vec!["FOO".to_string()],
             jira_assignees: vec!["abc123".to_string()],
@@ -2878,6 +2943,35 @@ mod tests {
     }
 
     #[test]
+    fn source_sections_read_not_configured_when_not_listed_in_forges() {
+        // Selection and credentials retained for re-enabling
+        // are not a configured source while the forge is not
+        // listed: the poll builds no source for it.
+        let config = Config {
+            jira_search: "issuetype = Bug".to_string(),
+            jira_projects: vec!["FOO".to_string()],
+            jira_assignees: vec!["abc123".to_string()],
+            jira_base_url: "https://example.atlassian.net".to_string(),
+            redmine_assignees: vec![7],
+            redmine_base_url: "https://progress.example.org".to_string(),
+            ..Config::default()
+        };
+        let jira = render_jira_source_section(
+            &config,
+            &Some(("user@example.com".to_string(), "token".to_string())),
+        );
+        assert!(
+            jira.contains("health: not configured (jira is not listed in forges)\n"),
+            "section was: {jira}"
+        );
+        let redmine = render_redmine_source_section(&config, &Some("key".to_string()));
+        assert!(
+            redmine.contains("health: not configured (redmine is not listed in forges)\n"),
+            "section was: {redmine}"
+        );
+    }
+
+    #[test]
     fn run_status_shows_jira_health_and_projects() {
         // A config with a Jira search but no projects: the
         // section names the missing piece whatever the
@@ -2886,7 +2980,7 @@ mod tests {
         let config_path = missing_config_path();
         std::fs::write(
             &config_path,
-            "jira_search: issuetype = Bug\njira_assignees:\n  - abc123\njira_base_url: https://example.atlassian.net\n",
+            "forges:\n  - jira\njira_search: issuetype = Bug\njira_assignees:\n  - abc123\njira_base_url: https://example.atlassian.net\n",
         )
         .unwrap();
         let view = run_status_on(
@@ -4376,11 +4470,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            view.contains("== items needing human review (store-read from"),
+            view.contains("== unknown items needing human review (store-read from"),
             "unknown-items section missing; view was: {view}"
         );
         assert_eq!(
-            view.matches("== items needing human review").count(),
+            view.matches("== unknown items needing human review")
+                .count(),
             1,
             "unknown-items section rendered more than once; view was: {view}"
         );
@@ -4425,7 +4520,8 @@ mod tests {
             "listed unknown item missing; view was: {view}"
         );
         assert_eq!(
-            view.matches("== items needing human review").count(),
+            view.matches("== unknown items needing human review")
+                .count(),
             1,
             "unknown-items section rendered more than once; view was: {view}"
         );
@@ -4698,11 +4794,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            view.contains("== items needing human review (store-read from"),
+            view.contains("== unknown items needing human review (store-read from"),
             "unknown-items section missing; view was: {view}"
         );
         assert_eq!(
-            view.matches("== items needing human review").count(),
+            view.matches("== unknown items needing human review")
+                .count(),
             1,
             "unknown-items section rendered more than once; view was: {view}"
         );
@@ -5504,8 +5601,8 @@ mod tests {
             "last cycle dispatch section missing; view was: {view}"
         );
         assert!(
-            view.contains("1970-01-01T00:00:00Z"),
-            "cycle time missing; view was: {view}"
+            view.contains("), counts last changed at 1970-01-01T00:00:00Z"),
+            "counts-last-changed header missing; view was: {view}"
         );
         assert!(
             view.contains("obs/default dispatched 2 skipped 1 cap-stopped 0"),

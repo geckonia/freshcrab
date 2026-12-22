@@ -274,7 +274,38 @@ incomplete instead of reporting nothing pending.
 - Scoped discovery, not a global search: the queue covers the
   packages freshcrab watches plus its own filings. A global OBS or
   Gitea search has no bounded result set and no per-package
-  relevance.
+  relevance. The search plan derives from what an arm can admit:
+  the broad default (no `packages` list) searches globally; a
+  qualified watch list scopes the Gitea arm to its `owner/repo`
+  entries while the OBS arm keeps the global search (geectl's
+  pull-request search carries no target filter); a bare package
+  list admits nothing by name, so the Gitea arm searches nothing
+  and the OBS arm searches only while a queued repository can
+  admit a contributor submission. The same admit-nothing state
+  covers a list whose qualified entries are all excluded, a
+  nested GitLab path on the one-slash arms, and an OBS-only
+  colon entry on the Gitea arm; the registry OBS/Gitea poll
+  derives its scope from the same entries and searches nothing
+  there either, while the swept GitHub/GitLab polls keep
+  listing as the retirement read. An admit-nothing poll
+  presents no credential, configured or not, and returns an
+  empty truncated page: enumeration is unproven, so it never
+  reads complete and the sweep never retires on it. A poll
+  unit that fails (one repo, leg, page, or search) keeps the
+  units that answered and reports truncated; only a poll
+  where no unit answered reads as the failure. One refusal
+  classification — auth, forbidden, rate-limit,
+  not-configured, typed, never a message spelling — stops
+  every credential-presenting sequence without
+  re-presenting the credential: poll units, identity reads,
+  GitHub enrichment (a forbidden there still scopes to its
+  endpoint and repository), discovery search, detail, and
+  re-check reads, and the Bugzilla by-id re-check. Known
+  records and own filings re-check by id on every run,
+  including when a search fails or none runs, so a failed
+  search never strands a known record; a refusal re-checks
+  nothing and the answered-but-unread rows and known records
+  count unresolved instead.
 - Discovery runs on every freshcrab run; there is no separate timer.
   Each run re-checks every open queue record against the server.
 - One record per `PullRequestRef`, keyed by instance

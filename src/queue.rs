@@ -26,12 +26,12 @@
 //! human clears it.
 
 use crate::cli::HEARTBEAT_STEPS;
-use crate::config::{AgentBackend, Priority};
+use crate::config::{AgentBackend, PreparedWatchScope, Priority};
 use crate::discovery::{LegOutcome, UnknownItem};
 use crate::dry_run::DryRun;
 use crate::gates::record_gate_run;
 pub use crate::gates::{CheckOutcome, GateCheck, GateRecord, GateRun, GateVerdict};
-use crate::ident::{forge_of_backend, package_of_target};
+use crate::ident::{forge_of_backend, identity_reference, package_of_target};
 use crate::notify::{EscalationMarker, Notifier, NotifyEvent, strip_newlines};
 use crate::provenance::EvidenceProvenance;
 use crate::review_queue::{
@@ -686,6 +686,29 @@ fn missing_leg() -> LegOutcome {
 }
 
 impl ReviewerDiscoveryInstance {
+    /// Every bucket item in the one chain order — A, B, C,
+    /// GitHub, GitLab, then the per-host GitHub and GitLab
+    /// buckets — so no consumer re-derives the order or
+    /// drops a bucket.
+    pub fn bucket_items(&self) -> impl Iterator<Item = &ReviewerDiscoveryBucketItem> {
+        self.bucket_a
+            .iter()
+            .chain(self.bucket_b.iter())
+            .chain(self.bucket_c.iter())
+            .chain(self.bucket_github.iter())
+            .chain(self.bucket_gitlab.iter())
+            .chain(
+                self.bucket_github_by_host
+                    .values()
+                    .flat_map(|items| items.iter()),
+            )
+            .chain(
+                self.bucket_gitlab_by_host
+                    .values()
+                    .flat_map(|items| items.iter()),
+            )
+    }
+
     /// True when the stored record proves nothing pending: all
     /// four legs known, every per-host leg known, and no item
     /// unreadable. The single completeness judgment over the
@@ -854,6 +877,61 @@ pub struct ReviewerDiscoveryRecord {
     /// before this field load with an empty list.
     #[serde(default)]
     pub unresolved_devel_packages: Vec<String>,
+}
+
+/// The reviewer-discovery buckets prepared for per-record
+/// questions: each item's reference identity folds once here,
+/// keyed by instance alias, so a stage asking once per record
+/// reads one lookup instead of chaining every bucket and
+/// re-folding every item reference per record. The first
+/// instance with an alias and the first item in bucket chain
+/// order win, the same reading the scans gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BucketIndex<'a> {
+    by_instance: std::collections::HashMap<
+        &'a str,
+        std::collections::HashMap<String, &'a ReviewerDiscoveryBucketItem>,
+    >,
+}
+
+impl<'a> BucketIndex<'a> {
+    pub(crate) fn prepare(record: &'a ReviewerDiscoveryRecord) -> Self {
+        let mut by_instance: std::collections::HashMap<
+            &str,
+            std::collections::HashMap<String, &ReviewerDiscoveryBucketItem>,
+        > = std::collections::HashMap::new();
+        for instance in &record.instances {
+            if by_instance.contains_key(instance.alias.as_str()) {
+                continue;
+            }
+            let mut items = std::collections::HashMap::new();
+            for item in instance.bucket_items() {
+                items
+                    .entry(identity_reference(&item.reference))
+                    .or_insert(item);
+            }
+            by_instance.insert(instance.alias.as_str(), items);
+        }
+        Self { by_instance }
+    }
+
+    /// The bucket item for (`alias`, `reference`), if the
+    /// discovery record lists it on that instance.
+    pub(crate) fn get(
+        &self,
+        alias: &str,
+        reference: &str,
+    ) -> Option<&'a ReviewerDiscoveryBucketItem> {
+        self.by_instance
+            .get(alias)?
+            .get(&identity_reference(reference))
+            .copied()
+    }
+
+    /// True when the record lists an instance with `alias`.
+    pub(crate) fn has_instance(&self, alias: &str) -> bool {
+        self.by_instance.contains_key(alias)
+    }
 }
 
 /// The submission baseline for the delta watch: the
@@ -3694,6 +3772,20 @@ pub struct Queue {
     record_locks_taken: std::collections::HashSet<(String, String)>,
     entries: Vec<QueueEntry>,
     reviews: Vec<ReviewRecord>,
+    /// Shape generations for the prepared indexes
+    /// (`EntryIndex`, `ReviewIndex`, and the pipeline gate's
+    /// review index): bumped whenever existing entries or
+    /// records may have moved or been rekeyed — a load, a
+    /// rollback, a disk merge adopting field changes, an
+    /// entry refresh restamping its instance, or a mutable
+    /// handout of a row or the whole record list. Appends
+    /// never bump: an index prepared before an append indexes
+    /// the tail on refresh, and the generation is what tells
+    /// append-only growth from a shift, which a boundary key
+    /// cannot (a duplicate boundary key masks a shift).
+    /// In-memory only, never persisted.
+    entries_shape: u64,
+    reviews_shape: u64,
     pool_stamps: Vec<PoolStamp>,
     /// The last cleanup run time (unix seconds), or None when no
     /// sweep has run since the store was created. Persisted with
@@ -3876,6 +3968,455 @@ impl StatusQueue {
     }
 }
 
+/// The entry watch scope prepared for per-entry questions:
+/// every forge's watch scope folds once here, so a dispatch
+/// scan asking once per entry reads set membership instead
+/// of re-scanning the configured package and exclusion lists
+/// per entry. A loop prepares once and reads
+/// [`PreparedEntryScope::watches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedEntryScope {
+    scopes: std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    /// True when the package list names a bare selector: an
+    /// alias destination can only match one of those.
+    has_bare_selector: bool,
+    /// The review index for the Hotfix entry-scope lookup,
+    /// when the caller prepared it from the queue it scans.
+    reviews: Option<ReviewIndex>,
+}
+
+impl PreparedEntryScope {
+    pub(crate) fn new(config: &crate::config::Config) -> Self {
+        Self {
+            scopes: ForgeKind::ALL
+                .into_iter()
+                .map(|forge| (forge, config.prepare_scope(forge)))
+                .collect(),
+            has_bare_selector: config.packages.iter().any(|p| !p.contains('/')),
+            reviews: None,
+        }
+    }
+
+    /// Prepare the review index from the queue this scope
+    /// will scan, so a Hotfix entry's record lookup is one
+    /// indexed read instead of a scan per entry.
+    pub(crate) fn with_queue(mut self, queue: &Queue) -> Self {
+        self.reviews = Some(ReviewIndex::prepare(queue));
+        self
+    }
+
+    fn scope(&self, forge: ForgeKind) -> &PreparedWatchScope {
+        &self.scopes[&forge]
+    }
+
+    /// True when `entry` is in the watch scope: the one
+    /// entry-scope reading the dispatcher, the submitter,
+    /// and the scope preview share.
+    pub(crate) fn watches(
+        &self,
+        queue: &Queue,
+        entry: &QueueEntry,
+        membership: Option<&BTreeSet<String>>,
+        gateway: Option<&dyn crate::obs_gateway::ObsGateway>,
+    ) -> bool {
+        self.watches_indexed(queue, entry, membership, gateway, self.reviews.as_ref())
+    }
+
+    /// `watches` with the review index supplied by the
+    /// caller (the dispatcher prepares it from the first
+    /// queue it scans, after construction).
+    pub(crate) fn watches_indexed(
+        &self,
+        queue: &Queue,
+        entry: &QueueEntry,
+        membership: Option<&BTreeSet<String>>,
+        gateway: Option<&dyn crate::obs_gateway::ObsGateway>,
+        reviews: Option<&ReviewIndex>,
+    ) -> bool {
+        use crate::factory::FACTORY_PROJECT;
+        let member = |name: &str| membership.is_none_or(|names| names.contains(name));
+        let (target, record) = match queue.entry_scope_indexed(entry, reviews) {
+            EntryScope::Package => {
+                return member(&entry.package)
+                    && self.scope(ForgeKind::Obs).watched(&entry.package);
+            }
+            EntryScope::StaleFix => return false,
+            EntryScope::Repository(target, record) => (target, record),
+        };
+        if record.backend != "obs" {
+            // Bound fix work admits on its package: maintained
+            // or CLI membership of the repository basename, the
+            // bare package, or the full repository selector.
+            // Exclusions on either name still win.
+            return member(crate::ident::last_segment_package(target))
+                && self
+                    .scope(forge_of_backend(&record.backend))
+                    .repository_in_scope(target, Some(&entry.package));
+        }
+        let Some(gateway) = gateway else {
+            // Offline selection binds the bare package to this
+            // already-routed repository; the live gateway check
+            // below still verifies the OBS mapping at dispatch.
+            return member(&entry.package)
+                && self
+                    .scope(ForgeKind::Obs)
+                    .repository_in_scope(target, Some(&entry.package));
+        };
+        let Some((project, package)) = crate::ident::split_repository(ForgeKind::Obs, target)
+        else {
+            return false;
+        };
+        if package != entry.package
+            || self.scope(ForgeKind::Obs).excludes_name(&entry.package)
+            || membership.is_some_and(BTreeSet::is_empty)
+            || crate::error::auth_rejection_noted()
+            || !gateway
+                .resolve_instance(&entry.instance)
+                .is_ok_and(|instance| {
+                    instance.is_default
+                        && geectl::auth::same_api_url(&instance.url, &record.instance_url)
+                            .unwrap_or(false)
+                })
+        {
+            return false;
+        }
+        // Cheap impossibility check before any live OBS read:
+        // an alias destination can only match a bare package
+        // selector, so a qualified-only list that does not name
+        // this repository admits nothing here.
+        if !self.scope(ForgeKind::Obs).packages_empty()
+            && !self.scope(ForgeKind::Obs).packages_contain(target)
+            && !self.has_bare_selector
+        {
+            return false;
+        }
+        let view = match gateway.for_instance(&entry.instance) {
+            Ok(view) => view,
+            Err(e) => {
+                eprintln!(
+                    "scope: {}: OBS gateway unavailable for {}: {e}; deferring",
+                    entry.package, target
+                );
+                return false;
+            }
+        };
+        let destinations = match view.factory_packages_for_devel(project, package) {
+            Ok(destinations) => destinations,
+            Err(e) => {
+                eprintln!(
+                    "scope: {}: Factory destinations for {} unreadable: {e}; deferring",
+                    entry.package, target
+                );
+                return false;
+            }
+        };
+        // Reverse search can omit an implicit same-name destination.
+        let same = match view.devel_project(FACTORY_PROJECT, package) {
+            Ok(Some((p, n))) => p == project && n == package,
+            Ok(None) => false,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => {
+                eprintln!(
+                    "scope: {}: devel mapping for {} unreadable: {e}; deferring",
+                    entry.package, target
+                );
+                return false;
+            }
+        };
+        let allowed = |name| {
+            member(name)
+                && self
+                    .scope(ForgeKind::Obs)
+                    .repository_in_scope(target, Some(name))
+        };
+        // A new package has no Factory destination and no
+        // confirmed same-name mapping yet: the forward leg
+        // resolves that shape as unconfirmed, so bound fix work
+        // admits on the selector alone. A recorded destination
+        // under another name is a rename, not a new package.
+        let previously_renamed = [
+            record.forward_factory_package.as_deref(),
+            record.testing_factory_package.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|name| name != package);
+        match destinations.as_slice() {
+            [] => allowed(package) && (same || !previously_renamed),
+            [name] if name == package => same && allowed(package),
+            [name] if !same && allowed(name) => {
+                matches!(view.devel_project(FACTORY_PROJECT, name), Ok(Some((p, n))) if p == project && n == package)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The review records prepared for per-candidate questions:
+/// each record's reference identity folds once here, so a
+/// loop asking once per candidate reads one lookup instead
+/// of re-scanning and re-folding every record per candidate.
+/// The first record for an identity wins, the same reading
+/// `Queue::find_review` gives. Prepared at a loop boundary
+/// and refreshed as the loop appends: the queue's reviews
+/// shape generation tells append-only growth from records
+/// that moved or were rekeyed under the index — a refresh
+/// that finds the generation moved rebuilds, and a read
+/// that finds it moved without a refresh falls back to the
+/// scan, so a shifted record reads correctly either way.
+/// A record handed out through `get_mut` is the one
+/// exception: the index remembers its position and key, and
+/// trusts its positions again only while that key stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewIndex {
+    by_identity: std::collections::HashMap<(String, String), usize>,
+    /// Records indexed so far: records appended after
+    /// preparation index on `refresh`, so a loop that grows
+    /// the queue never re-scans for its own appends.
+    prepared_len: usize,
+    /// The reviews shape generation the positions were
+    /// prepared from.
+    shape: u64,
+    /// The record last handed out mutably: its position, its
+    /// (instance, reference) at handout, and the shape
+    /// generation the handout bumped the queue to. The
+    /// caller may have rekeyed it, so the next read or
+    /// refresh validates the key before trusting positions.
+    handed_out: Option<(usize, String, String, u64)>,
+}
+
+impl ReviewIndex {
+    pub(crate) fn prepare(queue: &Queue) -> Self {
+        let mut index = Self {
+            by_identity: std::collections::HashMap::new(),
+            prepared_len: 0,
+            shape: queue.reviews_shape(),
+            handed_out: None,
+        };
+        index.refresh(queue);
+        index
+    }
+
+    /// True when the prepared positions still name the
+    /// queue's records: the shape generation stands, or it
+    /// moved only by this index's own mutable handout and
+    /// the handed-out record still carries its key.
+    fn positions_current(&self, queue: &Queue) -> bool {
+        if queue.reviews_shape() == self.shape {
+            return true;
+        }
+        let Some((position, instance, reference, shape)) = &self.handed_out else {
+            return false;
+        };
+        queue.reviews_shape() == *shape
+            && queue.reviews().get(*position).is_some_and(|record| {
+                record.instance == *instance && record.reference == *reference
+            })
+    }
+
+    /// Index records appended since preparation (or since the
+    /// last refresh). Records that moved or were rekeyed
+    /// under the index — the shape generation moved, other
+    /// than by this index's own validated handout — rebuild
+    /// it instead of trusting stale positions.
+    pub(crate) fn refresh(&mut self, queue: &Queue) {
+        if self.positions_current(queue) {
+            self.shape = queue.reviews_shape();
+            self.handed_out = None;
+        }
+        let records = queue.reviews();
+        if self.shape != queue.reviews_shape() || records.len() < self.prepared_len {
+            self.by_identity.clear();
+            self.prepared_len = 0;
+            self.shape = queue.reviews_shape();
+            self.handed_out = None;
+        }
+        for (offset, record) in records.iter().skip(self.prepared_len).enumerate() {
+            self.by_identity
+                .entry((
+                    record.instance.clone(),
+                    identity_reference(&record.reference),
+                ))
+                .or_insert(self.prepared_len + offset);
+        }
+        self.prepared_len = records.len();
+    }
+
+    pub(crate) fn get<'q>(
+        &self,
+        queue: &'q Queue,
+        instance: &str,
+        reference: &str,
+    ) -> Option<&'q ReviewRecord> {
+        if self.positions_current(queue) {
+            let identity = identity_reference(reference);
+            if let Some(&position) = self
+                .by_identity
+                .get(&(instance.to_string(), identity.clone()))
+                && let Some(record) = queue.reviews().get(position)
+                && record.matches_review_identity(instance, &identity)
+            {
+                return Some(record);
+            }
+        }
+        queue.find_review(instance, reference)
+    }
+
+    pub(crate) fn get_mut<'q>(
+        &mut self,
+        queue: &'q mut Queue,
+        instance: &str,
+        reference: &str,
+    ) -> Option<&'q mut ReviewRecord> {
+        self.refresh(queue);
+        let identity = identity_reference(reference);
+        let position = match self
+            .by_identity
+            .get(&(instance.to_string(), identity.clone()))
+        {
+            Some(&position)
+                if queue
+                    .reviews()
+                    .get(position)
+                    .is_some_and(|record| record.matches_review_identity(instance, &identity)) =>
+            {
+                position
+            }
+            _ => queue
+                .reviews()
+                .iter()
+                .position(|record| record.matches_review_identity(instance, &identity))?,
+        };
+        let record = &queue.reviews()[position];
+        let handed_out = (
+            position,
+            record.instance.clone(),
+            record.reference.clone(),
+            queue.reviews_shape().wrapping_add(1),
+        );
+        queue.bump_reviews_shape();
+        self.handed_out = Some(handed_out);
+        queue.reviews.get_mut(position)
+    }
+}
+
+/// The queue entries prepared for per-candidate questions:
+/// keyed by the strict (package, instance) identity
+/// `Queue::find_for` reads (first entry wins) and by package
+/// for the work-item questions that scan every entry for a
+/// package. Prepared at a loop boundary and refreshed as
+/// the loop appends: the queue's entries shape generation
+/// tells append-only growth from entries that moved or were
+/// rekeyed under the index — a refresh that finds the
+/// generation moved rebuilds, and a read that finds it
+/// moved without a refresh falls back to the scan, so a
+/// shifted entry reads correctly either way. Status and
+/// filing state read live on the indexed entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EntryIndex {
+    by_identity: std::collections::HashMap<(String, String), usize>,
+    by_package: std::collections::HashMap<String, Vec<usize>>,
+    prepared_len: usize,
+    /// The entries shape generation the positions were
+    /// prepared from.
+    shape: u64,
+}
+
+impl EntryIndex {
+    pub(crate) fn prepare(queue: &Queue) -> Self {
+        let mut index = Self {
+            by_identity: std::collections::HashMap::new(),
+            by_package: std::collections::HashMap::new(),
+            prepared_len: 0,
+            shape: queue.entries_shape(),
+        };
+        index.refresh(queue);
+        index
+    }
+
+    /// Index entries appended since preparation (or since the
+    /// last refresh), in entry order. Entries that moved or
+    /// were rekeyed under the index — the shape generation
+    /// moved — rebuild it instead of trusting stale
+    /// positions.
+    pub(crate) fn refresh(&mut self, queue: &Queue) {
+        let entries = queue.entries();
+        if self.shape != queue.entries_shape() || entries.len() < self.prepared_len {
+            self.by_identity.clear();
+            self.by_package.clear();
+            self.prepared_len = 0;
+            self.shape = queue.entries_shape();
+        }
+        for (offset, entry) in entries.iter().skip(self.prepared_len).enumerate() {
+            let position = self.prepared_len + offset;
+            self.by_identity
+                .entry((entry.package.clone(), entry.instance.clone()))
+                .or_insert(position);
+            self.by_package
+                .entry(entry.package.clone())
+                .or_default()
+                .push(position);
+        }
+        self.prepared_len = entries.len();
+    }
+
+    /// True when any entry for `package` satisfies `pred`,
+    /// read on the live entries in entry order through the
+    /// by-package positions. A queue whose shape generation
+    /// moved since preparation, or whose size changed
+    /// without a refresh — growth the index has not folded
+    /// in — falls back to the full scan, so the answer is
+    /// the scan's answer either way.
+    pub(crate) fn any_for_package(
+        &self,
+        queue: &Queue,
+        package: &str,
+        mut pred: impl FnMut(&QueueEntry) -> bool,
+    ) -> bool {
+        let entries = queue.entries();
+        if self.shape != queue.entries_shape() || entries.len() != self.prepared_len {
+            return entries
+                .iter()
+                .any(|entry| entry.package == package && pred(entry));
+        }
+        if let Some(positions) = self.by_package.get(package) {
+            for &position in positions {
+                match entries.get(position) {
+                    Some(entry) if entry.package == package => {
+                        if pred(entry) {
+                            return true;
+                        }
+                    }
+                    _ => {
+                        return entries
+                            .iter()
+                            .any(|entry| entry.package == package && pred(entry));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn get<'q>(
+        &self,
+        queue: &'q Queue,
+        package: &str,
+        instance: &str,
+    ) -> Option<&'q QueueEntry> {
+        if self.shape == queue.entries_shape()
+            && let Some(&position) = self
+                .by_identity
+                .get(&(package.to_string(), instance.to_string()))
+            && let Some(entry) = queue.entries().get(position)
+            && entry.matches_identity(package, instance)
+        {
+            return Some(entry);
+        }
+        queue.find_for(package, instance)
+    }
+}
+
 impl Queue {
     pub(crate) fn report_progress(&self) {
         if let Some(report) = &self.on_progress {
@@ -4007,6 +4548,8 @@ impl Queue {
             record_locks_taken: std::collections::HashSet::new(),
             entries: Vec::new(),
             reviews: Vec::new(),
+            entries_shape: 0,
+            reviews_shape: 0,
             pool_stamps: Vec::new(),
             cleanup_last_run_unix: None,
             reviewer_discovery: None,
@@ -4222,6 +4765,8 @@ impl Queue {
         // into the notifier, so the next flush sends them. A
         // disabled notifier records nothing.
         self.requeue_pending_notifications();
+        self.bump_entries_shape();
+        self.bump_reviews_shape();
         Ok(())
     }
 
@@ -4446,12 +4991,17 @@ impl Queue {
         }
         drop(memory);
         self.entries.extend(additions);
+        let mut known: std::collections::BTreeSet<(String, String)> = self
+            .reviews
+            .iter()
+            .map(|r| (r.instance.clone(), identity_reference(&r.reference)))
+            .collect();
         for disk_record in &disk.reviews {
-            if !self
-                .reviews
-                .iter()
-                .any(|r| r.matches_review(&disk_record.instance, &disk_record.reference))
-            {
+            let key = (
+                disk_record.instance.clone(),
+                identity_reference(&disk_record.reference),
+            );
+            if known.insert(key) {
                 self.reviews.push(disk_record.clone());
                 merged = true;
             }
@@ -4484,6 +5034,8 @@ impl Queue {
         // Shared entries and records merge field by field against
         // the load-time snapshot (see `merge_entry_fields` /
         // `merge_record_fields`).
+        let mut entries_changed = false;
+        let mut records_changed = false;
         let on_disk = by_package(&disk.entries);
         for entry in self.entries.iter_mut() {
             let Some(disk_entry) = on_disk
@@ -4527,6 +5079,7 @@ impl Queue {
                 now,
             )? {
                 merged = true;
+                entries_changed = true;
                 if let Some(old) = parked.filter(|old| old.spawn_record != entry.spawn_record) {
                     self.merged_away_spawns
                         .extend(crate::worker_log::parked(std::slice::from_ref(old)));
@@ -4611,12 +5164,17 @@ impl Queue {
                     .finish_claim(disk_entry, crate::outcomes::Run::Unknown);
             }
         }
+        let disk_by_key: std::collections::BTreeMap<(String, String), &ReviewRecord> = disk
+            .reviews
+            .iter()
+            .map(|r| ((r.instance.clone(), identity_reference(&r.reference)), r))
+            .collect();
         for record in self.reviews.iter_mut() {
-            let Some(disk_record) = disk
-                .reviews
-                .iter()
-                .find(|r| r.matches_review(&record.instance, &record.reference))
-            else {
+            let key = (
+                record.instance.clone(),
+                identity_reference(&record.reference),
+            );
+            let Some(disk_record) = disk_by_key.get(&key).copied() else {
                 continue;
             };
             let snapshot = self
@@ -4627,7 +5185,14 @@ impl Queue {
                 .contains(&(record.instance.clone(), record.reference.clone()));
             if Self::merge_record_fields(record, snapshot, disk_record, daemon_took, now)? {
                 merged = true;
+                records_changed = true;
             }
+        }
+        if entries_changed {
+            self.bump_entries_shape();
+        }
+        if records_changed {
+            self.bump_reviews_shape();
         }
 
         Ok(merged)
@@ -5089,6 +5654,7 @@ impl Queue {
         self.save_checks(dry_run, results).inspect_err(|_| {
             // A rescue save must not publish work without its check outcome.
             self.entries = entries;
+            self.bump_entries_shape();
         })?;
         staged.publish_to(&self.notifier);
         Ok(())
@@ -6559,6 +7125,9 @@ impl Queue {
                     return Ok(None);
                 }
             }
+            if self.entries[at].instance != entry.instance {
+                self.bump_entries_shape();
+            }
             let existing = &mut self.entries[at];
             // Same-tree routine filings reuse their proof. A restricted review
             // must not outlive the classification that protects its findings.
@@ -6676,6 +7245,11 @@ impl Queue {
         config: &crate::config::Config,
         now: u64,
     ) -> Vec<&QueueEntry> {
+        let obs_scope = config.prepare_scope(ForgeKind::Obs);
+        // The by-package entry index prepared once: the
+        // retried-cancellation check asks per pending entry,
+        // never re-scanning every entry per retried entry.
+        let entry_index = EntryIndex::prepare(self);
         let mut pending: Vec<&QueueEntry> = self
             .entries
             .iter()
@@ -6684,7 +7258,8 @@ impl Queue {
                 e.cancellation
                     .as_ref()
                     .is_none_or(|c| c.phase != CancelPhase::Retried)
-                    || (self.retry_watched(config, &e.package) && !self.retry_filing_blocked(e))
+                    || (self.retry_watched_prepared(&obs_scope, config, &e.package)
+                        && !self.retry_filing_blocked_indexed(e, &entry_index))
             })
             .filter(|e| {
                 e.wait
@@ -6693,10 +7268,13 @@ impl Queue {
                     .unwrap_or(true)
             })
             .collect();
-        pending.sort_by_key(|e| {
+        // Overrides prepared once; the key is cached per
+        // entry, never re-read per comparison.
+        let overrides = config.prepare_priority_overrides();
+        pending.sort_by_cached_key(|e| {
             (
-                config
-                    .effective_priority(&e.package, e.kind.default_priority())
+                overrides
+                    .effective(&e.package, e.kind.default_priority())
                     .rank(),
                 e.attempts == 0,
             )
@@ -6735,16 +7313,36 @@ impl Queue {
         self.pending_in_scope(config, now, urgent_cap, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn entry_scope(&self, entry: &QueueEntry) -> EntryScope<'_> {
+        self.entry_scope_indexed(entry, None)
+    }
+
+    /// `entry_scope` reading the record through a prepared
+    /// review index when the caller scans entries in a loop.
+    pub(crate) fn entry_scope_indexed(
+        &self,
+        entry: &QueueEntry,
+        reviews: Option<&ReviewIndex>,
+    ) -> EntryScope<'_> {
         if entry.kind == UpdateKind::Hotfix {
-            let record = self.find_review(&entry.instance, &entry.source);
+            let record = match reviews {
+                Some(reviews) => reviews.get(self, &entry.instance, &entry.source),
+                None => self.find_review(&entry.instance, &entry.source),
+            };
             // Legacy fixes remain review work even if their review disappeared.
             if entry.fix_work_origin.is_some()
                 || record.is_some()
-                || entry.source.starts_with("obs:")
-                || entry.source.starts_with("gitea:")
-                || entry.source.starts_with("github:")
-                || entry.source.starts_with("gitlab:")
+                || ForgeKind::Obs.strip_handle_prefix(&entry.source).is_some()
+                || ForgeKind::Gitea
+                    .strip_handle_prefix(&entry.source)
+                    .is_some()
+                || ForgeKind::GitHub
+                    .strip_handle_prefix(&entry.source)
+                    .is_some()
+                || ForgeKind::GitLab
+                    .strip_handle_prefix(&entry.source)
+                    .is_some()
             {
                 return record
                     .and_then(|r| {
@@ -6757,6 +7355,7 @@ impl Queue {
         EntryScope::Package
     }
 
+    #[cfg(test)]
     pub(crate) fn watches_entry(
         &self,
         config: &crate::config::Config,
@@ -6766,6 +7365,7 @@ impl Queue {
         self.watches_entry_with_gateway(config, entry, membership, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn watches_entry_with_gateway(
         &self,
         config: &crate::config::Config,
@@ -6773,110 +7373,7 @@ impl Queue {
         membership: Option<&BTreeSet<String>>,
         gateway: Option<&dyn crate::obs_gateway::ObsGateway>,
     ) -> bool {
-        use crate::factory::FACTORY_PROJECT;
-        let member = |name: &str| membership.is_none_or(|names| names.contains(name));
-        let (target, record) = match self.entry_scope(entry) {
-            EntryScope::Package => return member(&entry.package) && config.watched(&entry.package),
-            EntryScope::StaleFix => return false,
-            EntryScope::Repository(target, record) => (target, record),
-        };
-        if record.backend != "obs" {
-            // Bound fix work admits on its package: maintained
-            // or CLI membership of the repository basename, the
-            // bare package, or the full repository selector.
-            // Exclusions on either name still win.
-            return member(crate::ident::last_segment_package(target))
-                && config.repository_in_scope(target, Some(&entry.package));
-        }
-        let Some(gateway) = gateway else {
-            // Offline selection binds the bare package to this
-            // already-routed repository; the live gateway check
-            // below still verifies the OBS mapping at dispatch.
-            return member(&entry.package)
-                && config.repository_in_scope(target, Some(&entry.package));
-        };
-        let Some((project, package)) = crate::ident::split_repository(ForgeKind::Obs, target)
-        else {
-            return false;
-        };
-        if package != entry.package
-            || config.exclusions.contains(&entry.package)
-            || membership.is_some_and(BTreeSet::is_empty)
-            || crate::error::auth_rejection_noted()
-            || !gateway
-                .resolve_instance(&entry.instance)
-                .is_ok_and(|instance| {
-                    instance.is_default
-                        && geectl::auth::same_api_url(&instance.url, &record.instance_url)
-                            .unwrap_or(false)
-                })
-        {
-            return false;
-        }
-        // Cheap impossibility check before any live OBS read:
-        // an alias destination can only match a bare package
-        // selector, so a qualified-only list that does not name
-        // this repository admits nothing here.
-        if !config.packages.is_empty()
-            && !config.packages.iter().any(|p| p == target)
-            && !config.packages.iter().any(|p| !p.contains('/'))
-        {
-            return false;
-        }
-        let view = match gateway.for_instance(&entry.instance) {
-            Ok(view) => view,
-            Err(e) => {
-                eprintln!(
-                    "scope: {}: OBS gateway unavailable for {}: {e}; deferring",
-                    entry.package, target
-                );
-                return false;
-            }
-        };
-        let destinations = match view.factory_packages_for_devel(project, package) {
-            Ok(destinations) => destinations,
-            Err(e) => {
-                eprintln!(
-                    "scope: {}: Factory destinations for {} unreadable: {e}; deferring",
-                    entry.package, target
-                );
-                return false;
-            }
-        };
-        // Reverse search can omit an implicit same-name destination.
-        let same = match view.devel_project(FACTORY_PROJECT, package) {
-            Ok(Some((p, n))) => p == project && n == package,
-            Ok(None) => false,
-            Err(e) if e.kind() == ErrorKind::NotFound => false,
-            Err(e) => {
-                eprintln!(
-                    "scope: {}: devel mapping for {} unreadable: {e}; deferring",
-                    entry.package, target
-                );
-                return false;
-            }
-        };
-        let allowed = |name| member(name) && config.repository_in_scope(target, Some(name));
-        // A new package has no Factory destination and no
-        // confirmed same-name mapping yet: the forward leg
-        // resolves that shape as unconfirmed, so bound fix work
-        // admits on the selector alone. A recorded destination
-        // under another name is a rename, not a new package.
-        let previously_renamed = [
-            record.forward_factory_package.as_deref(),
-            record.testing_factory_package.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|name| name != package);
-        match destinations.as_slice() {
-            [] => allowed(package) && (same || !previously_renamed),
-            [name] if name == package => same && allowed(package),
-            [name] if !same && allowed(name) => {
-                matches!(view.devel_project(FACTORY_PROJECT, name), Ok(Some((p, n))) if p == project && n == package)
-            }
-            _ => false,
-        }
+        PreparedEntryScope::new(config).watches(self, entry, membership, gateway)
     }
 
     fn legacy_fix_review_mut(&mut self, instance: &str, source: &str) -> Option<&mut ReviewRecord> {
@@ -6884,12 +7381,22 @@ impl Queue {
             return self.find_review_mut(instance, source);
         }
         // Unlabelled work predates instance stamps. Never release a colliding grade.
-        let mut matches = self.reviews.iter_mut().filter(|r| r.reference == source);
-        let record = matches.next()?;
-        matches.next().is_none().then_some(record)
+        let identity = identity_reference(source);
+        let mut matches = self
+            .reviews
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| identity_reference(&r.reference) == identity);
+        let (position, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.bump_reviews_shape();
+        self.reviews.get_mut(position)
     }
 
     pub(crate) fn escalate_stale_fixes(&mut self, dry_run: &DryRun) -> Result<usize, QueueError> {
+        let reviews = ReviewIndex::prepare(self);
         let stale: Vec<_> = self
             .entries
             .iter()
@@ -6897,7 +7404,10 @@ impl Queue {
                 entry.status == "pending"
                     && entry.lock.is_none()
                     && entry.spawn_record.is_none()
-                    && matches!(self.entry_scope(entry), EntryScope::StaleFix)
+                    && matches!(
+                        self.entry_scope_indexed(entry, Some(&reviews)),
+                        EntryScope::StaleFix
+                    )
             })
             .map(|entry| {
                 (
@@ -6944,8 +7454,9 @@ impl Queue {
         urgent_cap: usize,
         membership: Option<&BTreeSet<String>>,
     ) -> Vec<&QueueEntry> {
+        let scope = PreparedEntryScope::new(config).with_queue(self);
         self.pending_matching(config, now, urgent_cap, |entry| {
-            self.watches_entry(config, entry, membership)
+            scope.watches(self, entry, membership, None)
         })
     }
 
@@ -6985,9 +7496,10 @@ impl Queue {
         // fill the concurrency bound; clamp here so that zero
         // cannot invert the scan order.
         let urgent_cap = urgent_cap.max(1);
+        let overrides = config.prepare_priority_overrides();
         let is_urgent = |e: &QueueEntry| {
-            config
-                .effective_priority(&e.package, e.kind.default_priority())
+            overrides
+                .effective(&e.package, e.kind.default_priority())
                 .rank()
                 < Priority::Routine.rank()
         };
@@ -7235,6 +7747,8 @@ impl Queue {
         move |queue| {
             queue.entries = entries;
             queue.reviews = reviews;
+            queue.bump_entries_shape();
+            queue.bump_reviews_shape();
             queue.outcomes = outcomes;
             queue.merge_baselines = baselines;
             queue.entry_locks_taken = ownership;
@@ -7252,6 +7766,26 @@ impl Queue {
         &self.reviews
     }
 
+    /// The entries shape generation (see the field): prepared
+    /// entry indexes compare it against the generation they
+    /// prepared from.
+    pub(crate) fn entries_shape(&self) -> u64 {
+        self.entries_shape
+    }
+
+    /// The reviews shape generation (see the field).
+    pub(crate) fn reviews_shape(&self) -> u64 {
+        self.reviews_shape
+    }
+
+    fn bump_entries_shape(&mut self) {
+        self.entries_shape = self.entries_shape.wrapping_add(1);
+    }
+
+    fn bump_reviews_shape(&mut self) {
+        self.reviews_shape = self.reviews_shape.wrapping_add(1);
+    }
+
     /// The review record for (`instance`, `reference`), if the store
     /// holds one. The one (instance, reference) record lookup for
     /// callers holding the store: the forward evaluation
@@ -7260,9 +7794,10 @@ impl Queue {
     /// queue side reads the same key through its index (see
     /// `ReviewQueue::find`).
     pub fn find_review(&self, instance: &str, reference: &str) -> Option<&ReviewRecord> {
+        let identity = identity_reference(reference);
         self.reviews
             .iter()
-            .find(|record| record.matches_review(instance, reference))
+            .find(|record| record.matches_review_identity(instance, &identity))
     }
 
     /// The review record for (`instance`, `reference`), mutably, if
@@ -7275,9 +7810,13 @@ impl Queue {
         instance: &str,
         reference: &str,
     ) -> Option<&mut ReviewRecord> {
-        self.reviews
-            .iter_mut()
-            .find(|record| record.matches_review(instance, reference))
+        let identity = identity_reference(reference);
+        let position = self
+            .reviews
+            .iter()
+            .position(|record| record.matches_review_identity(instance, &identity))?;
+        self.bump_reviews_shape();
+        self.reviews.get_mut(position)
     }
 
     /// The packages the cleanup sweep is currently watching under
@@ -7315,7 +7854,12 @@ impl Queue {
     /// The review records, mutably. The review queue
     /// (`crate::review_queue::ReviewQueue`) edits the records
     /// through this view; the store file stays the one file.
+    /// The handout bumps the reviews shape generation: the
+    /// caller may move or rekey records, and prepared indexes
+    /// rebuild on their next refresh instead of trusting
+    /// positions from before the handout.
     pub fn reviews_mut(&mut self) -> &mut Vec<ReviewRecord> {
+        self.bump_reviews_shape();
         &mut self.reviews
     }
 
@@ -8018,14 +8562,16 @@ impl Queue {
     }
 
     pub(crate) fn obs_entry_mut(&mut self, original: &QueueEntry) -> Option<&mut QueueEntry> {
-        self.entries.iter_mut().find(|e| {
+        let position = self.entries.iter().position(|e| {
             e.matches_identity(&original.package, &original.instance)
                 && e.upstream_version == original.upstream_version
                 && e.spawn_record.is_some()
                 && e.spawn_record == original.spawn_record
                 && e.obs_submission == original.obs_submission
                 && e.obs_build == original.obs_build
-        })
+        })?;
+        self.bump_entries_shape();
+        self.entries.get_mut(position)
     }
 
     pub(crate) fn publish_obs_build(
@@ -12166,11 +12712,17 @@ pub(crate) fn instance_key(instance: &str) -> &str {
 }
 
 /// Whether a filed id counts against the daily SR cap: an OBS
-/// submit request id. A `gitea:` pull-request handle is not an SR.
-/// Shared with the activity view's `srs_filed`, so the display
-/// and the cap can never disagree about what an SR is.
+/// submit request id. A Gitea pull-request handle is not an SR,
+/// under any prefix case: the prefix parses through
+/// `ForgeKind::Gitea::strip_handle_prefix`, the one handle-prefix
+/// rule, so a capitalised legacy `Gitea:` filing never consumes
+/// OBS SR cap. Shared with the activity view's `srs_filed`, so
+/// the display and the cap can never disagree about what an SR
+/// is.
 pub(crate) fn is_obs_sr_id(id: &str) -> bool {
-    !id.starts_with("gitea:")
+    crate::sources::ForgeKind::Gitea
+        .strip_handle_prefix(id)
+        .is_none()
 }
 
 /// One SR-filed leg in [from, to): an OBS SR id whose filed
@@ -12468,6 +13020,211 @@ mod tests {
         let queue = Queue::open(&path).unwrap();
         let parent = std::path::Path::new(&path).parent().unwrap().to_path_buf();
         assert_eq!(queue.data_dir().unwrap(), parent);
+    }
+
+    #[test]
+    fn bucket_index_first_instance_and_item_win() {
+        let item = |reference: &str, package: &str| ReviewerDiscoveryBucketItem {
+            reference: reference.to_string(),
+            package: package.to_string(),
+        };
+        let mut first = ReviewerDiscoveryInstance {
+            alias: "default".to_string(),
+            ..Default::default()
+        };
+        first.bucket_a.push(item("gitea:OpenSUSE/Foo#1", "foo"));
+        first.bucket_b.push(item("gitea:opensuse/foo#1", "other"));
+        let mut second = ReviewerDiscoveryInstance {
+            alias: "default".to_string(),
+            ..Default::default()
+        };
+        second.bucket_a.push(item("obs:9", "nine"));
+        let record = ReviewerDiscoveryRecord {
+            instances: vec![first, second],
+            ..Default::default()
+        };
+        let index = BucketIndex::prepare(&record);
+        assert!(index.has_instance("default"));
+        assert!(!index.has_instance("other"));
+        assert_eq!(
+            index
+                .get("default", "gitea:opensuse/FOO#1")
+                .map(|item| item.package.as_str()),
+            Some("foo")
+        );
+        // The second instance with the same alias never reads.
+        assert!(index.get("default", "obs:9").is_none());
+    }
+
+    #[test]
+    fn review_and_entry_indexes_fall_back_after_insert() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let reviews = ReviewIndex::prepare(&q);
+        let entries = EntryIndex::prepare(&q);
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        // Inserted after preparation: the miss falls back to
+        // the scan instead of reading absent.
+        assert!(entries.get(&q, "foo", "").is_some());
+        assert!(reviews.get(&q, "default", "obs:1").is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn review_index_refresh_rebuilds_after_duplicate_boundary_shift() {
+        // Duplicate boundary key: the last two records share
+        // (instance, reference), so a remove-plus-append shift
+        // leaves a record with the boundary key at the old
+        // boundary position. Boundary-only shift detection
+        // reads that as append-only and keeps stale positions:
+        // the first obs:2 record must still win after refresh.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let record = |reference: &str, author: &str| {
+            ReviewRecord::new(reference, "api", "obs", "update foo", author, None)
+        };
+        q.reviews_mut().push(record("obs:1", "first"));
+        q.reviews_mut().push(record("obs:2", "boundary-first"));
+        q.reviews_mut().push(record("obs:2", "boundary-second"));
+        let mut index = ReviewIndex::prepare(&q);
+        q.reviews_mut().remove(0);
+        q.reviews_mut().push(record("obs:2", "appended"));
+        index.refresh(&q);
+        assert_eq!(
+            index.get(&q, "api", "obs:2").map(|r| r.author.as_str()),
+            Some("boundary-first")
+        );
+        assert!(index.get(&q, "api", "obs:1").is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn entry_index_refresh_rebuilds_after_duplicate_boundary_rollback() {
+        // Duplicate boundary key: the snapshot's last entry and
+        // the prepared state's last entry share (package,
+        // instance), and the lengths match, so boundary-only
+        // shift detection reads the rollback as append-only.
+        // The escalated foo entry the rollback moves to the
+        // front must still answer after refresh.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let entry = |package: &str, instance: &str, status: &str| {
+            let mut entry = QueueEntry::new(
+                package,
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.instance = instance.to_string();
+            entry.status = status.to_string();
+            entry
+        };
+        q.entries = vec![
+            entry("foo", "api", "escalated"),
+            entry("foo", "other", "pending"),
+            entry("bar", "api", "pending"),
+        ];
+        let rollback = q.decision_rollback();
+        q.entries = vec![
+            entry("baz", "api", "pending"),
+            entry("foo", "api", "pending"),
+            entry("bar", "api", "pending"),
+        ];
+        let mut index = EntryIndex::prepare(&q);
+        rollback(&mut q);
+        index.refresh(&q);
+        assert!(index.any_for_package(&q, "foo", |e| e.status == "escalated"));
+        assert_eq!(
+            index.get(&q, "foo", "api").map(|e| e.status.as_str()),
+            Some("escalated")
+        );
+        assert!(!index.any_for_package(&q, "baz", |_| true));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn review_index_get_mut_rekey_reads_first_record() {
+        // A record handed out mutably can be rekeyed onto an
+        // existing identity: the rekeyed record is now the
+        // first for that identity and must win the next read,
+        // not the record the index prepared for it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let record = |reference: &str, author: &str| {
+            ReviewRecord::new(reference, "api", "obs", "update foo", author, None)
+        };
+        q.reviews_mut().push(record("obs:1", "rekeyed"));
+        q.reviews_mut().push(record("obs:2", "prepared"));
+        let mut index = ReviewIndex::prepare(&q);
+        index.get_mut(&mut q, "api", "obs:1").unwrap().reference = "obs:2".to_string();
+        assert_eq!(
+            index.get(&q, "api", "obs:2").map(|r| r.author.as_str()),
+            Some("rekeyed")
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn entry_index_any_for_package_reads_live_appended_and_moved_entries() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let entry = |package: &str, instance: &str| {
+            let mut entry = QueueEntry::new(
+                package,
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.instance = instance.to_string();
+            entry
+        };
+        q.entries.push(entry("foo", "github:example"));
+        q.entries.push(entry("bar", ""));
+        let mut index = EntryIndex::prepare(&q);
+        // Only the package's own entries answer, read live: a
+        // status change after preparation is seen.
+        assert!(!index.any_for_package(&q, "foo", |e| e.status == "escalated"));
+        q.entries[0].status = "escalated".to_string();
+        assert!(index.any_for_package(&q, "foo", |e| e.status == "escalated"));
+        assert!(!index.any_for_package(&q, "bar", |e| e.status == "escalated"));
+        assert!(!index.any_for_package(&q, "missing", |_| true));
+        // An entry appended after preparation answers through
+        // the fallback scan, and after a refresh through the
+        // index.
+        q.entries.push(entry("foo", ""));
+        assert!(index.any_for_package(&q, "foo", |e| e.instance.is_empty()));
+        index.refresh(&q);
+        assert!(index.any_for_package(&q, "foo", |e| e.instance.is_empty()));
+        assert_eq!(
+            index.get(&q, "foo", "").map(|e| e.package.as_str()),
+            Some("foo")
+        );
+        // An insert before the indexed positions shifts them:
+        // validation fails and the scan answers instead.
+        q.entries.insert(0, entry("baz", ""));
+        assert!(index.any_for_package(&q, "foo", |e| e.status == "escalated"));
+        assert!(index.any_for_package(&q, "baz", |_| true));
+        // A queue that shrank since preparation falls back to
+        // the scan: removed entries never answer.
+        q.entries.retain(|e| e.package != "foo");
+        assert!(!index.any_for_package(&q, "foo", |_| true));
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -16113,6 +16870,19 @@ mod tests {
         assert_eq!(q.srs_filed_today(), 1);
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gitea_handle_is_not_an_obs_sr_under_any_prefix_case() {
+        assert!(!is_obs_sr_id("gitea:openSUSE/foo#7"));
+        assert!(!is_obs_sr_id("Gitea:openSUSE/foo#7"));
+        assert!(is_obs_sr_id("1400001"));
+        assert!(!sr_filed_in_range(
+            "Gitea:openSUSE/foo#7",
+            Some("100"),
+            0,
+            200
+        ));
     }
 
     #[test]

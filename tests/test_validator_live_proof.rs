@@ -49,9 +49,9 @@ use freshcrab::discovery::{GroupDirectory, GroupMembershipCache};
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::Queue;
 use freshcrab::review_queue::{
-    ActionBudget, Instance, PullRequestSource, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
-    SignalSnapshot, classify, classify_records, comment_on, freshness_token, read_signals,
-    refresh_signals, request_changes_on, triage_comment_body,
+    ActionBudget, Instance, OwnFilingIdentities, PullRequestSource, ReviewBinding, ReviewQueue,
+    ReviewRecord, Ruleset, SignalSnapshot, classify, classify_records, comment_on, freshness_token,
+    read_signals, refresh_signals, request_changes_on, triage_comment_body,
 };
 use geectl::auth::Credentials;
 use geectl::pull_request::{
@@ -176,7 +176,7 @@ fn validator_live_proof() {
                 &source,
                 &record,
                 &Config::default(),
-                &[],
+                &OwnFilingIdentities::prepare(&[]),
                 &freshness,
                 &mut directory,
                 &GroupMembershipCache::new(),
@@ -210,7 +210,7 @@ fn validator_live_proof() {
         &source,
         &bad,
         &Config::default(),
-        &[],
+        &OwnFilingIdentities::prepare(&[]),
         &freshness,
         &mut directory,
         &GroupMembershipCache::new(),
@@ -269,7 +269,7 @@ fn validator_live_proof() {
             &source,
             &warn,
             &Config::default(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             &freshness,
             &mut directory,
             &GroupMembershipCache::new(),
@@ -306,7 +306,7 @@ fn validator_live_proof() {
         &source,
         &clean,
         &Config::default(),
-        &[],
+        &OwnFilingIdentities::prepare(&[]),
         &freshness,
         &mut directory,
         &GroupMembershipCache::new(),

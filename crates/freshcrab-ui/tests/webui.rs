@@ -870,7 +870,7 @@ fn cooldown_countdown_requires_self_filed_and_excludes_hotfix() {
     self_filed.self_filed = true;
     self_filed.cooldown_until = Some((now + 3600).to_string());
     assert_eq!(
-        record_row(&self_filed, &config, now).cooldown_remaining_secs,
+        record_row(&self_filed, &config.prepare_priority_overrides(), now).cooldown_remaining_secs,
         Some(3600)
     );
     // Self-filed hotfix, future cooldown: the cooldown never
@@ -879,13 +879,13 @@ fn cooldown_countdown_requires_self_filed_and_excludes_hotfix() {
     hotfix.self_filed = true;
     hotfix.hotfix = true;
     hotfix.cooldown_until = Some((now + 3600).to_string());
-    let hotfix_row = record_row(&hotfix, &config, now);
+    let hotfix_row = record_row(&hotfix, &config.prepare_priority_overrides(), now);
     assert_eq!(hotfix_row.cooldown_remaining_secs, None);
     assert_eq!(freshcrab_ui::webui::cooldown_text(&hotfix_row), "—");
     // Never self-filed, future cooldown: likewise no countdown.
     let mut never_filed = test_record("obs:15", "default");
     never_filed.cooldown_until = Some((now + 3600).to_string());
-    let never_row = record_row(&never_filed, &config, now);
+    let never_row = record_row(&never_filed, &config.prepare_priority_overrides(), now);
     assert_eq!(never_row.cooldown_remaining_secs, None);
     assert_eq!(freshcrab_ui::webui::cooldown_text(&never_row), "—");
 }
@@ -2365,7 +2365,7 @@ fn cooldown_expired_requires_self_filed_and_excludes_hotfix() {
     let mut self_filed = test_record("obs:10", "default");
     self_filed.self_filed = true;
     self_filed.cooldown_until = Some((now - 60).to_string());
-    assert!(record_row(&self_filed, &config, now).cooldown_expired);
+    assert!(record_row(&self_filed, &config.prepare_priority_overrides(), now).cooldown_expired);
     // Self-filed hotfix, lapsed cooldown: the cooldown never
     // held it back, so the row is not expired and the cell
     // reads like no cooldown, not "expired".
@@ -2373,13 +2373,13 @@ fn cooldown_expired_requires_self_filed_and_excludes_hotfix() {
     hotfix.self_filed = true;
     hotfix.hotfix = true;
     hotfix.cooldown_until = Some((now - 60).to_string());
-    let hotfix_row = record_row(&hotfix, &config, now);
+    let hotfix_row = record_row(&hotfix, &config.prepare_priority_overrides(), now);
     assert!(!hotfix_row.cooldown_expired);
     assert_eq!(freshcrab_ui::webui::cooldown_text(&hotfix_row), "—");
     // Never self-filed, lapsed cooldown: no cooldown to expire.
     let mut never_filed = test_record("obs:12", "default");
     never_filed.cooldown_until = Some((now - 60).to_string());
-    assert!(!record_row(&never_filed, &config, now).cooldown_expired);
+    assert!(!record_row(&never_filed, &config.prepare_priority_overrides(), now).cooldown_expired);
     // Neither gated-out row matches the needs-human filter
     // through its cooldown.
     let mut snapshot = canned_snapshot();

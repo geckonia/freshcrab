@@ -262,7 +262,7 @@
 //! re-checked with `show` before it is marked terminal, and a
 //! failed re-check leaves the record as it is.
 
-use crate::config::{Config, Priority};
+use crate::config::{Config, PreparedWatchScope, Priority};
 use crate::discovery::{
     GroupDirectory, GroupMembershipCache, TeamMembershipCache, expand_maintainer_logins,
 };
@@ -274,12 +274,16 @@ use crate::handover::{
     reap_superseded_review_handovers, retire_unclaimed_review_handovers,
     review_handover_belongs_to_review, review_handover_path, write_review_handover,
 };
-use crate::ident::{forge_of_backend, package_of_target, split_repository};
+use crate::ident::{
+    IdentityMembership, forge_of_backend, identity_equal, identity_reference, package_of_target,
+    split_repository,
+};
 use crate::notify::{Notifier, NotifyEvent, strip_newlines};
 use crate::queue::{
-    DedupChecks, GuardedSave, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord,
-    ItemLock, Queue, QueueEntry, ReclaimReport, ReviewerDiscoveryRecord, TESTING_REVIEW_STEP,
-    UpdateKind, is_today, now_iso, now_unix, unreadable_wait,
+    BucketIndex, DedupChecks, EntryIndex, GuardedSave, HandoffDecision, HandoffKind,
+    HandoffProgress, HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport, ReviewIndex,
+    ReviewerDiscoveryRecord, TESTING_REVIEW_STEP, UpdateKind, is_today, now_iso, now_unix,
+    unreadable_wait,
 };
 use crate::scope::{
     CellBuildState, CellParity, canonical_repository, cell_key, cell_parity, flavor_suffix,
@@ -1394,7 +1398,15 @@ impl ReviewRecord {
     /// `find_review`/`find_review_mut` both read it through here,
     /// so the key is spelled once instead of once per caller.
     pub fn matches_review(&self, instance: &str, reference: &str) -> bool {
-        self.instance == instance && self.reference == reference
+        self.matches_review_identity(instance, &identity_reference(reference))
+    }
+
+    /// `matches_review` against a reference identity the
+    /// caller folded once (`identity_reference(reference)`),
+    /// so a scan over records never re-folds the invariant
+    /// reference per record.
+    pub fn matches_review_identity(&self, instance: &str, identity: &str) -> bool {
+        self.instance == instance && identity_reference(&self.reference) == identity
     }
 
     fn fix_origin(&self, package: &str) -> Option<String> {
@@ -3346,7 +3358,10 @@ pub(crate) fn compact_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRe
     let mut best: HashMap<(String, String), usize> = HashMap::new();
     let mut order: Vec<(String, String)> = Vec::new();
     for (i, r) in records.iter().enumerate() {
-        let key = (r.instance.clone(), r.reference.clone());
+        // Folded identity: case-variant folding-forge
+        // records stored by older runs are one record,
+        // compacted to the newest like an exact duplicate.
+        let key = (r.instance.clone(), identity_reference(&r.reference));
         let ts = r.updated_at.parse::<u64>().unwrap_or(0);
         match best.get(&key) {
             Some(&j) => {
@@ -3586,6 +3601,12 @@ pub struct ReviewQueue<'a> {
     /// construction and maintained on every insert/drop; `save`
     /// never mutates `records`, so pruning there cannot stale it.
     index: std::collections::HashMap<(String, String), usize>,
+    /// Hotfix entry positions by (instance, source identity),
+    /// built lazily on first need: the upsert pin upgrade asks
+    /// per record, never re-scanning and re-folding every store
+    /// entry. Entries never mutate through this view — only
+    /// records write back — so the index cannot stale.
+    hotfix_entries: Option<std::collections::HashMap<(String, String), Vec<usize>>>,
     /// The notification sink: cloned from the store on
     /// construction, so every view over one store notifies from
     /// the same sink (and the same dedup set).
@@ -3604,6 +3625,7 @@ impl<'a> ReviewQueue<'a> {
             learned_fix_pins: Default::default(),
             store,
             index: std::collections::HashMap::new(),
+            hotfix_entries: None,
             notifier,
         };
         queue.rebuild_index();
@@ -3630,8 +3652,13 @@ impl<'a> ReviewQueue<'a> {
     fn rebuild_index(&mut self) {
         self.index.clear();
         for (i, record) in self.records.iter().enumerate() {
-            self.index
-                .insert((record.instance.clone(), record.reference.clone()), i);
+            self.index.insert(
+                (
+                    record.instance.clone(),
+                    identity_reference(&record.reference),
+                ),
+                i,
+            );
         }
     }
 
@@ -3640,7 +3667,7 @@ impl<'a> ReviewQueue<'a> {
     /// entry does not exist.
     fn position(&self, instance: &str, reference: &str) -> Option<usize> {
         self.index
-            .get(&(instance.to_string(), reference.to_string()))
+            .get(&(instance.to_string(), identity_reference(reference)))
             .copied()
     }
 
@@ -3770,10 +3797,13 @@ impl<'a> ReviewQueue<'a> {
                 self.records[i].cooldown_expired_pending = false;
             }
         }
+        let prepared: HashSet<(&str, String)> = keys
+            .iter()
+            .map(|(instance, reference)| (instance.as_str(), identity_reference(reference)))
+            .collect();
         for record in self.store.reviews_mut() {
-            if keys.iter().any(|(instance, reference)| {
-                *instance == record.instance && *reference == record.reference
-            }) {
+            let record_identity = identity_reference(&record.reference);
+            if prepared.contains(&(record.instance.as_str(), record_identity)) {
                 record.cooldown_expired_notified = false;
                 record.cooldown_expired_pending = false;
             }
@@ -3796,10 +3826,13 @@ impl<'a> ReviewQueue<'a> {
                 self.records[i].hotfix_arrival_pending = None;
             }
         }
+        let prepared: HashSet<(&str, String)> = keys
+            .iter()
+            .map(|(instance, reference)| (instance.as_str(), identity_reference(reference)))
+            .collect();
         for record in self.store.reviews_mut() {
-            if keys.iter().any(|(instance, reference)| {
-                *instance == record.instance && *reference == record.reference
-            }) {
+            let record_identity = identity_reference(&record.reference);
+            if prepared.contains(&(record.instance.as_str(), record_identity)) {
                 record.hotfix_arrival_notified = false;
                 record.hotfix_arrival_pending = None;
             }
@@ -3817,8 +3850,9 @@ impl<'a> ReviewQueue<'a> {
         if let Some(i) = self.position(instance, reference) {
             self.records[i].pending_action_intent = None;
         }
+        let identity = identity_reference(reference);
         for record in self.store.reviews_mut() {
-            if record.instance == instance && record.reference == reference {
+            if record.matches_review_identity(instance, &identity) {
                 record.pending_action_intent = None;
             }
         }
@@ -4021,18 +4055,44 @@ impl<'a> ReviewQueue<'a> {
                 {
                     // The merge filled None → Some without moving either endpoint.
                     // Upgrade only a handoff that still proves the unpinned origin.
-                    if let Some((package, old)) = self.store.entries().iter().find_map(|entry| {
-                        if entry.kind != UpdateKind::Hotfix
-                            || !existing.matches_review(&entry.instance, &entry.source)
-                        {
-                            return None;
+                    // Candidates come from the prepared hotfix
+                    // index, in entry order; the first that
+                    // proves the origin wins, as the scan read.
+                    let key = (
+                        existing.instance.clone(),
+                        identity_reference(&existing.reference),
+                    );
+                    if self.hotfix_entries.is_none() {
+                        let mut index: std::collections::HashMap<(String, String), Vec<usize>> =
+                            std::collections::HashMap::new();
+                        for (position, entry) in self.store.entries().iter().enumerate() {
+                            if entry.kind == UpdateKind::Hotfix {
+                                index
+                                    .entry((
+                                        entry.instance.clone(),
+                                        identity_reference(&entry.source),
+                                    ))
+                                    .or_default()
+                                    .push(position);
+                            }
                         }
+                        self.hotfix_entries = Some(index);
+                    }
+                    let candidates = self
+                        .hotfix_entries
+                        .as_ref()
+                        .and_then(|index| index.get(&key))
+                        .cloned()
+                        .unwrap_or_default();
+                    let found = candidates.iter().find_map(|&position| {
+                        let entry = &self.store.entries()[position];
                         existing.routed_fix_target(entry)?;
-                        Some((&entry.package, entry.fix_work_origin.as_ref()?))
-                    }) {
+                        Some((entry.package.clone(), entry.fix_work_origin.clone()?))
+                    });
+                    if let Some((package, old)) = found {
                         existing.binding = incoming_binding.clone();
-                        if let Some(pinned) = existing.fix_origin(package) {
-                            self.learned_fix_pins.entry(old.clone()).or_insert(pinned);
+                        if let Some(pinned) = existing.fix_origin(&package) {
+                            self.learned_fix_pins.entry(old).or_insert(pinned);
                         }
                     }
                 }
@@ -4308,7 +4368,7 @@ impl<'a> ReviewQueue<'a> {
                 self.index.insert(
                     (
                         self.records[i].instance.clone(),
-                        self.records[i].reference.clone(),
+                        identity_reference(&self.records[i].reference),
                     ),
                     i,
                 );
@@ -5073,10 +5133,11 @@ impl<'a> ReviewQueue<'a> {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<bool, ReviewQueueError> {
+        let identity = identity_reference(reference);
         let instances: Vec<String> = self
             .records
             .iter()
-            .filter(|r| r.reference == reference)
+            .filter(|r| identity_reference(&r.reference) == identity)
             .map(|r| r.instance.clone())
             .collect();
         match instances.len() {
@@ -5405,14 +5466,15 @@ impl<'a> ReviewQueue<'a> {
                 (r.status == "open" || r.status == "triaged") && !Self::cooldown_active(r, now)
             })
             .collect();
-        records.sort_by_key(|r| {
+        let overrides = config.prepare_priority_overrides();
+        records.sort_by_cached_key(|r| {
             let default = if r.hotfix {
                 Priority::Hotfix
             } else {
                 Priority::Routine
             };
             (
-                config.effective_priority(&r.reference, default).rank(),
+                overrides.effective(&r.reference, default).rank(),
                 r.attempts == 0,
             )
         });
@@ -6235,8 +6297,13 @@ impl OwnFiling {
                     repo: ref_repo,
                     number: ref_number,
                 } => {
-                    owner == ref_owner
-                        && repo == ref_repo
+                    // Gitea owner/repo identity folds case, the
+                    // same fold discovery keys `seen` on: a
+                    // filing stored under one case is the same
+                    // pull request the server lists under
+                    // another.
+                    identity_equal(ForgeKind::Gitea, owner, ref_owner)
+                        && identity_equal(ForgeKind::Gitea, repo, ref_repo)
                         && number == ref_number
                         && same_api_url(filing_instance_url, instance_url).unwrap_or(false)
                 }
@@ -6842,19 +6909,30 @@ fn search_summaries(
     if result.skipped_items.len() > 3 {
         detail.push_str(&format!(" (and {} more)", result.skipped_items.len() - 3));
     }
-    // A read-back skipped as AuthFailed is a rejected
-    // credential: the kind survives, so classification never
-    // depends on the error text carrying a marker phrase, and
-    // the rejection is noted for the breaker at the site.
-    if result
+    // A read-back skipped on a refusal keeps its refusal kind
+    // (the one classification, `crate::error::geectl_refusal`):
+    // classification never depends on the error text carrying a
+    // marker phrase, an auth rejection is noted for the breaker
+    // at the site, and a rate limit stops the caller's sequence
+    // instead of reading as a generic server error it polls
+    // past.
+    let refusal_kind = result
         .skipped_items
         .iter()
-        .any(|item| item.kind == ErrorKind::AuthFailed)
-    {
+        .filter(|item| {
+            crate::error::geectl_refusal(&GeectlError::new(item.kind, item.error.clone())).is_some()
+        })
+        .map(|item| item.kind)
+        .min_by_key(|kind| match kind {
+            ErrorKind::AuthFailed => 0,
+            ErrorKind::RateLimited => 1,
+            _ => 2,
+        });
+    if let Some(kind) = refusal_kind {
         let error = GeectlError::new(
-            ErrorKind::AuthFailed,
+            kind,
             format!(
-                "pull-request search skipped {} item(s) on a failed read-back ({detail}): the forge rejected the credentials",
+                "pull-request search skipped {} item(s) on a failed read-back ({detail})",
                 result.skipped_items.len()
             ),
         );
@@ -7314,21 +7392,81 @@ fn queued_repositories(
     (repositories, unresolved)
 }
 
+/// The own filings, prepared once per arm: reference
+/// identities grouped by the instance URL each filing was
+/// filed to, so no summary row or record re-scans and
+/// re-folds every filing. A filing matches only on the
+/// instance it was filed to (`same_api_url` against the
+/// scanned instance's URL — the arm URL for scope checks,
+/// the record's own instance URL for signal reads).
+pub struct OwnFilingIdentities {
+    by_filing_url: Vec<(String, BTreeSet<String>)>,
+}
+
+impl OwnFilingIdentities {
+    pub fn prepare(own_filings: &[OwnFiling]) -> Self {
+        let mut by_filing_url: Vec<(String, BTreeSet<String>)> = Vec::new();
+        for filing in own_filings {
+            let (filing_url, reference) = match filing {
+                OwnFiling::Obs { filing_url, id } => (filing_url, PullRequestRef::Obs(*id)),
+                OwnFiling::Gitea {
+                    instance_url,
+                    owner,
+                    repo,
+                    number,
+                } => (
+                    instance_url,
+                    PullRequestRef::Gitea {
+                        owner: owner.clone(),
+                        repo: repo.clone(),
+                        number: *number,
+                    },
+                ),
+            };
+            let identity = identity_reference(&reference.to_string());
+            match by_filing_url.iter_mut().find(|(url, _)| url == filing_url) {
+                Some((_, identities)) => {
+                    identities.insert(identity);
+                }
+                None => by_filing_url.push((filing_url.clone(), BTreeSet::from([identity]))),
+            }
+        }
+        Self { by_filing_url }
+    }
+
+    fn matches(&self, reference: &PullRequestRef, instance_url: &str) -> bool {
+        let identity = identity_reference(&reference.to_string());
+        self.by_filing_url.iter().any(|(filing_url, identities)| {
+            identities.contains(&identity)
+                && same_api_url(filing_url, instance_url).unwrap_or(false)
+        })
+    }
+}
+
+/// Every forge's watch scope, prepared once for a stage that
+/// asks per row.
+fn prepared_scopes(config: &Config) -> std::collections::HashMap<ForgeKind, PreparedWatchScope> {
+    ForgeKind::ALL
+        .into_iter()
+        .map(|forge| (forge, config.prepare_scope(forge)))
+        .collect()
+}
+
 /// True when a submission is in the watch scope: its target
 /// repository is watched (qualified: the whole `project/package`
 /// or `owner/repo`, never a bare package name), or it targets a
 /// queued package's Factory target or devel repository
 /// (`queued_repositories`), or it is one of freshcrab's own
 /// filings (by filing instance and filing id). The maintenance
-/// and pool exclusions always win.
-/// `instance_url` is the URL of the instance being scanned: an own
-/// filing matches only on the instance it was filed to.
+/// and pool exclusions always win. `instance_url` is the URL
+/// of the instance being scanned: an own filing matches only
+/// on the instance it was filed to.
 fn in_scope(
     target_repository: &str,
     target_branch: &Option<String>,
     reference: &PullRequestRef,
-    config: &Config,
-    own_filings: &[OwnFiling],
+    scopes: &std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    own_filings: &OwnFilingIdentities,
     instance_url: &str,
     queued_repositories: &BTreeSet<String>,
 ) -> bool {
@@ -7338,79 +7476,123 @@ fn in_scope(
     if is_maintenance_target(target_repository) {
         return false;
     }
-    if config.watched_repository(target_repository) {
+    let forge = match reference {
+        PullRequestRef::Obs(_) => ForgeKind::Obs,
+        PullRequestRef::Gitea { .. } => ForgeKind::Gitea,
+    };
+    if scopes[&forge].admits_target(target_repository) {
         return true;
     }
     if queued_repositories.contains(target_repository) {
         return true;
     }
-    if own_filings
-        .iter()
-        .any(|f| f.matches(reference, instance_url))
-    {
+    if own_filings.matches(reference, instance_url) {
         return true;
     }
     false
 }
 
-/// Whether an acting stage (classify, verdict recording,
-/// handover dispatch, fix routing, comment/accept arms) may act
-/// on a record under the current scope. Discovery and refresh
-/// keep the wider `in_scope` visibility for the gate; acting
-/// rechecks here, so narrowing the scope stops actions on
-/// records that only the queued-repository or own-filing
-/// bypass kept visible. A bare package selector admits only
-/// with a pending or in-progress queue entry binding that
-/// package; exclusions always win.
-pub(crate) fn review_action_in_scope(
-    config: &Config,
-    entries: &[QueueEntry],
-    record: &ReviewRecord,
-) -> bool {
-    let owned = record
-        .binding
-        .as_ref()
-        .map(|binding| binding.target_repository.clone())
-        .filter(|target| !target.is_empty())
-        .or_else(|| {
-            record
-                .signal_snapshot
-                .as_ref()
-                .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
-                .map(|snapshot| snapshot.target_repository)
-                .filter(|target| !target.is_empty())
-        })
-        .unwrap_or_default();
-    let target = owned.as_str();
-    if target.is_empty() {
-        // No target to check against exclusions; only an
-        // explicit package list excludes an unknown target.
-        return config.packages.is_empty();
+/// The acting-stage scope prepared for per-record questions:
+/// every forge's watch scope and the active queue entries'
+/// packages fold once here, so a stage asking once per record
+/// reads set membership instead of re-scanning the configured
+/// lists and the queue entries per record. A stage prepares
+/// once from the entries it starts with and reads
+/// [`PreparedReviewActionScope::in_scope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedReviewActionScope {
+    scopes: std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    /// Packages a pending or in-progress entry binds, per
+    /// forge identity rule: a bare package selector admits
+    /// only with such an entry.
+    active_packages: std::collections::HashMap<ForgeKind, IdentityMembership>,
+}
+
+impl PreparedReviewActionScope {
+    pub(crate) fn new(config: &Config, entries: &[QueueEntry]) -> Self {
+        Self {
+            scopes: ForgeKind::ALL
+                .into_iter()
+                .map(|forge| (forge, config.prepare_scope(forge)))
+                .collect(),
+            active_packages: ForgeKind::ALL
+                .into_iter()
+                .map(|forge| {
+                    (
+                        forge,
+                        IdentityMembership::prepare(
+                            forge,
+                            entries
+                                .iter()
+                                .filter(|entry| {
+                                    matches!(entry.status.as_str(), "pending" | "in_progress")
+                                })
+                                .map(|entry| entry.package.as_str()),
+                        ),
+                    )
+                })
+                .collect(),
+        }
     }
-    let target_branch = record
-        .signal_snapshot
-        .as_ref()
-        .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
-        .and_then(|snapshot| snapshot.target_branch);
-    if is_pool_target(&target_branch) || is_maintenance_target(target) {
-        return false;
+
+    /// Whether an acting stage (classify, verdict recording,
+    /// handover dispatch, fix routing, comment/accept arms)
+    /// may act on `record` under the current scope. Discovery
+    /// and refresh keep the wider `in_scope` visibility for
+    /// the gate; acting rechecks here, so narrowing the scope
+    /// stops actions on records that only the queued-repository
+    /// or own-filing bypass kept visible. A bare package
+    /// selector admits only with a pending or in-progress
+    /// queue entry binding that package; exclusions always win.
+    pub(crate) fn in_scope(&self, record: &ReviewRecord) -> bool {
+        // The snapshot parses once: the target fallback and
+        // the target branch read the same parse.
+        let snapshot = record
+            .signal_snapshot
+            .as_ref()
+            .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok());
+        let owned = record
+            .binding
+            .as_ref()
+            .map(|binding| binding.target_repository.clone())
+            .filter(|target| !target.is_empty())
+            .or_else(|| {
+                snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.target_repository.clone())
+                    .filter(|target| !target.is_empty())
+            })
+            .unwrap_or_default();
+        let target = owned.as_str();
+        if target.is_empty() {
+            // No target to check against exclusions; only an
+            // explicit package list excludes an unknown target.
+            return self.scopes[&ForgeKind::Obs].packages_empty();
+        }
+        let target_branch = snapshot.and_then(|snapshot| snapshot.target_branch);
+        if is_pool_target(&target_branch) || is_maintenance_target(target) {
+            return false;
+        }
+        match record.backend.as_str() {
+            "bugzilla" => return self.scopes[&ForgeKind::Bugwarden].watched_bug(target),
+            "jira" => return self.scopes[&ForgeKind::Jira].admits_target(target),
+            "redmine" => return self.scopes[&ForgeKind::Redmine].admits_target(target),
+            _ => {}
+        }
+        let package = crate::ident::last_segment_package(target);
+        // Admission reads the record forge's identity rule:
+        // GitHub/Gitea/GitLab fold, OBS exact, an unparsable
+        // backend exact like OBS.
+        let forge = forge_of_backend(&record.backend);
+        let scope = &self.scopes[&forge];
+        if package.is_empty() || !scope.repository_in_scope(target, Some(package)) {
+            return false;
+        }
+        if scope.packages_empty() || scope.packages_contain(target) {
+            return true;
+        }
+        self.active_packages[&forge].contains(package)
     }
-    match record.backend.as_str() {
-        "bugzilla" => return config.watched_bug(target),
-        "jira" => return config.watched_jira_project(target),
-        "redmine" => return config.watched_redmine_project(target),
-        _ => {}
-    }
-    let package = crate::ident::last_segment_package(target);
-    if package.is_empty() || !config.repository_in_scope(target, Some(package)) {
-        return false;
-    }
-    if config.packages.is_empty() || config.packages.iter().any(|p| p == target) {
-        return true;
-    }
-    entries.iter().any(|entry| {
-        entry.package == package && matches!(entry.status.as_str(), "pending" | "in_progress")
-    })
 }
 
 /// A discovered submission, with its endpoints resolved: the OBS
@@ -7424,6 +7606,55 @@ struct DiscoveredItem {
     source_commit: Option<String>,
     target_repository: String,
     target_commit: Option<String>,
+}
+
+/// The searches one discovery arm runs, as the repo scope of
+/// each: `None` is the unscoped (global) search, `Some` a
+/// Gitea repo-scoped search, and an empty plan runs no search
+/// at all (known records and own filings still re-check by
+/// id). The plan derives from what the arm can admit
+/// (`in_scope`): the broad default (an empty `packages` list)
+/// watches everything, so it searches globally; a qualified
+/// watch list scopes the Gitea arm to its `owner/repo`
+/// entries (an OBS-shaped `project/package` entry, colon and
+/// all, scopes no Gitea search) while the OBS arm keeps the
+/// global search — geectl's pull-request search carries no
+/// target filter to scope it with; a bare package list
+/// admits nothing by name, so the Gitea arm searches nothing
+/// and the OBS arm searches only while a queued repository
+/// can admit a contributor submission. Excluded packages
+/// scope no search: nothing they list could be admitted.
+fn discovery_search_plan(
+    backend: PullRequestBackend,
+    config: &Config,
+    queued_repositories: &BTreeSet<String>,
+) -> Vec<Option<(String, String)>> {
+    if config.packages.is_empty() {
+        return vec![None];
+    }
+    // Only entries that can admit on the arm scope a search
+    // (`Config::qualified_entries_for`, the derivation the
+    // registry poll scope reads): an excluded package scopes
+    // no search under the arm's identity rule, and a nested
+    // GitLab path names no OBS target.
+    let forge = match backend {
+        PullRequestBackend::Obs => ForgeKind::Obs,
+        PullRequestBackend::Gitea => ForgeKind::Gitea,
+    };
+    let qualified: Vec<&str> = config.qualified_entries_for(forge);
+    match backend {
+        PullRequestBackend::Obs => {
+            if qualified.is_empty() && queued_repositories.is_empty() {
+                Vec::new()
+            } else {
+                vec![None]
+            }
+        }
+        PullRequestBackend::Gitea => crate::ident::gitea_search_repos(qualified)
+            .into_iter()
+            .map(Some)
+            .collect(),
+    }
 }
 
 /// Scan one instance on one backend: search open submissions,
@@ -7463,6 +7694,34 @@ fn warn_duplicate_summary_skipped(handle: &str, instance_alias: &str) {
     eprintln!("warning: duplicate summary {handle} on {instance_alias}; skipping the repeat");
 }
 
+/// Whether two references name the same pull request: Gitea
+/// owner/repo folds case, OBS id is exact, mixed arms never
+/// match. The detail-mismatch checks read it, so a detail
+/// answering in the server's case is the listed row, not a
+/// different pull request.
+fn same_reference(a: &PullRequestRef, b: &PullRequestRef) -> bool {
+    match (a, b) {
+        (PullRequestRef::Obs(x), PullRequestRef::Obs(y)) => x == y,
+        (
+            PullRequestRef::Gitea {
+                owner: ao,
+                repo: ar,
+                number: an,
+            },
+            PullRequestRef::Gitea {
+                owner: bo,
+                repo: br,
+                number: bn,
+            },
+        ) => {
+            identity_equal(ForgeKind::Gitea, ao, bo)
+                && identity_equal(ForgeKind::Gitea, ar, br)
+                && an == bn
+        }
+        _ => false,
+    }
+}
+
 /// The body of `discover_on`: the credential reference comes
 /// from the instance's descriptor, resolved with its
 /// credential at enumeration.
@@ -7480,23 +7739,68 @@ fn discover_on_inner(
     queued_repositories: &BTreeSet<String>,
 ) -> InstanceReport {
     let instance_alias = &instance.alias;
+    let own_filing_identities = OwnFilingIdentities::prepare(own_filings);
+    let scopes = prepared_scopes(config);
+    // The credential source every record this arm creates
+    // carries: backend, instance, and descriptor are invariant
+    // per arm, so it is computed once, not per summary or
+    // re-check reference.
+    let credential_ref = credential_ref_for(
+        backend.as_str(),
+        instance_alias,
+        match backend {
+            PullRequestBackend::Obs => instance.obs_descriptor.as_ref(),
+            PullRequestBackend::Gitea => instance.gitea_descriptor.as_ref(),
+        },
+        &crate::sources::env_token_set,
+    );
     let mut report = InstanceReport {
         alias: instance_alias.to_string(),
         backend: backend.as_str().to_string(),
         ..InstanceReport::default()
     };
-    let query = PullRequestSearch {
-        backend: Some(backend),
-        states: vec![PullRequestStatus::Open],
-        ..PullRequestSearch::default()
-    };
-    let summaries = match source.search(&query) {
-        Ok(summaries) => summaries,
-        Err(e) => {
-            report.error = Some(e.to_string());
-            return report;
+    // The search is scoped to what this arm can admit (see
+    // `discovery_search_plan`): a global search has no bounded
+    // result set — the live Gitea arm fails `search_too_broad`
+    // every cycle — and a bare package list admits nothing on
+    // either arm. A failed search never strands the records
+    // already known: the re-check below still runs by id, so a
+    // declined record terminal-marks while the search error
+    // stands in the report. A refusal is the exception, read
+    // through the one classification
+    // (`crate::error::geectl_refusal`: auth — geectl folds
+    // forbidden into it — rate-limit, not-configured): the arm
+    // stops there, the credential is never re-presented for
+    // the next search, the detail reads, or the re-check
+    // reads, and the answered-but-unread summaries and known
+    // records count unresolved instead.
+    let mut summaries: Vec<PullRequestSummary> = Vec::new();
+    let mut arm_refused = false;
+    for repo in discovery_search_plan(backend, config, queued_repositories) {
+        if crate::error::auth_rejection_noted() {
+            break;
         }
-    };
+        let query = PullRequestSearch {
+            backend: Some(backend),
+            states: vec![PullRequestStatus::Open],
+            repo,
+            ..PullRequestSearch::default()
+        };
+        match source.search(&query) {
+            Ok(found) => summaries.extend(found),
+            Err(e) => {
+                if crate::error::geectl_refusal(&e).is_some() {
+                    arm_refused = true;
+                }
+                if report.error.is_none() {
+                    report.error = Some(e.to_string());
+                }
+                if arm_refused {
+                    break;
+                }
+            }
+        }
+    }
     report.searched = summaries.len();
     // Seen is not in-scope. `seen` holds every resolved
     // identity the search listed (folded, like the dedup
@@ -7518,6 +7822,16 @@ fn discover_on_inner(
     // fresh record is not re-checked as out of scope.
     let mut out_of_scope_seen: HashSet<String> = HashSet::new();
     for (index, summary) in summaries.iter().enumerate() {
+        if arm_refused {
+            // A refusal stopped the arm (search, or an earlier
+            // detail read): the detail reads would present the
+            // credential again, so the already-listed summaries
+            // count unresolved and no show runs — the arm-level
+            // stop the re-check below keeps, stated here so it
+            // holds whatever source served the search.
+            report.unresolved += summaries.len() - index;
+            break;
+        }
         if crate::error::auth_rejection_noted() {
             // The summaries past the break are unseen: count
             // them unresolved so the arm never reads as a clean
@@ -7527,14 +7841,11 @@ fn discover_on_inner(
             break;
         }
         let handle = summary.reference.to_string();
-        // The dedup key folds Gitea owner/repo case, like the
-        // registry poll: a case-variant reference is the same
-        // identity, and `seen`/`out_of_scope_seen` key on the
-        // same folded identity.
-        let identity = match backend {
-            PullRequestBackend::Gitea => handle.to_lowercase(),
-            PullRequestBackend::Obs => handle.clone(),
-        };
+        // The dedup key is the reference identity, like the
+        // registry poll: a case-variant Gitea reference is
+        // the same identity, and `seen`/`out_of_scope_seen`
+        // key on it.
+        let identity = identity_reference(&handle);
         let mut repeat_truncates = false;
         let verdict = dedup.observe(&identity, &mut repeat_truncates);
         let duplicate = repeat_truncates;
@@ -7594,8 +7905,8 @@ fn discover_on_inner(
                 target_repository,
                 target_branch,
                 reference,
-                config,
-                own_filings,
+                &scopes,
+                &own_filing_identities,
                 &instance.url,
                 queued_repositories,
             ) {
@@ -7632,7 +7943,7 @@ fn discover_on_inner(
                 }
             }
             PullRequestBackend::Gitea => match source.show(&summary.reference) {
-                Ok(pr) if pr.reference != summary.reference => {
+                Ok(pr) if !same_reference(&pr.reference, &summary.reference) => {
                     // The detail answered a different pull
                     // request: its endpoints prove nothing about
                     // the listed row, so the row is unresolved,
@@ -7684,6 +7995,9 @@ fn discover_on_inner(
                 }
                 Err(e) => {
                     crate::error::note_geectl_auth_rejection(&e);
+                    if crate::error::geectl_refusal(&e).is_some() {
+                        arm_refused = true;
+                    }
                     // The target cannot be read, so scope cannot be
                     // decided: skip the item, fail-closed, and say
                     // so. One row counts once, as above.
@@ -7716,15 +8030,7 @@ fn discover_on_inner(
             }),
         );
         record.instance_url = instance.url.clone();
-        record.credential_ref = credential_ref_for(
-            backend.as_str(),
-            instance_alias,
-            match backend {
-                PullRequestBackend::Obs => instance.obs_descriptor.as_ref(),
-                PullRequestBackend::Gitea => instance.gitea_descriptor.as_ref(),
-            },
-            &crate::sources::env_token_set,
-        );
+        record.credential_ref = credential_ref.clone();
         if queue.upsert(record) {
             report.new_records += 1;
         } else {
@@ -7740,7 +8046,7 @@ fn discover_on_inner(
     // ever terminal-marked, never refreshed: its title and binding
     // are not rewritten, whether the search returned it or omitted
     // it.
-    let recheck: Vec<String> = queue
+    let mut recheck: Vec<String> = queue
         .entries()
         .iter()
         .filter(|r| {
@@ -7750,28 +8056,84 @@ fn discover_on_inner(
             {
                 return false;
             }
-            // `seen`/`out_of_scope_seen` key on the folded
-            // identity; fold the stored reference the same way.
-            let (listed, out_of_scope) = match backend {
-                PullRequestBackend::Gitea => {
-                    let identity = r.reference.to_lowercase();
-                    (
-                        seen.contains(&identity),
-                        out_of_scope_seen.contains(&identity),
-                    )
-                }
-                PullRequestBackend::Obs => (
-                    seen.contains(&r.reference),
-                    out_of_scope_seen.contains(&r.reference),
-                ),
-            };
+            // `seen`/`out_of_scope_seen` key on the reference
+            // identity; read the stored reference the same way.
+            let identity = identity_reference(&r.reference);
+            let (listed, out_of_scope) = (
+                seen.contains(&identity),
+                out_of_scope_seen.contains(&identity),
+            );
             !listed || out_of_scope
         })
         .map(|r| r.reference.clone())
         .collect();
+    // The append dedup reads prepared identity sets: the
+    // re-check list and the terminal records on this arm,
+    // folded once — never re-folded per filing.
+    let mut recheck_identities: HashSet<String> =
+        recheck.iter().map(|r| identity_reference(r)).collect();
+    let terminal_identities: HashSet<String> = queue
+        .entries()
+        .iter()
+        .filter(|r| {
+            r.instance.as_str() == instance_alias
+                && r.backend == backend.as_str()
+                && r.status == "terminal"
+        })
+        .map(|r| identity_reference(&r.reference))
+        .collect();
+    // Own filings the search did not list re-check by id too:
+    // their ids are known exactly, so a scoped (or skipped, or
+    // failed) search never needs a global listing to discover
+    // them, and a filing with no record yet is created here.
+    for filing in own_filings {
+        let reference = match (backend, filing) {
+            (PullRequestBackend::Obs, OwnFiling::Obs { id, .. }) => PullRequestRef::Obs(*id),
+            (
+                PullRequestBackend::Gitea,
+                OwnFiling::Gitea {
+                    owner,
+                    repo,
+                    number,
+                    ..
+                },
+            ) => PullRequestRef::Gitea {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                number: *number,
+            },
+            _ => continue,
+        };
+        if !own_filing_identities.matches(&reference, &instance.url) {
+            continue;
+        }
+        let handle = reference.to_string();
+        let identity = identity_reference(&handle);
+        // The dedup and terminal checks read the stored
+        // reference identity the way `seen` does: a record
+        // stored under the server's case is the same filing
+        // this append would re-check under the stored
+        // `sr_id` case, and a terminal one must not re-show
+        // every cycle because the cases differ.
+        if seen.contains(&identity) || recheck_identities.contains(&identity) {
+            continue;
+        }
+        if terminal_identities.contains(&identity) {
+            continue;
+        }
+        recheck_identities.insert(identity);
+        recheck.push(handle);
+    }
     let recheck_len = recheck.len();
+    if arm_refused {
+        // A refusal stopped the arm: the re-check reads would
+        // present the credential again, so they do not run and
+        // every known record counts unresolved.
+        report.unresolved += recheck_len;
+        return report;
+    }
     for (index, reference) in recheck.into_iter().enumerate() {
-        if crate::error::auth_rejection_noted() {
+        if arm_refused || crate::error::auth_rejection_noted() {
             // The references past the break are unverified:
             // count them unresolved so the arm never reads as a
             // clean complete scan, the same rule the summary
@@ -7793,7 +8155,7 @@ fn discover_on_inner(
             }
         };
         match source.show(&parsed) {
-            Ok(pr) if pr.reference != parsed => {
+            Ok(pr) if !same_reference(&pr.reference, &parsed) => {
                 // The detail answered a different request: its
                 // status proves nothing about the stored record,
                 // which stays exactly as it is and counts
@@ -7815,8 +8177,8 @@ fn discover_on_inner(
                         &pr.target.repository,
                         &pr.target.branch,
                         &pr.reference,
-                        config,
-                        own_filings,
+                        &scopes,
+                        &own_filing_identities,
                         &instance.url,
                         queued_repositories,
                     ) {
@@ -7836,25 +8198,47 @@ fn discover_on_inner(
                         }),
                     );
                     record.instance_url = instance.url.clone();
-                    record.credential_ref = credential_ref_for(
-                        backend.as_str(),
-                        instance_alias,
-                        match backend {
-                            PullRequestBackend::Obs => instance.obs_descriptor.as_ref(),
-                            PullRequestBackend::Gitea => instance.gitea_descriptor.as_ref(),
-                        },
-                        &crate::sources::env_token_set,
-                    );
-                    if !queue.upsert(record) {
+                    record.credential_ref = credential_ref.clone();
+                    if queue.upsert(record) {
+                        // A record the re-check created (an own
+                        // filing no search listed) counts as
+                        // discovered, like a search-listed one.
+                        report.in_scope += 1;
+                        report.new_records += 1;
+                    } else {
                         report.updated_records += 1;
                     }
-                } else {
+                } else if queue.mark_terminal(instance_alias, &reference) {
                     // Merged, declined, or otherwise no longer open:
                     // mark terminal, keeping the stored title and
                     // binding (the same as the NotFound arm below).
-                    if queue.mark_terminal(instance_alias, &reference) {
-                        report.terminal_marked += 1;
+                    report.terminal_marked += 1;
+                } else {
+                    // No record yet (an own filing no search
+                    // listed): store the terminal record, or the
+                    // filing re-shows every cycle forever — the
+                    // append dedup only settles on a terminal
+                    // record. Counts as discovered and terminal.
+                    let mut record = ReviewRecord::new(
+                        &pr.reference.to_string(),
+                        instance_alias,
+                        backend.as_str(),
+                        &pr.title,
+                        &pr.author,
+                        Some(ReviewBinding {
+                            source_repository: pr.source.repository.clone(),
+                            source_commit: pr.source.commit.clone(),
+                            target_repository: pr.target.repository.clone(),
+                            target_commit: pr.target.commit.clone(),
+                        }),
+                    );
+                    record.status = "terminal".to_string();
+                    record.instance_url = instance.url.clone();
+                    record.credential_ref = credential_ref.clone();
+                    if queue.upsert(record) {
+                        report.new_records += 1;
                     }
+                    report.terminal_marked += 1;
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -7863,10 +8247,33 @@ fn discover_on_inner(
                 // longer serves them).
                 if queue.mark_terminal(instance_alias, &reference) {
                     report.terminal_marked += 1;
+                } else {
+                    // No record yet (an own filing no search
+                    // listed, now gone): store a bare terminal
+                    // record so the filing settles instead of
+                    // re-showing every cycle.
+                    let mut record = ReviewRecord::new(
+                        &reference,
+                        instance_alias,
+                        backend.as_str(),
+                        "",
+                        "",
+                        None,
+                    );
+                    record.status = "terminal".to_string();
+                    record.instance_url = instance.url.clone();
+                    record.credential_ref = credential_ref.clone();
+                    if queue.upsert(record) {
+                        report.new_records += 1;
+                    }
+                    report.terminal_marked += 1;
                 }
             }
             Err(e) => {
                 crate::error::note_geectl_auth_rejection(&e);
+                if crate::error::geectl_refusal(&e).is_some() {
+                    arm_refused = true;
+                }
                 report.unresolved += 1;
                 eprintln!(
                     "warning: cannot re-check {reference} on {instance_alias}: {e}; leaving it as is"
@@ -7941,10 +8348,19 @@ pub(crate) fn discover_bugwarden(
         })
         .map(|r| (r.instance.clone(), r.reference.clone()))
         .collect();
+    // Assignees and bug scope prepared once: the re-check
+    // asks per bug, never re-scanning the configured lists.
+    let assignees: std::collections::HashSet<String> = config
+        .bugzilla_assignees
+        .iter()
+        .map(|email| email.to_ascii_lowercase())
+        .collect();
+    let bug_scope = config.prepare_scope(ForgeKind::Bugwarden);
     report.searched = recheck.len();
     let recheck_len = recheck.len();
+    let mut arm_refused = false;
     for (index, (instance, reference)) in recheck.into_iter().enumerate() {
-        if crate::error::auth_rejection_noted() {
+        if arm_refused || crate::error::auth_rejection_noted() {
             // The bugs past the break are unverified: count
             // them unresolved, like the OBS/Gitea stored
             // re-check, so the arm never reads complete over
@@ -7952,8 +8368,8 @@ pub(crate) fn discover_bugwarden(
             report.unresolved += recheck_len - index;
             break;
         }
-        let id = match reference
-            .strip_prefix("bugzilla:")
+        let id = match ForgeKind::Bugwarden
+            .strip_handle_prefix(&reference)
             .and_then(|text| text.parse::<u64>().ok())
         {
             Some(id) => id,
@@ -8001,11 +8417,7 @@ pub(crate) fn discover_bugwarden(
                             bug.status
                         );
                     }
-                } else if !config
-                    .bugzilla_assignees
-                    .iter()
-                    .any(|email| email.eq_ignore_ascii_case(&bug.assigned_to))
-                {
+                } else if !assignees.contains(&bug.assigned_to.to_ascii_lowercase()) {
                     if queue.mark_terminal(&instance, &reference) {
                         report.terminal_marked += 1;
                         eprintln!(
@@ -8013,7 +8425,7 @@ pub(crate) fn discover_bugwarden(
                             bug.assigned_to
                         );
                     }
-                } else if !config.watched_bug(&target) {
+                } else if !bug_scope.watched_bug(&target) {
                     if queue.mark_terminal(&instance, &reference) {
                         report.terminal_marked += 1;
                         eprintln!(
@@ -8039,12 +8451,19 @@ pub(crate) fn discover_bugwarden(
                 }
             }
             Err(e) => {
-                // Typed only: a keyed auth rejection or
-                // forbidden notes and stops the re-checks;
-                // a public read's plain failure (its text
-                // may carry a bare 401 status) presented
-                // no credential and must not trip the
-                // breaker by text re-classification.
+                // The one refusal classification: a forbidden or
+                // rate-limited bug read stops the arm like an
+                // auth rejection, so the API key is never
+                // presented for the remaining bugs (they count
+                // unresolved at the loop head). The breaker
+                // notes typed only: a keyed auth rejection or
+                // forbidden; a public read's plain failure (its
+                // text may carry a bare 401 status) presented
+                // no credential and must not trip the breaker
+                // by text re-classification.
+                if e.refusal().is_some() {
+                    arm_refused = true;
+                }
                 if matches!(
                     e,
                     crate::sources::SourceError::AuthRejected(_)
@@ -8628,7 +9047,30 @@ pub fn read_signals(
     source: &dyn PullRequestSource,
     record: &ReviewRecord,
     config: &Config,
-    own_filings: &[OwnFiling],
+    own_filings: &OwnFilingIdentities,
+    freshness: &str,
+    directory: &mut GroupDirectory<'_>,
+    memberships: &GroupMembershipCache,
+) -> SignalSnapshot {
+    read_signals_prepared(
+        source,
+        record,
+        &prepared_scopes(config),
+        own_filings,
+        freshness,
+        directory,
+        memberships,
+    )
+}
+
+/// `read_signals` on watch scopes prepared once for the
+/// refresh loop: the exclusion check asks per record, never
+/// re-scanning the configured exclusions.
+fn read_signals_prepared(
+    source: &dyn PullRequestSource,
+    record: &ReviewRecord,
+    scopes: &std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    own_filings: &OwnFilingIdentities,
     freshness: &str,
     directory: &mut GroupDirectory<'_>,
     memberships: &GroupMembershipCache,
@@ -8758,9 +9200,7 @@ pub fn read_signals(
     // number on another OBS instance is another request entirely,
     // and a Gitea number without its repo and instance is not an
     // identity at all.
-    let is_own = own_filings
-        .iter()
-        .any(|f| f.matches(&reference, &record.instance_url));
+    let is_own = own_filings.matches(&reference, &record.instance_url);
     // The author maintains the target package when their login is
     // among its maintainers (OBS arm, via geectl's
     // `ObsClient::maintainers`), groups expanded to their members
@@ -8823,7 +9263,11 @@ pub fn read_signals(
     let package_name = package_of_target(record_forge(record), &pr.target.repository);
     let package = PackageSignal {
         package: package_name.to_string(),
-        is_excluded: Some(config.exclusions.iter().any(|e| e == package_name)),
+        // The exclusion match admission and the search plan
+        // read (`Config::excludes_name`): folded on a folding
+        // forge, exact on OBS, so the snapshot never records
+        // not-excluded for a record admission excluded.
+        is_excluded: Some(scopes[&record_forge(record)].excludes_name(package_name)),
         is_core: None,
         is_security: Some(!cve_ids.is_empty()),
         cve_ids,
@@ -10011,6 +10455,8 @@ fn refresh_on(
     queued_repositories: &BTreeSet<String>,
 ) -> SignalInstanceReport {
     let instance_alias = &instance.alias;
+    let own_filing_identities = OwnFilingIdentities::prepare(own_filings);
+    let scopes = prepared_scopes(config);
     let mut report = SignalInstanceReport {
         alias: instance_alias.to_string(),
         backend: backend.as_str().to_string(),
@@ -10041,11 +10487,11 @@ fn refresh_on(
         if record.instance_url.is_empty() {
             record.instance_url = instance.url.clone();
         }
-        let snapshot = read_signals(
+        let snapshot = read_signals_prepared(
             source,
             &record,
-            config,
-            own_filings,
+            &scopes,
+            &own_filing_identities,
             freshness,
             &mut directory,
             &memberships,
@@ -10056,8 +10502,8 @@ fn refresh_on(
                 &snapshot.target_repository,
                 &snapshot.target_branch,
                 &reference,
-                config,
-                own_filings,
+                &scopes,
+                &own_filing_identities,
                 &instance.url,
                 queued_repositories,
             )
@@ -11145,6 +11591,7 @@ pub fn classify_records(
     freshness: Option<&str>,
 ) -> Result<ClassifyReport, ReviewQueueError> {
     let ruleset = Ruleset::load(ruleset_path)?;
+    let action_scope = PreparedReviewActionScope::new(config, queue.entries());
     let mut queue = ReviewQueue::new(queue);
     let mut report = ClassifyReport::default();
     // Stream the records one at a time by key (instance, ref):
@@ -11163,7 +11610,7 @@ pub fn classify_records(
             report.skipped_terminal += 1;
             continue;
         }
-        if !review_action_in_scope(config, queue.store.entries(), &record) {
+        if !action_scope.in_scope(&record) {
             report.skipped_out_of_scope += 1;
             continue;
         }
@@ -11622,12 +12069,13 @@ pub fn record_pending_verdicts(
     dry_run: &DryRun,
     ruleset_path: &str,
 ) -> Result<VerdictStageReport, ReviewQueueError> {
+    let action_scope = PreparedReviewActionScope::new(config, queue.entries());
     let mut queue = ReviewQueue::new(queue);
     let mut report = VerdictStageReport::default();
     let keys: Vec<(String, String, PendingGrade)> = queue
         .entries()
         .iter()
-        .filter(|r| review_action_in_scope(config, queue.store.entries(), r))
+        .filter(|r| action_scope.in_scope(r))
         .filter_map(|r| {
             r.pending_grade
                 .clone()
@@ -11933,6 +12381,7 @@ pub fn route_hotfix_fix_work(
     // The candidates are owned before the queue is mutated: the
     // review view borrows the store, so the route loop cannot
     // read it while enqueueing.
+    let action_scope = PreparedReviewActionScope::new(config, queue.entries());
     let candidates: Vec<Candidate> = queue
         .reviews()
         .iter()
@@ -11945,7 +12394,7 @@ pub fn route_hotfix_fix_work(
                 report.deferred += 1;
                 return None;
             }
-            if !review_action_in_scope(config, queue.entries(), record) {
+            if !action_scope.in_scope(record) {
                 report.deferred += 1;
                 return None;
             }
@@ -12010,7 +12459,15 @@ pub fn route_hotfix_fix_work(
             })
         })
         .collect();
+    // Entry and review indexes prepared once: the candidate
+    // loop asks per candidate, never re-scanning every entry
+    // or record per candidate. Both refresh per candidate so
+    // entries the loop appends index instead of scanning.
+    let mut entry_index = EntryIndex::prepare(queue);
+    let mut review_index = ReviewIndex::prepare(queue);
     for candidate in &candidates {
+        entry_index.refresh(queue);
+        review_index.refresh(queue);
         // A pending or in-progress entry for the same work
         // item already carries the fix work, or an update that
         // must finish first: never refresh it into a Hotfix
@@ -12025,7 +12482,7 @@ pub fn route_hotfix_fix_work(
         // for the package: a first-match lookup would skip on a
         // pending entry for another instance while this instance
         // has no fix work routed.
-        let blocked = queue.entries().iter().any(|existing| {
+        let blocked = entry_index.any_for_package(queue, &candidate.package, |existing| {
             existing.matches_work_item(&candidate.package, &candidate.instance)
                 && (existing.status == "pending"
                     || existing.status == "in_progress"
@@ -12092,8 +12549,9 @@ pub fn route_hotfix_fix_work(
                 // The fix work ran for this stamp key: mark the
                 // record so the next cycle does not route it again
                 // for the same reviewed content.
+                review_index.refresh(queue);
                 if let Some(record) =
-                    queue.find_review_mut(&candidate.instance, &candidate.reference)
+                    review_index.get_mut(queue, &candidate.instance, &candidate.reference)
                 {
                     record.fix_work_routed_key = candidate.stamp_key.clone();
                 }
@@ -12185,33 +12643,49 @@ pub struct ReviewHandoverDispatchReport {
     pub retired: usize,
 }
 
-/// Whether a grade for `key` is staged on the record for
-/// (`instance`, `reference`) in the queue file on disk: the
-/// stored grade reconciles what the in-memory queue cannot see
-/// — a CLI save that landed after this cycle's verdict stage.
-/// `None` (no store read, or no such record) is no staged
-/// grade, never an error: the caller still decides from the
-/// in-memory record.
-fn stored_grade_is_pending_for(
-    stored: &Option<Queue>,
-    instance: &str,
-    reference: &str,
-    key: &str,
-) -> bool {
-    stored
-        .as_ref()
-        .and_then(|stored| {
-            stored
-                .reviews()
-                .iter()
-                .find(|stored| stored.instance == instance && stored.reference == reference)
-        })
-        .is_some_and(|stored| {
-            stored
-                .pending_grade
-                .as_ref()
-                .is_some_and(|grade| grade.stamp_key == key)
-        })
+/// The staged grades of one stored queue snapshot, prepared
+/// for per-record questions: each record's reference identity
+/// folds once here, so the dispatch loop reads one lookup per
+/// record instead of re-scanning and re-folding every stored
+/// record per dispatch record. The first record for an
+/// identity wins, the same reading the scan gave.
+struct StoredGradeIndex {
+    stamp_keys: std::collections::HashMap<(String, String), Option<String>>,
+}
+
+impl StoredGradeIndex {
+    fn prepare(stored: &Option<Queue>) -> Self {
+        let mut stamp_keys = std::collections::HashMap::new();
+        if let Some(stored) = stored {
+            for record in stored.reviews() {
+                stamp_keys
+                    .entry((
+                        record.instance.clone(),
+                        identity_reference(&record.reference),
+                    ))
+                    .or_insert_with(|| {
+                        record
+                            .pending_grade
+                            .as_ref()
+                            .map(|grade| grade.stamp_key.clone())
+                    });
+            }
+        }
+        Self { stamp_keys }
+    }
+
+    /// Whether a grade for `key` is staged on the record for
+    /// (`instance`, `reference`) in the snapshot: the stored
+    /// grade reconciles what the in-memory queue cannot see —
+    /// a CLI save that landed after this cycle's verdict
+    /// stage. No such record is no staged grade, never an
+    /// error: the caller still decides from the in-memory
+    /// record.
+    fn is_pending(&self, instance: &str, reference: &str, key: &str) -> bool {
+        self.stamp_keys
+            .get(&(instance.to_string(), identity_reference(reference)))
+            .is_some_and(|stamp_key| stamp_key.as_deref() == Some(key))
+    }
 }
 
 /// Whether a grade for `key` is staged on the record for
@@ -12234,12 +12708,12 @@ fn stored_grade_is_pending_now(
     key: &str,
 ) -> Option<bool> {
     match Queue::open_read(queue_path) {
-        Ok(stored) => Some(stored_grade_is_pending_for(
-            &Some(stored),
-            instance,
-            reference,
-            key,
-        )),
+        // The fresh read is the point — a save landing
+        // mid-loop must be seen — but its grades still index
+        // once instead of folding during a scan.
+        Ok(stored) => {
+            Some(StoredGradeIndex::prepare(&Some(stored)).is_pending(instance, reference, key))
+        }
         Err(e) => {
             eprintln!(
                 "review queue: review handover dispatch cannot re-check the stored grade ({e}): deferring instead of replacing the handover"
@@ -12619,6 +13093,8 @@ fn dispatch_review_handovers_with_guard_hook(
     // reads as empty (nothing stored to reconcile); an
     // unreadable one logs loudly and the in-memory check below
     // still applies.
+    let action_scope = PreparedReviewActionScope::new(config, queue.entries());
+    let buckets = BucketIndex::prepare(discovery);
     let stored = match Queue::open_read(queue_path) {
         Ok(stored) => Some(stored),
         Err(e) => {
@@ -12628,6 +13104,7 @@ fn dispatch_review_handovers_with_guard_hook(
             None
         }
     };
+    let stored_grades = StoredGradeIndex::prepare(&stored);
     for (index, record) in queue.reviews().iter().enumerate() {
         // Handled by the decided-review cleanup above: the
         // retirement is already counted, so the loop skips these
@@ -12635,7 +13112,7 @@ fn dispatch_review_handovers_with_guard_hook(
         if cleaned.contains(&index) {
             continue;
         }
-        if !review_action_in_scope(config, queue.entries(), record) {
+        if !action_scope.in_scope(record) {
             report.skipped += 1;
             continue;
         }
@@ -12649,35 +13126,11 @@ fn dispatch_review_handovers_with_guard_hook(
             report.deferred += 1;
             continue;
         }
-        let Some(instance) = discovery
-            .instances
-            .iter()
-            .find(|instance| instance.alias == record.instance)
-        else {
+        if !buckets.has_instance(&record.instance) {
             report.skipped += 1;
             continue;
-        };
-        let bucket_item = instance
-            .bucket_a
-            .iter()
-            .chain(instance.bucket_b.iter())
-            .chain(instance.bucket_c.iter())
-            .chain(instance.bucket_github.iter())
-            .chain(instance.bucket_gitlab.iter())
-            .chain(
-                instance
-                    .bucket_github_by_host
-                    .values()
-                    .flat_map(|items| items.iter()),
-            )
-            .chain(
-                instance
-                    .bucket_gitlab_by_host
-                    .values()
-                    .flat_map(|items| items.iter()),
-            )
-            .find(|item| item.reference == record.reference);
-        let Some(bucket_item) = bucket_item else {
+        }
+        let Some(bucket_item) = buckets.get(&record.instance, &record.reference) else {
             report.skipped += 1;
             continue;
         };
@@ -12785,7 +13238,7 @@ fn dispatch_review_handovers_with_guard_hook(
             .pending_grade
             .as_ref()
             .is_some_and(|grade| grade.stamp_key == key)
-            || stored_grade_is_pending_for(&stored, &record.instance, &record.reference, &key)
+            || stored_grades.is_pending(&record.instance, &record.reference, &key)
         {
             eprintln!(
                 "review queue: review handover deferred for {} ({}): a grade is staged for the current stamp key",
@@ -12916,6 +13369,19 @@ fn dispatch_review_handovers_with_guard_hook(
                     // dispatch and the stale file stays on disk.
                     replace_path = Some(existing_path);
                 } else {
+                    // A superseded spelling beside the canonical
+                    // file (a legacy-casing duplicate) stays
+                    // claimable if only the fresh-write path
+                    // reaps it: reap here too, so the watcher
+                    // never claims both for one key.
+                    if !dry_run.enabled() {
+                        reap_superseded_review_handovers(
+                            handover_dir,
+                            &record.instance,
+                            &record.reference,
+                            &key,
+                        );
+                    }
                     report.already_dispatched += 1;
                     continue;
                 }
@@ -14390,10 +14856,10 @@ fn verify_canary_action(
     match kind {
         ReviewActionKind::Comment => match source.comments(&reference) {
             Ok(comments) => {
-                if comments
-                    .iter()
-                    .any(|c| comment_is_ours(forge, c, acting.as_deref(), Some(&action.id), None))
-                {
+                let prepared_acting = acting.as_deref().map(|login| forge.normalize_login(login));
+                if comments.iter().any(|c| {
+                    comment_is_ours(forge, c, prepared_acting.as_deref(), Some(&action.id), None)
+                }) {
                     None
                 } else {
                     Some("comment not on server".to_string())
@@ -14565,8 +15031,16 @@ fn verify_canary_action(
             };
             match source.comments(&reference) {
                 Ok(comments) => {
+                    let prepared_acting =
+                        acting.as_deref().map(|login| forge.normalize_login(login));
                     if !comments.iter().any(|c| {
-                        comment_is_ours(forge, c, acting.as_deref(), Some(comment_id), None)
+                        comment_is_ours(
+                            forge,
+                            c,
+                            prepared_acting.as_deref(),
+                            Some(comment_id),
+                            None,
+                        )
                     }) {
                         return Some("comment not on server".to_string());
                     }
@@ -14842,6 +15316,7 @@ impl ArmSetup {
             .into_iter()
             .cloned()
             .collect();
+        let action_scope = PreparedReviewActionScope::new(config, queue.store.entries());
         let mut targets: Vec<ReviewRecord> = queue
             .entries()
             .iter()
@@ -14851,15 +15326,25 @@ impl ArmSetup {
                     && r.status != "terminal"
                     && r.status != "escalated"
                     && r.action.as_deref() == Some(action)
-                    && review_action_in_scope(config, queue.store.entries(), r)
+                    && action_scope.in_scope(r)
                     && extra_filter(r)
             })
             .cloned()
             .collect();
-        targets.sort_by_key(|r| {
-            actionable
-                .iter()
-                .position(|a| a.instance == r.instance && a.reference == r.reference)
+        let actionable_positions: std::collections::HashMap<(String, String), usize> = actionable
+            .iter()
+            .enumerate()
+            .map(|(position, a)| {
+                (
+                    (a.instance.clone(), identity_reference(&a.reference)),
+                    position,
+                )
+            })
+            .collect();
+        targets.sort_by_cached_key(|r| {
+            actionable_positions
+                .get(&(r.instance.clone(), identity_reference(&r.reference)))
+                .copied()
                 .unwrap_or(usize::MAX)
         });
         if !arm_has_work(&targets, kind, budget, queue) {
@@ -15364,11 +15849,14 @@ fn reviewer_names(reviewer: &str, asked: &str) -> bool {
 fn comment_is_ours(
     forge: ForgeKind,
     comment: &ReviewComment,
-    acting: Option<&str>,
+    prepared_acting: Option<&str>,
     id: Option<&str>,
     body: Option<&str>,
 ) -> bool {
-    acting.is_some_and(|login| forge.logins_equal(login, &comment.author))
+    // `prepared_acting` is the acting login folded once per
+    // arm (`ForgeKind::normalize_login`), never re-folded
+    // per comment.
+    prepared_acting.is_some_and(|login| forge.login_matches_prepared(&comment.author, login))
         && (id.is_some_and(|id| comment.id.to_string() == id)
             || (comment.body.starts_with("freshcrab triage: ")
                 && comment.parent_id.is_none()
@@ -16131,9 +16619,12 @@ pub fn comment_on(
         // is deferred to the next run; the record below is
         // skipped by the budget check instead.
         if !budget.canary_pending(ReviewActionKind::Comment, queue)
-            && let Some(existing) = server_comments
-                .iter()
-                .find(|c| comment_is_ours(forge, c, acting.as_deref(), None, Some(&body)))
+            && let Some(existing) = {
+                let prepared_acting = acting.as_deref().map(|login| forge.normalize_login(login));
+                server_comments.iter().find(|c| {
+                    comment_is_ours(forge, c, prepared_acting.as_deref(), None, Some(&body))
+                })
+            }
         {
             queue.record_action(
                 instance_alias,
@@ -17746,9 +18237,13 @@ pub fn accept_trivial_on(
             // run; the record below is skipped by the budget
             // check instead.
             if !budget.canary_pending(ReviewActionKind::Accept, queue)
-                && let Some(existing) = server_comments
-                    .iter()
-                    .find(|c| comment_is_ours(forge, c, acting.as_deref(), None, Some(&body)))
+                && let Some(existing) = {
+                    let prepared_acting =
+                        acting.as_deref().map(|login| forge.normalize_login(login));
+                    server_comments.iter().find(|c| {
+                        comment_is_ours(forge, c, prepared_acting.as_deref(), None, Some(&body))
+                    })
+                }
             {
                 queue.record_action(
                     instance_alias,
@@ -23478,12 +23973,7 @@ mod tests {
         // The grade is durable on disk — staged after the
         // publication, for the next cycle's verdict stage.
         let stored = Queue::open_read(&path).unwrap();
-        assert!(stored_grade_is_pending_for(
-            &Some(stored),
-            "default",
-            "obs:42",
-            &key
-        ));
+        assert!(StoredGradeIndex::prepare(&Some(stored)).is_pending("default", "obs:42", &key));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(format!("{path}.guard.lock"));
@@ -27669,6 +28159,44 @@ mod tests {
     }
 
     #[test]
+    fn discovery_search_plan_nested_entry_scopes_no_obs_search() {
+        // A nested GitLab path names no OBS target (exactly
+        // one slash there), so it scopes no OBS global search;
+        // a queued repository still can admit a contributor
+        // submission, so the search runs while one is queued.
+        let config = Config {
+            packages: vec!["group/sub/project".to_string()],
+            ..Config::default()
+        };
+        let queued = BTreeSet::new();
+        assert!(discovery_search_plan(PullRequestBackend::Obs, &config, &queued).is_empty());
+        assert!(discovery_search_plan(PullRequestBackend::Gitea, &config, &queued).is_empty());
+        let queued: BTreeSet<String> = ["openSUSE:Factory/tmux".to_string()].into_iter().collect();
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Obs, &config, &queued),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn discovery_search_plan_exclusion_folds_on_gitea_arm() {
+        // An exclusion spelled in another case scopes no
+        // Gitea search: admission would exclude everything
+        // it lists. The OBS arm stays exact.
+        let config = Config {
+            packages: vec!["openSUSE/foo".to_string()],
+            exclusions: vec!["FOO".to_string()],
+            ..Config::default()
+        };
+        let queued = BTreeSet::new();
+        assert!(discovery_search_plan(PullRequestBackend::Gitea, &config, &queued).is_empty());
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Obs, &config, &queued),
+            vec![None]
+        );
+    }
+
+    #[test]
     fn maintenance_and_pool_exclusions() {
         assert!(is_maintenance_target("openSUSE:Maintenance:1234/foo"));
         assert!(is_maintenance_target("openSUSE:Leap:15.6:Update/foo"));
@@ -30436,6 +30964,981 @@ mod tests {
         assert_eq!(report.unresolved, 1);
         assert_eq!(report.in_scope, 0);
         assert!(queue.find("default", "gitea:openSUSE/foo#9").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_search_failure_rechecks_known_records() {
+        // A failed search (the live Gitea arm fails
+        // `search_too_broad` every cycle) must not strand the
+        // records already known: they re-check by id, so a
+        // declined record still terminal-marks and an open one
+        // still refreshes, while the search error stands.
+        let path = tmp_path("search-fail-recheck");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:1", "default", "obs", "bump foo", "someone", None,
+        ));
+        queue.upsert(ReviewRecord::new(
+            "obs:2", "default", "obs", "bump foo", "someone", None,
+        ));
+        let config = test_config();
+        let source = FakeSource::new(vec![])
+            .with_search_error(err(ErrorKind::ServerError, "search_too_broad"))
+            .with_show(
+                "obs:1",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(1),
+                    PullRequestStatus::Open,
+                    "devel:foo/foo",
+                    None,
+                )),
+            )
+            .with_show(
+                "obs:2",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(2),
+                    PullRequestStatus::Declined,
+                    "devel:foo/foo",
+                    None,
+                )),
+            );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert!(report.error.is_some(), "search error stands: {report:?}");
+        assert_eq!(report.searched, 0);
+        assert_eq!(report.terminal_marked, 1);
+        assert_eq!(queue.find("default", "obs:2").unwrap().status, "terminal");
+        assert_ne!(queue.find("default", "obs:1").unwrap().status, "terminal");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_search_auth_failure_rechecks_nothing() {
+        // A rejected credential is never re-presented for the
+        // re-check reads: the known records count unresolved and
+        // no show runs.
+        let path = tmp_path("search-auth-recheck");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:1", "default", "obs", "bump foo", "someone", None,
+        ));
+        let config = test_config();
+        let source = FakeSource::new(vec![])
+            .with_search_error(err(ErrorKind::AuthFailed, "bad token"))
+            .with_show(
+                "obs:1",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(1),
+                    PullRequestStatus::Declined,
+                    "devel:foo/foo",
+                    None,
+                )),
+            );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert!(report.error.is_some());
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(report.unresolved, 1);
+        assert!(source.shown().is_empty(), "shown: {:?}", source.shown());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_search_auth_failure_reads_no_detail() {
+        // One repo answers, the next repo's search rejects the
+        // credential: the arm stops there. The already-listed
+        // summaries count unresolved and no detail show
+        // re-presents the rejected credential, the same stop
+        // the by-id re-check keeps.
+        let path = tmp_path("search-auth-detail");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["openSUSE/foo".to_string(), "openSUSE/bar".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            "bump foo",
+            "openSUSE/foo",
+        )])
+        .with_search_error_on_call(2, err(ErrorKind::AuthFailed, "bad token"))
+        .with_show(
+            "gitea:openSUSE/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert!(report.error.is_some(), "search error stands: {report:?}");
+        assert_eq!(report.searched, 1);
+        assert_eq!(report.unresolved, 1);
+        assert!(source.shown().is_empty(), "shown: {:?}", source.shown());
+        assert!(queue.find("default", "gitea:openSUSE/foo#7").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_search_rate_limit_reads_no_detail_or_recheck() {
+        // One repo answers, the next repo's search is
+        // rate-limited: the arm stops there. The listed summary
+        // and the known record count unresolved; no detail or
+        // re-check show presents against the exhausted quota.
+        let path = tmp_path("search-rate-detail");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "gitea:openSUSE/baz#9",
+            "default",
+            "gitea",
+            "bump baz",
+            "someone",
+            None,
+        ));
+        let mut config = test_config();
+        config.packages = vec!["openSUSE/foo".to_string(), "openSUSE/bar".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            "bump foo",
+            "openSUSE/foo",
+        )])
+        .with_search_error_on_call(2, err(ErrorKind::RateLimited, "http status: 429"))
+        .with_show(
+            "gitea:openSUSE/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        )
+        .with_show(
+            "gitea:openSUSE/baz#9",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "baz".to_string(),
+                    number: 9,
+                },
+                PullRequestStatus::Declined,
+                "openSUSE/baz",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert!(report.error.is_some(), "search error stands: {report:?}");
+        assert_eq!(report.searched, 1);
+        assert_eq!(report.unresolved, 2, "{report:?}");
+        assert_eq!(report.terminal_marked, 0);
+        assert!(source.shown().is_empty(), "shown: {:?}", source.shown());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_detail_rate_limit_stops_the_arm() {
+        // The first detail show is rate-limited: the second
+        // listed summary is never shown and counts unresolved
+        // with the first.
+        let path = tmp_path("detail-rate-stop");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["openSUSE/foo".to_string()];
+        let source = FakeSource::new(vec![
+            summary(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                "bump foo",
+                "openSUSE/foo",
+            ),
+            summary(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 8,
+                },
+                "bump bar",
+                "openSUSE/foo",
+            ),
+        ])
+        .with_show(
+            "gitea:openSUSE/foo#7",
+            Err(err(ErrorKind::RateLimited, "http status: 429")),
+        )
+        .with_show(
+            "gitea:openSUSE/foo#8",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 8,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.unresolved, 2, "{report:?}");
+        assert_eq!(source.shown(), vec!["gitea:openSUSE/foo#7".to_string()]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_recheck_rate_limit_stops_the_arm() {
+        // The first stored re-check is rate-limited: the rest
+        // are never shown and count unresolved with it.
+        let path = tmp_path("recheck-rate-stop");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        for reference in ["obs:70", "obs:71", "obs:72"] {
+            queue.upsert(ReviewRecord::new(
+                reference,
+                "default",
+                "obs",
+                "old title",
+                "someone",
+                None,
+            ));
+        }
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:70",
+                Err(err(ErrorKind::RateLimited, "http status: 429")),
+            )
+            .with_show(
+                "obs:71",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(71),
+                    PullRequestStatus::Declined,
+                    "devel:foo/foo",
+                    None,
+                )),
+            )
+            .with_show(
+                "obs:72",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(72),
+                    PullRequestStatus::Declined,
+                    "devel:foo/foo",
+                    None,
+                )),
+            );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.unresolved, 3, "{report:?}");
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(source.shown(), vec!["obs:70".to_string()]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_refusal_counts_unvisited_rechecks() {
+        // A forbidden or rate-limited first bug read stops the
+        // re-check arm: the API key is not presented for the
+        // remaining bugs, which count unresolved with the first.
+        for status in [403, 429] {
+            let _ = crate::error::take_auth_rejection();
+            let path = tmp_path(&format!("bug-recheck-refusal-{status}"));
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            for id in [1234567, 1234568, 1234569] {
+                queue.upsert(bug_record(&format!("bugzilla:{id}"), "CONFIRMED"));
+            }
+            let config = bugwarden_config();
+            let keyed = |id: u64| {
+                format!(
+                    "{}&{}={}",
+                    crate::sources::bugwarden::bug_url(id),
+                    "Bugzilla_api_key",
+                    "secret-key-9"
+                )
+            };
+            let http = FakeHttpClient::new()
+                .with_status(&keyed(1234567), status, "refused")
+                .with(
+                    &keyed(1234568),
+                    &bug_json(
+                        1234568,
+                        "IN_PROGRESS",
+                        "alice@example.com",
+                        "openSUSE Tumbleweed",
+                        "foo",
+                    ),
+                )
+                .with(
+                    &keyed(1234569),
+                    &bug_json(
+                        1234569,
+                        "IN_PROGRESS",
+                        "alice@example.com",
+                        "openSUSE Tumbleweed",
+                        "foo",
+                    ),
+                );
+            let report = discover_bugwarden(
+                &http,
+                &config,
+                &mut queue,
+                &dry(),
+                Some("secret-key-9".to_string()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(report.searched, 3, "status {status}");
+            assert_eq!(report.unresolved, 3, "status {status}: {report:?}");
+            assert_eq!(report.in_scope, 0, "status {status}");
+            assert_eq!(http.gets().len(), 1, "status {status}: key re-presented");
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
+    }
+
+    #[test]
+    fn discover_on_gitea_bare_packages_skips_global_search() {
+        // Bare package names watch nothing in the review queue,
+        // so the Gitea arm runs no global search (the live arm
+        // fails `search_too_broad` every cycle); known records
+        // still re-check by id.
+        let path = tmp_path("gitea-bare-skip");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "gitea:openSUSE/foo#7",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            None,
+        ));
+        let mut config = test_config();
+        config.packages = vec!["tmux".to_string(), "geectl".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "bar".to_string(),
+                number: 8,
+            },
+            "unwatched",
+            "",
+        )])
+        .with_show(
+            "gitea:openSUSE/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Merged,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert!(
+            source.searches().is_empty(),
+            "searches: {:?}",
+            source.searches()
+        );
+        assert_eq!(report.searched, 0);
+        assert!(report.error.is_none(), "report: {report:?}");
+        assert_eq!(report.terminal_marked, 1);
+        assert!(queue.find("default", "gitea:openSUSE/bar#8").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_gitea_qualified_repos_scope_the_search() {
+        // A qualified watch entry scopes the Gitea search to
+        // that repo; an OBS-shaped entry (colon project) scopes
+        // no Gitea search.
+        let path = tmp_path("gitea-repo-scope");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["openSUSE/foo".to_string(), "devel:foo/foo".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            "bump foo",
+            "",
+        )])
+        .with_show(
+            "gitea:openSUSE/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        let searches = source.searches();
+        assert_eq!(searches.len(), 1, "searches: {searches:?}");
+        assert_eq!(
+            searches[0].0.repo,
+            Some(("openSUSE".to_string(), "foo".to_string()))
+        );
+        assert_eq!(report.in_scope, 1);
+        assert!(queue.find("default", "gitea:openSUSE/foo#7").is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_obs_bare_packages_without_queued_skips_search() {
+        // Bare names with no queued repository admit nothing on
+        // the OBS arm either: no global search, known records
+        // and own filings re-check by id.
+        let path = tmp_path("obs-bare-skip");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:2", "default", "obs", "bump foo", "someone", None,
+        ));
+        let mut config = test_config();
+        config.packages = vec!["tmux".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Obs(3),
+            "unwatched",
+            "devel:foo/foo",
+        )])
+        .with_show(
+            "obs:2",
+            Ok(fake_pr(
+                PullRequestRef::Obs(2),
+                PullRequestStatus::Declined,
+                "devel:foo/foo",
+                None,
+            )),
+        )
+        .with_show(
+            "obs:99",
+            Ok(fake_pr(
+                PullRequestRef::Obs(99),
+                PullRequestStatus::Open,
+                "devel:gcc/gcc",
+                None,
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[OwnFiling::Obs {
+                filing_url: OBS_FILING_URL.to_string(),
+                id: 99,
+            }],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert!(
+            source.searches().is_empty(),
+            "searches: {:?}",
+            source.searches()
+        );
+        assert_eq!(report.terminal_marked, 1);
+        assert_eq!(report.new_records, 1);
+        assert!(queue.find("default", "obs:3").is_none());
+        assert!(
+            queue.find("default", "obs:99").is_some(),
+            "own filing discovered by id"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_own_filing_case_variant_terminal_not_rechecked() {
+        // A terminal record stored under the server's case is
+        // the same filing as an own filing stored under the
+        // `sr_id` case: the by-id re-check must not re-show it
+        // every cycle.
+        let path = tmp_path("own-case-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "gitea:openSUSE/foo#7",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            None,
+        );
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        let mut config = test_config();
+        config.packages = vec!["tmux".to_string()];
+        let source = FakeSource::new(vec![]);
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[OwnFiling::Gitea {
+                instance_url: test_instance().url.clone(),
+                owner: "opensuse".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            }],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert!(source.shown().is_empty(), "shown: {:?}", source.shown());
+        assert_eq!(report.unresolved, 0, "report: {report:?}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_own_filing_case_variant_open_rechecked_once() {
+        // The open-record twin: the stored record already
+        // re-checks under its own handle, so the case-variant
+        // own filing adds no second show.
+        let path = tmp_path("own-case-open");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "gitea:openSUSE/foo#7",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            None,
+        ));
+        let mut config = test_config();
+        config.packages = vec!["tmux".to_string()];
+        let source = FakeSource::new(vec![]).with_show(
+            "gitea:openSUSE/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[OwnFiling::Gitea {
+                instance_url: test_instance().url.clone(),
+                owner: "opensuse".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            }],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(source.shown(), vec!["gitea:openSUSE/foo#7".to_string()]);
+        assert_eq!(report.unresolved, 0, "report: {report:?}");
+        assert_eq!(queue.entries().len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_own_case_record_then_search_canonical_no_duplicate() {
+        // geectl show echoes the requested owner/repo case, so
+        // the by-id re-check creates the record under the
+        // sr_id case; a later search lists the server case.
+        // One pull request, one record: the queue identity
+        // folds Gitea case.
+        let path = tmp_path("own-case-no-dup");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["tmux".to_string()];
+        let filing = [OwnFiling::Gitea {
+            instance_url: test_instance().url.clone(),
+            owner: "opensuse".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        }];
+        let source = FakeSource::new(vec![]).with_show(
+            "gitea:opensuse/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "opensuse".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &filing,
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(queue.entries().len(), 1);
+        config.packages = vec![];
+        let source2 = FakeSource::new(vec![summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            "bump foo",
+            "",
+        )])
+        .with_show(
+            "gitea:openSUSE/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source2,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &filing,
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(queue.entries().len(), 1, "case-variant duplicate records");
+        assert_eq!(report.new_records, 0, "report: {report:?}");
+        assert_eq!(report.updated_records, 1, "report: {report:?}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_own_terminal_no_record_settles() {
+        // A terminal own filing with no record yet stores a
+        // terminal record: the append dedup settles on it, so
+        // the filing is not re-shown every cycle.
+        let path = tmp_path("own-term-norec");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["tmux".to_string()];
+        let filing = [OwnFiling::Gitea {
+            instance_url: test_instance().url.clone(),
+            owner: "opensuse".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        }];
+        let source = FakeSource::new(vec![]).with_show(
+            "gitea:opensuse/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "opensuse".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Merged,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &filing,
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.terminal_marked, 1, "report: {report:?}");
+        assert_eq!(queue.entries().len(), 1);
+        assert_eq!(queue.entries()[0].status, "terminal");
+        // First seen as terminal: the record still carries the
+        // credential source the open branch would have set.
+        assert_eq!(
+            queue.entries()[0].credential_ref,
+            "gitea:default:GEECTL_GITEA_TOKEN"
+        );
+        discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &filing,
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(source.shown().len(), 1, "terminal filing re-shown");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_own_gone_no_record_settles() {
+        // The NotFound twin: an own filing the server no
+        // longer serves, with no record yet, stores a bare
+        // terminal record and settles.
+        let path = tmp_path("own-gone-norec");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["tmux".to_string()];
+        let source = FakeSource::new(vec![]);
+        let filing = [OwnFiling::Obs {
+            filing_url: OBS_FILING_URL.to_string(),
+            id: 99,
+        }];
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &filing,
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.terminal_marked, 1, "report: {report:?}");
+        assert_eq!(queue.entries().len(), 1);
+        assert_eq!(queue.entries()[0].status, "terminal");
+        // The NotFound twin carries the credential source too.
+        assert_eq!(
+            queue.entries()[0].credential_ref,
+            "obs:default:GEECTL_OBS_USERNAME"
+        );
+        discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &filing,
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(source.shown().len(), 1, "gone filing re-shown");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_case_variant_packages_search_once() {
+        // Case-variant watch entries name one Gitea repo: one
+        // search, no duplicate-row unresolved.
+        let path = tmp_path("case-variant-search");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["openSUSE/foo".to_string(), "opensuse/foo".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            "bump foo",
+            "",
+        )])
+        .with_show(
+            "gitea:openSUSE/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(source.searches().len(), 1);
+        assert_eq!(report.unresolved, 0, "report: {report:?}");
+        assert_eq!(queue.entries().len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_gitea_watch_entry_case_variant_admits() {
+        // A watch entry spelled in another case names the
+        // repo the server lists: admission folds Gitea case.
+        let path = tmp_path("gitea-watch-case");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["opensuse/foo".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            "bump foo",
+            "",
+        )])
+        .with_show(
+            "gitea:openSUSE/foo#7",
+            Ok(fake_pr(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                PullRequestStatus::Open,
+                "openSUSE/foo",
+                Some("factory"),
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.in_scope, 1, "report: {report:?}");
+        assert_eq!(queue.entries().len(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -33479,10 +34982,10 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[OwnFiling::Obs {
+            &OwnFilingIdentities::prepare(&[OwnFiling::Obs {
                 filing_url: OBS_FILING_URL.to_string(),
                 id: 123,
-            }],
+            }]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -33536,7 +35039,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -33616,7 +35119,7 @@ mod tests {
             &maintainer,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&maintainer),
             &GroupMembershipCache::new(),
@@ -33651,7 +35154,7 @@ mod tests {
             &not_maintainer,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&not_maintainer),
             &GroupMembershipCache::new(),
@@ -33684,7 +35187,7 @@ mod tests {
             &nobody,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&nobody),
             &GroupMembershipCache::new(),
@@ -33717,7 +35220,7 @@ mod tests {
             &failed,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&failed),
             &GroupMembershipCache::new(),
@@ -33742,7 +35245,7 @@ mod tests {
             &group_member,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&group_member),
             &GroupMembershipCache::new(),
@@ -33760,7 +35263,7 @@ mod tests {
             &expansion_failed,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&expansion_failed),
             &GroupMembershipCache::new(),
@@ -33794,7 +35297,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut directory,
             &memberships,
@@ -33804,7 +35307,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut directory,
             &memberships,
@@ -33837,7 +35340,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -33852,6 +35355,71 @@ mod tests {
         // No build answers: the build reads unknown, never green.
         assert_eq!(snapshot.build.status, "unknown");
         assert!(!snapshot.read_errors.is_empty());
+    }
+
+    #[test]
+    fn read_signals_exclusion_reads_forge_identity() {
+        // Admission and the search plan fold exclusions on
+        // Gitea, so the signal snapshot must too: a Gitea
+        // record targeting openSUSE/foo with exclusion FOO
+        // records is_excluded, or a ruleset hold on
+        // package.is_excluded never fires. OBS stays exact:
+        // the same exclusion does not exclude OBS foo.
+        let config = Config {
+            exclusions: vec!["FOO".to_string()],
+            ..Config::default()
+        };
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "gitea:openSUSE/foo#7",
+                Ok(fake_pr(
+                    PullRequestRef::Gitea {
+                        owner: "openSUSE".to_string(),
+                        repo: "foo".to_string(),
+                        number: 7,
+                    },
+                    PullRequestStatus::Open,
+                    "openSUSE/foo",
+                    Some("main"),
+                )),
+            )
+            .with_diff("gitea:openSUSE/foo#7", Ok(BUMP_DIFF.to_string()));
+        let record = signal_record("gitea:openSUSE/foo#7", "gitea");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &config,
+            &OwnFilingIdentities::prepare(&[]),
+            "test-token",
+            &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
+        );
+        assert_eq!(snapshot.package.is_excluded, Some(true));
+
+        let source = FakeSource::new(vec![])
+            .with_obs_request(124, Ok(obs_request_single_submit(124)))
+            .with_show(
+                "obs:124",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(124),
+                    PullRequestStatus::Open,
+                    "devel:foo/foo",
+                    None,
+                )),
+            )
+            .with_diff("obs:124", Ok(BUMP_DIFF.to_string()))
+            .with_maintainers("devel:foo", "foo", Ok(vec![]));
+        let record = signal_record("obs:124", "obs");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &config,
+            &OwnFilingIdentities::prepare(&[]),
+            "test-token",
+            &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
+        );
+        assert_eq!(snapshot.package.is_excluded, Some(false));
     }
 
     #[test]
@@ -33895,7 +35463,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -33914,7 +35482,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -33955,7 +35523,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -33983,7 +35551,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34070,7 +35638,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34139,7 +35707,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34169,7 +35737,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34206,7 +35774,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34229,7 +35797,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34254,7 +35822,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34277,7 +35845,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34311,7 +35879,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),
@@ -34384,7 +35952,7 @@ mod tests {
             source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(source),
             &GroupMembershipCache::new(),
@@ -34403,7 +35971,7 @@ mod tests {
             source,
             &record,
             &test_config(),
-            own_filings,
+            &OwnFilingIdentities::prepare(own_filings),
             "test-token",
             &mut GroupDirectory::new(source),
             &GroupMembershipCache::new(),
@@ -45766,7 +47334,7 @@ mod tests {
             &source,
             &record,
             &test_config(),
-            &[],
+            &OwnFilingIdentities::prepare(&[]),
             "test-token",
             &mut GroupDirectory::new(&source),
             &GroupMembershipCache::new(),

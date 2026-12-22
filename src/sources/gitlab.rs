@@ -27,10 +27,10 @@
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollLedger, PollPage,
-    PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, best_effort_identity,
-    gitlab_handle, is_own_item, parse_failure_description, parse_list_rows, reject_non_bare_host,
-    row_admission,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PartialPoll, PollLedger,
+    PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem,
+    best_effort_identity, gitlab_handle, is_own_item, parse_failure_description, parse_list_rows,
+    reject_non_bare_host, row_admission,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -260,6 +260,11 @@ impl ForgeSource for GitLabSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        // The admit-nothing guard runs first, configured or
+        // not: no credential presented, empty truncated page.
+        if scope.admit_none {
+            return Ok(PollPage::empty());
+        }
         let Some(token) = self.token.as_deref() else {
             return Err(SourceError::NotConfigured(self.no_token_reason()));
         };
@@ -284,6 +289,11 @@ impl ForgeSource for GitLabSource<'_> {
         // limit, so the acting user's own items never starve the
         // discovery leg of foreign rows.
         let identity = best_effort_identity("gitlab", self.fetch_identity(token))?;
+        // Folded once per poll: every row's own check reads
+        // the prepared identity, never re-folds the user.
+        let prepared_identity = identity
+            .as_deref()
+            .map(|id| ForgeKind::GitLab.normalize_login(id));
         // The poll asks for one more than the limit per page and
         // reports truncated when more foreign in-scope items
         // arrive than the limit takes, so a count of exactly the
@@ -301,18 +311,34 @@ impl ForgeSource for GitLabSource<'_> {
         // it. The sweep is capped at MAX_POLL_PAGES pages: a busy
         // instance must not turn one poll into an unbounded sweep,
         // and hitting the cap reports truncated (more may exist).
+        let prepared_scope = scope.prepare(ForgeKind::GitLab);
         let mut ledger = PollLedger::new(scope);
         let page_size = ledger.probe_page_size(GITLAB_MAX_PER_PAGE);
         let mut items: Vec<SourceItem> = Vec::new();
         let mut dedup: RowDedup<(u64, u64)> = RowDedup::new();
         let mut pages: u32 = 0;
         let mut page: u32 = 1;
+        // The shared partial-failure rule: a later page
+        // failing keeps the pages that answered (truncated);
+        // the first page failing reads as the failure.
+        let mut partial = PartialPoll::new();
         loop {
             if pages >= MAX_POLL_PAGES {
                 ledger.note_truncated();
                 break;
             }
-            let (mrs, skipped_row, raw_rows) = self.fetch_mrs(token, page, page_size)?;
+            let (mrs, skipped_row, raw_rows) = match self.fetch_mrs(token, page, page_size) {
+                Ok(fetched) => {
+                    partial.note_answered();
+                    fetched
+                }
+                Err(error) => {
+                    eprintln!("gitlab: list page {page} failed ({error})");
+                    ledger.note_truncated();
+                    partial.note_failure(error)?;
+                    break;
+                }
+            };
             pages += 1;
             ledger.note_skipped_row(skipped_row);
             let exhausted = raw_rows < page_size as usize;
@@ -342,7 +368,7 @@ impl ForgeSource for GitLabSource<'_> {
                 {
                     continue;
                 }
-                if !scope.admits(&target) {
+                if !prepared_scope.admits(&target) {
                     continue;
                 }
                 // Admission backstop: the list asks for opened
@@ -365,7 +391,7 @@ impl ForgeSource for GitLabSource<'_> {
                 }
                 ledger.count_row(is_own_item(
                     ForgeKind::GitLab,
-                    identity.as_deref(),
+                    prepared_identity.as_deref(),
                     mr.author.username.as_str(),
                 ));
                 dedup.mark_kept((mr.project_id, mr.iid));
@@ -402,12 +428,17 @@ impl ForgeSource for GitLabSource<'_> {
             }
             page = page.saturating_add(1);
         }
+        partial.finish()?;
         // The limit bounds foreign items only: the acting user's
         // own items ride along past it (they are dropped by the
         // discovery leg before its cap, and the queue keys them
         // like any item).
         ledger.retain_foreign(&mut items, |item| {
-            is_own_item(ForgeKind::GitLab, identity.as_deref(), item.author.as_str())
+            is_own_item(
+                ForgeKind::GitLab,
+                prepared_identity.as_deref(),
+                item.author.as_str(),
+            )
         });
         Ok(ledger.finish(items))
     }
@@ -465,6 +496,50 @@ mod tests {
             })
             .collect();
         format!("[{}]", mrs.join(","))
+    }
+
+    #[test]
+    fn poll_page_failure_keeps_pages_that_answered() {
+        // A later page failing does not discard the pages that
+        // answered: their rows stand and the page truncates.
+        // The first page failing reads as the failure.
+        let scope = PollScope {
+            limit: Some(1),
+            ..PollScope::default()
+        };
+        let body = r#"[
+            {"iid": 7, "project_id": 42, "title": "foreign", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!7"}},
+            {"iid": 8, "project_id": 42, "title": "own", "state": "opened", "author": {"username": "octocat"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!8"}}
+        ]"#;
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(2), body)
+            .with_status(&mrs_url_page(2, 2), 500, "boom");
+        let source = new_source(&http);
+        let page = source.poll(&scope).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.truncated);
+
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with_status(&mrs_url(2), 500, "boom");
+        let source = new_source(&http);
+        assert!(matches!(source.poll(&scope), Err(SourceError::Down(_))));
+    }
+
+    #[test]
+    fn poll_admit_none_searches_nothing() {
+        let http = FakeHttpClient::new();
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated, "admit-nothing never reads complete");
+        assert!(http.bearer_gets().is_empty());
+        let unconfigured = GitLabSource::new(&http, HOST, None);
+        let page = unconfigured.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+        assert!(http.bearer_gets().is_empty());
     }
 
     #[test]
@@ -685,13 +760,13 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_reads_down_with_fixed_string() {
+    fn rate_limit_reads_typed_with_fixed_string() {
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with_status(&mrs_url(GITLAB_MAX_PER_PAGE), 429, "too many requests");
         let source = new_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert!(matches!(err, SourceError::Down(_)));
+        assert!(matches!(err, SourceError::RateLimited(_)));
         let text = err.to_string();
         assert_eq!(text, "source down: gitlab rate limit reached");
         assert!(!text.contains(TOKEN));

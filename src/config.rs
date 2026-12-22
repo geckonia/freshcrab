@@ -39,7 +39,7 @@
 //! allows neither reading. Such values fail fast like any other
 //! invalid value.
 
-use crate::ident::last_segment_package;
+use crate::ident::{IdentityMembership, identity_reference, last_segment_package};
 use crate::sources::ForgeKind;
 use crate::target::Target;
 use crate::url::{HttpsBaseError, raw_authority, validate_https_base};
@@ -192,6 +192,42 @@ impl Priority {
 pub struct PriorityOverride {
     pub handle: String,
     pub priority: Priority,
+}
+
+/// The priority overrides prepared for per-row questions: each
+/// handle's identity folds once here, so a dispatch sort or a
+/// row listing never re-scans and re-folds the override list
+/// per entry. The first override for an identity wins, the
+/// same reading the list scan gave.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PreparedPriorityOverrides {
+    by_identity: BTreeMap<String, Priority>,
+}
+
+impl PreparedPriorityOverrides {
+    /// The override for `handle`, if one is configured: a
+    /// folding-forge handle spelled in another case names the
+    /// same item; OBS and bare package handles stay exact
+    /// (`identity_reference`).
+    pub fn get(&self, handle: &str) -> Option<Priority> {
+        self.by_identity.get(&identity_reference(handle)).copied()
+    }
+
+    /// The priority class `handle` dispatches as: its override
+    /// when one is configured, else `default`.
+    pub fn effective(&self, handle: &str, default: Priority) -> Priority {
+        self.get(handle).unwrap_or(default)
+    }
+
+    /// The effective priority of one item and whether an
+    /// override names it — one lookup, so the caller never
+    /// reads the override twice.
+    pub fn effective_with_override(&self, handle: &str, default: Priority) -> (Priority, bool) {
+        match self.get(handle) {
+            Some(priority) => (priority, true),
+            None => (default, false),
+        }
+    }
 }
 
 /// One per-package watcher override (the `package_overrides:`
@@ -855,6 +891,133 @@ impl Default for Config {
     }
 }
 
+/// The watch scope for one forge, prepared for per-row
+/// questions: the package list, the exclusions, and the Jira
+/// project list fold once here, so admission, the search
+/// plan, the signal snapshot, and every per-record scope
+/// check read set membership instead of re-scanning and
+/// re-folding the configured lists per row. A loop asking
+/// once per row prepares once (`Config::prepare_scope`) and
+/// reads this; the one-question `Config` predicates prepare
+/// on the spot and delegate, so the scope rule lives once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedWatchScope {
+    forge: ForgeKind,
+    packages: IdentityMembership,
+    exclusions: IdentityMembership,
+    jira_projects: std::collections::BTreeSet<String>,
+}
+
+impl PreparedWatchScope {
+    /// The forge whose identity rule this scope reads.
+    pub fn forge(&self) -> ForgeKind {
+        self.forge
+    }
+
+    /// True when the configured package list is empty: the
+    /// broad default, which watches everything the exclusions
+    /// do not name.
+    pub fn packages_empty(&self) -> bool {
+        self.packages.is_empty()
+    }
+
+    /// True when the package list names `name` under the
+    /// forge's identity rule — a qualified entry, or the bare
+    /// package of already-bound work.
+    pub fn packages_contain(&self, name: &str) -> bool {
+        self.packages.contains(name)
+    }
+
+    /// True when the exclusions name `name` under the forge's
+    /// identity rule: an exclusion spelled in another case
+    /// excludes the GitHub/Gitea/GitLab package it names,
+    /// while OBS and every other forge stay exact. The one
+    /// exclusion match admission, the search plan, the
+    /// signal snapshot, and the bare-package scope read, so
+    /// no site can exclude at ingest and record not-excluded
+    /// in the snapshot a ruleset hold reads.
+    pub fn excludes_name(&self, name: &str) -> bool {
+        self.exclusions.contains(name)
+    }
+
+    /// True if the bare package is in scope: watched and not
+    /// excluded. The bare package is an OBS package name, so
+    /// the prepared scope for this reading is the OBS one and
+    /// the match stays exact.
+    pub fn watched(&self, package: &str) -> bool {
+        !self.excludes_name(package) && (self.packages_empty() || self.packages.contains(package))
+    }
+
+    /// True when `repository` names an unexcluded package: a
+    /// repository names a package when it carries at least one
+    /// slash and no empty segment (a leading or trailing slash
+    /// names no project or package, and an empty segment names
+    /// none either), and the exclusions do not name that
+    /// package. The target half of `repository_in_scope`, for
+    /// callers deciding the bound-package half from prepared
+    /// facts instead of one name.
+    pub fn repository_target_admissible(&self, repository: &str) -> bool {
+        let package = last_segment_package(repository);
+        !package.is_empty() && !self.excludes_name(package)
+    }
+
+    /// True when a qualified target repository is in scope:
+    /// `project/package` on OBS, `owner/repo` on Gitea and
+    /// GitHub, the project full path on GitLab. The package
+    /// is the last segment; the match is on the whole
+    /// repository, never on the bare package name — a watched
+    /// `foo` must not admit `attacker/foo`. Only already-bound
+    /// work may also match its bare package (`work_package`).
+    /// The broad default (an empty package list) watches
+    /// everything except the exclusions, matched on the bare
+    /// package name. A GitHub/Gitea/GitLab owner/repo folds
+    /// case; OBS names stay exact.
+    pub fn repository_in_scope(&self, repository: &str, work_package: Option<&str>) -> bool {
+        if work_package.is_some_and(|name| name.is_empty() || name.contains('/'))
+            || !self.repository_target_admissible(repository)
+        {
+            return false;
+        }
+        if work_package.is_some_and(|name| self.excludes_name(name)) {
+            return false;
+        }
+        self.packages_empty()
+            || self.packages.contains(repository)
+            || work_package.is_some_and(|name| self.packages.contains(name))
+    }
+
+    /// True when a bug target is in scope: bugs carry a
+    /// `product/component` target, never an OBS
+    /// `project/package`, so the package list cannot name
+    /// them — only the exclusions list applies, on the
+    /// component name (the last segment).
+    pub fn watched_bug(&self, target: &str) -> bool {
+        let Some(component) = target.rsplit('/').next() else {
+            return false;
+        };
+        !component.is_empty() && !self.excludes_name(component)
+    }
+
+    /// True when `target` is in scope on this scope's forge:
+    /// the ingest-side reading of the one per-forge scope
+    /// rule (`Config::forge_scope`) — the poll side reads the
+    /// same rule through `scope_for_forge`, so the two halves
+    /// cannot disagree about which list governs a forge.
+    pub fn admits_target(&self, target: &str) -> bool {
+        match self.forge {
+            ForgeKind::Bugwarden => self.watched_bug(target),
+            ForgeKind::Redmine => !target.trim().is_empty() && !self.excludes_name(target),
+            // A Listed scope admits exactly its keys; an empty
+            // list admits nothing, unlike the broad default.
+            ForgeKind::Jira => !target.is_empty() && self.jira_projects.contains(target),
+            // Admission reads the forge's identity rule, the
+            // same fold discovery identity keys on:
+            // GitHub/Gitea/GitLab fold, OBS stays exact.
+            _ => self.repository_in_scope(target, None),
+        }
+    }
+}
+
 impl Config {
     /// The one startup warning for explicitly configured legacy
     /// dashboard keys, or `None` when the config has migrated.
@@ -886,12 +1049,31 @@ impl Config {
         ))
     }
 
+    /// True when the `forges` list configures `forge`, read
+    /// through [`ForgeEntry::kind`] — the registry's parse,
+    /// so the status view and the poll selection cannot
+    /// disagree about what is configured.
+    pub fn has_forge(&self, forge: ForgeKind) -> bool {
+        self.forges.iter().any(|entry| entry.kind() == Some(forge))
+    }
+
+    /// The priority overrides prepared for per-row questions:
+    /// a loop asking once per entry or record prepares once
+    /// and reads [`PreparedPriorityOverrides`] instead of
+    /// re-scanning the list per row.
+    pub fn prepare_priority_overrides(&self) -> PreparedPriorityOverrides {
+        let mut by_identity = BTreeMap::new();
+        for entry in &self.priority_overrides {
+            by_identity
+                .entry(identity_reference(&entry.handle))
+                .or_insert(entry.priority);
+        }
+        PreparedPriorityOverrides { by_identity }
+    }
+
     /// The priority override for `handle`, if one is configured.
     pub fn priority_override(&self, handle: &str) -> Option<Priority> {
-        self.priority_overrides
-            .iter()
-            .find(|e| e.handle == handle)
-            .map(|e| e.priority)
+        self.prepare_priority_overrides().get(handle)
     }
 
     /// The watcher override for `package`, if one is configured.
@@ -909,7 +1091,7 @@ impl Config {
     /// Overrides are read on every dispatch, so editing the config
     /// reorders the queue with no restart.
     pub fn effective_priority(&self, handle: &str, default: Priority) -> Priority {
-        self.priority_override(handle).unwrap_or(default)
+        self.prepare_priority_overrides().effective(handle, default)
     }
 
     /// The effective priority of one item and whether a config
@@ -920,10 +1102,8 @@ impl Config {
         handle: &str,
         default: Priority,
     ) -> (Priority, bool) {
-        match self.priority_override(handle) {
-            Some(priority) => (priority, true),
-            None => (default, false),
-        }
+        self.prepare_priority_overrides()
+            .effective_with_override(handle, default)
     }
 
     /// The GitHub repo list for `host`: the default host reads
@@ -945,15 +1125,27 @@ impl Config {
             .unwrap_or(&[])
     }
 
+    /// The watch scope for `forge`, prepared for per-row
+    /// questions: a loop asking once per row prepares once
+    /// and reads [`PreparedWatchScope`] instead of re-scanning
+    /// the configured lists per row.
+    pub fn prepare_scope(&self, forge: ForgeKind) -> PreparedWatchScope {
+        PreparedWatchScope {
+            forge,
+            packages: IdentityMembership::prepare(forge, self.packages.iter().map(String::as_str)),
+            exclusions: IdentityMembership::prepare(
+                forge,
+                self.exclusions.iter().map(String::as_str),
+            ),
+            jira_projects: self.jira_projects.iter().cloned().collect(),
+        }
+    }
+
     /// True if the package is in scope: watched and not excluded.
+    /// The bare package is an OBS package name, so the match
+    /// stays exact.
     pub fn watched(&self, package: &str) -> bool {
-        if self.exclusions.iter().any(|e| e == package) {
-            return false;
-        }
-        if !self.packages.is_empty() {
-            return self.packages.iter().any(|p| p == package);
-        }
-        true
+        self.prepare_scope(ForgeKind::Obs).watched(package)
     }
 
     /// True when a qualified target repository is in the review
@@ -972,31 +1164,22 @@ impl Config {
     }
 
     // Only already-bound work can also match its package. Discovery needs the full path.
+    // The exact reading, for OBS-shaped targets whose caller
+    // knows no folding forge.
     pub(crate) fn repository_in_scope(&self, repository: &str, work_package: Option<&str>) -> bool {
-        // A repository names a package when it carries at least
-        // one slash and no empty segment: `project/package`
-        // (OBS), `owner/repo` (Gitea, GitHub), or a GitLab
-        // project path (`group[/subgroup]/project`). A leading
-        // or trailing slash names no project or package, and an
-        // empty segment names none either.
-        let package = last_segment_package(repository);
-        if package.is_empty()
-            || work_package.is_some_and(|name| name.is_empty() || name.contains('/'))
-        {
-            return false;
-        }
-        if self
-            .exclusions
-            .iter()
-            .any(|e| e == package || Some(e.as_str()) == work_package)
-        {
-            return false;
-        }
-        self.packages.is_empty()
-            || self
-                .packages
-                .iter()
-                .any(|p| p == repository || Some(p.as_str()) == work_package)
+        self.repository_in_scope_for(ForgeKind::Obs, repository, work_package)
+    }
+
+    /// `repository_in_scope` under one forge's identity rule
+    /// (see [`PreparedWatchScope::repository_in_scope`]).
+    pub(crate) fn repository_in_scope_for(
+        &self,
+        forge: ForgeKind,
+        repository: &str,
+        work_package: Option<&str>,
+    ) -> bool {
+        self.prepare_scope(forge)
+            .repository_in_scope(repository, work_package)
     }
 
     /// True when a bug target is in scope: bugs carry a
@@ -1006,10 +1189,7 @@ impl Config {
     /// bug in an excluded component stays out of scope, the same
     /// as a submission for an excluded package.
     pub fn watched_bug(&self, target: &str) -> bool {
-        let Some(component) = target.rsplit('/').next() else {
-            return false;
-        };
-        !component.is_empty() && !self.exclusions.iter().any(|e| e == component)
+        self.prepare_scope(ForgeKind::Bugwarden).watched_bug(target)
     }
 
     /// True when a Jira project key is in scope: Jira issues carry
@@ -1046,21 +1226,39 @@ impl Config {
         }
     }
 
-    /// True when `target` on `forge` is in scope: the ingest-side
-    /// reading of the one per-forge scope rule (`forge_scope`) —
-    /// the poll side reads the same rule through
-    /// `scope_for_forge`, so the two halves cannot disagree about
-    /// which list governs a forge. The JQL stays the server-side
-    /// selection and `watched_jira_project` the named Jira gate.
+    /// The qualified `packages` entries that can admit a
+    /// target on `forge`: the entry's shape names a repository
+    /// there (exactly one slash, nested only on GitLab, no
+    /// colon segment off OBS — a Gitea/GitHub owner and a
+    /// GitLab path segment carry no colon), and its package is
+    /// not excluded under the forge's identity rule. A bare
+    /// name, a nested path on a one-slash forge, an OBS colon
+    /// entry on the Gitea arm, and an excluded entry admit
+    /// nothing there. The one derivation the poll scope and
+    /// the discovery search plan read, so an admit-nothing
+    /// list searches nothing on either path instead of
+    /// reading as the broad default.
+    pub(crate) fn qualified_entries_for(&self, forge: ForgeKind) -> Vec<&str> {
+        let scope = self.prepare_scope(forge);
+        self.packages
+            .iter()
+            .map(String::as_str)
+            .filter(|entry| {
+                let Some((_, package)) = crate::ident::split_repository(forge, entry) else {
+                    return false;
+                };
+                if forge != ForgeKind::Obs && entry.contains(':') {
+                    return false;
+                }
+                !scope.excludes_name(package)
+            })
+            .collect()
+    }
+
+    /// True when `target` on `forge` is in scope (see
+    /// [`PreparedWatchScope::admits_target`]).
     pub fn admits_target(&self, forge: ForgeKind, target: &str) -> bool {
-        match self.forge_scope(forge) {
-            ForgeScope::ExclusionsOnly => self.watched_bug(target),
-            ForgeScope::ExclusionsOnlyWholeName => {
-                !target.trim().is_empty() && !self.exclusions.iter().any(|e| e == target)
-            }
-            ForgeScope::Listed(projects) => listed_admits(projects, target),
-            ForgeScope::Shared => self.watched_repository(target),
-        }
+        self.prepare_scope(forge).admits_target(target)
     }
 
     /// True when the `agent:` section is present: the live
@@ -1085,15 +1283,6 @@ impl Config {
         }
         Ok(())
     }
-}
-
-/// True when `target` is admitted by a Listed scope: membership
-/// in the list — and an empty list admits nothing, unlike the broad
-/// default whose empty list admits everything. The one Listed
-/// membership rule on the ingest side; the poll side reads the same
-/// rule through `PollScope::listed` (see `scope_for_forge`).
-pub(crate) fn listed_admits(projects: &[String], target: &str) -> bool {
-    !target.is_empty() && projects.iter().any(|p| p == target)
 }
 
 /// Which scope rule governs one forge: the single per-forge
@@ -2132,6 +2321,9 @@ fn validate_priority_overrides(
     overrides: Vec<String>,
 ) -> Result<Vec<PriorityOverride>, ConfigError> {
     let mut entries: Vec<PriorityOverride> = Vec::new();
+    // Seen handle identities: first-seen wins, decided by set
+    // membership instead of re-folding every kept handle.
+    let mut seen: HashSet<String> = HashSet::new();
     for entry in &overrides {
         let (handle, word) = match entry.rsplit_once(':') {
             Some((handle, word)) => (handle, word),
@@ -2155,7 +2347,7 @@ fn validate_priority_overrides(
             handle: handle.to_string(),
             priority,
         };
-        if !entries.iter().any(|e| e.handle == override_entry.handle) {
+        if seen.insert(identity_reference(&override_entry.handle)) {
             entries.push(override_entry);
         }
     }
@@ -2298,13 +2490,22 @@ fn validate_package_overrides(
             skip,
         });
     }
+    // Membership prepared once: the checks below ask per
+    // override, never re-scanning the configured lists.
+    let excluded: HashSet<&str> = exclusions.iter().map(String::as_str).collect();
+    let watched: HashSet<&str> = packages.iter().map(String::as_str).collect();
+    let skipped: HashSet<&str> = overrides
+        .iter()
+        .filter(|other| other.skip.is_some())
+        .map(|other| other.package.as_str())
+        .collect();
     for entry in &overrides {
         // The overridden package itself must not be excluded: an
         // excluded package never yields a candidate (watched() is
         // false for exclusions), so the override would load fine
         // and silently never apply — the same failure mode the
         // lockstep-partner check below rejects.
-        if exclusions.iter().any(|e| e == &entry.package) {
+        if excluded.contains(entry.package.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {}: package is excluded and can never yield a candidate",
                 entry.package
@@ -2315,7 +2516,7 @@ fn validate_package_overrides(
         // `ffmpeg-4:`) would otherwise load fine and silently
         // never apply, leaving the package queued or bumped as if
         // unprotected. Same rule as the lockstep partner below.
-        if !packages.is_empty() && !packages.iter().any(|p| p == &entry.package) {
+        if !packages.is_empty() && !watched.contains(entry.package.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {}: package is not a watched package",
                 entry.package
@@ -2324,22 +2525,19 @@ fn validate_package_overrides(
         let Some(partner) = &entry.lockstep_with else {
             continue;
         };
-        if exclusions.iter().any(|e| e == partner) {
+        if excluded.contains(partner.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {} lockstep_with: partner {partner:?} is excluded and can never yield a candidate",
                 entry.package
             )));
         }
-        if overrides
-            .iter()
-            .any(|other| other.package == *partner && other.skip.is_some())
-        {
+        if skipped.contains(partner.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {} lockstep_with: partner {partner:?} is skipped and can never yield a candidate",
                 entry.package
             )));
         }
-        if !packages.is_empty() && !packages.iter().any(|p| p == partner) {
+        if !packages.is_empty() && !watched.contains(partner.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {} lockstep_with: partner {partner:?} is not a watched package",
                 entry.package
@@ -2595,9 +2793,17 @@ pub fn upsert_priority_override(text: &str, handle: &str, priority: Priority) ->
     // `override_line_handle`): a prefix match would mistake
     // `gitea:owner/repo#1` for `gitea`. Any later duplicates for
     // the handle are dropped with the replace.
+    // The entry for the handle, under the identity fold: a
+    // folding-forge entry spelled in another case is the
+    // same override, replaced in place, never duplicated
+    // behind the first match the lookup would keep reading.
+    let handle_identity = identity_reference(handle);
+    let names_handle = |line: &str| {
+        override_line_handle(line).is_some_and(|found| identity_reference(found) == handle_identity)
+    };
     if let Some(i) = lines[header + 1..end]
         .iter()
-        .position(|l| override_line_handle(l) == Some(handle))
+        .position(|l| names_handle(l))
         .map(|p| header + 1 + p)
     {
         let indent_len = lines[i].len() - lines[i].trim_start().len();
@@ -2613,7 +2819,7 @@ pub fn upsert_priority_override(text: &str, handle: &str, priority: Priority) ->
         );
         let mut j = i + 1;
         while j < end {
-            if override_line_handle(&lines[j]) == Some(handle) {
+            if names_handle(&lines[j]) {
                 lines.remove(j);
                 end -= 1;
             } else {
@@ -3334,6 +3540,19 @@ pub struct ForgeEntry {
     pub instance: String,
 }
 
+impl ForgeEntry {
+    /// The forge this entry names, parsed the one way the
+    /// registry parses it: an unparsable name names no forge
+    /// (the config loader rejects it; a directly built entry
+    /// is skipped the same way everywhere). Every
+    /// configured-forge check reads this, never the raw
+    /// string, so status, discovery, and the poll cannot
+    /// disagree about what is configured.
+    pub fn kind(&self) -> Option<ForgeKind> {
+        self.forge.parse().ok()
+    }
+}
+
 /// Validate the `bugzilla_assignees` value at config load: every
 /// entry is an assignee email the bugwarden poll selects for.
 /// An entry that is not an email address can never
@@ -3708,7 +3927,7 @@ fn validate_github_repos_by_host(
     // The expected key per configured non-default GitHub host.
     let mut expected: BTreeMap<String, String> = BTreeMap::new();
     for entry in forges {
-        if entry.forge != "github" {
+        if entry.kind() != Some(ForgeKind::GitHub) {
             continue;
         }
         let host = ForgeKind::GitHub.normalize_host(&entry.instance);
@@ -4595,6 +4814,121 @@ mod tests {
         // are configured, whatever the package list says.
         let cfg = load_config_text("packages:\n  - devel:foo/foo\n").unwrap();
         assert!(!cfg.watched_jira_project("FACTORY"));
+    }
+
+    #[test]
+    fn admits_target_folds_gitea_case_only() {
+        // GitHub/Gitea/GitLab identity folds case, admission
+        // included; OBS project names stay exact, and a
+        // folded exclusion still excludes on a folding forge.
+        let cfg = load_config_text("packages:\n  - opensuse/foo\n").unwrap();
+        assert!(cfg.admits_target(ForgeKind::Gitea, "openSUSE/foo"));
+        assert!(cfg.admits_target(ForgeKind::GitHub, "openSUSE/foo"));
+        assert!(!cfg.admits_target(ForgeKind::Obs, "openSUSE/foo"));
+        let cfg = load_config_text("packages:\n  - group/sub/project\n").unwrap();
+        assert!(cfg.admits_target(ForgeKind::GitLab, "Group/Sub/Project"));
+        assert!(!cfg.admits_target(ForgeKind::Obs, "Group/Sub/Project"));
+        let cfg = load_config_text("packages:\n  - openSUSE/foo\nexclusions:\n  - FOO\n").unwrap();
+        assert!(!cfg.admits_target(ForgeKind::Gitea, "openSUSE/foo"));
+        assert!(!cfg.admits_target(ForgeKind::GitHub, "openSUSE/foo"));
+        // Broad default: a folded exclusion excludes on a
+        // folding forge and stays exact on OBS.
+        let cfg = load_config_text("exclusions:\n  - FOO\n").unwrap();
+        assert!(!cfg.admits_target(ForgeKind::GitHub, "owner/foo"));
+        assert!(!cfg.admits_target(ForgeKind::GitLab, "group/foo"));
+        assert!(cfg.admits_target(ForgeKind::Obs, "devel:bar/foo"));
+    }
+
+    #[test]
+    fn priority_override_folds_folding_forge_handles() {
+        // A priority override spelled in another case names
+        // the same GitHub/Gitea/GitLab item; OBS and bare
+        // package handles stay exact. The load dedup and the
+        // upsert read the same fold, so a case-variant entry
+        // is one override, replaced in place.
+        let cfg = load_config_text(
+            "priority_overrides:\n  - gitea:openSUSE/Foo#1:security\n  - github:Owner/Repo#2:hotfix\n  - Vim:routine\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.priority_override("gitea:opensuse/foo#1"),
+            Some(Priority::Security)
+        );
+        assert_eq!(
+            cfg.priority_override("github:owner/repo#2"),
+            Some(Priority::Hotfix)
+        );
+        assert_eq!(cfg.priority_override("vim"), None);
+        let cfg = load_config_text(
+            "priority_overrides:\n  - gitea:openSUSE/Foo#1:security\n  - gitea:opensuse/foo#1:routine\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.priority_overrides.len(), 1);
+        assert_eq!(
+            cfg.priority_override("gitea:OPENSUSE/FOO#1"),
+            Some(Priority::Security)
+        );
+        let updated = upsert_priority_override(
+            "priority_overrides:\n  - gitea:openSUSE/Foo#1:security\n",
+            "gitea:opensuse/foo#1",
+            Priority::Routine,
+        );
+        assert_eq!(
+            updated,
+            "priority_overrides:\n  - gitea:opensuse/foo#1:routine\n"
+        );
+    }
+
+    #[test]
+    fn prepared_priority_overrides_first_wins_and_folds() {
+        let cfg = Config {
+            priority_overrides: vec![
+                PriorityOverride {
+                    handle: "gitea:OpenSUSE/Foo#1".to_string(),
+                    priority: Priority::Security,
+                },
+                PriorityOverride {
+                    handle: "gitea:opensuse/foo#1".to_string(),
+                    priority: Priority::Routine,
+                },
+                PriorityOverride {
+                    handle: "obs:42".to_string(),
+                    priority: Priority::Hotfix,
+                },
+            ],
+            ..Default::default()
+        };
+        let prepared = cfg.prepare_priority_overrides();
+        // First configured override for an identity wins; a
+        // folding-forge handle in another case names it; OBS
+        // stays exact.
+        assert_eq!(
+            prepared.get("gitea:opensuse/FOO#1"),
+            Some(Priority::Security)
+        );
+        assert_eq!(prepared.get("obs:42"), Some(Priority::Hotfix));
+        // The forge prefix canonicalizes; the OBS id stays exact.
+        assert_eq!(prepared.get("OBS:42"), Some(Priority::Hotfix));
+        assert_eq!(prepared.get("obs:43"), None);
+        assert_eq!(
+            prepared.effective_with_override("other", Priority::Routine),
+            (Priority::Routine, false)
+        );
+    }
+
+    #[test]
+    fn prepared_watch_scope_reads_packages_and_exclusions() {
+        let cfg = load_config_text("packages:\n  - Owner/Repo\n  - bare\nexclusions:\n  - GCC\n")
+            .unwrap();
+        let github = cfg.prepare_scope(ForgeKind::GitHub);
+        assert!(github.repository_in_scope("owner/repo", None));
+        assert!(github.repository_in_scope("other/thing", Some("bare")));
+        assert!(!github.repository_in_scope("owner/gcc", None));
+        assert!(github.excludes_name("gcc"));
+        let obs = cfg.prepare_scope(ForgeKind::Obs);
+        assert!(!obs.repository_in_scope("owner/repo", None));
+        assert!(obs.watched("bare"));
+        assert!(!obs.excludes_name("gcc"));
     }
 
     #[test]

@@ -73,6 +73,7 @@ use crate::dry_run::DryRun;
 use crate::http::{HttpClient, UreqClient, scrub_webhook_url};
 use crate::queue::QueueEntry;
 use crate::review_queue::ReviewRecord;
+use crate::sources::ForgeKind;
 use crate::url::{canonical_url, is_http_base, strip_api_suffix};
 use geectl::auth::same_api_url;
 use geectl::obs::OBS_API_BASE;
@@ -266,7 +267,7 @@ fn parse_owner_repo_pull(reference: &str) -> Option<(String, String)> {
 }
 
 pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Option<String> {
-    if let Some(id) = reference.strip_prefix("obs:") {
+    if let Some(id) = ForgeKind::Obs.strip_handle_prefix(reference) {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
@@ -275,7 +276,7 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
         }
         return None;
     }
-    if let Some(rest) = reference.strip_prefix("gitea:") {
+    if let Some(rest) = ForgeKind::Gitea.strip_handle_prefix(reference) {
         let (repo, number) = parse_owner_repo_pull(rest)?;
         if instance_url.is_empty() {
             return None;
@@ -286,7 +287,7 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
         }
         return Some(format!("{host}/{repo}/pulls/{number}"));
     }
-    if let Some(rest) = reference.strip_prefix("github:") {
+    if let Some(rest) = ForgeKind::GitHub.strip_handle_prefix(reference) {
         let (repo, number) = parse_owner_repo_pull(rest)?;
         let web = forge_web_base(
             instance_url,
@@ -297,7 +298,7 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
         )?;
         return Some(format!("{web}/{repo}/pull/{number}"));
     }
-    if let Some(rest) = reference.strip_prefix("gitlab:") {
+    if let Some(rest) = ForgeKind::GitLab.strip_handle_prefix(reference) {
         let (project, iid) = rest.rsplit_once('!')?;
         if project.is_empty() || iid.is_empty() || !iid.chars().all(|c| c.is_ascii_digit()) {
             return None;
@@ -311,7 +312,7 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
         let web = forge_web_base(instance_url, instance, "/api/v4", "", "https://gitlab.com")?;
         return Some(format!("{web}/{project}/-/merge_requests/{iid}"));
     }
-    if let Some(key) = reference.strip_prefix("jira:") {
+    if let Some(key) = ForgeKind::Jira.strip_handle_prefix(reference) {
         // The key is one path segment, `<PROJECT>-<digits>`: the
         // project key names the project, the digits the issue
         // number. Anything else links nothing — a malformed key
@@ -350,7 +351,7 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
         };
         return Some(format!("{web}/browse/{key}"));
     }
-    if let Some(id) = reference.strip_prefix("redmine:") {
+    if let Some(id) = ForgeKind::Redmine.strip_handle_prefix(reference) {
         // The id is digits only: anything else links nothing — a
         // malformed id must never produce a link to a wrong
         // issue.
@@ -1789,6 +1790,26 @@ pub(crate) mod tests {
             client.clone(),
         );
         (notifier, client)
+    }
+
+    #[test]
+    fn submission_url_canonicalizes_prefix_case() {
+        // The prefix is the forge's name, not identity: a
+        // legacy or user-spelled capitalised prefix links the
+        // same as the stored lowercase one, and the identity
+        // past it keeps its case.
+        assert_eq!(
+            submission_url("OBS:1401757", "", ""),
+            Some("https://build.opensuse.org/request/show/1401757".to_string())
+        );
+        assert_eq!(
+            submission_url("Gitea:openSUSE/Factory#42", "", "https://src.opensuse.org"),
+            Some("https://src.opensuse.org/openSUSE/Factory/pulls/42".to_string())
+        );
+        assert_eq!(
+            submission_url("GitHub:geckonia/freshcrab#42", "", ""),
+            Some("https://github.com/geckonia/freshcrab/pull/42".to_string())
+        );
     }
 
     #[test]

@@ -42,6 +42,12 @@ pub const STAGE_POLL: &str = "poll";
 /// The pipeline pass (discovery, signals, classify, collect,
 /// review actions, dispatch).
 pub const STAGE_PIPELINE: &str = "pipeline";
+/// Update discovery: scope resolution plus the watcher sweep
+/// over the configured packages. Its own stage, not folded
+/// into the pipeline aggregate: it is routinely the slowest
+/// step of a cycle, and untimed it left the cycle summary
+/// naming a faster stage as the slowest.
+pub const STAGE_UPDATE_DISCOVERY: &str = "update_discovery";
 /// Review discovery across the configured instances.
 pub const STAGE_REVIEW_DISCOVERY: &str = "review_discovery";
 /// Reviewer discovery (who reviewed what, across the same

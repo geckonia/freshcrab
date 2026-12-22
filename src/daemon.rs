@@ -49,6 +49,7 @@ use crate::config::{Config, ForgeScope, load_config};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
+use crate::ident::identity_reference;
 use crate::live_executor::PodmanInspector;
 use crate::metrics::{
     Metrics, STAGE_CLEANUP, STAGE_CYCLE, STAGE_PIPELINE, STAGE_POLL, STAGE_RECLAIM, STAGE_SAVE,
@@ -985,7 +986,7 @@ fn ingest_handle_parts(
     label_to_alias: &HashMap<(ForgeKind, String), String>,
 ) -> Option<(String, String, String)> {
     let prefix = item.forge.handle_prefix();
-    let rest = item.handle.strip_prefix(prefix)?;
+    let rest = item.forge.strip_handle_prefix(&item.handle)?;
     let (label, reference) = rest.rsplit_once(':')?;
     let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
     Some((
@@ -1178,6 +1179,10 @@ fn ingest_poll_items_with_vars(
     vars: &dyn Fn(&str) -> bool,
 ) -> Result<IngestReport, ReviewQueueError> {
     let mut report = IngestReport::default();
+    // Watch scopes prepared once per forge: the ingest check
+    // asks per item, never re-scanning the configured lists.
+    let mut scopes: std::collections::HashMap<ForgeKind, crate::config::PreparedWatchScope> =
+        std::collections::HashMap::new();
     let mut delivered: HashSet<(String, String)> = HashSet::new();
     for item in items {
         // The delivered set keys on the polled item, before the
@@ -1188,7 +1193,10 @@ fn ingest_poll_items_with_vars(
         // server or the poll-level watch.
         let key = ingest_key(item, label_to_alias);
         if let Some((instance, reference, _)) = &key {
-            delivered.insert((instance.clone(), reference.clone()));
+            // The delivered key is the reference identity: a
+            // case-variant listing delivered the stored
+            // record, whatever spelling each side carries.
+            delivered.insert((instance.clone(), identity_reference(reference)));
         }
         // The ingest-side scope check is the one per-forge rule
         // (`Config::admits_target`): a bug carries a
@@ -1200,7 +1208,10 @@ fn ingest_poll_items_with_vars(
         // configured `jira_projects` list admits it. The poll
         // reads the same rule through `scope_for_forge`, so the
         // two halves cannot disagree about a forge's scope.
-        let in_scope = config.admits_target(item.forge, &item.target);
+        let in_scope = scopes
+            .entry(item.forge)
+            .or_insert_with(|| config.prepare_scope(item.forge))
+            .admits_target(&item.target);
         if !in_scope {
             report.skipped_out_of_scope += 1;
             eprintln!(
@@ -1351,7 +1362,10 @@ fn ingest_poll_items_with_vars(
             {
                 return None;
             }
-            if delivered.contains(&(record.instance.clone(), record.reference.clone())) {
+            if delivered.contains(&(
+                record.instance.clone(),
+                identity_reference(&record.reference),
+            )) {
                 return None;
             }
             Some((record.instance.clone(), record.reference.clone()))
@@ -1678,10 +1692,12 @@ impl PollState {
 /// drop every non-Jira poll item on the broad default. Jira polls
 /// in a scope of just its keys (`scope_for_forge`).
 /// Bare package names are updater entries, not repositories, so
-/// they do not narrow the poll — an empty list is the broad
-/// default (every repository), and the ingest filter still applies
-/// the exact predicate, exclusions included, which the scope's
-/// exact match cannot express.
+/// they name no repository here — but a list of only bare names
+/// is not the broad default: it admits no repository target, and
+/// `scope_for_forge` reads that distinction for the OBS/Gitea
+/// arms. The ingest filter still applies the exact predicate,
+/// exclusions included, which the scope's exact match cannot
+/// express.
 fn watch_scope(config: &Config) -> PollScope {
     let repositories: Vec<String> = config
         .packages
@@ -1705,11 +1721,45 @@ fn watch_scope(config: &Config) -> PollScope {
 /// the shared scope would admit no Jira issue (a bare key never
 /// equals a `project/package` target), and folding the keys into
 /// the shared scope would narrow it to Jira keys only. Every
-/// other forge polls in the shared watch scope.
+/// other forge polls in the shared watch scope. One Shared
+/// refinement: on the OBS/Gitea arms the scope names only the
+/// qualified entries that can admit a target there
+/// (`Config::qualified_entries_for`) — a bare-only list, every
+/// qualified entry excluded, a nested GitLab path, or an
+/// OBS-only colon entry on the Gitea arm admits nothing, and
+/// the poll searches nothing instead of reading as the broad
+/// default and global-searching every cycle for rows ingest
+/// drops. Known OBS/Gitea records still re-check by id in
+/// review discovery, so no record strands. The swept forges
+/// (GitHub, GitLab) keep the shared scope unnarrowed: their
+/// poll listing is the retirement and retention read for
+/// records already stored, and a listed-but-excluded row
+/// never retires its record, whatever admission now says.
 fn scope_for_forge(config: &Config, shared: &PollScope, forge: ForgeKind) -> PollScope {
     match config.forge_scope(forge) {
         ForgeScope::ExclusionsOnly | ForgeScope::ExclusionsOnlyWholeName => PollScope::default(),
         ForgeScope::Listed(projects) => PollScope::listed(projects),
+        ForgeScope::Shared if matches!(forge, ForgeKind::Obs | ForgeKind::Gitea) => {
+            if config.packages.is_empty() {
+                // The broad default: exclusions filter at
+                // ingest, the global search lists.
+                return shared.clone();
+            }
+            let repositories: Vec<String> = config
+                .qualified_entries_for(forge)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            if repositories.is_empty() {
+                PollScope::admit_none(shared.limit)
+            } else {
+                PollScope {
+                    repositories,
+                    limit: shared.limit,
+                    admit_none: false,
+                }
+            }
+        }
         ForgeScope::Shared => shared.clone(),
     }
 }
@@ -1802,13 +1852,13 @@ pub fn poll_and_ingest(
         &tokens_for_hosts(
             crate::sources::github::TOKEN_ENV,
             crate::sources::github::DEFAULT_HOST,
-            &hosts_for(config, "github"),
+            &hosts_for(config, ForgeKind::GitHub),
             &env_token,
         ),
         &tokens_for_hosts(
             crate::sources::gitlab::TOKEN_ENV,
             crate::sources::gitlab::DEFAULT_HOST,
-            &hosts_for(config, "gitlab"),
+            &hosts_for(config, ForgeKind::GitLab),
             &env_token,
         ),
         crate::sources::jira::jira_credentials(),
@@ -1821,10 +1871,10 @@ pub fn poll_and_ingest(
 /// map covers. A bare entry names the forge's default host. The
 /// host mapping lives once in the registry
 /// (`forge_instance_label`); this only filters it by forge.
-fn hosts_for(config: &Config, forge: &str) -> Vec<String> {
+fn hosts_for(config: &Config, forge: ForgeKind) -> Vec<String> {
     let mut hosts = Vec::new();
     for entry in &config.forges {
-        if entry.forge != forge {
+        if entry.kind() != Some(forge) {
             continue;
         }
         if let Some((_, host)) = crate::sources::registry::forge_instance_label(entry)
@@ -7362,6 +7412,63 @@ mod tests {
     }
 
     #[test]
+    fn ingest_sweep_keeps_case_variant_listed_record() {
+        // A complete poll listing the record under another
+        // case delivered it: the sweep keys on the reference
+        // identity, so a listed-but-excluded case variant
+        // never retires the stored record.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "Geckonia", "Freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "Geckonia/Freshcrab".to_string();
+        let complete = [(ForgeKind::GitHub, "default".to_string())];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_urls(),
+            &Config::default(),
+            &complete,
+            &live(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let mut listed = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        listed.target = "geckonia/freshcrab".to_string();
+        let config = Config {
+            exclusions: vec!["freshcrab".to_string()],
+            ..Config::default()
+        };
+        let report = ingest_poll_items(
+            &mut review,
+            &[listed],
+            &labels(),
+            &label_urls(),
+            &config,
+            &complete,
+            &live(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(report.marked_terminal, 0);
+        assert_eq!(
+            review
+                .record("default", "github:geckonia/freshcrab#12")
+                .unwrap()
+                .status,
+            "open"
+        );
+    }
+
+    #[test]
     fn ingest_sweep_skips_incomplete_polls_and_other_forges() {
         // No complete poll for the forge: an absent record stays
         // open. An OBS record stays open too: its arm re-checks
@@ -8482,6 +8589,137 @@ mod tests {
             review.record("redmine", "redmine:101").unwrap().status,
             "terminal"
         );
+    }
+
+    #[test]
+    fn bare_packages_poll_scope_admits_nothing_on_obs_gitea() {
+        // A bare package list admits no repository target on
+        // the OBS/Gitea arms (discovery searches nothing
+        // there), so the registry poll scope must not read as
+        // the broad default and global-search.
+        let config = load_config_text("packages:\n  - tmux\n  - geectl\n").unwrap();
+        let shared = watch_scope(&config);
+        for forge in [ForgeKind::Obs, ForgeKind::Gitea] {
+            let scope = scope_for_forge(&config, &shared, forge);
+            assert!(
+                scope.admit_none,
+                "{forge:?} scope {scope:?} global-searches"
+            );
+            assert!(!scope.admits_for(forge, "openSUSE/foo"));
+        }
+        // Swept forges keep listing: their poll is the
+        // retirement/retention read.
+        for forge in [ForgeKind::GitHub, ForgeKind::GitLab] {
+            assert!(!scope_for_forge(&config, &shared, forge).admit_none);
+        }
+        // Broad default still broad on every arm.
+        let broad = Config::default();
+        let shared = watch_scope(&broad);
+        assert!(!scope_for_forge(&broad, &shared, ForgeKind::Gitea).admit_none);
+    }
+
+    #[test]
+    fn excluded_packages_poll_scope_admits_nothing_on_obs_gitea() {
+        // A qualified list whose every entry is
+        // excluded admits no repository target on the
+        // OBS/Gitea arms (discovery searches nothing there),
+        // so the registry poll must not search either. The
+        // exclusion reads the arm identity rule: FOO excludes
+        // the Gitea repo, not the OBS project.
+        let config =
+            load_config_text("packages:\n  - openSUSE/foo\nexclusions:\n  - FOO\n").unwrap();
+        let shared = watch_scope(&config);
+        assert!(scope_for_forge(&config, &shared, ForgeKind::Gitea).admit_none);
+        assert!(!scope_for_forge(&config, &shared, ForgeKind::Obs).admit_none);
+        let config =
+            load_config_text("packages:\n  - devel:tools/foo\nexclusions:\n  - foo\n").unwrap();
+        let shared = watch_scope(&config);
+        for forge in [ForgeKind::Obs, ForgeKind::Gitea] {
+            assert!(
+                scope_for_forge(&config, &shared, forge).admit_none,
+                "{forge:?} poll searches an excluded-only scope"
+            );
+        }
+        // Mixed: the excluded entry scopes no search, the
+        // admitted sibling still does.
+        let config = load_config_text(
+            "packages:\n  - openSUSE/foo\n  - openSUSE/bar\nexclusions:\n  - foo\n",
+        )
+        .unwrap();
+        let shared = watch_scope(&config);
+        let gitea = scope_for_forge(&config, &shared, ForgeKind::Gitea);
+        assert!(!gitea.admit_none);
+        assert_eq!(gitea.repositories, vec!["openSUSE/bar".to_string()]);
+        // Broad default with exclusions still polls broad.
+        let config = load_config_text("exclusions:\n  - foo\n").unwrap();
+        let shared = watch_scope(&config);
+        assert!(!scope_for_forge(&config, &shared, ForgeKind::Gitea).admit_none);
+    }
+
+    #[test]
+    fn scope_for_forge_admit_nothing_states() {
+        // Admit-nothing is one state however it is spelled:
+        // every qualified entry excluded, a nested GitLab-only
+        // path, or an OBS-only colon entry on the Gitea arm.
+        // None of them may read as the broad default and
+        // global-search the OBS/Gitea poll; the swept arms keep
+        // listing (their poll is the retirement read, and a
+        // listed-but-excluded row never retires its record).
+        let excluded = load_config_text(
+            "packages:\n  - geckonia/freshcrab\n  - openSUSE:Factory/tmux\nexclusions:\n  - freshcrab\n  - tmux\n",
+        )
+        .unwrap();
+        let shared = watch_scope(&excluded);
+        for forge in [ForgeKind::Obs, ForgeKind::Gitea] {
+            assert!(
+                scope_for_forge(&excluded, &shared, forge).admit_none,
+                "{forge:?} excluded-only scope global-searches"
+            );
+        }
+        assert!(!scope_for_forge(&excluded, &shared, ForgeKind::GitHub).admit_none);
+        assert!(!scope_for_forge(&excluded, &shared, ForgeKind::GitLab).admit_none);
+
+        let nested = load_config_text("packages:\n  - group/sub/project\n").unwrap();
+        let shared = watch_scope(&nested);
+        for forge in [ForgeKind::Obs, ForgeKind::Gitea] {
+            assert!(
+                scope_for_forge(&nested, &shared, forge).admit_none,
+                "{forge:?} nested-only scope global-searches"
+            );
+        }
+        assert!(!scope_for_forge(&nested, &shared, ForgeKind::GitLab).admit_none);
+
+        let obs_only = load_config_text("packages:\n  - openSUSE:Factory/tmux\n").unwrap();
+        let shared = watch_scope(&obs_only);
+        assert!(scope_for_forge(&obs_only, &shared, ForgeKind::Gitea).admit_none);
+        let obs = scope_for_forge(&obs_only, &shared, ForgeKind::Obs);
+        assert!(!obs.admit_none);
+        assert_eq!(obs.repositories, vec!["openSUSE:Factory/tmux".to_string()]);
+
+        // Mixed: the excluded and nested entries narrow away,
+        // the kept OBS entry is the whole OBS scope, and no
+        // Gitea entry can admit, so the Gitea arm admits none.
+        let mixed = load_config_text(
+            "packages:\n  - geckonia/freshcrab\n  - openSUSE:Factory/tmux\n  - group/sub/project\nexclusions:\n  - freshcrab\n",
+        )
+        .unwrap();
+        let shared = watch_scope(&mixed);
+        assert!(scope_for_forge(&mixed, &shared, ForgeKind::Gitea).admit_none);
+        assert_eq!(
+            scope_for_forge(&mixed, &shared, ForgeKind::Obs).repositories,
+            vec!["openSUSE:Factory/tmux".to_string()]
+        );
+
+        // Broad with exclusions is still broad: the global
+        // search is the only way to list what the exclusions
+        // then filter at ingest.
+        let broad = load_config_text("exclusions:\n  - tmux\n").unwrap();
+        let shared = watch_scope(&broad);
+        for forge in [ForgeKind::Obs, ForgeKind::Gitea] {
+            let scope = scope_for_forge(&broad, &shared, forge);
+            assert!(!scope.admit_none, "{forge:?} broad scope admits nothing");
+            assert!(scope.repositories.is_empty());
+        }
     }
 
     #[test]

@@ -27,12 +27,12 @@
 use crate::collectors::encode_path;
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
-use crate::ident::split_repository;
+use crate::ident::{identity_name, split_repository};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PageShares, PollLedger,
-    PollPage, PollScope, RowDedup, RowVerdict, SourceCheck, SourceError, SourceHealth, SourceItem,
-    SourceReview, best_effort_identity, github_handle, is_own_item, parse_failure_description,
-    parse_list_rows, reject_non_bare_host, row_admission,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PageShares, PartialPoll,
+    PollLedger, PollPage, PollScope, RowDedup, RowVerdict, SourceCheck, SourceError, SourceHealth,
+    SourceItem, SourceReview, best_effort_identity, github_handle, is_own_item,
+    parse_failure_description, parse_list_rows, reject_non_bare_host, row_admission,
 };
 use crate::validate::no_whitespace;
 use geectl::pull_request::OpinionState;
@@ -97,10 +97,9 @@ const GITHUB_MAX_ENRICHMENT_PAGES: u32 = 20;
 /// cannot silently split the producer from the matcher.
 const GITHUB_ENRICHMENT_BUDGET_MESSAGE: &str = "github enrichment page budget exhausted";
 
-/// The fixed string a GitHub rate limit reads as: `map_keyed_error`
-/// produces it for a 429, and the enrichment loop matches it to stop
-/// on quota instead of burning the failure budget. One spelling, so
-/// a rename cannot silently split the producer from the matcher.
+/// The fixed string a GitHub rate limit reads as, carried by the
+/// typed `SourceError::RateLimited` `map_keyed_error` produces
+/// for a 429: sequences stop on the kind, never on this string.
 const GITHUB_RATE_LIMIT_MESSAGE: &str = "github rate limit reached";
 
 /// The most pull requests one list page asks for. GitHub caps
@@ -740,12 +739,13 @@ impl<'a> GitHubSource<'a> {
             if user.login.is_empty() {
                 continue;
             }
+            let user_identity = ForgeKind::GitHub.normalize_login(&user.login);
             let state = match review.state.as_str() {
                 "APPROVED" => OpinionState::Approved,
                 "CHANGES_REQUESTED" => OpinionState::ChangesRequested,
                 "DISMISSED" => {
                     entries.retain(|entry| {
-                        !ForgeKind::GitHub.logins_equal(&entry.reviewer, &user.login)
+                        !ForgeKind::GitHub.login_matches_prepared(&entry.reviewer, &user_identity)
                     });
                     continue;
                 }
@@ -758,10 +758,9 @@ impl<'a> GitHubSource<'a> {
                 event_id: review.id,
                 commit_id: review.commit_id.clone(),
             };
-            match entries
-                .iter_mut()
-                .find(|entry| ForgeKind::GitHub.logins_equal(&entry.reviewer, &user.login))
-            {
+            match entries.iter_mut().find(|entry| {
+                ForgeKind::GitHub.login_matches_prepared(&entry.reviewer, &user_identity)
+            }) {
                 Some(existing) => *existing = entry,
                 None => entries.push(entry),
             }
@@ -1073,6 +1072,11 @@ impl<'a> GitHubSource<'a> {
     /// so every kept item carries the listing's head and asks
     /// with empty states, and the start does not advance.
     fn poll_with(&self, scope: &PollScope, enrich: bool) -> Result<PollPage, SourceError> {
+        // The admit-nothing guard runs first, configured or
+        // not: no credential presented, empty truncated page.
+        if scope.admit_none {
+            return Ok(PollPage::empty());
+        }
         let Some(token) = self.token.as_deref() else {
             return Err(SourceError::NotConfigured(self.no_token_reason()));
         };
@@ -1102,6 +1106,11 @@ impl<'a> GitHubSource<'a> {
         // limit, so the acting user's own items never starve the
         // discovery leg of foreign rows.
         let identity = best_effort_identity("github", self.fetch_identity(token))?;
+        // Folded once per poll: every row's own check reads
+        // the prepared identity, never re-folds the user.
+        let prepared_identity = identity
+            .as_deref()
+            .map(|id| ForgeKind::GitHub.normalize_login(id));
         // The poll asks for one more than the limit per page and
         // reports truncated when more foreign in-scope items
         // arrive than the limit takes, so a count of exactly the
@@ -1136,6 +1145,7 @@ impl<'a> GitHubSource<'a> {
         // shared budget: a 404 is a request made, and a malformed
         // entry is a loop step spent, so neither runs past the
         // cap for free.
+        let prepared_scope = scope.prepare(ForgeKind::GitHub);
         let mut ledger = PollLedger::new(scope);
         let page_size = ledger.probe_page_size(GITHUB_MAX_PER_PAGE);
         // The shares are computed over the in-scope repos only: an
@@ -1154,7 +1164,7 @@ impl<'a> GitHubSource<'a> {
                 let Some((owner, name)) = split_repo_entry(repo) else {
                     return false;
                 };
-                scope.admits(&format!("{owner}/{name}"))
+                prepared_scope.admits(&format!("{owner}/{name}"))
             })
             .count() as u32;
         // The division runs even with zero in-scope repos, so
@@ -1163,6 +1173,11 @@ impl<'a> GitHubSource<'a> {
         // uncomputed on that path.
         let shares = PageShares::new(MAX_POLL_PAGES, repo_count);
         let mut pending: Vec<PendingPull> = Vec::new();
+        // The shared partial-failure rule: one repo's list
+        // failure keeps the repos that answered (truncated),
+        // a credential refusal stops the sequence, and no repo
+        // answering reads as the failure.
+        let mut partial = PartialPoll::new();
         // A repeat truncates even when the repeat is the
         // closed copy admission filters: the dedup observe
         // runs before admission, and only an admitted row is
@@ -1187,14 +1202,14 @@ impl<'a> GitHubSource<'a> {
             // page of the shared budget and reports nothing —
             // its items are outside the poll's claim, not a
             // truncation of it.
-            if !scope.admits(&target) {
+            if !prepared_scope.admits(&target) {
                 continue;
             }
             // The dedup key folds case, normalized once per repo
             // rather than per row: a repo listed twice under
             // different casing repeats every pull.
-            let seen_owner = owner.to_ascii_lowercase();
-            let seen_name = name.to_ascii_lowercase();
+            let seen_owner = identity_name(ForgeKind::GitHub, owner);
+            let seen_name = identity_name(ForgeKind::GitHub, name);
             // The first `extra_pages` in-scope repos get one page
             // over the floor; the rest get the floor. The cap is
             // the allocation through this repo less the pages spent
@@ -1220,11 +1235,27 @@ impl<'a> GitHubSource<'a> {
                     break;
                 }
                 let (pulls, skipped_row, raw_rows) =
-                    match self.fetch_pulls(token, owner, name, page, page_size)? {
-                        Some(pulls) => pulls,
-                        None => {
+                    match self.fetch_pulls(token, owner, name, page, page_size) {
+                        Ok(Some(pulls)) => {
+                            partial.note_answered();
+                            pulls
+                        }
+                        Ok(None) => {
+                            // The server answered: the repo is
+                            // gone, a per-repo skip, never a
+                            // poll failure.
+                            partial.note_answered();
                             eprintln!("github: skipping repo {target}: not found");
                             if count_skip(&mut pages, &mut ledger) {
+                                break 'repos;
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            eprintln!("github: list failed for {target} ({error})");
+                            ledger.note_truncated();
+                            let cont = partial.note_failure(error)?;
+                            if count_skip(&mut pages, &mut ledger) || !cont {
                                 break 'repos;
                             }
                             break;
@@ -1275,7 +1306,11 @@ impl<'a> GitHubSource<'a> {
                     }
                     dedup.mark_kept(seen_key);
                     ledger.count_row(pull.user.as_ref().is_some_and(|user| {
-                        is_own_item(ForgeKind::GitHub, identity.as_deref(), user.login.as_str())
+                        is_own_item(
+                            ForgeKind::GitHub,
+                            prepared_identity.as_deref(),
+                            user.login.as_str(),
+                        )
                     }));
                     // The listing carries the head and the asks;
                     // the detail reads wait until listing and
@@ -1333,12 +1368,20 @@ impl<'a> GitHubSource<'a> {
                 page = page.saturating_add(1);
             }
         }
+        // No repo answered: the first list failure stands as
+        // the poll's error, never an empty page.
+        let list_rate_limited = partial.rate_limit_stopped();
+        partial.finish()?;
         // The limit bounds foreign items only: the acting user's
         // own items ride along past it (they are dropped by the
         // discovery leg before its cap, and the queue keys them
         // like any item).
         ledger.retain_foreign(&mut pending, |item| {
-            is_own_item(ForgeKind::GitHub, identity.as_deref(), item.author.as_str())
+            is_own_item(
+                ForgeKind::GitHub,
+                prepared_identity.as_deref(),
+                item.author.as_str(),
+            )
         });
         // A listing-only poll reads no detail: both guards below
         // fail fast on `!enrich`, so every kept item carries the
@@ -1376,7 +1419,9 @@ impl<'a> GitHubSource<'a> {
         // this poll can succeed.
         let mut enrichment_failures: u32 = 0;
         let mut enrichment_pages: u32 = 0;
-        let mut enrichment_stopped = false;
+        // A list rate limit already exhausted the quota: the
+        // detail reads never present the token again.
+        let mut enrichment_stopped = list_rate_limited;
         // An endpoint denied on a repository this poll reads no
         // further on that endpoint for that repository — but the
         // other endpoint's reads continue, and the same endpoint
@@ -1539,14 +1584,6 @@ impl<'a> GitHubSource<'a> {
     }
 }
 
-/// True when the source error is a GitHub rate limit: the fixed
-/// string `map_keyed_error` produces for a 429. The enrichment
-/// loop stops on it — a quota that is gone cannot serve the next
-/// read either, so further attempts only burn the budget.
-fn is_github_rate_limit(error: &SourceError) -> bool {
-    matches!(error, SourceError::Down(message) if message == GITHUB_RATE_LIMIT_MESSAGE)
-}
-
 /// True when the source error is a spent enrichment page budget:
 /// the fixed string the detail fetches produce when no pages
 /// remain. The enrichment loop stops on it — the budget is
@@ -1677,7 +1714,7 @@ fn note_enrichment_error(
     repo_key: &str,
     endpoint_denied: &mut HashSet<String>,
 ) {
-    if is_github_rate_limit(error) {
+    if error.refusal() == Some(crate::sources::Refusal::RateLimited) {
         // The quota is gone: no later detail read this poll can
         // succeed, so stop now instead of burning the budget.
         *stopped = true;
@@ -1689,7 +1726,10 @@ fn note_enrichment_error(
         eprintln!(
             "github: enrichment page budget reached ({GITHUB_MAX_ENRICHMENT_PAGES} pages): leaving the remaining review/check states unread this poll"
         );
-    } else if matches!(error, SourceError::AuthRejected(_)) {
+    } else if matches!(
+        error.refusal(),
+        Some(crate::sources::Refusal::Auth | crate::sources::Refusal::NotConfigured)
+    ) {
         // A credential rejection is global: the token is dead, so
         // no later detail read this poll can succeed. Stop
         // enrichment at once, like a rate limit — never record it
@@ -1697,13 +1737,16 @@ fn note_enrichment_error(
         // other repositories with a dead token. Note it for the
         // daemon's breaker: the poll itself answers Ok with the
         // states unread, and that Ok must not read as the
-        // credentials working.
-        crate::error::note_auth_rejection(error.to_string());
+        // credentials working. A not-configured read stops the
+        // same way without noting the breaker.
+        if error.refusal() == Some(crate::sources::Refusal::Auth) {
+            crate::error::note_auth_rejection(error.to_string());
+        }
         *stopped = true;
         eprintln!(
-            "github: credentials rejected on a detail read: leaving the remaining review/check states unread this poll"
+            "github: credential refused on a detail read: leaving the remaining review/check states unread this poll"
         );
-    } else if matches!(error, SourceError::Forbidden(_)) {
+    } else if error.refusal() == Some(crate::sources::Refusal::Forbidden) {
         // An endpoint-specific denial, scoped to this
         // repository: this endpoint is denied on this repo for
         // the rest of the poll, but the other endpoint's reads
@@ -2071,6 +2114,119 @@ mod tests {
             })
             .collect();
         format!("[{}]", pulls.join(","))
+    }
+
+    #[test]
+    fn poll_repo_failure_keeps_repos_that_answered() {
+        // One repo's list failure does not discard the repos
+        // that answered, in either order: their rows stand and
+        // the page truncates. No repo answering reads as the
+        // failure, and an auth rejection stops the sequence —
+        // the rejected token is never presented to the next
+        // repo.
+        let three = vec![
+            "geckonia/freshcrab".to_string(),
+            "geckonia/geectl".to_string(),
+            "geckonia/rpmcrab".to_string(),
+        ];
+        let ok = |http: FakeHttpClient, repo: &str| {
+            http.with(
+                &pulls_url("geckonia", repo, GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+        };
+        let down = |http: FakeHttpClient, repo: &str| {
+            http.with_status(
+                &pulls_url("geckonia", repo, GITHUB_MAX_PER_PAGE),
+                500,
+                "boom",
+            )
+        };
+        for http in [
+            down(
+                ok(
+                    ok(
+                        FakeHttpClient::new().with(&user_url(), user_json()),
+                        "freshcrab",
+                    ),
+                    "rpmcrab",
+                ),
+                "geectl",
+            ),
+            ok(
+                ok(
+                    down(
+                        FakeHttpClient::new().with(&user_url(), user_json()),
+                        "freshcrab",
+                    ),
+                    "geectl",
+                ),
+                "rpmcrab",
+            ),
+        ] {
+            let source = new_source(&http, &three);
+            let page = source.poll_listing(&PollScope::default()).unwrap();
+            assert_eq!(page.items.len(), 4);
+            assert!(page.truncated);
+        }
+        let http = down(
+            down(
+                down(
+                    FakeHttpClient::new().with(&user_url(), user_json()),
+                    "freshcrab",
+                ),
+                "geectl",
+            ),
+            "rpmcrab",
+        );
+        let source = new_source(&http, &three);
+        assert!(matches!(
+            source.poll_listing(&PollScope::default()),
+            Err(SourceError::Down(_))
+        ));
+        let http = ok(
+            FakeHttpClient::new()
+                .with(&user_url(), user_json())
+                .with_status(
+                    &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+                    401,
+                    "bad",
+                ),
+            "freshcrab",
+        );
+        let http = ok(http, "rpmcrab");
+        let source = new_source(&http, &three);
+        assert!(matches!(
+            source.poll_listing(&PollScope::default()),
+            Err(SourceError::AuthRejected(_))
+        ));
+        assert!(
+            !http
+                .bearer_gets()
+                .contains(&pulls_url("geckonia", "rpmcrab", GITHUB_MAX_PER_PAGE)),
+            "rejected token presented to the next repo"
+        );
+    }
+
+    #[test]
+    fn poll_admit_none_searches_nothing() {
+        // An admit-nothing scope searches nothing: no identity
+        // read, no list fetch, the credential never presented.
+        let http = FakeHttpClient::new();
+        let source = new_source(&http, &repos());
+        let page = source.poll_listing(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated, "admit-nothing never reads complete");
+        assert!(http.bearer_gets().is_empty());
+        // Unconfigured reads the same page: the guard runs
+        // before the token/repos checks, presenting nothing.
+        let unconfigured = GitHubSource::new(&http, "github.com", &[], None);
+        let page = unconfigured
+            .poll_listing(&PollScope::admit_none(None))
+            .unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+        assert!(http.bearer_gets().is_empty());
     }
 
     #[test]
@@ -2740,6 +2896,49 @@ mod tests {
             "the rejected token is presented once, not again to the list"
         );
         let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn poll_list_rate_limit_skips_enrichment() {
+        // One repo answers, the next repo's list is rate-limited:
+        // the answered rows stand truncated and enrichment never
+        // presents the token again for detail reads.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with_status(
+                &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+                429,
+                "rate limited",
+            )
+            .with(&reviews_url("geckonia", "freshcrab", 12), reviews_json());
+        let source = new_source(&http, &repos());
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.truncated);
+        assert!(
+            http.bearer_gets()
+                .iter()
+                .all(|url| !url.contains("/reviews") && !url.contains("/check-runs")),
+            "detail read presented after list rate limit: {:?}",
+            http.bearer_gets()
+        );
+    }
+
+    #[test]
+    fn poll_identity_rate_limit_stops_before_list() {
+        let http = FakeHttpClient::new()
+            .with_status(&user_url(), 429, "rate limited")
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            );
+        let source = new_source(&http, &repos()[..1]);
+        assert!(source.poll(&PollScope::default()).is_err());
+        assert_eq!(http.bearer_gets(), vec![user_url()]);
     }
 
     /// Twelve pulls with heads, for the enrichment-budget tests:
@@ -4535,7 +4734,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_reads_down_with_fixed_string() {
+    fn rate_limit_reads_typed_with_fixed_string() {
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with_status(
@@ -4545,7 +4744,7 @@ mod tests {
             );
         let source = new_source(&http, &repos());
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert!(matches!(err, SourceError::Down(_)));
+        assert!(matches!(err, SourceError::RateLimited(_)));
         let text = err.to_string();
         assert_eq!(text, "source down: github rate limit reached");
         assert!(!text.contains(TOKEN));
