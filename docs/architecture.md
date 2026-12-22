@@ -713,8 +713,9 @@ processes or machines.
 4. **Worker** (`src/worker.rs`). For one queue entry: resolves the
    devel project, re-checks the deduplication rules (fail-closed),
    resolves the branch project (the per-submission subproject
-   `home:{login}:branches:<package>-<version>` under `home_project`
-   from config, else `home:{OBS username}`), builds the update plan (one `.changes`
+   `home:{login}:branches:<package>-<version>` under the acting
+   login's own home; a configured `home_project` must name that
+   same home), builds the update plan (one `.changes`
    entry, the SR description) enforcing the changelog rules (a security
    entry must name its CVE), builds the SR payload
    (geectl's `SrPayload` — validated, well-formed OBS request XML),
@@ -1158,8 +1159,11 @@ work the same for the watcher, the pipeline, and the review queue —
 and only a username with an SSH key (`GEECTL_OBS_USERNAME` /
 `GEECTL_OBS_SSH_KEY`, or the alias forms) is accepted, authenticating
 with HTTP Signature. A password pair, an API key, a bare SSH key, or a
-blank username is refused at resolution and never presented or
-forwarded to a worker; the Signature username is the acting login
+blank username resolving on its own is refused at resolution and
+never presented or forwarded to a worker; an API-key variable
+left beside a winning Signature credential is shadowed —
+ignored, never presented or forwarded, unsetting it is
+migration hygiene. The Signature username is the acting login
 filings, branch projects and adoption bind to, and a configured
 `home_project` must name that login. Without credentials the
 OBS client cannot be constructed at all, so the run fails at startup

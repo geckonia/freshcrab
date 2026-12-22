@@ -35,7 +35,6 @@
 //! result.
 
 use crate::factory::FACTORY_PROJECT;
-use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::GiteaClient;
 use geectl::membership::{
@@ -391,19 +390,22 @@ pub struct HygieneReport {
     pub projects: Vec<ProjectHygiene>,
 }
 
-/// Require OBS credentials on the client, naming the variables
-/// freshcrab users set. The sweeps read authenticated endpoints
-/// (build results, request search) and an anonymous read of a hidden
-/// project would 404, which the obsolete sweep would misread as a
-/// missing target — so the check runs before any read.
+/// Require OBS credentials on the client, judged by the same
+/// SSH-only policy as every resolution boundary
+/// ([`crate::credential_policy::obs_credential_refusal`]): only
+/// a Signature credential with a non-blank username sweeps, so
+/// a caller that resolved around a policy boundary still
+/// cannot present a password pair or an API key here. The
+/// sweeps read authenticated endpoints (build results, request
+/// search) and an anonymous read of a hidden project would
+/// 404, which the obsolete sweep would misread as a missing
+/// target — so the check runs before any read.
 fn require_credentials(obs: &ObsClient) -> Result<(), GeectlError> {
-    match obs.credentials() {
-        Credentials::Basic { .. } | Credentials::Bearer { .. } | Credentials::Signature { .. } => {
-            Ok(())
-        }
-        _ => Err(GeectlError::new(
+    match crate::credential_policy::obs_credential_refusal(obs.credentials()) {
+        None => Ok(()),
+        Some(refusal) => Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "project hygiene needs OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or their alias forms; OBS authentication is SSH-only)",
+            format!("project hygiene needs OBS credentials: {refusal}"),
         )),
     }
 }
@@ -1973,6 +1975,7 @@ pub fn resolve_hygiene_projects_for_obs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use geectl::auth::Credentials;
     use geectl::obs::{JobHistoryEntry, PackageBuildStatus, Repository};
 
     fn repo_named(name: &str, paths: Vec<(String, String)>) -> Repository {
@@ -4301,12 +4304,14 @@ mod tests {
     }
 
     #[test]
-    fn require_credentials_accepts_every_constructible_client() {
-        // The refusal arm is unreachable through a constructed
-        // client: geectl refuses `None` and a bare SSH key at
-        // construction, so every `ObsClient` that exists already
-        // carries Basic, Bearer or Signature credentials. Pin the
-        // invariant at the seam instead of the dead arm.
+    fn require_credentials_refuses_refused_forms() {
+        // The hygiene gate judges the credential form itself:
+        // a Basic pair, a Bearer API key, and a blank-username
+        // Signature are refused here even though geectl can
+        // construct a client around them, so a caller that
+        // resolved around a policy boundary still cannot sweep
+        // with a refused form. `None` and a bare SSH key never
+        // reach the gate: geectl refuses them at construction.
         let http = crate::http::FakeHttpClient::new();
         for credentials in [
             Credentials::Basic {
@@ -4317,7 +4322,7 @@ mod tests {
                 token: "token".to_string(),
             },
             Credentials::Signature {
-                username: "alice".to_string(),
+                username: "  ".to_string(),
                 key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         ] {
@@ -4327,7 +4332,9 @@ mod tests {
                 credentials,
             )
             .unwrap();
-            assert!(require_credentials(&obs).is_ok());
+            let err = require_credentials(&obs).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(err.to_string().contains("SSH"), "{err}");
         }
         for credentials in [
             Credentials::None,

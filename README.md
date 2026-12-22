@@ -320,10 +320,13 @@ public equivalent — without OBS credentials the run fails at startup
 before any package is processed, so nothing is ever queued on an
 unchecked dedup. OBS authentication is SSH-only: a username
 plus an SSH key (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`,
-or the alias forms) is the one accepted credential; password
-and API-key forms are refused at startup and never presented,
-and filing a submit request needs the Signature credential
-too.
+or the alias forms) is the one accepted credential; a password
+or API-key credential resolving on its own is refused at
+startup and never presented, and filing a submit request needs
+the Signature credential too. An API-key variable left beside
+a winning Signature credential is shadowed — ignored, never
+presented or forwarded to a worker; unset it as migration
+hygiene.
 
 ## Deployment
 

@@ -640,10 +640,12 @@ pub struct Config {
     /// subprojects (`home:<username>:branches:<package>-<version>`,
     /// one per submission — see `Worker::resolve_branch_project`).
     /// Empty (the default) means "derive it from the acting OBS
-    /// login" (`home:{login}`); a configured API key in the same
-    /// credential scope wins over Basic credentials there (with
-    /// no Signature credential configured, which would win over
-    /// the API key) and provides no login. The worker needs a branch
+    /// login" (`home:{login}`); a configured value is accepted
+    /// only when it equals `home:{acting login}` — OBS
+    /// authentication is SSH-only, so the acting login is the
+    /// Signature username, and a config home naming another
+    /// user (or set with no acting login proven) refuses. The
+    /// worker needs a branch
     /// project to build an SR payload; without it, live filing
     /// escalates and dry-run planning notes the gap.
     pub home_project: String,

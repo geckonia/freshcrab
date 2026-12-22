@@ -2384,8 +2384,10 @@ fn check_packages(packages: &Option<Vec<String>>) -> Result<(), String> {
 /// do on the queue side. When the geectl resolver finds nothing,
 /// there are no credentials: no other source is consulted — the
 /// legacy OSC pair is gone, and nothing configured anywhere reads
-/// as no credentials. An API key resolves to bearer credentials,
-/// not only the username/password pair.
+/// as no credentials. OBS authentication is SSH-only: only a
+/// username + SSH key (Signature) credential is accepted; a
+/// password pair, an API key, a bare SSH key, or a blank username
+/// is refused here and never presented.
 fn obs_credentials_for_default() -> Result<(String, Option<Credentials>), GeectlError> {
     let file_config = geectl::config::load_config()?;
     let effective = geectl::config::effective_config(&file_config)?;

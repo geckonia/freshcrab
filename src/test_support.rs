@@ -70,10 +70,12 @@ pub fn attested_gate_checks() -> Vec<crate::queue::GateCheckProvenance> {
 
 /// A credentialed OBS client over `http` for tests: geectl
 /// builds no client without credentials, so suites build one
-/// with a Basic pair here instead of a credential-less
-/// `ObsClient::new`. The fake HTTP layer matches on URL only
-/// and ignores the pair, so the values are arbitrary. The
-/// client also carries an injected Gitea Bearer token: geectl
+/// with a Signature credential here instead of a
+/// credential-less `ObsClient::new` — the one form the
+/// SSH-only policy accepts, so policy-judging gates (the
+/// hygiene sweeps) accept the fixture too. The fake HTTP
+/// layer matches on URL only and ignores the key, so the
+/// values are arbitrary. The client also carries an injected Gitea Bearer token: geectl
 /// reads the Factory devel-packages index as an authenticated
 /// Gitea raw read and refuses `MissingCredentials` without one,
 /// resolving the developer environment and config file at
@@ -96,8 +98,9 @@ pub fn test_obs_client_as<'a>(
 }
 
 /// A credentialed OBS client over `http` for a custom API base,
-/// for tests: the same Basic pair as `test_obs_client`, for the
-/// instances whose base is not the default.
+/// for tests: the same Signature credential as
+/// `test_obs_client`, for the instances whose base is not the
+/// default.
 pub fn test_obs_client_with_base<'a>(
     http: &'a dyn geectl::http::HttpClient,
     base: &str,
@@ -113,12 +116,12 @@ fn test_obs_client_with_base_as<'a>(
     geectl::obs::ObsClient::with_base_and_credentials(
         http,
         base,
-        geectl::auth::Credentials::Basic {
+        geectl::auth::Credentials::Signature {
             username: username.to_string(),
-            password: "test".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
         },
     )
-    .expect("test credentials are a Basic pair")
+    .expect("test credentials are a Signature credential")
     .with_gitea_credentials(geectl::auth::Credentials::Bearer {
         token: "test".to_string(),
     })
@@ -2432,9 +2435,10 @@ pub struct FakeObsGateway {
     /// (owner, repo) pairs `workflow_reviewers` was called for, in
     /// call order (same pin as `maintainership_calls`).
     pub workflow_reviewers_calls: std::cell::RefCell<Vec<(String, String)>>,
-    /// The acting login this fake authenticates as: the Basic or
-    /// Signature username its client would carry. None when the
-    /// fake carries no Basic or Signature credentials.
+    /// The acting login this fake authenticates as: the
+    /// Signature username its client would carry (OBS
+    /// authentication is SSH-only). None when the fake carries
+    /// no credential naming a login.
     pub acting_login: Option<String>,
     /// The endpoint this fake's Gitea arm answers for, or None
     /// when it carries none: `gitea_endpoint()` answers it, so
