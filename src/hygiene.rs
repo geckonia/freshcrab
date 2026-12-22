@@ -4251,4 +4251,1073 @@ mod tests {
         }
         http
     }
+
+    // ---- Mutants batch: direct unit coverage for the sweeps and
+    // git-scope helpers the integration suite exercises only
+    // through the public entry points. ----
+
+    const MUT_NOW: u64 = 1_800_000_000;
+    // 90 days in seconds, spelled out so the fixtures do not move
+    // with the constant they help pin.
+    const MUT_CUTOFF: u64 = MUT_NOW - 7_776_000;
+
+    fn mut_path(project: &str, repo: &str) -> (String, String) {
+        (project.to_string(), repo.to_string())
+    }
+
+    fn mut_meta(name: &str, repositories: Vec<Repository>) -> ProjectMeta {
+        ProjectMeta {
+            name: name.to_string(),
+            kind: None,
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            devel: None,
+            persons: Vec::new(),
+            groups: Vec::new(),
+            repositories,
+            maintenance: Vec::new(),
+        }
+    }
+
+    fn mut_meta_url(project: &str) -> String {
+        format!("https://api.opensuse.org/source/{project}/_meta")
+    }
+
+    fn mut_meta_xml(name: &str, repos: &[(&str, &[(&str, &str)])]) -> String {
+        let mut out = format!("<project name=\"{name}\">");
+        for (repo, paths) in repos {
+            out.push_str(&format!("<repository name=\"{repo}\">"));
+            for (path_project, path_repo) in *paths {
+                out.push_str(&format!(
+                    "<path project=\"{path_project}\" repository=\"{path_repo}\"/>"
+                ));
+            }
+            out.push_str("<arch>x86_64</arch></repository>");
+        }
+        out.push_str("</project>");
+        out
+    }
+
+    fn mut_search_url(package: &str) -> String {
+        format!(
+            "https://api.opensuse.org/search/request?match=source%5B%40package%3D%27{package}%27%5D%20and%20state%5B%40name%3D%27accepted%27%5D%20and%20action%5B%40type%3D%27submit%27%5D"
+        )
+    }
+
+    fn mut_accepted_xml(source_project: &str, package: &str) -> String {
+        format!(
+            "<collection matches=\"1\"><request id=\"1400001\" creator=\"bob\"><action type=\"submit\"><source project=\"{source_project}\" package=\"{package}\"/><target project=\"openSUSE:Factory\" package=\"{package}\"/></action><state name=\"accepted\" who=\"factory-auto\" when=\"2026-01-01T00:00:00\"/></request></collection>"
+        )
+    }
+
+    #[test]
+    fn broken_duration_is_ninety_days_in_seconds() {
+        assert_eq!(BROKEN_DURATION_DAYS, 90);
+        assert_eq!(BROKEN_DURATION_SECS, 7_776_000);
+    }
+
+    #[test]
+    fn require_credentials_accepts_every_constructible_client() {
+        // The refusal arm is unreachable through a constructed
+        // client: geectl refuses `None` and a bare SSH key at
+        // construction, so every `ObsClient` that exists already
+        // carries Basic, Bearer or Signature credentials. Pin the
+        // invariant at the seam instead of the dead arm.
+        let http = crate::http::FakeHttpClient::new();
+        for credentials in [
+            Credentials::Basic {
+                username: "alice".to_string(),
+                password: "secret".to_string(),
+            },
+            Credentials::Bearer {
+                token: "token".to_string(),
+            },
+            Credentials::Signature {
+                username: "alice".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+        ] {
+            let obs = ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.opensuse.org",
+                credentials,
+            )
+            .unwrap();
+            assert!(require_credentials(&obs).is_ok());
+        }
+        for credentials in [
+            Credentials::None,
+            Credentials::SshKey {
+                path: "id_ed25519".into(),
+            },
+        ] {
+            let err = match ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.opensuse.org",
+                credentials,
+            ) {
+                Ok(_) => panic!("client built without usable credentials"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        }
+    }
+
+    #[test]
+    fn repo_is_tumbleweed_resolved_follows_only_own_tree_indirection() {
+        let http = crate::http::FakeHttpClient::new().with(
+            &mut_meta_url("devel:foo:backports"),
+            &mut_meta_xml(
+                "devel:foo:backports",
+                &[
+                    ("other", &[("openSUSE:Leap:15.6", "standard")]),
+                    ("py315", &[("openSUSE:Tumbleweed", "standard")]),
+                ],
+            ),
+        );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let project = "devel:foo";
+        // Direct targets decide at once, and a pathless repo is
+        // non-Tumbleweed.
+        let mut cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
+        assert!(
+            repo_is_tumbleweed_resolved(
+                &obs,
+                project,
+                &repo_named("tw", vec![mut_path("openSUSE:Tumbleweed", "standard")]),
+                &mut cache,
+            )
+            .unwrap()
+        );
+        assert!(
+            !repo_is_tumbleweed_resolved(
+                &obs,
+                project,
+                &repo_named("leap", vec![mut_path("openSUSE:Leap:15.6", "standard")]),
+                &mut cache,
+            )
+            .unwrap()
+        );
+        assert!(
+            !repo_is_tumbleweed_resolved(&obs, project, &repo_named("bare", vec![]), &mut cache)
+                .unwrap()
+        );
+        // Indirection through a subproject resolves transitively:
+        // the referenced repo is `py315`, not the first repo in
+        // the target meta.
+        assert!(
+            repo_is_tumbleweed_resolved(
+                &obs,
+                project,
+                &repo_named("py315", vec![mut_path("devel:foo:backports", "py315")]),
+                &mut cache,
+            )
+            .unwrap()
+        );
+        // The fetched target meta is cached: a second walk over
+        // the same indirection reads nothing again.
+        let fetched = get_count(&http, &mut_meta_url("devel:foo:backports"));
+        assert!(
+            repo_is_tumbleweed_resolved(
+                &obs,
+                project,
+                &repo_named("py315", vec![mut_path("devel:foo:backports", "py315")]),
+                &mut cache,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            get_count(&http, &mut_meta_url("devel:foo:backports")),
+            fetched
+        );
+        // Indirection through the project itself resolves too.
+        let mut cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
+        cache.insert(
+            project.to_string(),
+            Some(mut_meta(
+                project,
+                vec![
+                    repo_named("a", vec![mut_path(project, "b")]),
+                    repo_named("b", vec![mut_path("openSUSE:Factory", "standard")]),
+                ],
+            )),
+        );
+        assert!(
+            repo_is_tumbleweed_resolved(
+                &obs,
+                project,
+                &repo_named("a", vec![mut_path(project, "b")]),
+                &mut cache,
+            )
+            .unwrap()
+        );
+        // A referenced repo missing from the target counts the
+        // repo (non-Tumbleweed, fail-closed).
+        let mut cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
+        cache.insert(
+            "devel:foo:backports".to_string(),
+            Some(mut_meta(
+                "devel:foo:backports",
+                vec![repo_named(
+                    "other",
+                    vec![mut_path("openSUSE:Tumbleweed", "standard")],
+                )],
+            )),
+        );
+        assert!(
+            !repo_is_tumbleweed_resolved(
+                &obs,
+                project,
+                &repo_named("gone", vec![mut_path("devel:foo:backports", "py315")]),
+                &mut cache,
+            )
+            .unwrap()
+        );
+        // A cycle counts the repo instead of looping.
+        let mut cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
+        cache.insert(
+            project.to_string(),
+            Some(mut_meta(
+                project,
+                vec![repo_named(
+                    "loop",
+                    vec![mut_path("devel:foo:backports", "loop")],
+                )],
+            )),
+        );
+        cache.insert(
+            "devel:foo:backports".to_string(),
+            Some(mut_meta(
+                "devel:foo:backports",
+                vec![repo_named("loop", vec![mut_path(project, "loop")])],
+            )),
+        );
+        assert!(
+            !repo_is_tumbleweed_resolved(
+                &obs,
+                project,
+                &repo_named("loop", vec![mut_path("devel:foo:backports", "loop")]),
+                &mut cache,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn repo_is_tumbleweed_resolved_missing_target_counts_server_error_fails() {
+        let project = "devel:foo";
+        let repo = repo_named("py315", vec![mut_path("devel:foo:backports", "py315")]);
+        // A 404 target is unresolvable indirection: the repo
+        // counts as non-Tumbleweed and the miss is cached.
+        let http = crate::http::FakeHttpClient::new().with_status(
+            &mut_meta_url("devel:foo:backports"),
+            404,
+            "",
+        );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let mut cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
+        assert!(!repo_is_tumbleweed_resolved(&obs, project, &repo, &mut cache).unwrap());
+        assert_eq!(cache.get("devel:foo:backports"), Some(&None));
+        // Any other read failure fails loudly, never as a
+        // silently counted repo.
+        let http = crate::http::FakeHttpClient::new().with_status(
+            &mut_meta_url("devel:foo:backports"),
+            500,
+            "boom",
+        );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let mut cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
+        assert!(repo_is_tumbleweed_resolved(&obs, project, &repo, &mut cache).is_err());
+    }
+
+    fn mut_submit(source_project: &str, source_package: &str) -> RequestAction {
+        RequestAction::Submit {
+            source_project: source_project.to_string(),
+            source_package: source_package.to_string(),
+            source_rev: None,
+            target_project: Some("openSUSE:Factory".to_string()),
+            target_package: Some(source_package.to_string()),
+            sourceupdate: None,
+            updatelink: false,
+            makeoriginolder: false,
+            acceptinfo: None,
+        }
+    }
+
+    fn mut_request(actions: Vec<RequestAction>) -> Request {
+        Request {
+            id: 1400001,
+            creator: "bob".to_string(),
+            title: None,
+            description: String::new(),
+            actions,
+            priority: None,
+            state: geectl::obs::RequestStateInfo {
+                name: RequestState::Accepted,
+                who: "factory-auto".to_string(),
+                when: "2026-01-01T00:00:00".to_string(),
+                created: None,
+                superseded_by: None,
+                approver: None,
+                comment: String::new(),
+            },
+            reviews: Vec::new(),
+            history: Vec::new(),
+            accept_at: None,
+        }
+    }
+
+    #[test]
+    fn request_integrated_package_needs_submit_of_this_package_from_this_project() {
+        let project = "devel:foo";
+        assert!(request_integrated_package(
+            &mut_request(vec![mut_submit(project, "foo")]),
+            project,
+            "foo"
+        ));
+        assert!(request_integrated_package(
+            &mut_request(vec![mut_submit("home:bob:branches:devel:foo", "foo")]),
+            project,
+            "foo"
+        ));
+        // Same package from another project is not integration
+        // out of this one, and another package from this project
+        // is not integration of this package: both halves matter.
+        assert!(!request_integrated_package(
+            &mut_request(vec![mut_submit("devel:bar", "foo")]),
+            project,
+            "foo"
+        ));
+        assert!(!request_integrated_package(
+            &mut_request(vec![mut_submit(project, "bar")]),
+            project,
+            "foo"
+        ));
+        // A non-submit action never integrates, and any matching
+        // action among several counts.
+        assert!(!request_integrated_package(
+            &mut_request(vec![RequestAction::Delete {
+                target_project: project.to_string(),
+                target_package: Some("foo".to_string()),
+                target_repository: None,
+            }]),
+            project,
+            "foo"
+        ));
+        assert!(!request_integrated_package(
+            &mut_request(vec![]),
+            project,
+            "foo"
+        ));
+        assert!(request_integrated_package(
+            &mut_request(vec![
+                mut_submit("devel:bar", "foo"),
+                mut_submit(project, "foo"),
+            ]),
+            project,
+            "foo"
+        ));
+    }
+
+    #[test]
+    fn ever_integrated_reads_the_accepted_submit_search() {
+        let project = "devel:foo";
+        let empty = crate::http::FakeHttpClient::new().with(
+            &mut_search_url("foo"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = crate::test_support::test_obs_client_as(&empty, "bob");
+        assert!(!ever_integrated(&obs, project, "foo").unwrap());
+
+        let branch = crate::http::FakeHttpClient::new().with(
+            &mut_search_url("foo"),
+            &mut_accepted_xml("home:bob:branches:devel:foo", "foo"),
+        );
+        let obs = crate::test_support::test_obs_client_as(&branch, "bob");
+        assert!(ever_integrated(&obs, project, "foo").unwrap());
+
+        // An accepted request for the same package out of another
+        // project, or for another package out of this project,
+        // does not count.
+        let other_project = crate::http::FakeHttpClient::new().with(
+            &mut_search_url("foo"),
+            &mut_accepted_xml("devel:bar", "foo"),
+        );
+        let obs = crate::test_support::test_obs_client_as(&other_project, "bob");
+        assert!(!ever_integrated(&obs, project, "foo").unwrap());
+        let other_package = crate::http::FakeHttpClient::new()
+            .with(&mut_search_url("foo"), &mut_accepted_xml(project, "bar"));
+        let obs = crate::test_support::test_obs_client_as(&other_package, "bob");
+        assert!(!ever_integrated(&obs, project, "foo").unwrap());
+
+        let failing =
+            crate::http::FakeHttpClient::new().with_status(&mut_search_url("foo"), 500, "boom");
+        let obs = crate::test_support::test_obs_client_as(&failing, "bob");
+        assert!(ever_integrated(&obs, project, "foo").is_err());
+    }
+
+    #[test]
+    fn sweep_obsolete_with_meta_flags_missing_project_and_repository_only() {
+        let project = "devel:foo";
+        let meta = mut_meta(
+            project,
+            vec![
+                repo_named("leap", vec![mut_path("openSUSE:Leap:15.6", "standard")]),
+                repo_named("gone", vec![mut_path("openSUSE:Leap:15.5", "standard")]),
+                repo_named("sle", vec![mut_path("SUSE:SLE-15-SP5:Update", "standard")]),
+                repo_named("self", vec![mut_path(project, "leap")]),
+                repo_named(
+                    "multi",
+                    vec![
+                        mut_path("openSUSE:Leap:15.6", "standard"),
+                        mut_path("openSUSE:Leap:15.5", "standard"),
+                    ],
+                ),
+            ],
+        );
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                &mut_meta_url("openSUSE:Leap:15.6"),
+                &mut_meta_xml("openSUSE:Leap:15.6", &[("standard", &[])]),
+            )
+            .with_status(&mut_meta_url("openSUSE:Leap:15.5"), 404, "")
+            .with(
+                &mut_meta_url("SUSE:SLE-15-SP5:Update"),
+                &mut_meta_xml("SUSE:SLE-15-SP5:Update", &[("update", &[])]),
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let findings = sweep_obsolete_repositories_with_meta(&obs, project, &meta).unwrap();
+        assert_eq!(
+            findings,
+            vec![
+                ObsoleteRepository {
+                    project: project.to_string(),
+                    repository: "gone".to_string(),
+                    path_project: "openSUSE:Leap:15.5".to_string(),
+                    path_repository: "standard".to_string(),
+                    reason: AMBIGUOUS_TARGET_PROJECT_REASON.to_string(),
+                    total_paths: 1,
+                },
+                ObsoleteRepository {
+                    project: project.to_string(),
+                    repository: "multi".to_string(),
+                    path_project: "openSUSE:Leap:15.5".to_string(),
+                    path_repository: "standard".to_string(),
+                    reason: AMBIGUOUS_TARGET_PROJECT_REASON.to_string(),
+                    total_paths: 2,
+                },
+                ObsoleteRepository {
+                    project: project.to_string(),
+                    repository: "sle".to_string(),
+                    path_project: "SUSE:SLE-15-SP5:Update".to_string(),
+                    path_repository: "standard".to_string(),
+                    reason: "target repository does not exist in target project".to_string(),
+                    total_paths: 1,
+                },
+            ]
+        );
+        // Each distinct target is read once however many paths
+        // name it, and the swept project's own meta is never
+        // re-fetched for the self path.
+        assert_eq!(get_count(&http, &mut_meta_url("openSUSE:Leap:15.5")), 1);
+        assert_eq!(get_count(&http, &mut_meta_url(project)), 0);
+    }
+
+    #[test]
+    fn sweep_obsolete_fails_loudly_on_target_server_error_and_reads_meta() {
+        let project = "devel:foo";
+        // A 500 reading a target is not a missing target.
+        let meta = mut_meta(
+            project,
+            vec![repo_named(
+                "gone",
+                vec![mut_path("openSUSE:Leap:15.5", "standard")],
+            )],
+        );
+        let http = crate::http::FakeHttpClient::new().with_status(
+            &mut_meta_url("openSUSE:Leap:15.5"),
+            500,
+            "boom",
+        );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        assert!(sweep_obsolete_repositories_with_meta(&obs, project, &meta).is_err());
+        // The public sweep fetches the project meta itself and
+        // reports the same finding.
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                &mut_meta_url(project),
+                &mut_meta_xml(project, &[("gone", &[("openSUSE:Leap:15.5", "standard")])]),
+            )
+            .with_status(&mut_meta_url("openSUSE:Leap:15.5"), 404, "");
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let findings = sweep_obsolete_repositories(&obs, project).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].repository, "gone");
+        assert_eq!(findings[0].reason, AMBIGUOUS_TARGET_PROJECT_REASON);
+    }
+
+    fn mut_jobhist_url(repo: &str, package: &str) -> String {
+        format!(
+            "https://api.opensuse.org/build/devel:foo/{repo}/x86_64/_jobhistory?package={package}&limit=200"
+        )
+    }
+
+    fn mut_jobhist_xml(jobs: &[(&str, u64)]) -> String {
+        let mut out = String::from("<jobhistlist>");
+        for (code, endtime) in jobs {
+            out.push_str(&format!(
+                "<jobhist repository=\"r\" arch=\"x86_64\" package=\"p\" endtime=\"{endtime}\" code=\"{code}\"/>"
+            ));
+        }
+        out.push_str("</jobhistlist>");
+        out
+    }
+
+    /// Canned state for the long-broken unit scenarios: project
+    /// `devel:foo` with a Leap repo and a Tumbleweed repo,
+    /// packages `foo` (devel-only) and `bar` (in Factory), old
+    /// failure histories everywhere and no accepted requests.
+    /// A test overrides one canned answer by re-canning its URL.
+    fn mut_long_broken_http(results: &str) -> crate::http::FakeHttpClient {
+        let old = mut_jobhist_xml(&[("failed", MUT_CUTOFF - 1000)]);
+        crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/devel:foo",
+                "<directory><entry name=\"foo\"/><entry name=\"bar\"/></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/build/devel:foo/_result?multibuild=1&locallink=1",
+                results,
+            )
+            .with(&mut_jobhist_url("leap", "foo"), &old)
+            .with(&mut_jobhist_url("tw", "foo"), &old)
+            .with(&mut_jobhist_url("leap", "bar"), &old)
+            .with(&mut_jobhist_url("tw", "bar"), &old)
+            .with(
+                &mut_search_url("foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                &mut_search_url("bar"),
+                "<collection matches=\"0\"></collection>",
+            )
+    }
+
+    fn mut_long_broken_meta() -> ProjectMeta {
+        mut_meta(
+            "devel:foo",
+            vec![
+                repo_named("leap", vec![mut_path("openSUSE:Leap:15.6", "standard")]),
+                repo_named("tw", vec![mut_path("openSUSE:Tumbleweed", "standard")]),
+            ],
+        )
+    }
+
+    fn mut_cell_xml(repo: &str, project: &str, code: &str, statuses: &[(&str, &str)]) -> String {
+        let mut out = format!(
+            "<result project=\"{project}\" repository=\"{repo}\" arch=\"x86_64\" code=\"{code}\" state=\"{code}\" dirty=\"false\">"
+        );
+        for (package, status) in statuses {
+            out.push_str(&format!(
+                "<status package=\"{package}\" code=\"{status}\"/>"
+            ));
+        }
+        out.push_str("</result>");
+        out
+    }
+
+    #[test]
+    fn sweep_long_broken_counts_tumbleweed_only_for_factory_packages() {
+        // Both packages fail in both repos. A success cell from
+        // another project and a broken-repository cell in the
+        // Leap repo carry no evidence about this project and
+        // must not veto either listing.
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}{}{}</resultlist>",
+            mut_cell_xml(
+                "leap",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "failed")],
+            ),
+            mut_cell_xml(
+                "tw",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "failed")],
+            ),
+            mut_cell_xml("leap", "other:proj", "published", &[("foo", "succeeded")]),
+            mut_cell_xml("leap", "devel:foo", "broken", &[("bar", "failed")]),
+        );
+        let http = mut_long_broken_http(&results);
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let factory: HashSet<String> = ["bar".to_string()].into_iter().collect();
+        let broken = sweep_long_broken_with_meta(
+            &obs,
+            "devel:foo",
+            &factory,
+            MUT_NOW,
+            &mut_long_broken_meta(),
+        )
+        .unwrap();
+        assert_eq!(broken.len(), 2, "{broken:?}");
+        // foo is devel-only: Tumbleweed does not count for it.
+        assert_eq!(broken[0].package, "bar");
+        assert!(broken[0].in_factory);
+        assert_eq!(
+            broken[0]
+                .failures
+                .iter()
+                .map(|failure| failure.repository.as_str())
+                .collect::<Vec<_>>(),
+            vec!["leap", "tw"]
+        );
+        assert_eq!(broken[1].package, "foo");
+        assert!(!broken[1].in_factory);
+        assert_eq!(
+            broken[1]
+                .failures
+                .iter()
+                .map(|failure| failure.repository.as_str())
+                .collect::<Vec<_>>(),
+            vec!["leap"]
+        );
+        assert_eq!(broken[1].failures[0].codes, vec!["failed".to_string()]);
+        assert_eq!(broken[1].failures[0].last_success_unix, None);
+    }
+
+    #[test]
+    fn sweep_long_broken_recent_success_vetoes_and_stops_history_reads() {
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}</resultlist>",
+            mut_cell_xml(
+                "leap",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "failed")],
+            ),
+            mut_cell_xml(
+                "tw",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "failed")],
+            ),
+        );
+        // Both packages succeeded inside the threshold on Leap:
+        // neither is sustained, however old the Tumbleweed
+        // failure history is.
+        let recent = mut_jobhist_xml(&[
+            ("failed", MUT_CUTOFF - 1000),
+            ("succeeded", MUT_CUTOFF + 1000),
+        ]);
+        let http = mut_long_broken_http(&results)
+            .with(&mut_jobhist_url("leap", "foo"), &recent)
+            .with(&mut_jobhist_url("leap", "bar"), &recent);
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let factory: HashSet<String> = ["bar".to_string()].into_iter().collect();
+        let broken = sweep_long_broken_with_meta(
+            &obs,
+            "devel:foo",
+            &factory,
+            MUT_NOW,
+            &mut_long_broken_meta(),
+        )
+        .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+        // The Leap history already vetoes bar, so its
+        // Tumbleweed history is never read.
+        assert_eq!(get_count(&http, &mut_jobhist_url("tw", "bar")), 0);
+    }
+
+    #[test]
+    fn run_hygiene_reports_each_project_once() {
+        let project = "devel:foo";
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                "<directory></directory>",
+            )
+            .with(
+                &mut_meta_url(project),
+                &mut_meta_xml(project, &[("leap", &[("openSUSE:Leap:15.6", "standard")])]),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Leap:15.6"),
+                &mut_meta_xml("openSUSE:Leap:15.6", &[("standard", &[])]),
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:foo",
+                "<directory><entry name=\"foo\"/></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/build/devel:foo/_result?multibuild=1&locallink=1",
+                &format!(
+                    "<resultlist state=\"abc\">{}</resultlist>",
+                    mut_cell_xml("leap", project, "published", &[("foo", "failed")])
+                ),
+            )
+            .with(
+                &mut_jobhist_url("leap", "foo"),
+                &mut_jobhist_xml(&[("failed", MUT_CUTOFF - 1000)]),
+            )
+            .with(
+                &mut_search_url("foo"),
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let report = run_hygiene(&obs, &[project.to_string()], MUT_NOW).unwrap();
+        assert_eq!(report.generated_unix, MUT_NOW);
+        assert_eq!(report.projects.len(), 1);
+        assert_eq!(report.projects[0].project, project);
+        assert!(report.projects[0].obsolete_repositories.is_empty());
+        assert_eq!(report.projects[0].long_broken_packages.len(), 1);
+        assert_eq!(report.projects[0].long_broken_packages[0].package, "foo");
+        // A duplicate project is swept once, first occurrence wins.
+        let report =
+            run_hygiene(&obs, &[project.to_string(), project.to_string()], MUT_NOW).unwrap();
+        assert_eq!(report.projects.len(), 1);
+    }
+
+    #[test]
+    fn reject_skipped_auth_fails_only_on_auth_failed() {
+        let _ = crate::error::take_auth_rejection();
+        assert!(reject_skipped_auth(&[]).is_ok());
+        assert!(
+            reject_skipped_auth(&[SkippedMembership {
+                reference: "home:gone".to_string(),
+                kind: ErrorKind::NotFound,
+                error: "not found".to_string(),
+            }])
+            .is_ok()
+        );
+        assert!(crate::error::take_auth_rejection().is_none());
+        let result = reject_skipped_auth(&[
+            SkippedMembership {
+                reference: "home:gone".to_string(),
+                kind: ErrorKind::NotFound,
+                error: "not found".to_string(),
+            },
+            SkippedMembership {
+                reference: "home:secret".to_string(),
+                kind: ErrorKind::AuthFailed,
+                error: "unauthorized".to_string(),
+            },
+        ]);
+        let noted = crate::error::take_auth_rejection();
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(noted.is_some(), "the rejection is noted for the guard");
+    }
+
+    #[test]
+    fn git_scope_lines_name_project_and_reason_without_newlines() {
+        assert_eq!(
+            git_scope_failure_line(&GitScopeFailure {
+                project: "devel:bar\n".to_string(),
+                packages: vec!["foo".to_string()],
+                error: "boom\n".to_string(),
+            }),
+            "maintainer scope: git maintainership read failed for devel:bar: boom"
+        );
+        assert_eq!(
+            git_scope_skipped_project_line("devel:bar\n", "no repo\n"),
+            "maintainer scope: skipped git-maintained project devel:bar: no repo"
+        );
+    }
+
+    #[test]
+    fn lookup_git_maintained_noted_rejection_records_all_remaining_projects() {
+        use geectl::gitea::GiteaClient;
+        let _ = crate::error::take_auth_rejection();
+        let http = crate::http::FakeHttpClient::new().with(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+            "foo devel:bar\nbar devel:baz\n",
+        );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "token".to_string(),
+            },
+        )
+        .unwrap();
+        crate::error::note_geectl_auth_rejection(&GeectlError::new(
+            ErrorKind::AuthFailed,
+            "unauthorized",
+        ));
+        let scope = lookup_git_maintained_packages(
+            &obs,
+            Some(&gitea),
+            None,
+            &["foo".to_string(), "bar".to_string()],
+            "alice",
+        );
+        let _ = crate::error::take_auth_rejection();
+        assert!(scope.packages.is_empty());
+        assert_eq!(scope.failures.len(), 1, "{:?}", scope.failures);
+        assert_eq!(scope.failures[0].project, "git maintainership");
+        // The remaining set starts at the first unprocessed
+        // project, not after it.
+        assert_eq!(
+            scope.failures[0].packages,
+            vec!["foo".to_string(), "bar".to_string()]
+        );
+    }
+
+    fn mut_git_group(packages: &[&str]) -> GitRepoGroup {
+        GitRepoGroup {
+            endpoint: crate::obs_gateway::ScmsyncEndpoint::BarePath,
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            packages: packages.iter().map(|package| package.to_string()).collect(),
+        }
+    }
+
+    fn mut_git_caches() -> GitPassCaches {
+        GitPassCaches {
+            group_members: HashMap::new(),
+            files: HashMap::new(),
+            devel: HashMap::new(),
+        }
+    }
+
+    fn mut_gitea(http: &crate::http::FakeHttpClient) -> geectl::gitea::GiteaClient<'_> {
+        geectl::gitea::GiteaClient::with_base(
+            http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "token".to_string(),
+            },
+        )
+        .unwrap()
+    }
+
+    const MUT_MAINTAINERSHIP_URL: &str =
+        "https://src.opensuse.org/api/v1/repos/org/repo/raw/_maintainership.json";
+
+    #[test]
+    fn git_group_missing_maintainership_file_is_not_a_failure() {
+        let http = crate::http::FakeHttpClient::new().with_status(MUT_MAINTAINERSHIP_URL, 404, "");
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let gitea = mut_gitea(&http);
+        let outcome = git_maintained_packages_for_group(
+            &obs,
+            &gitea,
+            "devel:bar",
+            &mut_git_group(&["foo"]),
+            "alice",
+            &mut mut_git_caches(),
+        );
+        assert!(outcome.packages.is_empty());
+        assert!(
+            outcome.partial_failures.is_empty(),
+            "an absent file abstains: {:?}",
+            outcome.partial_failures
+        );
+        // Any other read failure is partial, never an abstain.
+        let http =
+            crate::http::FakeHttpClient::new().with_status(MUT_MAINTAINERSHIP_URL, 500, "boom");
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let gitea = mut_gitea(&http);
+        let outcome = git_maintained_packages_for_group(
+            &obs,
+            &gitea,
+            "devel:bar",
+            &mut_git_group(&["foo"]),
+            "alice",
+            &mut mut_git_caches(),
+        );
+        assert!(outcome.packages.is_empty());
+        assert_eq!(outcome.partial_failures.len(), 1);
+        assert_eq!(
+            outcome.partial_failures[0].packages,
+            vec!["foo".to_string()]
+        );
+    }
+
+    #[test]
+    fn git_group_expands_groups_only_for_entries_belonging_here() {
+        // The file names `otherpkg` under @team; `foo` is this
+        // group's only Factory package and devel-links to
+        // `devel:bar/foo`, so `otherpkg` maps nowhere here. The
+        // index decides where it belongs: another devel project
+        // means its group is not expanded here at all, this
+        // project means it is.
+        let file = r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"otherpkg": {"users": [], "groups": ["team"]}}}"#;
+        for (index, expands) in [
+            ("foo devel:bar\notherpkg devel:other\n", false),
+            ("foo devel:bar\notherpkg devel:bar\n", true),
+        ] {
+            let http = crate::http::FakeHttpClient::new()
+                .with(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                    index,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+                )
+                .with(MUT_MAINTAINERSHIP_URL, file)
+                .with(
+                    "https://api.opensuse.org/group/team",
+                    "<group><person userid=\"alice\"/></group>",
+                );
+            let obs = crate::test_support::test_obs_client_as(&http, "bob");
+            let gitea = mut_gitea(&http);
+            let outcome = git_maintained_packages_for_group(
+                &obs,
+                &gitea,
+                "devel:bar",
+                &mut_git_group(&["foo"]),
+                "alice",
+                &mut mut_git_caches(),
+            );
+            assert!(
+                outcome.packages.is_empty(),
+                "{index:?}: {:?}",
+                outcome.packages
+            );
+            assert!(
+                outcome.partial_failures.is_empty(),
+                "{index:?}: {:?}",
+                outcome.partial_failures
+            );
+            assert_eq!(
+                get_count(&http, "https://api.opensuse.org/group/team"),
+                usize::from(expands),
+                "index {index:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn affected_factory_packages_maps_group_entries_back_to_factory() {
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
+        let file = Maintainership {
+            version: "1.0".to_string(),
+            project: MaintainerInfo::default(),
+            packages: BTreeMap::from([
+                (
+                    "bar".to_string(),
+                    MaintainerInfo {
+                        users: Vec::new(),
+                        groups: vec!["team".to_string()],
+                    },
+                ),
+                (
+                    "baz".to_string(),
+                    MaintainerInfo {
+                        users: Vec::new(),
+                        groups: vec!["team".to_string()],
+                    },
+                ),
+            ]),
+        };
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo2/_meta",
+                "<package name=\"foo2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                "<package name=\"qux\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"baz\"/></package>",
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let group_packages = vec!["foo".to_string(), "foo2".to_string(), "qux".to_string()];
+        assert_eq!(
+            affected_factory_packages(
+                &obs,
+                "devel:bar",
+                &file,
+                "team",
+                &group_packages,
+                &mut DevelNameCache::new(),
+            ),
+            vec!["foo".to_string(), "foo2".to_string(), "qux".to_string()]
+        );
+        // A group the file does not name affects the whole
+        // group, sorted and deduplicated: the affected set
+        // cannot be enumerated from the file.
+        assert_eq!(
+            affected_factory_packages(
+                &obs,
+                "devel:bar",
+                &file,
+                "nosuchteam",
+                &["foo2".to_string(), "foo".to_string(), "foo".to_string()],
+                &mut DevelNameCache::new(),
+            ),
+            vec!["foo".to_string(), "foo2".to_string()]
+        );
+    }
+
+    #[test]
+    fn devel_name_for_factory_uses_link_only_for_its_own_project() {
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:other\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"bar\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/plain/_meta",
+                "<package name=\"plain\" project=\"openSUSE:Factory\"></package>",
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let mut cache = DevelNameCache::new();
+        // The link names another project: the Factory name is
+        // the degraded read, never the other project's name.
+        assert_eq!(
+            devel_name_for_factory(&obs, "devel:bar", "foo", &mut cache).unwrap(),
+            "foo"
+        );
+        assert_eq!(
+            devel_name_for_factory(&obs, "devel:other", "foo", &mut cache).unwrap(),
+            "bar"
+        );
+        // No link at all reads as the Factory name.
+        assert_eq!(
+            devel_name_for_factory(&obs, "devel:bar", "plain", &mut cache).unwrap(),
+            "plain"
+        );
+    }
+
+    #[test]
+    fn factory_name_for_devel_scans_the_unrenamed_candidate_first() {
+        // `zoo` is both a Factory package in the group and the
+        // devel name `aaa` renames to: the unrenamed candidate
+        // scans first even though it sorts after `aaa`, so the
+        // found order is `zoo`, then `aaa`, whatever order the
+        // group lists them in.
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/zoo/_meta",
+                "<package name=\"zoo\" project=\"openSUSE:Factory\"><devel project=\"devel:zoo\" package=\"zoo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/aaa/_meta",
+                "<package name=\"aaa\" project=\"openSUSE:Factory\"><devel project=\"devel:zoo\" package=\"zoo\"/></package>",
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let mapping = factory_name_for_devel(
+            &obs,
+            "devel:zoo",
+            "zoo",
+            &["aaa".to_string(), "zoo".to_string()],
+            &mut DevelNameCache::new(),
+        )
+        .unwrap();
+        assert_eq!(mapping.found, vec!["zoo".to_string(), "aaa".to_string()]);
+        assert!(mapping.failed.is_empty());
+    }
 }
