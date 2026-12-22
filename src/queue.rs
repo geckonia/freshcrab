@@ -39,7 +39,7 @@ use crate::review_queue::{
 };
 use crate::sources::ForgeKind;
 use crate::target::{MaintenanceRoute, Target};
-use crate::version::{compare_evr, is_newer};
+use crate::version::{compare_evr, is_newer, landed_at_or_past};
 pub(crate) mod checks;
 pub use crate::waits::{BuildWaitVerdict, WaitState};
 use crate::worker::{OcrSummary, OcrVerdict, OcrVerdictKind};
@@ -2940,6 +2940,12 @@ pub struct DecisionRecord {
     pub decision: String,
     pub landed_id: Option<String>,
     pub at: String,
+    /// The instance the decision's work belongs to: request
+    /// ids are per-instance, so the daily-cap count keys on
+    /// (instance, id). Empty on ledger rows written before
+    /// the field existed.
+    #[serde(default)]
+    pub instance: String,
 }
 
 /// The decision ledger cap: the newest entries are kept.
@@ -5807,7 +5813,7 @@ impl Queue {
         }
         if let Some(check) = dedup.devel_version {
             match check(&entry.package) {
-                Ok(Some(current)) if !is_newer(&entry.upstream_version, &current) => {
+                Ok(Some(current)) if landed_at_or_past(&current, &entry.upstream_version) => {
                     dry_run.note(&format!(
                         "would-skip {}: devel already has {current}",
                         entry.package
@@ -6050,6 +6056,21 @@ impl Queue {
             )) {
                 return Ok(None);
             }
+            // An unreconciled action intent parks the refresh:
+            // the old filing may have landed server-side, and
+            // refreshing would erase the only record of it and
+            // let the new version file over it. Escalate with
+            // the intent named; the refresh retries once a
+            // human reconciles.
+            if let Some(intent) = self.entries[at].action_intent.clone() {
+                let package = self.entries[at].package.clone();
+                let instance = self.entries[at].instance.clone();
+                let reason = format!(
+                    "superseded by a newer upstream version, but an unreconciled action intent stands ({intent}); reconcile it before the refresh can proceed"
+                );
+                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                return Ok(None);
+            }
             // A retained spawn belongs to the old version: the
             // entry was parked (escalated, done, blocked) with
             // its spawn kept for triage, and collect only runs
@@ -6253,11 +6274,6 @@ impl Queue {
             existing.filed_at = None;
             existing.pending_filing = None;
             existing.blocked_ocr = None;
-            // A refresh is a new update: the old action intent
-            // names the old version's filing, so it must not
-            // survive — without the clear the submitter escalates
-            // the new version as a duplicate without filing.
-            existing.action_intent = None;
             existing.testing = false;
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
@@ -7108,6 +7124,46 @@ impl Queue {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Record a filing that landed next to a foreign duplicate
+    /// (geectl's filed-foreign-duplicate): the filed id, filed
+    /// evidence and baseline handle record exactly like
+    /// `mark_filed_for`, but the entry escalates instead of
+    /// going done — a human declines one of the two requests.
+    /// The escalation runs first so its notification and journal
+    /// event land; the filed record then restores the escalated
+    /// status `mark_filed_for` set to done.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_filed_escalated_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        sr_id: &str,
+        obs_instance: &str,
+        filed_package: &str,
+        reason: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.escalate_for(package, instance, reason, dry_run)?;
+        self.mark_filed_for(
+            package,
+            instance,
+            sr_id,
+            obs_instance,
+            filed_package,
+            dry_run,
+        )?;
+        if dry_run.live() {
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|e| e.matches_identity(package, instance))
+                .ok_or_else(|| Self::no_entry_error(package, instance))?;
+            entry.status = "escalated".to_string();
+            entry.updated_at = now_iso();
         }
         Ok(())
     }
@@ -8368,14 +8424,23 @@ impl Queue {
     }
 
     /// Retire an entry whose update already landed in devel
-    /// (the dispatch gate's landed-STOP: devel is at the entry's
-    /// upstream version, whoever filed it). The candidate is
-    /// useless — keeping it pending re-gates it every cycle
-    /// forever — so it leaves the pending set as `done`, with
-    /// its pending filing, handoff and wait dropped. The entry
-    /// record stays as evidence; a newer upstream version
-    /// refreshes it in place through `add`. Returns true when
-    /// an entry was retired. Dry-run changes nothing.
+    /// (the dispatch gate's landed-STOP: devel is at or past
+    /// the entry's upstream version, whoever filed it). The
+    /// candidate is useless — keeping it pending re-gates it
+    /// every cycle forever — so it leaves the pending set as
+    /// `done`, with its pending filing, handoff and wait
+    /// dropped. The entry record stays as evidence; a newer
+    /// upstream version refreshes it in place through `add`.
+    /// Returns true when an entry was retired. Dry-run changes
+    /// nothing.
+    ///
+    /// Refuses (returns false, entry untouched) while the
+    /// entry carries an unreconciled action intent — a write
+    /// may have landed that nobody has reconciled, and
+    /// retiring would erase the only record of it — or a live
+    /// lock another executor still holds: retiring under it
+    /// would steal the entry mid-work. The caller escalates
+    /// the intent and re-gates the lock next cycle.
     pub fn retire_landed_for(&mut self, package: &str, instance: &str, dry_run: &DryRun) -> bool {
         if !dry_run.allow(&format!("retire landed entry for {package}")) {
             return false;
@@ -8385,6 +8450,11 @@ impl Queue {
                 && e.status == "pending"
                 && !e.cancelling()
                 && !e.cancelled()
+                && e.action_intent.is_none()
+                && !e
+                    .lock
+                    .as_ref()
+                    .is_some_and(|lock| !lock.reclaimable(now_unix()))
         }) else {
             return false;
         };
@@ -8402,7 +8472,6 @@ impl Queue {
         entry.pending_filing = None;
         entry.handoff = None;
         entry.spawn_record = None;
-        entry.action_intent = None;
         entry.wait = None;
         entry.lock = None;
         entry.testing = false;
@@ -11538,14 +11607,27 @@ impl Queue {
     /// it with the old version. A `gitea:` pull-request handle is
     /// not an SR and never counts.
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
-        let mut ids = std::collections::BTreeSet::new();
+        // Request ids are per-instance: the same numeric id
+        // filed on two instances is two filings against the
+        // cap, so every leg keys on (instance, id).
+        // An unlabeled entry filed on the default instance:
+        // "" and "default" are one instance in the key.
+        fn instance_key(instance: &str) -> String {
+            if instance.is_empty() {
+                "default".to_string()
+            } else {
+                instance.to_string()
+            }
+        }
+        let mut ids: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
         for entry in &self.entries {
             if let Some(id) = &entry.sr_id
                 && let Some(filed_at) = &entry.filed_at
                 && is_obs_sr_id(id)
                 && filed_on_day(filed_at, day)
             {
-                ids.insert(id.clone());
+                ids.insert((instance_key(&entry.instance), id.clone()));
             }
         }
         for record in &self.reviews {
@@ -11553,7 +11635,7 @@ impl Queue {
                 && is_obs_sr_id(id)
                 && filed_on_day(at, day)
             {
-                ids.insert(id.clone());
+                ids.insert((instance_key(&record.instance), id.clone()));
             }
         }
         for decision in &self.decisions {
@@ -11562,7 +11644,14 @@ impl Queue {
                 && is_obs_sr_id(id)
                 && filed_on_day(&decision.at, day)
             {
-                ids.insert(id.clone());
+                // A legacy row names no instance: it is the
+                // audit copy of an entry/record filing, so it
+                // counts only when no entry/record leg already
+                // carries the id that day.
+                if decision.instance.is_empty() && ids.iter().any(|(_, filed_id)| filed_id == id) {
+                    continue;
+                }
+                ids.insert((instance_key(&decision.instance), id.clone()));
             }
         }
         ids.len()
@@ -14282,6 +14371,61 @@ mod tests {
     }
 
     #[test]
+    fn same_sr_id_on_two_instances_counts_twice_today() {
+        // Request ids are per-instance; the same numeric id
+        // filed on two instances is two filings against the
+        // daily cap.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for (package, instance) in [("foo", "obs-a"), ("bar", "obs-b")] {
+            let mut entry = QueueEntry::new(
+                package,
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.instance = instance.to_string();
+            entry.sr_id = Some("1407813".to_string());
+            entry.filed_at = Some(now_unix().to_string());
+            q.add(entry, DedupChecks::none(), &live()).unwrap();
+        }
+        assert_eq!(q.srs_filed_today(), 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retire_landed_refuses_unreconciled_action_intent_and_live_lock() {
+        // A landed retire must not erase a durable filing
+        // intent that was never reconciled, nor steal an entry
+        // under a live lock: it refuses and leaves both intact
+        // for the caller to escalate / re-gate.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        q.entries[0].action_intent = Some("file submit foo".to_string());
+        assert!(!q.retire_landed_for("foo", "", &live()));
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(
+            entry.action_intent.is_some(),
+            "unreconciled intent erased by landed retire"
+        );
+        q.entries[0].action_intent = None;
+        q.entries[0].lock = Some(ItemLock::new("worker-1", now_unix()));
+        assert!(!q.retire_landed_for("foo", "", &live()));
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_some(), "live lock stolen by landed retire");
+        // A stale (reclaimable) lock with no intent retires.
+        q.entries[0].lock = Some(ItemLock::new("worker-1", 0));
+        assert!(q.retire_landed_for("foo", "", &live()));
+        assert_eq!(q.find("foo").unwrap().status, "done");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn retire_landed_prunes_pending_entry() {
         // Landed in devel: the candidate leaves the pending set
         // as done with its filing dropped; dry-run changes
@@ -15294,6 +15438,7 @@ mod tests {
                 decision: "filed".to_string(),
                 landed_id: Some("1400001".to_string()),
                 at: now_iso(),
+                instance: String::new(),
             },
             &live(),
         );
@@ -15305,6 +15450,7 @@ mod tests {
                 decision: "filed".to_string(),
                 landed_id: Some("1400002".to_string()),
                 at: now_iso(),
+                instance: String::new(),
             },
             &live(),
         );
@@ -15316,6 +15462,7 @@ mod tests {
                 decision: "filed".to_string(),
                 landed_id: Some("gitea:pool/baz#3".to_string()),
                 at: now_iso(),
+                instance: String::new(),
             },
             &live(),
         );
@@ -15327,6 +15474,7 @@ mod tests {
                 decision: "pending-filing".to_string(),
                 landed_id: None,
                 at: now_iso(),
+                instance: String::new(),
             },
             &live(),
         );
@@ -15368,6 +15516,7 @@ mod tests {
                     decision: "skipped".to_string(),
                     landed_id: None,
                     at: now_iso(),
+                    instance: String::new(),
                 },
                 &live(),
             );
@@ -15815,12 +15964,12 @@ mod tests {
     }
 
     #[test]
-    fn refresh_clears_action_intent() {
-        // A newer upstream version refreshes the entry in place:
-        // the old version's action intent names the old version's
-        // filing, so it must not survive — without the clear the
-        // submitter escalates the new version as a duplicate
-        // without filing. The intent reaches the refresh on a
+    fn refresh_parks_on_unreconciled_action_intent() {
+        // A newer upstream version must not refresh over an
+        // unreconciled action intent: the old filing may have
+        // landed, and erasing the intent would lose the only
+        // record of it. The refresh parks and escalates naming
+        // the intent. The intent reaches the refresh on a
         // blocked entry: the block clears the lock but not the
         // intent.
         let path = tmp_path();
@@ -15848,11 +15997,16 @@ mod tests {
                 DedupChecks::none(),
                 &live(),
             )
-            .unwrap()
             .unwrap();
-        assert_eq!(refreshed.status, "pending");
-        assert_eq!(refreshed.action_intent, None);
-        assert_eq!(q.find("foo").unwrap().action_intent, None);
+        assert!(refreshed.is_none(), "the refresh parks");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_ne!(entry.upstream_version, "2.1");
+        let reason = entry.escalation_reason.as_deref().expect("escalated");
+        assert!(
+            reason.contains("file SR 1401757 for foo"),
+            "the escalation names the intent: {reason}"
+        );
         let _ = fs::remove_file(&path);
     }
 

@@ -100,6 +100,17 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     compare_evr(candidate, current) == Ordering::Greater
 }
 
+/// True when `current` has landed at or past `candidate`:
+/// EVR `current >= candidate`. The one landed predicate the
+/// dispatch gate, the submitter's stranded/landed re-check,
+/// the queue's devel dedup and the worker's dedup all read —
+/// equality of spellings is not landedness: devel at 1.0 with
+/// a 0.9 candidate has landed past it, and filing the
+/// candidate would be a downgrade.
+pub fn landed_at_or_past(current: &str, candidate: &str) -> bool {
+    compare_evr(current, candidate) != Ordering::Less
+}
+
 /// `version` without a leading `v`/`V` tag prefix: a
 /// candidate read as `v2.0` names the same release as
 /// `2.0`, whichever side carries the prefix. Only a
@@ -1714,6 +1725,16 @@ mod tests {
         assert_eq!(compare_evr("1.0-2", "1.0-1"), Ordering::Greater);
         assert_eq!(compare_evr("1.0-1", "1.1-1"), Ordering::Less);
         assert_eq!(compare_evr("1.0-1", "1.0-1"), Ordering::Equal);
+    }
+
+    #[test]
+    fn landed_at_or_past_cases() {
+        assert!(landed_at_or_past("1.0", "1.0"));
+        assert!(landed_at_or_past("1.0", "0.9"));
+        assert!(landed_at_or_past("1:0.9", "2.0"));
+        assert!(landed_at_or_past("1.0-2", "1.0-1"));
+        assert!(!landed_at_or_past("0.9", "1.0"));
+        assert!(!landed_at_or_past("1.0~rc1", "1.0"));
     }
 
     #[test]

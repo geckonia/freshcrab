@@ -647,6 +647,7 @@ fn run_direct_filings(
                         decision: "filed".to_string(),
                         landed_id: Some(id),
                         at: now_iso(),
+                        instance: instance.clone(),
                     },
                     dry_run,
                 );
@@ -4524,6 +4525,7 @@ fn file_forward(
                     decision: "filed".to_string(),
                     landed_id: Some(filed.id.clone()),
                     at: now_iso(),
+                    instance: candidate.instance.clone(),
                 },
                 dry_run,
             );

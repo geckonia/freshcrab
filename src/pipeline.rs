@@ -7848,7 +7848,8 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 });
             }
         };
-        // Landed: devel already at the entry's upstream version.
+        // Landed: devel already at or past the entry's upstream
+        // version (EVR >=, the shared landed predicate).
         // The Factory version is the old one in the normal
         // pre-update state (devel == Factory == old), so comparing
         // against it would STOP every package; an already-landed
@@ -7884,8 +7885,12 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 None
             }
         };
-        let landed = spec.as_deref().and_then(parse_spec_version).as_deref()
-            == Some(entry.upstream_version.as_str());
+        let landed = spec
+            .as_deref()
+            .and_then(parse_spec_version)
+            .is_some_and(|version| {
+                crate::version::landed_at_or_past(&version, &entry.upstream_version)
+            });
         // .changes readability (preflight check 1): a failed read
         // fails the gate closed; a 404 is a fact (the package is
         // not in devel yet), never an error.
@@ -20150,6 +20155,26 @@ mod gate_tests {
     /// The normal pre-update state — devel at 1.0, Factory at 1.0,
     /// upstream at 2.0 — has not landed: comparing against the
     /// Factory version would STOP every package.
+    #[test]
+    fn gate_landed_when_devel_is_newer_than_candidate() {
+        // Devel spec is 1.0 (gate_obs), candidate upstream is
+        // 0.9: devel already past the candidate reads landed,
+        // never a downgrade dispatch.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("0.8", "0.9"))
+            .unwrap();
+        assert!(input.landed, "devel newer than candidate must read landed");
+    }
+
     #[test]
     fn gate_not_landed_when_devel_matches_factory_only() {
         let path = tmp_path();

@@ -68,7 +68,7 @@ use crate::queue::{
 };
 use crate::scope::specified_repository;
 use crate::target::{MaintenanceRoute, Target};
-use crate::version::is_newer;
+use crate::version::landed_at_or_past;
 use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
@@ -2450,7 +2450,7 @@ impl<'a> Worker<'a> {
         // file a duplicate.
         match gateway.devel_version(&entry.package) {
             Ok(Some(current)) => {
-                if !is_newer(&entry.upstream_version, &current) {
+                if landed_at_or_past(&current, &entry.upstream_version) {
                     return Err(WorkerOutcome::Skipped {
                         reason: format!("devel already has {current}"),
                     });
