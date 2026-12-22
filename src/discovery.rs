@@ -2884,7 +2884,13 @@ pub struct StatusView {
     /// True when the row cap dropped rows: the view announces the
     /// cut (`N of M shown`), never silently.
     pub truncated: bool,
+    /// Announcements that are not failures (the row-cap cut).
     pub warnings: Vec<String>,
+    /// Detail-phase failures (a STALE check that could not run:
+    /// fetch/comparison error, detail deadline or budget), one
+    /// per distinct reason. A view with failures is partial and
+    /// must never verdict ok.
+    pub failures: Vec<String>,
 }
 
 /// Options for the status view. `row_limit` is `Some(40)` by
@@ -3118,6 +3124,7 @@ pub fn status_view(
         .max_detail_lookups
         .min(stale_candidates.saturating_mul(STALE_LOOKUPS_PER_ROW));
     let mut lookups = 0usize;
+    let mut failures: Vec<String> = Vec::new();
     let mut rows: Vec<StatusRow> = Vec::new();
     for summary in selected {
         // STALE is meaningless on a decline — a closed request has
@@ -3126,8 +3133,8 @@ pub fn status_view(
         // lookups the open rows need. Declines and Gitea rows
         // read NotChecked with their own reason; only a
         // non-decline OBS row runs the check.
-        let (stale, note) = match unchecked_stale_reason(summary) {
-            Some(reason) => (StaleState::NotChecked { reason }, String::new()),
+        let (stale, note, failure) = match unchecked_stale_reason(summary) {
+            Some(reason) => (StaleState::NotChecked { reason }, String::new(), None),
             None => stale_for(
                 source,
                 heads,
@@ -3137,6 +3144,11 @@ pub fn status_view(
                 detail_deadline,
             ),
         };
+        if let Some(failure) = failure
+            && !failures.contains(&failure)
+        {
+            failures.push(failure);
+        }
         rows.push(StatusRow {
             reference: summary.reference.to_string(),
             title: summary.title.clone(),
@@ -3161,6 +3173,7 @@ pub fn status_view(
         total,
         truncated,
         warnings,
+        failures,
     }
 }
 
@@ -3179,13 +3192,14 @@ fn stale_for(
     lookups: &mut usize,
     max_detail_lookups: usize,
     detail_deadline: std::time::Instant,
-) -> (StaleState, String) {
+) -> (StaleState, String, Option<String>) {
     if summary.action_count != 1 {
         return (
             StaleState::NotChecked {
                 reason: format!("{} actions", summary.action_count),
             },
             String::new(),
+            None,
         );
     }
     if std::time::Instant::now() >= detail_deadline {
@@ -3194,6 +3208,7 @@ fn stale_for(
                 reason: "detail deadline reached".to_string(),
             },
             "(not fetched: detail deadline reached)".to_string(),
+            Some("detail deadline reached".to_string()),
         );
     }
     if *lookups >= max_detail_lookups {
@@ -3202,6 +3217,7 @@ fn stale_for(
                 reason: "detail budget reached".to_string(),
             },
             "(not fetched: detail budget reached)".to_string(),
+            Some("detail budget reached".to_string()),
         );
     }
     *lookups += 1;
@@ -3213,6 +3229,7 @@ fn stale_for(
                     reason: format!("detail fetch failed: {error}"),
                 },
                 "(not fetched: detail fetch failed)".to_string(),
+                Some(format!("detail fetch failed: {error}")),
             );
         }
     };
@@ -3225,6 +3242,7 @@ fn stale_for(
                 reason: format!("{} actions", pull_request.action_count),
             },
             String::new(),
+            None,
         );
     }
     let Some(pinned) = &pull_request.source.commit else {
@@ -3233,6 +3251,7 @@ fn stale_for(
                 reason: "no pinned revision".to_string(),
             },
             String::new(),
+            None,
         );
     };
     let Some((project, package)) =
@@ -3243,6 +3262,7 @@ fn stale_for(
                 reason: "source repository is not project/package".to_string(),
             },
             String::new(),
+            None,
         );
     };
     if std::time::Instant::now() >= detail_deadline {
@@ -3252,6 +3272,7 @@ fn stale_for(
             },
             "(not fetched: detail deadline reached); STALE not checked (detail deadline reached)"
                 .to_string(),
+            Some("detail deadline reached".to_string()),
         );
     }
     if *lookups >= max_detail_lookups {
@@ -3261,6 +3282,7 @@ fn stale_for(
             },
             "(not fetched: detail budget reached); STALE not checked (detail budget reached)"
                 .to_string(),
+            Some("detail budget reached".to_string()),
         );
     }
     *lookups += 1;
@@ -3276,6 +3298,7 @@ fn stale_for(
                     reason: format!("current file comparison failed: {error}"),
                 },
                 "(not fetched: current file comparison failed)".to_string(),
+                Some(format!("current file comparison failed: {error}")),
             );
         }
     };
@@ -3285,6 +3308,7 @@ fn stale_for(
                 reason: "source carries no revision".to_string(),
             },
             String::new(),
+            None,
         );
     }
     // No fast path on the revision strings: the pinned revision is
@@ -3299,6 +3323,7 @@ fn stale_for(
             },
             "(not fetched: detail deadline reached); STALE not checked (detail deadline reached)"
                 .to_string(),
+            Some("detail deadline reached".to_string()),
         );
     }
     if *lookups >= max_detail_lookups {
@@ -3308,6 +3333,7 @@ fn stale_for(
             },
             "(not fetched: detail budget reached); STALE not checked (detail budget reached)"
                 .to_string(),
+            Some("detail budget reached".to_string()),
         );
     }
     *lookups += 1;
@@ -3319,11 +3345,12 @@ fn stale_for(
                     reason: format!("pinned file comparison failed: {error}"),
                 },
                 "(not fetched: pinned file comparison failed)".to_string(),
+                Some(format!("pinned file comparison failed: {error}")),
             );
         }
     };
     if pinned_files == current_files {
-        return (StaleState::Fresh, String::new());
+        return (StaleState::Fresh, String::new(), None);
     }
     (
         StaleState::Stale {
@@ -3332,6 +3359,7 @@ fn stale_for(
         format!(
             "STALE — source changed after the pinned revision; refile against {project}/{package}"
         ),
+        None,
     )
 }
 
@@ -8597,6 +8625,49 @@ mod tests {
         assert_eq!(view.rows.len(), 1);
         assert!(matches!(view.rows[0].stale, StaleState::Stale { .. }));
         assert!(view.rows[0].note.contains("refile"));
+    }
+
+    #[test]
+    fn status_detail_failure_is_a_failure_not_a_warning() {
+        // A STALE check that cannot run makes the view partial:
+        // it lands in `failures` (the verdict degrades), while
+        // the row-cap cut stays a warning. An error text that
+        // happens to contain "row limit" is still a failure.
+        let mut source = FakeSource::new(vec![]);
+        let heads = FakeHeads::new();
+        let reference = PullRequestRef::Obs(7);
+        source = source.with_show(
+            "obs:7",
+            Err(geectl_error("row limit exceeded on detail read")),
+        );
+        let view = status_view(
+            &source,
+            &heads,
+            vec![summary(reference, "alice", PullRequestStatus::Open)],
+            StatusOpts::default(),
+        );
+        assert_eq!(view.failures.len(), 1, "view was: {view:?}");
+        assert!(
+            view.failures[0].contains("detail fetch failed"),
+            "view was: {view:?}"
+        );
+        assert!(view.warnings.is_empty(), "view was: {view:?}");
+        // Truncation alone: warning, no failure.
+        let capped = status_view(
+            &FakeSource::new(vec![]),
+            &heads,
+            vec![
+                summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Declined),
+                summary(PullRequestRef::Obs(2), "alice", PullRequestStatus::Declined),
+            ],
+            StatusOpts {
+                row_limit: Some(1),
+                ..StatusOpts::default()
+            },
+        );
+        assert!(capped.truncated);
+        assert!(!capped.warnings.is_empty(), "view was: {capped:?}");
+        assert!(capped.failures.is_empty(), "view was: {capped:?}");
     }
 
     #[test]

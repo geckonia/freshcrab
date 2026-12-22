@@ -16,13 +16,13 @@ freshcrab\-help\-daemon(1)
 run the daemon loop: poll the forges, ingest submissions as review records, and run the pipeline on the planner schedule, until the monthly budget is spent
 .TP
 freshcrab\-help\-status(1)
-print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it
+print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it; ends with a verdict (ok, or degraded with reasons) and exits 1 when degraded, 0 only when ok
 .TP
 freshcrab\-help\-clear\-backoff(1)
 clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry\-run by default; pass \-\-live before clear\-backoff to write (\-\-live is a top\-level flag, not a clear\-backoff flag)
 .TP
 freshcrab\-help\-decide(1)
-record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step
+record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step; dry\-run by default, pass \-\-live before decide to write (\-\-live is a top\-level flag, not a decide flag)
 .TP
 freshcrab\-help\-record\-verdict(1)
 stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)

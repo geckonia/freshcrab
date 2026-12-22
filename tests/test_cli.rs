@@ -672,7 +672,7 @@ fn status_ignores_missing_config() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
+        out.status.code() == Some(1), /* degraded verdict: hermetic run has no store/ledger/instances, view still renders */
         "stdout was: {stdout}\nstderr was: {stderr}"
     );
     assert!(
@@ -746,7 +746,7 @@ fn status_own_config_renders_its_caps() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
+        out.status.code() == Some(1), /* degraded verdict: hermetic run has no store/ledger/instances, view still renders */
         "stdout was: {stdout}\nstderr was: {stderr}"
     );
     assert!(stdout.contains(STATUS_CAPS_LINE), "stdout was: {stdout}");
@@ -765,7 +765,7 @@ fn status_top_level_config_renders_its_caps() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
+        out.status.code() == Some(1), /* degraded verdict: hermetic run has no store/ledger/instances, view still renders */
         "stdout was: {stdout}\nstderr was: {stderr}"
     );
     assert!(stdout.contains(STATUS_CAPS_LINE), "stdout was: {stdout}");
@@ -797,7 +797,7 @@ fn status_own_config_wins_over_top_level() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
+        out.status.code() == Some(1), /* degraded verdict: hermetic run has no store/ledger/instances, view still renders */
         "stdout was: {stdout}\nstderr was: {stderr}"
     );
     assert!(stdout.contains(STATUS_CAPS_LINE), "stdout was: {stdout}");
@@ -882,7 +882,7 @@ fn status_ignores_kill_switch() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
+        out.status.code() == Some(1), /* degraded verdict: hermetic run has no store/ledger/instances, view still renders */
         "stdout was: {stdout}\nstderr was: {stderr}"
     );
     assert!(
@@ -938,7 +938,7 @@ fn status_ignores_unimplemented_leap_target() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
+        out.status.code() == Some(1), /* degraded verdict: hermetic run has no store/ledger/instances, view still renders */
         "stdout was: {stdout}\nstderr was: {stderr}"
     );
     assert!(
@@ -992,7 +992,7 @@ fn status_queue_flag_reads_held_filings() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
+        out.status.code() == Some(1), /* degraded verdict: hermetic run has no store/ledger/instances, view still renders */
         "stdout was: {stdout}\nstderr was: {stderr}"
     );
     assert!(

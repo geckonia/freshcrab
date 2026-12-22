@@ -1211,9 +1211,13 @@ fn main() -> ExitCode {
                 &queue_path,
                 &status_config_path,
             ) {
-                Ok(text) => {
+                Ok((text, verdict)) => {
                     println!("{text}");
-                    ExitCode::from(0)
+                    // A degraded document still prints in full,
+                    // but exits 1: a script must not read a
+                    // missing store or a defaults fallback as a
+                    // clean, idle system.
+                    ExitCode::from(u8::from(verdict.degraded()))
                 }
                 Err(e) => {
                     eprintln!("{e}");
@@ -1256,7 +1260,9 @@ fn main() -> ExitCode {
             &status_config_path,
             &mut writer,
         ) {
-            Ok(()) => ExitCode::from(0),
+            // Degraded legs or stores exit 1 with the full view
+            // printed; only a verdict of ok exits 0.
+            Ok(verdict) => ExitCode::from(u8::from(verdict.degraded())),
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::from(1)

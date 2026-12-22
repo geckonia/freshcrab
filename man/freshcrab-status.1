@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-status 1  "freshcrab-status 0.2.2" 
 .SH NAME
-freshcrab\-status \- print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it
+freshcrab\-status \- print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it; ends with a verdict (ok, or degraded with reasons) and exits 1 when degraded, 0 only when ok
 .SH SYNOPSIS
 \fBfreshcrab status\fR [\fB\-\-config\fR] [\fB\-\-limit\fR] [\fB\-\-packages\fR] [\fB\-\-json\fR] [\fB\-\-packages\-file\fR] [\fB\-\-in\-flight\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
-print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it
+print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it; ends with a verdict (ok, or degraded with reasons) and exits 1 when degraded, 0 only when ok
 .SH OPTIONS
 .TP
 \fB\-\-config\fR \fI<path>\fR
@@ -19,13 +19,13 @@ rows shown per instance (default 40; 0 = uncapped). Declines take at most half t
 check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
 .TP
 \fB\-\-json\fR
-print the store\-read JSON document instead of the live view: open items in the board\*(Aqs open shape, counts, the budget with its attribution breakdown, and the in\-flight answer; no live forge scan
+print the store\-read JSON document instead of the live view: open items in the board\*(Aqs open shape, counts, the budget with its attribution breakdown, the in\-flight answer, the paths read, and a verdict (ok, or degraded with reasons); no live forge scan; exit 1 when degraded
 .TP
 \fB\-\-packages\-file\fR \fI<path>\fR
 check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
 .TP
 \fB\-\-in\-flight\fR
-answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live; store\-read only, so the answer survives a container restart
+answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live or when the queue store is missing or unreadable and idle cannot be proven; store\-read only, so the answer survives a container restart
 .TP
 \fB\-\-maintainer\fR \fI<login>\fR
 check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
