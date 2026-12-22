@@ -31,12 +31,13 @@
 
 use crate::collectors::Collector;
 use crate::collectors::VersionOutcome;
+use crate::credential_policy::SshObsClient;
 use crate::ident::{QueuedPackageMembership, identity_name, split_repository};
 use crate::review_queue::PullRequestSource;
 use crate::sources::github::GitHubSource;
 use crate::sources::{ForgeKind, RowDedup, RowVerdict, SourceItem, summary_is_open_on_arm};
 use geectl::error::GeectlError;
-use geectl::obs::{NamedRole, ObsClient, Request, RevisionSpec};
+use geectl::obs::{NamedRole, Request, RevisionSpec};
 use geectl::pull_request::{
     OpinionState, PullRequestBackend, PullRequestRef, PullRequestSearch, PullRequestStatus,
     PullRequestSummary,
@@ -525,13 +526,13 @@ impl ReviewerDiscovery {
 /// Project-meta reads discovery needs beyond the pull-request
 /// surface: project maintainership (bucket B's by-project ask)
 /// and the scmsync flag (whether a devel project is git-backed).
-/// Production passes geectl's `ObsClient`; tests inject a fake.
+/// Production passes freshcrab's `SshObsClient`; tests inject a fake.
 pub trait ProjectMetaRead {
     /// Logins holding role `maintainer` on `project`: the project
     /// and its ancestor projects' owners filtered to the role, with
     /// group grants expanded to
     /// their member logins (geectl's
-    /// `ObsClient::project_owners`, persons and groups on separate
+    /// `SshObsClient::project_owners`, persons and groups on separate
     /// lists, plus `group_members`). A set, so sorted and deduped
     /// by construction; membership is a set lookup, never a scan.
     /// A failed read is an
@@ -558,7 +559,7 @@ pub trait ProjectMetaRead {
     fn reviewers(&self, project: &str, package: &str) -> Result<Vec<String>, GeectlError>;
 }
 
-impl ProjectMetaRead for ObsClient<'_> {
+impl ProjectMetaRead for SshObsClient<'_> {
     fn project_maintainers(
         &self,
         project: &str,
@@ -1508,7 +1509,7 @@ impl GroupMembershipCache {
     /// cache miss: the cached members when present, else one read,
     /// stored on success. `members` is this with the source's own
     /// read; a caller that is not a `PullRequestSource` — geectl's
-    /// `ObsClient` — passes its own group read here.
+    /// `SshObsClient` — passes its own group read here.
     pub fn members_via(
         &self,
         group: &str,
@@ -2945,7 +2946,7 @@ impl Default for StatusOpts {
 }
 
 /// The source reads STALE detection needs, over geectl's OBS
-/// client. Production passes `ObsClient`; tests inject a fake.
+/// client. Production passes `SshObsClient`; tests inject a fake.
 ///
 /// One source listing: the listing's srcmd5 (`None` when the
 /// package carries no revision) with the files as name-to-md5.
@@ -2969,7 +2970,7 @@ pub trait SourceHead {
     ) -> Result<SourceListing, GeectlError>;
 }
 
-impl SourceHead for ObsClient<'_> {
+impl SourceHead for SshObsClient<'_> {
     fn files_at(
         &self,
         project: &str,

@@ -228,7 +228,7 @@ pub struct MaintainerScope {
 /// twice.
 pub fn resolve_maintainer_scope(
     factory: &crate::factory::FactoryClient<'_>,
-    obs: &geectl::obs::ObsClient<'_>,
+    obs: &crate::credential_policy::SshObsClient<'_>,
     gitea: Option<&geectl::gitea::GiteaClient<'_>>,
     gitea_error: Option<&str>,
     login: &str,

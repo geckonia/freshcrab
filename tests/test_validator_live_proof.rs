@@ -163,7 +163,8 @@ fn validator_live_proof() {
     let creds = obs_credentials().expect("live proof needs GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY");
 
     let http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-    let obs = geectl::obs::ObsClient::with_credentials(&http, creds.clone()).unwrap();
+    let obs =
+        freshcrab::credential_policy::SshObsClient::with_credentials(&http, creds.clone()).unwrap();
     let source = PullRequestClient::new(Some(&obs), None);
     let ruleset = Ruleset::load("review_ruleset.json").unwrap();
     let freshness = freshness_token();

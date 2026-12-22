@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashSet};
 use freshcrab::cleanup::{
     CLEANUP_GRACE_SECS, HygienePartition, execute_cleanup, partition_qualified, plan_cleanup,
 };
+use freshcrab::credential_policy::SshObsClient;
 use freshcrab::dry_run::DryRun;
 use freshcrab::http::FakeHttpClient;
 use freshcrab::hygiene::{
@@ -31,7 +32,6 @@ use freshcrab::hygiene::{
 };
 use freshcrab::queue::HygieneFirstSeen;
 use geectl::auth::Credentials;
-use geectl::obs::ObsClient;
 
 const PROJECT: &str = "devel:languages:python";
 const FACTORY: &str = "openSUSE:Factory";
@@ -42,7 +42,7 @@ fn factory_set(packages: &[&str]) -> HashSet<String> {
     packages.iter().map(|p| p.to_string()).collect()
 }
 
-fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
+fn obs_with_creds(http: &FakeHttpClient) -> SshObsClient<'_> {
     freshcrab::test_support::test_obs_client_as(http, "bob")
 }
 
@@ -787,7 +787,7 @@ fn sweeps_without_credentials_fail_closed() {
     let http = FakeHttpClient::new();
     // No credentials: geectl 0.4.0 refuses to build the client at
     // all, so the sweeps never start and no read is attempted.
-    let Err(err) = ObsClient::with_credentials(&http, Credentials::None) else {
+    let Err(err) = SshObsClient::with_credentials(&http, Credentials::None) else {
         panic!("client built without credentials");
     };
     assert_eq!(err.kind(), geectl::error::ErrorKind::MissingCredentials);

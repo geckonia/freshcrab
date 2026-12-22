@@ -3420,7 +3420,7 @@ impl<'a> Worker<'a> {
     /// The branch itself is an executor step, as on the Factory path:
     /// for the OBS arm the plan names the branch project the listing
     /// reports, and the live executor creates it with geectl's
-    /// `ObsClient::maintenance_branch` before executing the steps
+    /// `SshObsClient::maintenance_branch` before executing the steps
     /// (see `UpdateExecutor`); for the Gitea arm the executor forks
     /// the pool repo with the gateway's `maintenance_branch_gitea`
     /// into the plan's branch project — the candidate build

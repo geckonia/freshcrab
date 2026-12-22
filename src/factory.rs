@@ -1,16 +1,19 @@
 //! Factory client: the current version of a package on openSUSE Factory.
 //!
 //! The Factory reads go through the credentialed client:
-//! `ObsClient::cat` for the spec and `ObsClient::list_packages` for
-//! the package list, both over `/source/...` with the client's
-//! credentials. freshcrab implements
+//! geectl's `cat` for the spec and `list_packages` for the
+//! package list, both over `/source/...` with the client's
+//! credentials. The client is freshcrab's SSH-only
+//! `SshObsClient`, so a refused credential form cannot be
+//! presented here; each presenting method re-checks the
+//! policy as defense in depth. freshcrab implements
 //! no OBS logic of its own here: endpoint construction, URL building,
 //! and directory XML parsing all live in geectl (see
 //! docs/architecture.md for the rule). The spec Version field is parsed
 //! locally: it is a package-file field, not OBS wire XML.
 
+use crate::credential_policy::SshObsClient;
 use geectl::error::GeectlError;
-use geectl::obs::ObsClient;
 
 /// The Factory project. The geectl OBS client carries its own copy of
 /// the API base.
@@ -24,16 +27,17 @@ pub use crate::version::parse_spec_version;
 
 #[derive(Clone, Copy)]
 pub struct FactoryClient<'a> {
-    obs: &'a ObsClient<'a>,
+    obs: &'a SshObsClient<'a>,
 }
 
 impl<'a> FactoryClient<'a> {
-    pub fn new(obs: &'a ObsClient<'a>) -> Self {
+    pub fn new(obs: &'a SshObsClient<'a>) -> Self {
         FactoryClient { obs }
     }
 
     /// Return the raw spec text for `package` on Factory.
     pub fn get_spec(&self, package: &str) -> Result<String, GeectlError> {
+        crate::credential_policy::require_signature_obs(self.obs.as_obs())?;
         let file = format!("{package}.spec");
         crate::error::guarded_geectl(|| self.obs.cat(FACTORY_PROJECT, package, &file, None))
     }
@@ -42,6 +46,7 @@ impl<'a> FactoryClient<'a> {
     /// The watcher reads it only as the `_service` obs_scm fallback,
     /// when the spec's `URL:` / `Source0:` resolve to no upstream.
     pub fn get_service(&self, package: &str) -> Result<String, GeectlError> {
+        crate::credential_policy::require_signature_obs(self.obs.as_obs())?;
         crate::error::guarded_geectl(|| self.obs.cat(FACTORY_PROJECT, package, "_service", None))
     }
 
@@ -52,6 +57,7 @@ impl<'a> FactoryClient<'a> {
 
     /// Return the list of package names on Factory.
     pub fn list_packages(&self) -> Result<Vec<String>, GeectlError> {
+        crate::credential_policy::require_signature_obs(self.obs.as_obs())?;
         crate::error::guarded_geectl(|| self.obs.list_packages(FACTORY_PROJECT))
     }
 }
@@ -717,5 +723,45 @@ mod tests {
         let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);
         assert!(factory.list_packages().is_err());
+    }
+
+    #[test]
+    fn refused_forms_cannot_build_a_factory_client() {
+        // The Factory reads present the client's credential, so
+        // a refused form must never reach them: construction
+        // of the SSH-only client refuses Basic, Bearer, and a
+        // blank-username Signature before any read, presenting
+        // nothing and echoing no secret. The presenting
+        // methods re-check the policy as defense in depth.
+        for credentials in [
+            geectl::auth::Credentials::Basic {
+                username: "alice".to_string(),
+                password: "probe-secret".to_string(),
+            },
+            geectl::auth::Credentials::Bearer {
+                token: "probe-secret".to_string(),
+            },
+            geectl::auth::Credentials::Signature {
+                username: "  ".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+        ] {
+            let http = FakeHttpClient::new()
+                .with(SPEC_URL, "Name: foo\nVersion: 1.2.3\n")
+                .with(LIST_URL, "<directory><entry name=\"foo\"/></directory>");
+            let err = match SshObsClient::with_base_and_credentials(
+                &http,
+                "https://api.opensuse.org",
+                credentials,
+            ) {
+                Ok(_) => panic!("refused form built a client"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("SSH"), "{err}");
+            assert!(!err.to_string().contains("probe-secret"), "{err}");
+            assert!(http.gets().is_empty(), "presented: {:?}", http.gets());
+            assert!(http.authed_gets().is_empty());
+            assert!(http.bearer_gets().is_empty());
+        }
     }
 }

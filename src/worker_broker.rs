@@ -1034,7 +1034,7 @@ fn policy_checked_obs_credentials(
 /// form for the commit gate). Resolved once per operation so
 /// no arm re-reads the config file mid-operation.
 struct ScopedExecution<'a> {
-    client: &'a geectl::obs::ObsClient<'a>,
+    client: &'a crate::credential_policy::SshObsClient<'a>,
     instance_url: &'a str,
     file_config: &'a geectl::config::Config,
     config: &'a geectl::config::Config,
@@ -1042,7 +1042,7 @@ struct ScopedExecution<'a> {
 
 /// The owned form [`scoped_client`] resolves.
 struct ScopedClient<'a> {
-    client: geectl::obs::ObsClient<'a>,
+    client: crate::credential_policy::SshObsClient<'a>,
     instance_url: String,
     file_config: geectl::config::Config,
     config: geectl::config::Config,
@@ -1078,8 +1078,9 @@ fn scoped_client<'a>(
         geectl::auth::EnvObsAuth::credentials_for_url(url, default_url, &file_config.instances)
             .map_err(|e| note_obs_auth(auth_failed, e))?;
     let credentials = policy_checked_obs_credentials(credentials, auth_failed)?;
-    let client = geectl::obs::ObsClient::with_base_and_credentials(http, url, credentials)
-        .map_err(|e| e.to_string())?;
+    let client =
+        crate::credential_policy::SshObsClient::with_base_and_credentials(http, url, credentials)
+            .map_err(|e| e.to_string())?;
     Ok(ScopedClient {
         client,
         instance_url: url.to_string(),
@@ -1095,7 +1096,7 @@ fn scoped_client<'a>(
 /// checkout record. An authentication failure here is an OBS
 /// failure and latches.
 fn server_scmsync(
-    client: &geectl::obs::ObsClient,
+    client: &crate::credential_policy::SshObsClient,
     scope: &BrokerScope,
     auth_failed: &std::cell::Cell<bool>,
 ) -> Result<Option<String>, String> {

@@ -34,6 +34,7 @@
 //! cannot see fails the sweep instead of reporting an unchecked
 //! result.
 
+use crate::credential_policy::SshObsClient;
 use crate::factory::FACTORY_PROJECT;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::GiteaClient;
@@ -41,7 +42,7 @@ use geectl::membership::{
     MembershipClient, MembershipKind, MembershipsByPerson, SkippedMembership,
 };
 use geectl::obs::{
-    BuildResult, JobHistoryEntry, ObsClient, PackageBuildStatus, ProjectMeta, Repository, Request,
+    BuildResult, JobHistoryEntry, PackageBuildStatus, ProjectMeta, Repository, Request,
     RequestAction, RequestSearch, RequestState, ResultsQuery,
 };
 use geectl::person::PersonBackend;
@@ -190,7 +191,7 @@ fn repo_is_tumbleweed(repo: &Repository) -> bool {
 /// read failure fails loudly. Target metas are cached in `cache`
 /// across repos.
 fn repo_is_tumbleweed_resolved(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     repo: &Repository,
     cache: &mut HashMap<String, Option<ProjectMeta>>,
@@ -391,11 +392,11 @@ pub struct HygieneReport {
 }
 
 /// Require OBS credentials on the client, judged by the same
-/// SSH-only policy as every resolution boundary
+/// SSH-only policy as the client construction seam
 /// ([`crate::credential_policy::obs_credential_refusal`]): only
-/// a Signature credential with a non-blank username presents, so
-/// a caller that resolved around a policy boundary still
-/// cannot present a password pair or an API key here. Every
+/// a Signature credential with a non-blank username presents.
+/// The client type already proves it; this re-check is
+/// defense in depth at the presentation seam. Every
 /// presenting entry in this module runs it before any read:
 /// the sweeps, maintained-project discovery, and both
 /// maintainer-scope lookup legs. The sweeps read
@@ -403,7 +404,7 @@ pub struct HygieneReport {
 /// and an anonymous read of a hidden project would 404,
 /// which the obsolete sweep would misread as a missing
 /// target.
-fn require_credentials(obs: &ObsClient) -> Result<(), GeectlError> {
+fn require_credentials(obs: &SshObsClient) -> Result<(), GeectlError> {
     match crate::credential_policy::obs_credential_refusal(obs.credentials()) {
         None => Ok(()),
         Some(refusal) => Err(GeectlError::new(
@@ -428,7 +429,7 @@ pub const AMBIGUOUS_TARGET_PROJECT_REASON: &str =
 /// non-NotFound failure reading a target fails the sweep loudly
 /// instead of listing a live path as obsolete.
 pub fn sweep_obsolete_repositories(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
     require_credentials(obs)?;
@@ -440,7 +441,7 @@ pub fn sweep_obsolete_repositories(
 /// checks credentials and fetches the meta, so `sweep_project` can
 /// share one fetch between both sweeps.
 fn sweep_obsolete_repositories_with_meta(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     meta: &ProjectMeta,
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
@@ -515,7 +516,7 @@ fn sweep_obsolete_repositories_with_meta(
 /// with the package as a source; the project/branch filter runs here
 /// because a same-named package in another project, or a request
 /// whose submit action covers another package, must not count.
-fn ever_integrated(obs: &ObsClient, project: &str, package: &str) -> Result<bool, GeectlError> {
+fn ever_integrated(obs: &SshObsClient, project: &str, package: &str) -> Result<bool, GeectlError> {
     let search = RequestSearch::new()
         .source_packages(vec![package.to_string()])
         .states(vec![RequestState::Accepted])
@@ -542,7 +543,7 @@ fn ever_integrated(obs: &ObsClient, project: &str, package: &str) -> Result<bool
 /// path target is gone, which is plausibly what makes the repo's
 /// builds fail) from a package-caused one.
 pub fn sweep_long_broken(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     factory_packages: &HashSet<String>,
     now_unix: u64,
@@ -556,7 +557,7 @@ pub fn sweep_long_broken(
 /// checks credentials and fetches the meta, so `sweep_project` can
 /// share one fetch between both sweeps.
 fn sweep_long_broken_with_meta(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     factory_packages: &HashSet<String>,
     now_unix: u64,
@@ -741,7 +742,7 @@ fn sweep_long_broken_with_meta(
 /// Both sweeps for one project. `factory_packages` is the Factory
 /// package list, fetched once by the caller.
 pub fn sweep_project(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     factory_packages: &HashSet<String>,
     now_unix: u64,
@@ -765,7 +766,7 @@ pub fn sweep_project(
 /// projects are swept once (first occurrence wins). The Factory
 /// package list is fetched once and shared across the projects.
 pub fn run_hygiene(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     projects: &[String],
     now_unix: u64,
 ) -> Result<HygieneReport, GeectlError> {
@@ -824,7 +825,7 @@ fn reject_skipped_auth(skipped: &[SkippedMembership]) -> Result<(), GeectlError>
 /// below turns into "enforce nothing this cycle". A read-back
 /// skipped as AuthFailed fails the lookup with the kind
 /// preserved: a rejected credential is not a vanished project.
-fn lookup_maintained_projects(obs: &ObsClient, login: &str) -> Result<Vec<String>, GeectlError> {
+fn lookup_maintained_projects(obs: &SshObsClient, login: &str) -> Result<Vec<String>, GeectlError> {
     require_credentials(obs)?;
     let client = MembershipClient::new(Some(obs), None);
     let list = client
@@ -902,7 +903,7 @@ fn skipped_maintained_package_line(skipped: &SkippedMembership) -> String {
 /// refused credential form refuses before any read, like
 /// every presenting entry here.
 pub fn lookup_maintained_packages(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     login: &str,
 ) -> Result<Vec<String>, GeectlError> {
     require_credentials(obs)?;
@@ -1026,7 +1027,7 @@ fn record_git_scope_failure(scope: &mut GitMaintainedScope, failure: GitScopeFai
 }
 
 pub fn lookup_git_maintained_packages(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     gitea: Option<&GiteaClient>,
     gitea_error: Option<&str>,
     factory_packages: &[String],
@@ -1222,7 +1223,7 @@ struct GitPassCaches {
 /// failure — the packages already matched are kept. A project
 /// with no resolvable repo is skipped (empty, no failure).
 fn git_maintained_packages_for_project(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     gitea: &GiteaClient,
     project: &str,
     packages: &[String],
@@ -1297,7 +1298,7 @@ fn git_maintained_packages_for_project(
 /// expansion, or an unmappable name fails only the packages
 /// it affects, never the whole project.
 fn git_maintained_packages_for_group(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     gitea: &GiteaClient,
     project: &str,
     group: &GitRepoGroup,
@@ -1585,7 +1586,7 @@ fn git_maintained_packages_for_group(
 /// whose mapping cannot be determined fails the whole group
 /// closed: the affected set cannot be enumerated.
 fn affected_factory_packages(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     file: &geectl::maintainership::Maintainership,
     group: &str,
@@ -1631,7 +1632,7 @@ fn affected_factory_packages(
 /// index maps a Factory package to its devel project only and
 /// cannot carry the devel name, so only the pair carries it.
 fn resolve_devel_link(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     factory: &str,
     cache: &mut DevelNameCache,
 ) -> Result<Option<(String, String)>, String> {
@@ -1659,7 +1660,7 @@ fn resolve_devel_link(
 /// be read: the caller remembers the failure and tries the
 /// next package.
 fn devel_name_for_factory(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     factory: &str,
     cache: &mut DevelNameCache,
@@ -1705,7 +1706,7 @@ struct DevelMapping {
 /// the name may belong to a package whose meta could not be
 /// read, so it is unknown, never absent.
 fn factory_name_for_devel(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     devel: &str,
     mapped: &[String],
@@ -1787,7 +1788,7 @@ fn factory_name_for_devel(
 /// error: a scmsync URL can hold userinfo and query data, and
 /// the failure is printed to stderr and into JSON warnings.
 fn resolve_git_repo_groups(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     project: &str,
     packages: &[String],
     devel_cache: &mut DevelNameCache,
@@ -1974,7 +1975,7 @@ pub fn resolve_hygiene_projects(
 pub fn resolve_hygiene_projects_for_obs(
     config: &crate::config::Config,
     cli_projects: &[String],
-    obs: &ObsClient,
+    obs: &SshObsClient,
 ) -> Result<Vec<String>, String> {
     if cli_projects.is_empty() {
         require_credentials(obs).map_err(|e| e.to_string())?;
@@ -2062,7 +2063,7 @@ mod tests {
     #[test]
     fn require_credentials_accepts_signature() {
         let http = crate::http::FakeHttpClient::new();
-        let signature = ObsClient::with_base_and_credentials(
+        let signature = SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
             Credentials::Signature {
@@ -2772,27 +2773,28 @@ mod tests {
         let cfg = load_config_text("home_project: home:bob\n").unwrap();
         let err = resolve_hygiene_projects(&cfg, &[], None, &never_called).unwrap_err();
         assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
-        // A bearer-only client is refused at discovery: the
-        // form never presents. Explicit --project values
-        // present nothing and resolve as given; the sweep
-        // itself refuses the refused form.
+        // A bearer-only client cannot be built: the SSH-only
+        // policy refuses the form at construction, so
+        // discovery never presents it. Explicit --project
+        // values present nothing and resolve as given on a
+        // proven client.
         let http = crate::http::FakeHttpClient::new();
-        let bearer = ObsClient::with_base_and_credentials(
+        let bearer_err = match SshObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "probe-secret".to_string(),
             },
-        )
-        .unwrap();
-        let err = resolve_hygiene_projects_for_obs(&cfg, &[], &bearer).unwrap_err();
-        assert!(
-            err.contains("project hygiene needs OBS credentials"),
-            "{err}"
-        );
-        assert!(err.contains("SSH"), "{err}");
+        ) {
+            Ok(_) => panic!("Bearer client built"),
+            Err(err) => err,
+        };
+        assert!(bearer_err.to_string().contains("SSH"), "{bearer_err}");
+        assert!(!bearer_err.to_string().contains("probe-secret"));
+        assert!(http.gets().is_empty());
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         assert_eq!(
-            resolve_hygiene_projects_for_obs(&cfg, &["home:bob".to_string()], &bearer).unwrap(),
+            resolve_hygiene_projects_for_obs(&cfg, &["home:bob".to_string()], &obs).unwrap(),
             vec!["home:bob".to_string()]
         );
     }
@@ -4338,44 +4340,50 @@ mod tests {
 
     #[test]
     fn require_credentials_refuses_refused_forms() {
-        // The hygiene gate judges the credential form itself:
-        // a Basic pair, a Bearer API key, and a blank-username
-        // Signature are refused here even though geectl can
-        // construct a client around them, so a caller that
-        // resolved around a policy boundary still cannot sweep
-        // with a refused form. `None` and a bare SSH key never
-        // reach the gate: geectl refuses them at construction.
+        // The construction seam judges the credential form
+        // itself: a Basic pair, a Bearer key, and a
+        // blank-username Signature are refused before a
+        // client exists, so a caller that resolved around a
+        // policy boundary still cannot sweep with a refused
+        // form. `None` and a bare SSH key keep geectl's
+        // MissingCredentials refusal. The hygiene gate
+        // re-checks the proven client as defense in depth.
         let http = crate::http::FakeHttpClient::new();
         for credentials in [
             Credentials::Basic {
                 username: "alice".to_string(),
-                password: "secret".to_string(),
+                password: "probe-secret".to_string(),
             },
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "probe-secret".to_string(),
             },
             Credentials::Signature {
                 username: "  ".to_string(),
                 key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             },
         ] {
-            let obs = ObsClient::with_base_and_credentials(
+            let err = match SshObsClient::with_base_and_credentials(
                 &http,
                 "https://api.opensuse.org",
                 credentials,
-            )
-            .unwrap();
-            let err = require_credentials(&obs).unwrap_err();
+            ) {
+                Ok(_) => panic!("refused form built a client"),
+                Err(err) => err,
+            };
             assert_eq!(err.kind(), ErrorKind::ConfigError);
             assert!(err.to_string().contains("SSH"), "{err}");
+            assert!(!err.to_string().contains("probe-secret"), "{err}");
         }
+        assert!(http.gets().is_empty());
+        assert!(http.authed_gets().is_empty());
+        assert!(http.bearer_gets().is_empty());
         for credentials in [
             Credentials::None,
             Credentials::SshKey {
                 path: "id_ed25519".into(),
             },
         ] {
-            let err = match ObsClient::with_base_and_credentials(
+            let err = match SshObsClient::with_base_and_credentials(
                 &http,
                 "https://api.opensuse.org",
                 credentials,
@@ -4389,19 +4397,18 @@ mod tests {
 
     #[test]
     fn hygiene_discovery_and_maintainer_lookups_refuse_refused_forms() {
-        // Defense in depth at the presentation seam: a client
-        // built around a policy boundary (Basic, Bearer, blank
-        // Signature) must not present the refused credential
-        // through maintained-project discovery or either
-        // maintainer-scope lookup leg.
-        let config = crate::config::Config::default();
+        // Defense in depth at the construction seam: a
+        // refused form (Basic, Bearer, blank Signature) cannot
+        // build the client maintained-project discovery or
+        // either maintainer-scope lookup leg takes, so the
+        // refused credential is never presented through them.
         for credentials in [
             Credentials::Basic {
                 username: "bob".to_string(),
-                password: "secret".to_string(),
+                password: "probe-secret".to_string(),
             },
             Credentials::Bearer {
-                token: "secret".to_string(),
+                token: "probe-secret".to_string(),
             },
             Credentials::Signature {
                 username: "  ".to_string(),
@@ -4421,44 +4428,17 @@ mod tests {
                     "https://api.opensuse.org/source/home:bob/_meta",
                     "<project name=\"home:bob\"><person userid=\"bob\" role=\"maintainer\"/></project>",
                 );
-            let obs = ObsClient::with_base_and_credentials(
+            let err = match SshObsClient::with_base_and_credentials(
                 &http,
                 "https://api.opensuse.org",
-                credentials.clone(),
-            )
-            .unwrap();
-            let err = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap_err();
-            assert!(
-                err.contains("project hygiene needs OBS credentials"),
-                "{err}"
-            );
-            assert!(err.contains("SSH"), "{err}");
-            assert!(!err.contains("secret"), "{err}");
-            let err = lookup_maintained_packages(&obs, "bob").unwrap_err();
+                credentials,
+            ) {
+                Ok(_) => panic!("refused form built a client"),
+                Err(err) => err,
+            };
             assert_eq!(err.kind(), ErrorKind::ConfigError, "{err}");
-            let gitea = geectl::gitea::GiteaClient::with_base(
-                &http,
-                "https://src.opensuse.org",
-                Credentials::Bearer {
-                    token: "secret".to_string(),
-                },
-            )
-            .unwrap();
-            let scope = lookup_git_maintained_packages(
-                &obs,
-                Some(&gitea),
-                None,
-                &["foo".to_string()],
-                "bob",
-            );
-            assert!(scope.packages.is_empty(), "{scope:?}");
-            assert_eq!(scope.failures.len(), 1, "{scope:?}");
-            assert!(
-                scope.failures[0]
-                    .error
-                    .contains("project hygiene needs OBS credentials"),
-                "{scope:?}"
-            );
+            assert!(err.to_string().contains("SSH"), "{err}");
+            assert!(!err.to_string().contains("probe-secret"), "{err}");
             assert!(http.gets().is_empty(), "presented: {:?}", http.gets());
             assert!(
                 http.authed_gets().is_empty(),

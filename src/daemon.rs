@@ -48,6 +48,7 @@ use crate::cleanup::{
     plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason,
 };
 use crate::config::{Config, ForgeScope, SharedModeBoundary, load_config};
+use crate::credential_policy::SshObsClient;
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
@@ -71,7 +72,6 @@ use crate::watcher::Watcher;
 use geectl::auth::ResolvedCredential;
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
-use geectl::obs::ObsClient;
 use geectl::pull_request::PullRequestClient;
 use serde::{Deserialize, Serialize};
 
@@ -537,11 +537,13 @@ pub fn auth_breaker_state_path(queue_path: &str) -> std::path::PathBuf {
 /// the pipeline and cleanup clients too — a startup-captured
 /// client would re-present the old rejected credential and
 /// re-trip under the new fingerprint until restart.
-pub fn build_default_obs_client<'a>(geectl_http: &'a UreqClient) -> Result<ObsClient<'a>, String> {
+pub fn build_default_obs_client<'a>(
+    geectl_http: &'a UreqClient,
+) -> Result<SshObsClient<'a>, String> {
     default_obs_binding(geectl_http).map(|(client, _)| client)
 }
 
-fn default_obs_binding(geectl_http: &UreqClient) -> Result<(ObsClient<'_>, String), String> {
+fn default_obs_binding(geectl_http: &UreqClient) -> Result<(SshObsClient<'_>, String), String> {
     let file_config = geectl::config::load_config().map_err(|e| e.to_string())?;
     let effective = geectl::config::effective_config(&file_config).map_err(|e| e.to_string())?;
     let obs_url = effective
@@ -555,7 +557,7 @@ fn default_obs_binding(geectl_http: &UreqClient) -> Result<(ObsClient<'_>, Strin
     if let Some(refusal) = crate::credential_policy::obs_credential_refusal(&credentials) {
         return Err(refusal);
     }
-    ObsClient::with_base_and_credentials(geectl_http, obs_url, credentials)
+    SshObsClient::with_base_and_credentials(geectl_http, obs_url, credentials)
         .map(|client| (client, obs_url.to_owned()))
         .map_err(|e| e.to_string())
 }
@@ -1920,7 +1922,7 @@ fn poll_and_ingest_with_tokens(
             crate::notify::strip_newlines(reason)
         );
     }
-    let mut obs_backends: Vec<ObsClient> = Vec::new();
+    let mut obs_backends: Vec<SshObsClient> = Vec::new();
     let mut gitea_backends: Vec<GiteaClient> = Vec::new();
     let mut obs_labels: Vec<(String, usize)> = Vec::new();
     let mut gitea_labels: Vec<(String, usize)> = Vec::new();
@@ -1930,7 +1932,7 @@ fn poll_and_ingest_with_tokens(
         let mut obs_built = false;
         let mut gitea_built = false;
         if let Some(creds) = &instance.obs_credentials {
-            match ObsClient::with_base_and_credentials(geectl_http, &instance.url, creds.clone())
+            match SshObsClient::with_base_and_credentials(geectl_http, &instance.url, creds.clone())
                 .and_then(|obs| {
                     crate::obs_gateway::with_devel_gitea_credentials(
                         obs,
@@ -2434,7 +2436,7 @@ impl EnforcementReport {
 /// logged and retried at the next trigger; cleanup never stops
 /// the daemon.
 fn run_cleanup_triggered(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     queue: &mut Queue,
     now: u64,
     dry_run: &DryRun,
@@ -2609,7 +2611,7 @@ fn run_cleanup_triggered(
 /// same body with [`CleanupTrigger::Manual`] — see
 /// [`run_cleanup_manual`].
 pub fn run_cleanup_if_due(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     config: &Config,
     queue: &mut Queue,
     queue_path: &str,
@@ -2657,7 +2659,7 @@ pub fn run_cleanup_if_due(
 /// it sets the last-run time, so the daemon's timer restarts from
 /// it instead of re-sweeping at the next cycle.
 pub fn run_cleanup_manual(
-    obs: &ObsClient,
+    obs: &SshObsClient,
     queue: &mut Queue,
     now: u64,
     dry_run: &DryRun,
@@ -2841,7 +2843,7 @@ fn clear_breaker_after_poll(breaker: &mut AuthBreaker) {
 fn cycle(
     geectl_http: &UreqClient,
     http: &crate::http::UreqClient,
-    obs: &ObsClient,
+    obs: &SshObsClient,
     factory: &FactoryClient,
     watcher: &Watcher,
     config: &Config,
@@ -10457,7 +10459,7 @@ mod tests {
 
     /// An OBS client over a fake, with credentials (the sweeps fail
     /// closed without them).
-    fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
+    fn obs_with_creds(http: &FakeHttpClient) -> SshObsClient<'_> {
         crate::test_support::test_obs_client_as(http, "bob")
     }
 

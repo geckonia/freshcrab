@@ -1,5 +1,6 @@
 //! Worker branch display evidence. Never consumed by dispatch or submission gates.
 use crate::api::lock_queue;
+use crate::credential_policy::SshObsClient;
 use crate::error::guarded_geectl;
 use crate::live_executor::read_workdir_file;
 use crate::obs_gateway::ResolvedInstance;
@@ -8,7 +9,7 @@ use crate::review_queue::{enumerate_instances, instance_clients};
 use crate::scope::flavor_suffix;
 use crate::sources::{ForgeKind, registry::DownSet};
 use crate::worker::UpdatePlan;
-use geectl::obs::{ObsClient, ResultsQuery, RevisionSpec};
+use geectl::obs::{ResultsQuery, RevisionSpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -852,7 +853,7 @@ pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(
 /// listing must bind to that exact unexpanded revision
 /// (`link_lsrcmd5`), and its expanded `srcmd5` must be a
 /// digest. Anything else proves nothing and answers `None`.
-fn expanded_md5(client: &ObsClient, target: &Target, revision: &str) -> Option<String> {
+fn expanded_md5(client: &SshObsClient, target: &Target, revision: &str) -> Option<String> {
     let rev = RevisionSpec::parse(revision).ok()?;
     let listing =
         guarded_geectl(|| client.list_files_expanded(&target.project, &target.package, Some(&rev)))
@@ -883,7 +884,7 @@ impl<'a> Inspection<'a> {
 
 fn inspect(
     base: &str,
-    client: &ObsClient,
+    client: &SshObsClient,
     target: &Target,
     revision: &str,
     inspection: &mut Inspection<'_>,

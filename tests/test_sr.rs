@@ -15,10 +15,11 @@
 // so packaged runs need cargo test --features test-support.
 #![cfg(feature = "test-support")]
 
+use freshcrab::credential_policy::SshObsClient;
 use freshcrab::http::FakeHttpClient;
 use geectl::auth::Credentials;
 use geectl::error::ErrorKind;
-use geectl::obs::{DryRun, ObsClient, SrFiling, SrPayload};
+use geectl::obs::{DryRun, SrFiling, SrPayload};
 
 fn payload() -> SrPayload {
     SrPayload::new(
@@ -140,7 +141,7 @@ fn with_validator_views_versions(
         )
 }
 
-fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
+fn obs_with_creds(http: &FakeHttpClient) -> SshObsClient<'_> {
     freshcrab::test_support::test_obs_client_as(http, "scarabeus_iv")
 }
 
@@ -226,7 +227,7 @@ fn live_without_credentials_fails_closed() {
     );
     // No credentials: geectl 0.4.0 refuses to build the client at
     // all, so the filing never starts and no POST is attempted.
-    let Err(err) = ObsClient::with_credentials(&http, Credentials::None) else {
+    let Err(err) = SshObsClient::with_credentials(&http, Credentials::None) else {
         panic!("client built without credentials");
     };
     assert_eq!(err.kind(), ErrorKind::MissingCredentials);

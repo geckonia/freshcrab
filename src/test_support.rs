@@ -71,7 +71,7 @@ pub fn attested_gate_checks() -> Vec<crate::queue::GateCheckProvenance> {
 /// A credentialed OBS client over `http` for tests: geectl
 /// builds no client without credentials, so suites build one
 /// with a Signature credential here instead of a
-/// credential-less `ObsClient::new` — the one form the
+/// credential-less client — the one form the
 /// SSH-only policy accepts, so policy-judging gates (the
 /// hygiene sweeps) accept the fixture too. The fake HTTP
 /// layer matches on URL only and ignores the key, so the
@@ -82,7 +82,9 @@ pub fn attested_gate_checks() -> Vec<crate::queue::GateCheckProvenance> {
 /// consult time when nothing is injected — a test must never
 /// read either, so the token is injected here, once, for every
 /// suite.
-pub fn test_obs_client(http: &dyn geectl::http::HttpClient) -> geectl::obs::ObsClient<'_> {
+pub fn test_obs_client(
+    http: &dyn geectl::http::HttpClient,
+) -> crate::credential_policy::SshObsClient<'_> {
     test_obs_client_as(http, "test")
 }
 
@@ -93,7 +95,7 @@ pub fn test_obs_client(http: &dyn geectl::http::HttpClient) -> geectl::obs::ObsC
 pub fn test_obs_client_as<'a>(
     http: &'a dyn geectl::http::HttpClient,
     username: &str,
-) -> geectl::obs::ObsClient<'a> {
+) -> crate::credential_policy::SshObsClient<'a> {
     test_obs_client_with_base_as(http, geectl::obs::OBS_API_BASE, username)
 }
 
@@ -104,7 +106,7 @@ pub fn test_obs_client_as<'a>(
 pub fn test_obs_client_with_base<'a>(
     http: &'a dyn geectl::http::HttpClient,
     base: &str,
-) -> geectl::obs::ObsClient<'a> {
+) -> crate::credential_policy::SshObsClient<'a> {
     test_obs_client_with_base_as(http, base, "test")
 }
 
@@ -112,8 +114,8 @@ fn test_obs_client_with_base_as<'a>(
     http: &'a dyn geectl::http::HttpClient,
     base: &str,
     username: &str,
-) -> geectl::obs::ObsClient<'a> {
-    geectl::obs::ObsClient::with_base_and_credentials(
+) -> crate::credential_policy::SshObsClient<'a> {
+    crate::credential_policy::SshObsClient::with_base_and_credentials(
         http,
         base,
         geectl::auth::Credentials::Signature {
@@ -128,11 +130,11 @@ fn test_obs_client_with_base_as<'a>(
     .expect("test Gitea credentials are a Bearer token")
 }
 
-/// The URL the credentialed `ObsClient` requests for a package file:
+/// The URL the credentialed `SshObsClient` requests for a package file:
 /// `{base}/source/{project}/{package}/{file}` — the authenticated
 /// route geectl 0.4.0 reads, never the `/public/` route the
 /// credential-less client used; segments are encoded the way the
-/// client's builder encodes them. Fixtures that feed an `ObsClient`
+/// client's builder encodes them. Fixtures that feed an `SshObsClient`
 /// build their URLs here, so the route lives in one place and a
 /// route change is a single edit, not a fixture-by-fixture tail.
 pub fn obs_file_url(base: &str, project: &str, package: &str, file: &str) -> String {
