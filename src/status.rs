@@ -3606,9 +3606,11 @@ mod tests {
 
     #[test]
     fn run_status_unresolved_acting_login_refuses_unbounded_search() {
-        // No acting login, no search: an OBS bearer credential
-        // names no username and a Gitea `whoami` that fails
-        // leaves the creator unknown, so both legs fail closed
+        // No acting login, no search: the OBS fixture carries
+        // a refused form naming no username (enumeration
+        // refuses it before any client is built) and a Gitea
+        // `whoami` that fails leaves the creator unknown, so
+        // both legs fail closed
         // instead of reading every creator's history (the OBS
         // timeout / Gitea `search_too_broad` failure). The canned
         // search answers would render rows if either leg searched
