@@ -14,10 +14,11 @@
 //! no OBS credential, no geectl config and no agent socket: OBS
 //! operations go through the daemon broker (see
 //! `worker_broker`), authorized by a per-run scoped token. The
-//! one secret that passes is the model provider key, by name
-//! (`podman run -e NAME`); podman reads the value from the
-//! daemon's own environment at spawn time — a name absent from
-//! the daemon env is skipped, never passed empty.
+//! secrets that pass are the model provider key and that
+//! scoped broker token, both by name (`podman run -e NAME`);
+//! podman reads the values from the daemon's own environment
+//! at spawn time — a name absent from the daemon env is
+//! skipped, never passed empty.
 
 use crate::api_dto::RpmcrabMetricsDto;
 use crate::atomic::atomic_write_private;
@@ -112,23 +113,21 @@ pub const MAX_LOG_TAIL_BYTES: usize = 524_288;
 pub struct WorkerContext {
     pub run_id: String,
     pub package: String,
-    /// The RESOLVED instance alias: the alias the worker URL and
-    /// credentials select by (see `ObsGateway::resolve_instance`),
-    /// never the raw entry label — an unlabeled entry's worker
-    /// reads the filing alias here, and a `default` alias on
-    /// another URL reads `default` without the default's plain
-    /// credentials. The alias alone never selects the server:
-    /// two instances can share an alias on different URLs, so
-    /// the container is pinned to the URL explicitly (see
-    /// `obs_url`), and the alias and the URL come from the one
-    /// resolution the daemon made.
+    /// The RESOLVED instance alias (see
+    /// `ObsGateway::resolve_instance`), never the raw entry
+    /// label — an unlabeled entry's worker reads the filing
+    /// alias here. The worker holds no credential and selects
+    /// no server: the daemon stamped the alias and the URL
+    /// (see `obs_url`) into the broker scope at spawn, and the
+    /// broker executes against that instance. The alias alone
+    /// never selects the server: two instances can share an
+    /// alias on different URLs.
     pub instance: String,
-    /// The OBS API URL the worker's geectl talks to: the URL the
-    /// daemon's gateway view resolved for this instance, pinned
-    /// as `GEECTL_OBS_URL` in the container. Empty when the
-    /// daemon resolved no URL; the container then falls back to
-    /// the config file, as before. Old context files without
-    /// this field still parse.
+    /// The OBS API URL the daemon's gateway view resolved for
+    /// this instance, stamped into the broker scope. Empty
+    /// when the daemon resolved no URL; the broker then reads
+    /// the daemon's configured default. Old context files
+    /// without this field still parse.
     #[serde(default)]
     pub obs_url: String,
     pub plan: UpdatePlan,
@@ -854,20 +853,19 @@ pub struct ContainerSpec {
     /// writes stay readable by the daemon (the collect step reads
     /// them) instead of landing root-owned on the host.
     pub run_as: String,
-    /// Credential env var names to pass through (`-e NAME`),
+    /// Provider-key env var names to pass through (`-e NAME`),
     /// never values.
     pub env_passthrough: Vec<String>,
     /// Explicit env assignments for the container (`-e NAME=VALUE`):
     /// values the daemon sets itself, never passthrough — the
-    /// worker's OBS URL pin (`GEECTL_OBS_URL`), which must name
-    /// the resolved URL exactly instead of arriving through the
-    /// daemon's environment. Empty when nothing is pinned.
+    /// broker socket path, which must name the in-container
+    /// socket exactly. Empty when nothing is pinned.
     pub env_values: Vec<(String, String)>,
-    /// Credential assignments whose values came from the
-    /// opt-in `.env` file: not in the process environment, so
-    /// `-e NAME` cannot forward them. The spawner sets them
-    /// in the podman child's environment and passes `-e NAME`
-    /// like a passthrough — the value never enters the argv.
+    /// Secret assignments materialized into the podman child's
+    /// environment and passed by name (`-e NAME`): a `.env`
+    /// provider key (not in the process environment, so `-e
+    /// NAME` alone cannot forward it) and the per-run broker
+    /// token. The values never enter the argv.
     pub env_materialized: Vec<(String, String)>,
     /// The agent command inside the container.
     pub command: Vec<String>,
@@ -1028,14 +1026,13 @@ impl ContainerSpawner for PodmanSpawner {
 }
 
 /// One snapshot of the daemon environment the worker spec
-/// selects from: the variable names and values, plus the host
-/// geectl config file. Taken once per spawn so the passthrough
-/// names, the credential-file winner, and the config mount all
-/// select from the same environment — never from separate
-/// reads that could disagree mid-spawn. Production snapshots
-/// the process environment; tests pass a canned snapshot, so
-/// no live-executor test depends on the operator's variables
-/// or config file.
+/// selects from: the variable names and values. Taken once
+/// per spawn so the provider-key selection reads one
+/// environment, never separate reads that could disagree
+/// mid-spawn. Production snapshots the process environment
+/// plus the opt-in `.env` file; tests pass a canned snapshot,
+/// so no live-executor test depends on the operator's
+/// variables.
 struct WorkerEnv {
     vars: Vec<(String, std::ffi::OsString)>,
     /// Names whose snapshot value came from the opt-in `.env`
@@ -1047,7 +1044,7 @@ struct WorkerEnv {
 }
 
 impl WorkerEnv {
-    fn from_process() -> Self {
+    fn from_process() -> Result<Self, String> {
         let mut vars: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
             .filter_map(|(name, value)| name.into_string().ok().map(|name| (name, value)))
             .collect();
@@ -1055,9 +1052,14 @@ impl WorkerEnv {
         // environment leaves unset: a dotenv-supplied provider
         // key is the daemon's key, so the worker selection must
         // see it — with its origin, since it cannot pass
-        // through by name.
+        // through by name. A `.env` load error fails the spawn:
+        // silently ignoring it would strand the worker with a
+        // missing provider key surfacing only as an agent LLM
+        // failure.
         let mut dotenv_names = Vec::new();
-        if let Ok(Some(dotenv)) = geectl::auth::load_dotenv() {
+        if let Some(dotenv) = geectl::auth::load_dotenv().map_err(|e| {
+            format!("cannot load the opt-in .env file for the worker environment: {e}")
+        })? {
             for (name, value) in dotenv {
                 if !vars.iter().any(|(candidate, _)| candidate == &name) {
                     dotenv_names.push(name.clone());
@@ -1065,7 +1067,7 @@ impl WorkerEnv {
                 }
             }
         }
-        WorkerEnv { vars, dotenv_names }
+        Ok(WorkerEnv { vars, dotenv_names })
     }
 
     fn get(&self, name: &str) -> Option<&std::ffi::OsStr> {
@@ -1089,7 +1091,7 @@ pub struct LiveExecutor {
     spawner: Box<dyn ContainerSpawner>,
     /// The environment snapshot seam: the process environment
     /// in production, a canned snapshot in tests.
-    env: Box<dyn Fn() -> WorkerEnv>,
+    env: Box<dyn Fn() -> Result<WorkerEnv, String>>,
 }
 
 impl LiveExecutor {
@@ -1113,10 +1115,24 @@ impl LiveExecutor {
         Self {
             agent,
             spawner,
-            env: Box::new(move || WorkerEnv {
-                vars: env.vars.clone(),
-                dotenv_names: env.dotenv_names.clone(),
+            env: Box::new(move || {
+                Ok(WorkerEnv {
+                    vars: env.vars.clone(),
+                    dotenv_names: env.dotenv_names.clone(),
+                })
             }),
+        }
+    }
+
+    /// An executor whose environment snapshot fails: the spawn
+    /// must refuse with that error, never proceed on a partial
+    /// environment.
+    #[cfg(test)]
+    fn with_env_error(agent: Option<AgentSettings>, spawner: Box<dyn ContainerSpawner>) -> Self {
+        Self {
+            agent,
+            spawner,
+            env: Box::new(|| Err("cannot load the opt-in .env file".to_string())),
         }
     }
 
@@ -1176,14 +1192,15 @@ impl LiveExecutor {
         env: &WorkerEnv,
     ) -> Result<PreparedSpec, String> {
         let (env_passthrough, mut env_materialized) = provider_env_selection(&agent.model, env)?;
-        let mut env_passthrough: Vec<String> = env_passthrough
+        let env_passthrough: Vec<String> = env_passthrough
             .into_iter()
             .filter(|name| env_value_present_and_nonblank(env.get(name)))
             .collect();
-        // The broker token travels like a materialized secret:
-        // in the podman child's environment, passed by name, so
-        // the scoped credential never appears in the podman argv.
-        env_passthrough.push(crate::worker_broker::BROKER_TOKEN_ENV.to_string());
+        // The broker token travels as a materialized secret
+        // only: in the podman child's environment, passed by
+        // name once, so the scoped credential never appears in
+        // the podman argv and the argv carries no duplicate
+        // `-e` for it.
         env_materialized.push((
             crate::worker_broker::BROKER_TOKEN_ENV.to_string(),
             broker_token.to_string(),
@@ -1211,10 +1228,11 @@ impl LiveExecutor {
 /// origin: a process-environment variable passes through by
 /// name (`-e NAME`, podman reads the daemon's environment), a
 /// `.env`-supplied variable materializes by value into the
-/// podman child's environment. This is the only secret name
-/// the worker receives: OBS operations go through the broker,
-/// and no forge, Gitea, Bugzilla, Redmine, Jira, or webhook
-/// credential passes either. A blank `.env` value does not
+/// podman child's environment. Beside the scoped broker
+/// token this is the only secret the worker receives: OBS
+/// operations go through the broker, and no forge, Gitea,
+/// Bugzilla, Redmine, Jira, or webhook credential passes
+/// either. A blank `.env` value does not
 /// materialize: materializing `NAME=''` would shadow the
 /// image value, where the same blank in the process
 /// environment is filtered from the passthrough.
@@ -1413,24 +1431,61 @@ impl UpdateExecutor for LiveExecutor {
                 plan.package
             ));
         };
-        let release_project = match plan.target.maintenance_route() {
-            crate::target::MaintenanceRoute::Obs { update_project } => Some(update_project),
-            crate::target::MaintenanceRoute::Gitea => Some(plan.target.obs_project()),
-            crate::target::MaintenanceRoute::NotMaintained => None,
+        // Stamp the plan arm explicitly: authorization is
+        // decided from the arm, never from which project fields
+        // happen to be present. A git-maintained Leap plan
+        // carries the release project only as its
+        // specified-repository baseline and gains no OBS
+        // maintenance branch from it; a Leap release with no
+        // maintenance route has no arm to stamp and refuses.
+        let (arm, devel_project, devel_package, release_project) = match plan
+            .target
+            .maintenance_route()
+        {
+            crate::target::MaintenanceRoute::Obs { update_project } => (
+                crate::worker_broker::BrokerArm::LeapObs,
+                None,
+                None,
+                Some(update_project),
+            ),
+            crate::target::MaintenanceRoute::Gitea => (
+                crate::worker_broker::BrokerArm::LeapGitea,
+                None,
+                None,
+                Some(plan.target.obs_project()),
+            ),
+            crate::target::MaintenanceRoute::NotMaintained
+                if plan.target == crate::target::Target::Factory =>
+            {
+                (
+                    crate::worker_broker::BrokerArm::Factory,
+                    plan.devel_project.clone(),
+                    plan.devel_package.clone(),
+                    None,
+                )
+            }
+            crate::target::MaintenanceRoute::NotMaintained => {
+                return Err(format!(
+                    "cannot spawn worker for {}: {} is not a maintained Leap release, so no broker arm can be stamped",
+                    plan.package, plan.target
+                ));
+            }
         };
         let scope = crate::worker_broker::BrokerScope {
             run_id: run_id.clone(),
             package: plan.package.clone(),
-            devel_project: plan.devel_project.clone(),
-            devel_package: plan.devel_package.clone(),
+            arm,
+            devel_project,
+            devel_package,
             branch_project,
             release_project,
             instance_alias: resolved.alias.clone(),
+            instance_alias_configured: resolved.alias_configured,
             obs_url: resolved.url.clone(),
         };
         scope.validate()?;
         let broker_token = crate::worker_broker::mint_token()?;
-        let env = (self.env)();
+        let env = (self.env)()?;
         let prepared = self.prepare_spec(agent, &run_id, &broker_token, &env)?;
         let brief_text = render_opencode_brief(WORKER_BRIEF_MD, plan, &run_id, &resolved.alias);
         let context = WorkerContext {
@@ -1561,11 +1616,10 @@ mod tests {
     use std::rc::Rc;
 
     /// A live executor isolated from the operator environment:
-    /// no variables, no geectl config file. Every live-executor
-    /// test constructs through here (or
-    /// [`test_executor_with_env`]), so an operator's
-    /// `GEECTL_OBS_*_FILE`, provider key, or config file can
-    /// neither fail nor silently shape a test spawn.
+    /// no variables. Every live-executor test constructs
+    /// through here (or [`test_executor_with_env`]), so an
+    /// operator's provider key or `.env` file can neither fail
+    /// nor silently shape a test spawn.
     fn test_executor(
         agent: Option<AgentSettings>,
         spawner: Box<dyn ContainerSpawner>,
@@ -2299,14 +2353,12 @@ mod tests {
         );
         // Isolated from the operator environment: the canned
         // snapshot is empty, so no provider passthrough name is
-        // selected. The broker token passes by name with its
-        // value materialized into the podman child's
-        // environment, never as an argv assignment; the socket
-        // path assignment is the worker's only OBS path.
-        assert_eq!(
-            spec.env_passthrough,
-            vec![crate::worker_broker::BROKER_TOKEN_ENV.to_string()]
-        );
+        // selected. The broker token passes by name exactly
+        // once, as a materialized secret in the podman child's
+        // environment, never as an argv assignment and never
+        // duplicated in the passthrough list; the socket path
+        // assignment is the worker's only OBS path.
+        assert_eq!(spec.env_passthrough, Vec::<String>::new());
         assert!(
             spec.env_materialized.iter().any(|(name, value)| name
                 == crate::worker_broker::BROKER_TOKEN_ENV
@@ -2329,10 +2381,10 @@ mod tests {
     #[test]
     fn execute_live_resolves_the_worker_instance_from_the_gateway() {
         // An unlabeled entry on a named filing alias spawns with
-        // the filing alias in the worker context, so the
-        // in-container geectl resolves the same instance the
-        // daemon's gateway view uses — never the literal
-        // `default`.
+        // the filing alias in the worker context and stamped
+        // into the broker scope, so the broker executes against
+        // the same instance the daemon's gateway view uses —
+        // never the literal `default`.
         let workdir_root = crate::test_support::ShortWorkdir::new("exec");
         let agent = opencode_agent(workdir_root.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
@@ -2394,6 +2446,29 @@ mod tests {
         assert_eq!(context.instance, "suse");
         assert!(spawn.build_target.is_none());
         assert_eq!(spawned.borrow().len(), 1);
+    }
+
+    #[test]
+    fn execute_live_refuses_when_the_environment_snapshot_fails() {
+        // A `.env` load error fails the spawn before anything
+        // spawns: no container, no partial environment.
+        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
+        let agent = opencode_agent(workdir_root.path());
+        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
+        let executor = LiveExecutor::with_env_error(Some(agent), Box::new(spawner));
+        let plan = factory_plan();
+        let err = executor
+            .execute(
+                &plan,
+                &FakeObsGateway::new(),
+                &DryRun::new(false),
+                &mut |_, _| Ok(()),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains(".env"), "{err}");
+        assert_eq!(spawned.borrow().len(), 0);
     }
 
     #[test]

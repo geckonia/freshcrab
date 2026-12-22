@@ -1839,24 +1839,53 @@ The opencode worker container receives no OBS credential at all:
 no `GEECTL_OBS_*` name, no credential file mount, no agent socket,
 and no geectl config mount. Instead the daemon serves a per-run
 broker on a Unix socket in the run workdir and stamps the
-assignment at spawn (resolved instance URL, package, devel
-project, branch project). The worker runs `freshcrab worker-obs
-<operation>`; the per-run token in its environment authorizes
-only the typed operations for that assignment (branch,
-maintenance-branch, prjconf-show/set, checkout, commit,
-build-display, build-log, rebuild, download-rpms,
-list-repositories, ensure-specified-repository, source-files),
-and the daemon executes them with its own credential through
-geectl's typed library. A request names no project or package, so
-a compromised worker cannot reach another project, file a submit
-request, or read the daemon credential; the token expires at the
-run deadline and stops when the container exits or the spawn is
-cleared. A daemon restart orphans the socket and the worker's
-next broker call fails closed. An unresolved branch project fails
-the spawn closed before anything is written, because the worker
-holds no credential to resolve one with.
+assignment at spawn (plan arm, resolved instance URL, package,
+devel project, branch project, release project). The worker
+runs `freshcrab worker-obs <operation>`; the per-run token in
+its environment authorizes only the typed operations for that
+assignment (branch, maintenance-branch, prjconf-show/set,
+checkout, commit, build-display, build-log, rebuild,
+download-rpms, list-repositories, ensure-specified-repository,
+source-files), and the daemon executes them with its own
+credential through geectl's typed library. Branch vs
+maintenance-branch is authorized from the stamped arm
+(Factory / Leap-OBS / Leap-Gitea): a git-maintained Leap plan
+carries the release project only as its specified-repository
+baseline and cannot run the OBS maintenance branch. A request
+names no project or package, so a compromised worker cannot
+reach another project, file a submit request, or read the
+daemon credential. No new operation starts after the run
+deadline or after the broker stops (container exit, spawn
+cleared, replacement broker); an operation already executing
+runs to completion and is not cancelled. A daemon restart
+orphans the socket and the worker's next broker call fails
+closed. An unresolved branch project fails the spawn closed
+before anything is written, because the worker holds no
+credential to resolve one with.
 
-The one secret that passes is the provider key derived from the
+The checkout lands at geectl's percent-encoded
+`checkout_target` under `checkout/`; the checkout result's
+`path` is the directory to edit, and commit derives the same
+path. The `checkout/` and `rpms/` directories are
+daemon-created at spawn, and containment inside the run
+workdir (no symlinked components, no planted `.git`, no
+object alternates) is re-verified before every daemon-side
+write; the shared writable filesystem leaves a
+check-then-write race a path-based library call cannot
+close. A commit re-derives the branch package's scmsync from
+the server and binds the checkout record, backend, origin,
+push URLs and upstream branch to it, refusing any other git
+config key — a repointed origin or an executable config
+surface (fsmonitor, sshCommand, credential helper, filter
+driver, insteadOf rewrite) refuses instead of steering the
+daemon's git. The Gitea transport credential (token and/or
+SSH key) resolves for the stamped instance and is dropped
+when it does not cover the scmsync destination; only OBS
+authentication failures latch the broker, so a Gitea
+transport problem does not refuse later OBS reads.
+
+The secrets that pass are the scoped broker token and the
+provider key derived from the
 configured model (`<PROVIDER>_API_KEY`), present with a non-blank
 value: a process-environment value reaches the worker through
 podman's `-e NAME` passthrough; a value supplied by the opt-in
@@ -1872,8 +1901,8 @@ no provider key passes, and the agent fails at its first LLM call
 instead of running on a daemon credential. Worker egress remains
 for the model provider and upstream fetches; it carries no OBS
 credential, and authenticated OBS operations exist only through
-the broker. The provider key is the remaining readable secret in
-the container.
+the broker. The provider key and the scoped broker token are
+the remaining readable secrets in the container.
 
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
