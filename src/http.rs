@@ -139,8 +139,21 @@ impl HttpError {
                     "connection reset",
                     "connection closed",
                     "connection aborted",
+                    "connection refused",
+                    "connection timed out",
+                    "connection failed",
                     "broken pipe",
                     "unexpected end of file",
+                    // A truncated TLS stream surfaces as the
+                    // io UnexpectedEof display, not the phrase
+                    // above.
+                    "failed to fill whole buffer",
+                    // DNS and routing hiccups: ureq's
+                    // HostNotFound and the io unreachable
+                    // spellings.
+                    "host not found",
+                    "network is unreachable",
+                    "no route to host",
                 ]
                 .iter()
                 .any(|phrase| message.contains(phrase))
@@ -4504,6 +4517,12 @@ mod tests {
             "io: Connection aborted (os error 103)",
             "connection closed",
             "Connection closed",
+            "host not found",
+            "connection failed",
+            "io: Connection refused (os error 111)",
+            "io: Connection timed out (os error 110)",
+            "io: failed to fill whole buffer",
+            "io: Network is unreachable (os error 101)",
         ] {
             assert!(
                 HttpError::Other(message.to_string()).is_transient_transport(),

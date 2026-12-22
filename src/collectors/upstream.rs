@@ -299,6 +299,12 @@ pub struct GithubReleasesChecker<'a> {
     token: Option<String>,
     /// Pause before the one transient retry on a page read.
     retry_delay: std::time::Duration,
+    /// The credential answer (401/403/429) that settled this
+    /// checker, when one arrived: it cannot change inside
+    /// one package check, so later candidates and the date
+    /// veto read it back instead of re-presenting the token
+    /// per candidate.
+    credential_error: std::cell::RefCell<Option<HttpError>>,
     /// Pages read so far in this check, in page order: the
     /// date scan reuses the confirmation scan's pages instead
     /// of re-reading the forge.
@@ -312,6 +318,7 @@ impl<'a> GithubReleasesChecker<'a> {
             repo: repo.to_string(),
             token: None,
             retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
+            credential_error: std::cell::RefCell::new(None),
             pages: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -358,16 +365,33 @@ impl<'a> GithubReleasesChecker<'a> {
     /// entry count. A page already read in this check is not
     /// re-read.
     fn ensure_page(&self, page: u32) -> Result<usize, HttpError> {
+        // A page already read still serves from cache; the
+        // settled credential answer only stops new reads.
+        if (self.pages.borrow().len() as u32) < page
+            && let Some(error) = self.credential_error.borrow().as_ref()
+        {
+            return Err(error.clone());
+        }
         while (self.pages.borrow().len() as u32) < page {
             let next = self.pages.borrow().len() as u32 + 1;
             let url = self.releases_url(next)?;
             // One transient retry: a disconnect confirming a
             // candidate loses it the same way a collector
             // disconnect loses a source.
-            let body = crate::http::retry_transient_once(self.retry_delay, || match &self.token {
-                Some(token) => self.http.get_bearer(&url, token),
-                None => self.http.get(&url),
-            })?;
+            let body = match crate::http::retry_transient_once(self.retry_delay, || {
+                match &self.token {
+                    Some(token) => self.http.get_bearer(&url, token),
+                    None => self.http.get(&url),
+                }
+            }) {
+                Ok(body) => body,
+                Err(error) => {
+                    if error.is_auth_rejected() || error.is_forbidden() || error.is_rate_limited() {
+                        *self.credential_error.borrow_mut() = Some(error.clone());
+                    }
+                    return Err(error);
+                }
+            };
             let releases = parse_github_releases(&body)?;
             self.pages.borrow_mut().push(releases);
         }
@@ -588,6 +612,12 @@ pub struct GitlabTagsChecker<'a> {
     token: Option<String>,
     /// Pause before the one transient retry on a page read.
     retry_delay: std::time::Duration,
+    /// The credential answer (401/403/429) that settled this
+    /// checker, when one arrived: it cannot change inside
+    /// one package check, so later candidates and the date
+    /// veto read it back instead of re-presenting the token
+    /// per candidate.
+    credential_error: std::cell::RefCell<Option<HttpError>>,
     /// Pages read so far in this check, in page order: the
     /// date scan reuses the confirmation scan's pages instead
     /// of re-reading the forge.
@@ -602,6 +632,7 @@ impl<'a> GitlabTagsChecker<'a> {
             project: project.to_string(),
             token: None,
             retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
+            credential_error: std::cell::RefCell::new(None),
             pages: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -648,13 +679,30 @@ impl<'a> GitlabTagsChecker<'a> {
     /// entry count. A page already read in this check is not
     /// re-read.
     fn ensure_page(&self, page: u32) -> Result<usize, HttpError> {
+        // A page already read still serves from cache; the
+        // settled credential answer only stops new reads.
+        if (self.pages.borrow().len() as u32) < page
+            && let Some(error) = self.credential_error.borrow().as_ref()
+        {
+            return Err(error.clone());
+        }
         while (self.pages.borrow().len() as u32) < page {
             let next = self.pages.borrow().len() as u32 + 1;
             let url = self.tags_url(next)?;
-            let body = crate::http::retry_transient_once(self.retry_delay, || match &self.token {
-                Some(token) => self.http.get_header(&url, "PRIVATE-TOKEN", token),
-                None => self.http.get(&url),
-            })?;
+            let body = match crate::http::retry_transient_once(self.retry_delay, || {
+                match &self.token {
+                    Some(token) => self.http.get_header(&url, "PRIVATE-TOKEN", token),
+                    None => self.http.get(&url),
+                }
+            }) {
+                Ok(body) => body,
+                Err(error) => {
+                    if error.is_auth_rejected() || error.is_forbidden() || error.is_rate_limited() {
+                        *self.credential_error.borrow_mut() = Some(error.clone());
+                    }
+                    return Err(error);
+                }
+            };
             let tags = parse_gitlab_tags(&body)?;
             self.pages.borrow_mut().push(tags);
         }
@@ -853,6 +901,76 @@ mod tests {
             .with_retry_delay(std::time::Duration::ZERO);
         assert!(checker.confirm("foo", "2.0").unwrap());
         assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rejected_token_is_presented_once_per_checker() {
+        // A rejected forge token is never re-presented: the
+        // confirm loop tries every candidate and the date
+        // veto asks again, all through one checker, so a
+        // 401 must settle the checker instead of presenting
+        // the dead token per candidate.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_status(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            401,
+            "bad credentials",
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo")
+            .with_token(Some("tok-fixture".to_string()));
+        assert!(
+            checker
+                .confirm("foo", "2.0")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
+        assert!(
+            checker
+                .confirm("foo", "1.9")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
+        assert!(
+            checker
+                .newer_by_date("foo", "2.0", "1.9")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
+        assert_eq!(http.bearer_gets().len(), 1, "dead token re-presented");
+        let http = FakeHttpClient::new().with_status(
+            "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100",
+            401,
+            "bad credentials",
+        );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo")
+            .with_token(Some("tok-fixture".to_string()));
+        assert!(
+            checker
+                .confirm("foo", "2.0")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
+        assert!(
+            checker
+                .confirm("foo", "1.9")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
+        assert_eq!(http.header_gets().len(), 1, "dead token re-presented");
+        // A 403 (quota or permission) is the same shape: an
+        // answer about the credential that cannot change
+        // inside one package check, so it settles the
+        // checker too instead of re-asking per candidate.
+        let http = FakeHttpClient::new().with_status(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            403,
+            "forbidden",
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo")
+            .with_token(Some("tok-fixture".to_string()));
+        assert!(checker.confirm("foo", "2.0").unwrap_err().is_forbidden());
+        assert!(checker.confirm("foo", "1.9").unwrap_err().is_forbidden());
+        assert_eq!(http.bearer_gets().len(), 1, "403 re-asked per candidate");
     }
 
     #[test]
