@@ -143,7 +143,7 @@ pub(crate) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
 }
 
 pub struct View {
-    pub verdict: &'static str,
+    pub verdict: String,
     pub binding: &'static str,
     pub grader: Option<String>,
     pub tree: Option<String>,
@@ -158,7 +158,7 @@ impl View {
         let blocked = entry.blocked_ocr.as_ref().filter(|_| filing.is_none());
         let Some(source) = blocked.map(|b| &b.verdict).or(entry.ocr_verdict.as_ref()) else {
             return Self {
-                verdict: "Missing",
+                verdict: "Missing".to_string(),
                 binding: "No OCR verdict recorded",
                 grader: None,
                 tree: None,
@@ -185,21 +185,48 @@ impl View {
         } else if let Some(filing) = filing {
             if entry.stored_stamp_proves_tree(filing) {
                 ("Stored stamp matches the filing tree", proof)
+            } else if entry
+                .gate_stamp
+                .as_ref()
+                .filter(|stamp| stamp.tree == filing.tree)
+                .is_some_and(|stamp| stamp.provenance_gap().is_some())
+            {
+                // The stored leg failed on provenance (legacy or
+                // inconsistent stamp, unattributed sub-record)
+                // with build/review proof present: name that, not
+                // missing proof.
+                (
+                    "Unverifiable · unattributed or inconsistent evidence provenance",
+                    None,
+                )
             } else {
-                ("Unverifiable · missing build or review proof", None)
+                (
+                    "Unverifiable · missing or invalid build or review proof",
+                    None,
+                )
             }
         } else {
             ("Unverifiable · last review, no pending filing", None)
         };
-        let verdict = match bound_proof {
-            Some(VerdictProof::CleanGo) => "GO",
-            Some(VerdictProof::GoWithNits) if filing.is_some_and(|f| entry.ocr_nits_waived(f)) => {
-                "GO · nits waived"
+        // A bound GO carries its provenance: attested evidence
+        // never reads as a proven GO on the operator surface.
+        let verdict: String = match bound_proof {
+            Some(VerdictProof::CleanGo) => {
+                format!("GO · {}", entry.evidence_provenance().label())
             }
-            Some(VerdictProof::GoWithNits) => "GO · outstanding nits",
-            _ if source.kind() == OcrVerdictKind::NoGo => "BLOCK",
-            _ => "Unproved · recorded GO",
+            Some(VerdictProof::GoWithNits) if filing.is_some_and(|f| entry.ocr_nits_waived(f)) => {
+                format!("GO · {} · nits waived", entry.evidence_provenance().label())
+            }
+            Some(VerdictProof::GoWithNits) => {
+                format!(
+                    "GO · {} · outstanding nits",
+                    entry.evidence_provenance().label()
+                )
+            }
+            _ if source.kind() == OcrVerdictKind::NoGo => "BLOCK".to_string(),
+            _ => "Unproved · recorded GO".to_string(),
         };
+        let verdict = verdict.as_str();
         let summary = OcrSummary::bounded(source, blocked.is_some() || withhold_evidence(entry));
         let mut findings = summary.verdict.findings().to_vec();
         findings.sort_by(|a, b| {
@@ -210,7 +237,7 @@ impl View {
             ))
         });
         Self {
-            verdict,
+            verdict: verdict.to_string(),
             binding,
             grader: Some(summary.verdict.grader().into()),
             tree: Some(summary.verdict.tree().into()).filter(|s: &String| !s.trim().is_empty()),
@@ -220,7 +247,7 @@ impl View {
     }
 
     pub fn render(&self, out: &mut String) {
-        self.render_with(out, self.verdict, self.binding);
+        self.render_with(out, &self.verdict, self.binding);
     }
 
     fn render_with(&self, out: &mut String, verdict: &str, binding: &str) {
@@ -316,7 +343,7 @@ impl View {
     /// `render_dto`.
     pub fn render_dto(out: &mut String, dto: &crate::api_dto::OcrViewDto) {
         let view = View {
-            verdict: "",
+            verdict: String::new(),
             binding: "",
             grader: dto.grader.clone(),
             tree: dto.tree.clone(),

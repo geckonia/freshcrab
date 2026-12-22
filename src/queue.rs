@@ -33,6 +33,7 @@ use crate::gates::record_gate_run;
 pub use crate::gates::{CheckOutcome, GateCheck, GateRecord, GateRun, GateVerdict};
 use crate::ident::{forge_of_backend, package_of_target};
 use crate::notify::{EscalationMarker, Notifier, NotifyEvent, strip_newlines};
+use crate::provenance::EvidenceProvenance;
 use crate::review_queue::{
     ReviewRecord, TERMINAL_RETENTION_DAYS, cap_reached, compact_review_records,
     repair_review_records,
@@ -906,6 +907,11 @@ pub struct PoolStamp {
     pub key: String,
     pub build_green: bool,
     pub review_pass: bool,
+    /// Who stands behind the bound build/review verdicts: the
+    /// weakest provenance of the gate stamp and its sub-records.
+    /// Legacy records carry `unknown` and never authorize a route.
+    #[serde(default)]
+    pub provenance: EvidenceProvenance,
     /// When the stamp was recorded (epoch seconds, like `updated_at`).
     pub recorded_at: String,
 }
@@ -2055,8 +2061,135 @@ pub struct GateStamp {
     /// The shipped-binary (RPM) check recorded for this tree.
     #[serde(default)]
     pub rpms: Option<GateRpms>,
+    /// Who stands behind the GREEN run: the weakest provenance
+    /// of its red-able checks. A run whose checks are partly
+    /// executor-attested stamps `attested`, never `proven`;
+    /// legacy stamps carry `unknown` and prove nothing.
+    #[serde(default)]
+    pub provenance: EvidenceProvenance,
+    /// Per-check provenance of the run that stamped this tree,
+    /// one entry per red-able check. Empty on legacy stamps.
+    #[serde(default)]
+    pub checks: Vec<GateCheckProvenance>,
     /// When the stamp was recorded (epoch seconds, like `updated_at`).
     pub recorded_at: String,
+}
+
+/// One gate check's provenance on a stamped tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateCheckProvenance {
+    /// The check name (`GateCheck::name`).
+    pub check: String,
+    /// Who stands behind this check's Pass.
+    #[serde(default)]
+    pub provenance: EvidenceProvenance,
+}
+
+impl GateStamp {
+    /// True when the stamp's provenance is self-consistent: known,
+    /// the check list covers every red-able check exactly once,
+    /// and the overall provenance is the weakest check's. A stamp
+    /// claiming stronger provenance than its weakest check, or
+    /// carrying an incomplete/duplicated check list, is
+    /// inconsistent and proves nothing wherever it is read — the
+    /// submitter's stored leg and the pool-stamp derivation share
+    /// this one rule.
+    pub fn provenance_consistent(&self) -> bool {
+        if !self.provenance.is_known() {
+            return false;
+        }
+        let red_able: Vec<&str> = GateCheck::all()
+            .iter()
+            .filter(|check| check.is_red_able())
+            .map(|check| check.name())
+            .collect();
+        self.checks.len() == red_able.len()
+            && red_able.iter().all(|name| {
+                self.checks
+                    .iter()
+                    .filter(|recorded| recorded.check == *name)
+                    .count()
+                    == 1
+            })
+            && EvidenceProvenance::weakest_of(
+                self.checks.iter().map(|recorded| recorded.provenance),
+            ) == self.provenance
+    }
+
+    /// Who stands behind this stamp's evidence as a whole: the
+    /// one derivation every reader shares — the submitter's
+    /// stored leg, the pool-stamp bind and the operator labels.
+    /// An inconsistent stamp (unknown provenance, incomplete or
+    /// duplicated check list, overall stronger than its weakest
+    /// check) derives `unknown` however proven its sub-records
+    /// read; a missing build or review sub-record derives
+    /// `unknown`; a recorded RPM sub-record folds in when
+    /// present and is not required when absent.
+    pub fn derived_provenance(&self) -> EvidenceProvenance {
+        if !self.provenance_consistent() {
+            return EvidenceProvenance::Unknown;
+        }
+        let weakest = EvidenceProvenance::weakest_of([
+            self.provenance,
+            self.build
+                .as_ref()
+                .map_or(EvidenceProvenance::Unknown, |build| build.provenance),
+            self.review
+                .as_ref()
+                .map_or(EvidenceProvenance::Unknown, |review| review.provenance),
+        ]);
+        match &self.rpms {
+            Some(rpms) => weakest.weakest(rpms.provenance),
+            None => weakest,
+        }
+    }
+
+    /// The provenance-specific reason this stamp proves nothing,
+    /// naming the leg that is actually unattributed or
+    /// inconsistent, or None when no provenance leg is at fault
+    /// (a missing build/review sub-record, a wrong tree, an
+    /// invalid build kind — those are proof failures, not
+    /// provenance gaps, and the caller words them as such).
+    pub fn provenance_gap(&self) -> Option<&'static str> {
+        if !self.provenance.is_known() {
+            return Some(
+                "the gate stamp carries no provenance: unattributed evidence does not file",
+            );
+        }
+        if !self.provenance_consistent() {
+            return Some(
+                "the gate stamp claims provenance its checks do not support: inconsistent evidence does not file",
+            );
+        }
+        if self
+            .build
+            .as_ref()
+            .is_some_and(|build| !build.provenance.is_known())
+        {
+            return Some(
+                "the recorded build carries no provenance: unattributed evidence does not file",
+            );
+        }
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|review| !review.provenance.is_known())
+        {
+            return Some(
+                "the recorded review carries no provenance: unattributed evidence does not file",
+            );
+        }
+        if self
+            .rpms
+            .as_ref()
+            .is_some_and(|rpms| !rpms.provenance.is_known())
+        {
+            return Some(
+                "the recorded RPM check carries no provenance: unattributed evidence does not file",
+            );
+        }
+        None
+    }
 }
 
 /// The change review on a stamped tree (gate.sh `--review`): binary
@@ -2065,6 +2198,10 @@ pub struct GateStamp {
 pub struct GateReview {
     /// Always `PASS`: the own-change review is binary.
     pub verdict: String,
+    /// Who stands behind the review: the adversarial audit is
+    /// executor-attested until the daemon runs the grader itself.
+    #[serde(default)]
+    pub provenance: EvidenceProvenance,
     /// sha256 of the review file as recorded.
     pub sha256: String,
     /// When the review was recorded (epoch seconds, like `updated_at`).
@@ -2088,6 +2225,11 @@ pub struct GateBuild {
     /// build, is never carried).
     #[serde(default)]
     pub carried: String,
+    /// Who stands behind the build claim: an executor-attested
+    /// OBS build is `attested` until the daemon reads the build
+    /// state itself.
+    #[serde(default)]
+    pub provenance: EvidenceProvenance,
     /// When the build was recorded (epoch seconds, like `updated_at`).
     pub recorded_at: String,
 }
@@ -2115,6 +2257,9 @@ pub struct GateRpms {
     /// Empty when the check was recorded for this tree directly.
     #[serde(default)]
     pub carried: String,
+    /// Who stands behind the RPM check claim.
+    #[serde(default)]
+    pub provenance: EvidenceProvenance,
     /// When the check was recorded (epoch seconds, like `updated_at`).
     pub recorded_at: String,
 }
@@ -2137,6 +2282,10 @@ pub enum VerdictProof {
     NoVerdict,
     /// A verdict is recorded, but for another tree.
     WrongTree,
+    /// A GO verdict for this tree with no recorded provenance:
+    /// unattributed evidence never files, and a waiver cannot
+    /// waive it. A NO-GO still blocks whatever its provenance.
+    UnknownProvenance,
 }
 
 /// Whether a testing hold still withholds its filing:
@@ -2338,6 +2487,15 @@ impl QueueEntry {
         if stamp.tree != filing.tree {
             return false;
         }
+        // Provenance is part of proof: the shared derivation
+        // (`GateStamp::derived_provenance`) must be known — an
+        // inconsistent stamp, a missing or unattributed build or
+        // review sub-record, or an unattributed RPM sub-record
+        // beside a known stamp proves nothing, however green it
+        // reads.
+        if !stamp.derived_provenance().is_known() {
+            return false;
+        }
         let build_green = stamp
             .build
             .as_ref()
@@ -2347,6 +2505,24 @@ impl QueueEntry {
             .as_ref()
             .is_some_and(|review| review.verdict == "PASS");
         build_green && review_pass
+    }
+
+    /// Who stands behind this entry's filing evidence as a whole:
+    /// the stamp's shared derivation
+    /// (`GateStamp::derived_provenance` — consistency, build,
+    /// review and RPM legs) weakest-folded with the recorded OCR
+    /// verdict. `unknown` when any leg is missing, unattributed
+    /// or inconsistent. Surfaces label a filing by this, so
+    /// attested or inconsistent evidence never reads proven.
+    pub fn evidence_provenance(&self) -> EvidenceProvenance {
+        let Some(stamp) = self.gate_stamp.as_ref() else {
+            return EvidenceProvenance::Unknown;
+        };
+        stamp.derived_provenance().weakest(
+            self.ocr_verdict
+                .as_ref()
+                .map_or(EvidenceProvenance::Unknown, |verdict| verdict.provenance()),
+        )
     }
 
     pub(crate) fn ocr_evidence_sensitive(&self) -> bool {
@@ -2367,6 +2543,11 @@ impl QueueEntry {
         match self.ocr_verdict.as_ref() {
             None => VerdictProof::NoVerdict,
             Some(verdict) if verdict.tree() != filing.tree => VerdictProof::WrongTree,
+            Some(verdict)
+                if verdict.kind() == OcrVerdictKind::Go && !verdict.provenance().is_known() =>
+            {
+                VerdictProof::UnknownProvenance
+            }
             Some(verdict)
                 if verdict.kind() == OcrVerdictKind::Go && verdict.findings().is_empty() =>
             {
@@ -2536,15 +2717,39 @@ impl QueueEntry {
         decision.fingerprint == HandoffRecord::fingerprint_for(OCR_REVIEW_STEP, &filing.tree)
     }
 
-    /// Record a GREEN run's tree (gate.sh `stamp()`): the files the
-    /// run judged, with `_link` and `_service:*` dropped (they are
-    /// not part of the tree). Returns false — and stamps nothing —
-    /// when no file carries a real md5 (nothing tracked). A rerun
-    /// of the same tree keeps its review, build and RPM-check; a
-    /// tree that differs only in `*.changes` keeps the build and
-    /// the RPM-check (marked carried from the old tree) but never
-    /// the review; any other difference starts a fresh stamp.
+    /// Record a GREEN run's tree with no provenance: the stamp
+    /// reads `unknown` and proves nothing at filing time. Callers
+    /// that know who stands behind the run record through
+    /// [`QueueEntry::record_gate_green_stamped`].
     pub fn record_gate_green(&mut self, files: BTreeMap<String, String>) -> bool {
+        self.record_gate_green_inner(files, None)
+    }
+
+    /// Record a GREEN run's tree with its provenance stamp: the
+    /// overall provenance and the per-check provenance the run
+    /// recorded. The files the run judged, with `_link` and
+    /// `_service:*` dropped (they are not part of the tree).
+    /// Returns false — and stamps nothing — when no file carries
+    /// a real md5 (nothing tracked). A rerun of the same tree
+    /// keeps its review, build and RPM-check and takes the new
+    /// run's provenance; a tree that differs only in `*.changes`
+    /// keeps the build and the RPM-check (marked carried from the
+    /// old tree, provenance carried with them) but never the
+    /// review; any other difference starts a fresh stamp.
+    pub fn record_gate_green_stamped(
+        &mut self,
+        files: BTreeMap<String, String>,
+        provenance: EvidenceProvenance,
+        checks: Vec<GateCheckProvenance>,
+    ) -> bool {
+        self.record_gate_green_inner(files, Some((provenance, checks)))
+    }
+
+    fn record_gate_green_inner(
+        &mut self,
+        files: BTreeMap<String, String>,
+        stamped: Option<(EvidenceProvenance, Vec<GateCheckProvenance>)>,
+    ) -> bool {
         let files: BTreeMap<String, String> = files
             .into_iter()
             .filter(|(name, _)| name != "_link" && !name.starts_with("_service:"))
@@ -2557,11 +2762,23 @@ impl QueueEntry {
             self.comparison_id = None;
             self.comparison = None;
         }
+        let (provenance, checks) = match stamped {
+            Some((provenance, checks)) => (provenance, checks),
+            // An unattributed rerun of the same tree keeps the
+            // provenance the tree already carries; a moved tree
+            // starts unknown.
+            None => match &self.gate_stamp {
+                Some(old) if old.tree == tree => (old.provenance, old.checks.clone()),
+                _ => (EvidenceProvenance::Unknown, Vec::new()),
+            },
+        };
         let now = now_iso();
         match &self.gate_stamp {
             Some(old) if old.tree == tree => {
                 let mut stamp = old.clone();
                 stamp.files = files;
+                stamp.provenance = provenance;
+                stamp.checks = checks;
                 stamp.recorded_at = now;
                 self.gate_stamp = Some(stamp);
                 // The recorded verdict stays: it judged this tree.
@@ -2582,6 +2799,8 @@ impl QueueEntry {
                     review: None,
                     build,
                     rpms,
+                    provenance,
+                    checks,
                     recorded_at: now,
                 });
                 // The tree moved: the recorded verdict judged the
@@ -2596,6 +2815,8 @@ impl QueueEntry {
                     review: None,
                     build: None,
                     rpms: None,
+                    provenance,
+                    checks,
                     recorded_at: now,
                 });
                 self.ocr_verdict = None;
@@ -2606,16 +2827,28 @@ impl QueueEntry {
         true
     }
 
-    /// Record the change review for the stamped tree (gate.sh
-    /// `--review`): the review file's PASS line must name this
-    /// tree (a 12-or-more hex prefix of the tree key). A review
-    /// naming another tree is refused and drops any recorded
-    /// review, like the skill's RED verdict. Returns false when
-    /// there is no stamp or the named tree is not this tree. A
-    /// BLOCK verdict never records here — it maps onto the
-    /// verdict sidecar instead (see `SkillVerdict::to_ocr_verdict`
-    /// in `worker.rs`).
+    /// Record the change review for the stamped tree with no
+    /// provenance: it reads `unknown` and proves nothing. See
+    /// [`QueueEntry::record_gate_review_stamped`].
     pub fn record_gate_review(&mut self, tree_prefix: &str, review_sha256: &str) -> bool {
+        self.record_gate_review_stamped(tree_prefix, review_sha256, EvidenceProvenance::Unknown)
+    }
+
+    /// Record the change review for the stamped tree (gate.sh
+    /// `--review`) with who stands behind it: the review file's
+    /// PASS line must name this tree (a 12-or-more hex prefix of
+    /// the tree key). A review naming another tree is refused and
+    /// drops any recorded review, like the skill's RED verdict.
+    /// Returns false when there is no stamp or the named tree is
+    /// not this tree. A BLOCK verdict never records here — it maps
+    /// onto the verdict sidecar instead (see
+    /// `SkillVerdict::to_ocr_verdict` in `worker.rs`).
+    pub fn record_gate_review_stamped(
+        &mut self,
+        tree_prefix: &str,
+        review_sha256: &str,
+        provenance: EvidenceProvenance,
+    ) -> bool {
         let Some(stamp) = &mut self.gate_stamp else {
             return false;
         };
@@ -2629,6 +2862,7 @@ impl QueueEntry {
         let now = now_iso();
         stamp.review = Some(GateReview {
             verdict: "PASS".to_string(),
+            provenance,
             sha256: review_sha256.to_string(),
             recorded_at: now.clone(),
         });
@@ -2636,14 +2870,26 @@ impl QueueEntry {
         true
     }
 
-    /// Record a build for the stamped tree (a local build log, or
-    /// OBS's build of the committed tree). Returns false when
-    /// there is no stamp, and when the kind is not `log` or `obs`:
-    /// an invalid kind is malformed input, not a build proof, so
-    /// it is refused and the stamp is left untouched (a hand-edited
-    /// store may still hold one — the pool gate reads that as
-    /// not-green; see `GateBuild::is_valid_kind`).
+    /// Record a build for the stamped tree with no provenance:
+    /// it reads `unknown` and proves nothing. See
+    /// [`QueueEntry::record_gate_build_stamped`].
     pub fn record_gate_build(&mut self, kind: &str) -> bool {
+        self.record_gate_build_stamped(kind, EvidenceProvenance::Unknown)
+    }
+
+    /// Record a build for the stamped tree (a local build log, or
+    /// OBS's build of the committed tree) with who stands behind
+    /// the claim. Returns false when there is no stamp, and when
+    /// the kind is not `log` or `obs`: an invalid kind is
+    /// malformed input, not a build proof, so it is refused and
+    /// the stamp is left untouched (a hand-edited store may still
+    /// hold one — the pool gate reads that as not-green; see
+    /// `GateBuild::is_valid_kind`).
+    pub fn record_gate_build_stamped(
+        &mut self,
+        kind: &str,
+        provenance: EvidenceProvenance,
+    ) -> bool {
         if !GateBuild::is_valid_kind(kind) {
             return false;
         }
@@ -2654,15 +2900,24 @@ impl QueueEntry {
         stamp.build = Some(GateBuild {
             kind: kind.to_string(),
             carried: String::new(),
+            provenance,
             recorded_at: now.clone(),
         });
         self.updated_at = now;
         true
     }
 
-    /// Record the shipped-binary (RPM) check for the stamped tree.
-    /// Returns false when there is no stamp.
+    /// Record the shipped-binary (RPM) check for the stamped tree
+    /// with no provenance. See
+    /// [`QueueEntry::record_gate_rpms_stamped`].
     pub fn record_gate_rpms(&mut self, dir: &str) -> bool {
+        self.record_gate_rpms_stamped(dir, EvidenceProvenance::Unknown)
+    }
+
+    /// Record the shipped-binary (RPM) check for the stamped tree
+    /// with who stands behind it. Returns false when there is no
+    /// stamp.
+    pub fn record_gate_rpms_stamped(&mut self, dir: &str, provenance: EvidenceProvenance) -> bool {
         let Some(stamp) = &mut self.gate_stamp else {
             return false;
         };
@@ -2670,6 +2925,7 @@ impl QueueEntry {
         stamp.rpms = Some(GateRpms {
             dir: dir.to_string(),
             carried: String::new(),
+            provenance,
             recorded_at: now.clone(),
         });
         self.updated_at = now;
@@ -8204,7 +8460,11 @@ impl Queue {
             ));
         }
         stored.ocr_verdict = None;
-        stored.blocked_ocr = Some(OcrSummary::blocked(verdict));
+        stored.blocked_ocr = Some(OcrSummary::blocked(
+            &verdict
+                .clone()
+                .with_provenance(EvidenceProvenance::Attested),
+        ));
         stored.updated_at = now_iso();
         Ok(())
     }
@@ -8266,6 +8526,12 @@ impl Queue {
             return Ok(());
         }
         verdict.validate().map_err(QueueError)?;
+        // The daemon stamps provenance at record time, capped at
+        // attested: a verdict file claiming `proven` (or carrying
+        // no provenance) records as the grader-reported claim it
+        // is. Only a grader the daemon itself ran could stamp
+        // proven, through a recording path that proves it.
+        let verdict = verdict.with_provenance(EvidenceProvenance::Attested);
         let entry = self
             .entries
             .iter_mut()
@@ -11277,6 +11543,7 @@ impl Queue {
         key: &str,
         build_green: bool,
         review_pass: bool,
+        provenance: EvidenceProvenance,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!(
@@ -11289,12 +11556,14 @@ impl Queue {
             Some(stamp) => {
                 stamp.build_green = build_green;
                 stamp.review_pass = review_pass;
+                stamp.provenance = provenance;
                 stamp.recorded_at = now;
             }
             None => self.pool_stamps.push(PoolStamp {
                 key: key.to_string(),
                 build_green,
                 review_pass,
+                provenance,
                 recorded_at: now,
             }),
         }
@@ -11358,8 +11627,16 @@ impl Queue {
                 return GateRecord::LeftUntouched;
             };
             let tree = stamp.tree.clone();
-            entry.record_gate_build("obs");
-            entry.record_gate_review(&tree[..12], review_sha256);
+            // The build and the adversarial audit are the
+            // executor's attested steps: the daemon did not read
+            // the OBS build state or run the grader here, so both
+            // sub-records stamp attested, never proven.
+            entry.record_gate_build_stamped("obs", EvidenceProvenance::Attested);
+            entry.record_gate_review_stamped(
+                &tree[..12],
+                review_sha256,
+                EvidenceProvenance::Attested,
+            );
         }
         record
     }
@@ -23717,6 +23994,147 @@ third"
         assert!(stamp.rpms.is_none());
     }
 
+    #[test]
+    fn legacy_stamp_without_provenance_does_not_prove_tree() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(entry.record_gate_build("obs"));
+        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        let mut filing = pending_filing();
+        filing.tree = tree;
+        assert!(
+            !entry.stored_stamp_proves_tree(&filing),
+            "unattributed legacy evidence must not read as proof"
+        );
+    }
+
+    #[test]
+    fn attested_stamp_proves_tree_and_labels_evidence_attested() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green_stamped(
+            gate_files(),
+            EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks()
+        ));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(entry.record_gate_build_stamped("obs", EvidenceProvenance::Attested));
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"e".repeat(64),
+            EvidenceProvenance::Attested
+        ));
+        entry.ocr_verdict = Some(go_verdict(&tree));
+        let mut filing = pending_filing();
+        filing.tree = tree;
+        assert!(entry.stored_stamp_proves_tree(&filing));
+        assert_eq!(entry.evidence_provenance(), EvidenceProvenance::Attested);
+        assert_eq!(entry.ocr_verdict_proof(&filing), VerdictProof::CleanGo);
+    }
+
+    #[test]
+    fn stamp_claiming_proven_over_attested_checks_proves_nothing() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green_stamped(
+            gate_files(),
+            EvidenceProvenance::Proven,
+            crate::test_support::attested_gate_checks()
+        ));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(entry.record_gate_build_stamped("obs", EvidenceProvenance::Proven));
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"e".repeat(64),
+            EvidenceProvenance::Proven
+        ));
+        entry.ocr_verdict = Some(go_verdict(&tree).with_provenance(EvidenceProvenance::Proven));
+        let mut filing = pending_filing();
+        filing.tree = tree;
+        assert!(!entry.stored_stamp_proves_tree(&filing));
+        assert_eq!(
+            entry.evidence_provenance(),
+            EvidenceProvenance::Unknown,
+            "an inconsistent stamp labels unknown however proven its other legs read"
+        );
+    }
+
+    #[test]
+    fn legacy_verdict_without_provenance_does_not_file() {
+        let mut entry = stamped_entry_with_verdict();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        // A verdict deserialized from a legacy record: no
+        // provenance field, so unknown.
+        let legacy: OcrVerdict = serde_json::from_value(serde_json::json!({
+            "verdict": "Go",
+            "findings": [],
+            "tree": tree,
+            "grader": "ocr-run-1",
+            "model": null,
+            "at": "2026-12-09T17:30:00Z"
+        }))
+        .unwrap();
+        assert_eq!(legacy.provenance(), EvidenceProvenance::Unknown);
+        entry.ocr_verdict = Some(legacy);
+        let mut filing = pending_filing();
+        filing.tree = tree;
+        assert_eq!(
+            entry.ocr_verdict_proof(&filing),
+            VerdictProof::UnknownProvenance
+        );
+    }
+
+    #[test]
+    fn verdict_file_claiming_proven_records_as_attested() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let tree = "a".repeat(64);
+        let claimed: OcrVerdict = serde_json::from_value(serde_json::json!({
+            "verdict": "Go",
+            "findings": [],
+            "tree": tree,
+            "grader": "ocr-run-1",
+            "model": null,
+            "at": "2026-12-09T17:30:00Z",
+            "provenance": "proven"
+        }))
+        .unwrap();
+        assert_eq!(claimed.provenance(), EvidenceProvenance::Proven);
+        q.record_ocr_verdict("foo", "", claimed, &tree, &live())
+            .unwrap();
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .ocr_verdict
+                .as_ref()
+                .unwrap()
+                .provenance(),
+            EvidenceProvenance::Attested,
+            "a verdict file cannot upgrade itself to proven"
+        );
+    }
+
     fn go_verdict(tree: &str) -> OcrVerdict {
         OcrVerdict::go(
             tree.to_string(),
@@ -29697,14 +30115,26 @@ third"
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert!(q.pool_stamp("abc-leap-16.0").is_none());
-        q.record_pool_stamp("abc-leap-16.0", true, false, &live())
-            .unwrap();
+        q.record_pool_stamp(
+            "abc-leap-16.0",
+            true,
+            false,
+            EvidenceProvenance::Attested,
+            &live(),
+        )
+        .unwrap();
         let stamp = q.pool_stamp("abc-leap-16.0").unwrap();
         assert!(stamp.build_green);
         assert!(!stamp.review_pass);
         // Recording again for the same key replaces the verdicts.
-        q.record_pool_stamp("abc-leap-16.0", false, true, &live())
-            .unwrap();
+        q.record_pool_stamp(
+            "abc-leap-16.0",
+            false,
+            true,
+            EvidenceProvenance::Attested,
+            &live(),
+        )
+        .unwrap();
         let stamp = q.pool_stamp("abc-leap-16.0").unwrap();
         assert!(!stamp.build_green);
         assert!(stamp.review_pass);
@@ -29725,8 +30155,14 @@ third"
         // stamp holds until it is replaced, however old.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
-        q.record_pool_stamp("abc-leap-16.0", true, true, &live())
-            .unwrap();
+        q.record_pool_stamp(
+            "abc-leap-16.0",
+            true,
+            true,
+            EvidenceProvenance::Attested,
+            &live(),
+        )
+        .unwrap();
         q.save(&live()).unwrap();
         drop(q);
         let text = fs::read_to_string(&path).unwrap();

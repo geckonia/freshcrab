@@ -994,7 +994,19 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
 - A GREEN pre-submit check stamps the exact tree; a red run deletes
   the stamp. Review, build and RPM-check are separable records; a
   `.changes`-only diff keeps build and RPM-check but never the
-  review.
+  review. The stamp records provenance per check and per
+  sub-record: checks the daemon verified itself (target, tracked,
+  skill-scripts, changelog-validate over gateway snapshots) are
+  `proven`; checks resting on executor-attested steps, the build
+  and review sub-records, and the OCR verdict are `attested`.
+  GREEN is the verdict, provenance is who stands behind it — a
+  GREEN run with attested checks stamps `attested`, and status
+  and the dashboard label it `GREEN/attested` / `GO · attested`,
+  never proven. Evidence with no recorded provenance (a legacy
+  store record) is `unknown` and does not file: the filing drops
+  stale and the worker rebuilds it. Provenance is a classification
+  the daemon stamps at record time, not a signature; it does not
+  make a forgeable claim unforgeable.
 - Pre-filing adversarial audit over the exact final diff, evaluated
   for every product the spec builds for (openSUSE / Leap / SLE /
   SL Micro).

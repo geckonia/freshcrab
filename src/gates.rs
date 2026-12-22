@@ -64,6 +64,13 @@
 //! all — leaves the run NOT-PROVEN, just as `gate.sh` reddens a
 //! skipped check instead of reading it green.
 //!
+//! Every check outcome carries its provenance (see
+//! `crate::provenance`): a Pass the daemon verified itself is
+//! `proven`, a Pass resting on an executor-attested step is
+//! `attested`. GREEN is the verdict; provenance is who stands
+//! behind it, and the stamp records both — a GREEN run with
+//! attested checks stamps `attested`, never `proven`.
+//!
 //! The exact-tree gate is the named replacement gate for the Leap
 //! `pool/` pull requests the reviewer queue currently leaves
 //! human-reviewed: a pool PR opens only with a GREEN build + PASS
@@ -86,7 +93,8 @@
 use crate::dry_run::DryRun;
 use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
-use crate::queue::{GateBuild, Queue, QueueEntry};
+use crate::provenance::EvidenceProvenance;
+use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry};
 #[cfg(test)]
 use geectl::changelog::validate::ValidationReport;
 use geectl::changelog::validate::{ExpectedRefs, Rule};
@@ -236,11 +244,45 @@ impl CheckOutcome {
     }
 }
 
+/// One check's outcome in a run, with who stands behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateOutcome {
+    /// The check judged.
+    pub check: GateCheck,
+    /// The outcome recorded for it.
+    pub outcome: CheckOutcome,
+    /// Who stands behind the outcome: `proven` when the daemon
+    /// verified it, `attested` when it rests on an
+    /// executor-attested step, `unknown` when unattributed.
+    pub provenance: EvidenceProvenance,
+}
+
+impl GateOutcome {
+    /// An outcome the daemon verified itself.
+    pub fn proven(check: GateCheck, outcome: CheckOutcome) -> Self {
+        Self {
+            check,
+            outcome,
+            provenance: EvidenceProvenance::Proven,
+        }
+    }
+
+    /// An outcome resting on an executor-attested step.
+    pub fn attested(check: GateCheck, outcome: CheckOutcome) -> Self {
+        Self {
+            check,
+            outcome,
+            provenance: EvidenceProvenance::Attested,
+        }
+    }
+}
+
 /// The verdict of a gate run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateVerdict {
-    /// Every red-able check passed and nothing is unknown: the tree
-    /// is proven.
+    /// Every red-able check passed and nothing is unknown. GREEN
+    /// is the verdict, not the provenance: who stands behind the
+    /// checks is `GateRun::provenance`.
     Green,
     /// At least one check failed, naming the failed checks.
     Red { failed: Vec<GateCheck> },
@@ -252,9 +294,10 @@ pub enum GateVerdict {
 }
 
 impl GateVerdict {
-    /// True only for GREEN: the tree is proven. A NotProven run is
-    /// never proven, however few checks are unproven.
-    pub fn is_proven(&self) -> bool {
+    /// True only for GREEN. A NotProven run is never GREEN,
+    /// however few checks are unproven. GREEN alone does not say
+    /// the daemon proved the checks — see `GateRun::provenance`.
+    pub fn is_green(&self) -> bool {
         matches!(self, GateVerdict::Green)
     }
 
@@ -271,8 +314,8 @@ impl GateVerdict {
 /// One gate run: the per-check outcomes and the verdict they give.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateRun {
-    /// The per-check outcomes, in check order.
-    pub results: Vec<(GateCheck, CheckOutcome)>,
+    /// The per-check outcomes with their provenance, in check order.
+    pub results: Vec<GateOutcome>,
     /// The verdict the outcomes give.
     pub verdict: GateVerdict,
 }
@@ -295,8 +338,60 @@ impl GateRun {
     pub fn failed_checks(&self) -> Vec<&'static str> {
         self.results
             .iter()
-            .filter(|(_, outcome)| outcome.is_fail())
-            .map(|(check, _)| check.name())
+            .filter(|result| result.outcome.is_fail())
+            .map(|result| result.check.name())
+            .collect()
+    }
+
+    /// Who stands behind this run as a whole: the weakest
+    /// provenance of its red-able checks. A GREEN run with any
+    /// attested check is attested, never proven; a run missing a
+    /// red-able check, or carrying an unattributed one, is
+    /// unknown.
+    pub fn provenance(&self) -> EvidenceProvenance {
+        let red_able: Vec<&GateOutcome> = self
+            .results
+            .iter()
+            .filter(|result| result.check.is_red_able())
+            .collect();
+        // Exact-once coverage: a missing check duplicated over by
+        // another still counts to sixteen and proves nothing.
+        let covered = GateCheck::all()
+            .iter()
+            .filter(|check| check.is_red_able())
+            .all(|check| red_able.iter().filter(|r| r.check == *check).count() == 1);
+        if !covered {
+            return EvidenceProvenance::Unknown;
+        }
+        EvidenceProvenance::weakest_of(red_able.iter().map(|result| result.provenance))
+    }
+
+    /// The red-able checks resting on executor attestation, by
+    /// name, in check order.
+    pub fn attested_checks(&self) -> Vec<&'static str> {
+        self.results
+            .iter()
+            .filter(|result| {
+                result.check.is_red_able() && result.provenance == EvidenceProvenance::Attested
+            })
+            .map(|result| result.check.name())
+            .collect()
+    }
+
+    /// The per-check provenance records the stamp carries: one
+    /// entry per red-able check, in check order.
+    pub fn check_provenance(&self) -> Vec<GateCheckProvenance> {
+        GateCheck::all()
+            .into_iter()
+            .filter(|check| check.is_red_able())
+            .map(|check| GateCheckProvenance {
+                check: check.name().to_string(),
+                provenance: self
+                    .results
+                    .iter()
+                    .find(|result| result.check == check)
+                    .map_or(EvidenceProvenance::Unknown, |result| result.provenance),
+            })
             .collect()
     }
 }
@@ -317,7 +412,7 @@ impl GateRun {
 /// tree. The guard keys on the check alone, whatever the outcomes,
 /// and fails closed to NOT-PROVEN, naming the duplicated checks,
 /// never GREEN.
-pub fn evaluate_gate(results: Vec<(GateCheck, CheckOutcome)>) -> GateRun {
+pub fn evaluate_gate(results: Vec<GateOutcome>) -> GateRun {
     // A duplicated check is malformed input, not two recordings:
     // fail closed before the Fail scan, so a duplicated check is
     // NOT-PROVEN even when the duplicated outcome is a Fail. The
@@ -325,13 +420,13 @@ pub fn evaluate_gate(results: Vec<(GateCheck, CheckOutcome)>) -> GateRun {
     // different outcomes are still one check recorded twice.
     let mut seen: Vec<GateCheck> = Vec::new();
     let mut duplicated: Vec<GateCheck> = Vec::new();
-    for (check, _) in &results {
-        if seen.contains(check) {
-            if !duplicated.contains(check) {
-                duplicated.push(*check);
+    for result in &results {
+        if seen.contains(&result.check) {
+            if !duplicated.contains(&result.check) {
+                duplicated.push(result.check);
             }
         } else {
-            seen.push(*check);
+            seen.push(result.check);
         }
     }
     if !duplicated.is_empty() {
@@ -344,8 +439,8 @@ pub fn evaluate_gate(results: Vec<(GateCheck, CheckOutcome)>) -> GateRun {
     }
     let failed: Vec<GateCheck> = results
         .iter()
-        .filter(|(_, outcome)| outcome.is_fail())
-        .map(|(check, _)| *check)
+        .filter(|result| result.outcome.is_fail())
+        .map(|result| result.check)
         .collect();
     if !failed.is_empty() {
         return GateRun {
@@ -361,8 +456,8 @@ pub fn evaluate_gate(results: Vec<(GateCheck, CheckOutcome)>) -> GateRun {
         .filter(|check| check.is_red_able())
         .filter(|check| {
             !matches!(
-                results.iter().find(|(c, _)| c == check),
-                Some((_, CheckOutcome::Pass))
+                results.iter().find(|result| result.check == *check),
+                Some(result) if result.outcome == CheckOutcome::Pass
             )
         })
         .collect();
@@ -403,7 +498,7 @@ pub fn record_gate_run(
 ) -> GateRecord {
     match &run.verdict {
         GateVerdict::Green => {
-            if entry.record_gate_green(files) {
+            if entry.record_gate_green_stamped(files, run.provenance(), run.check_provenance()) {
                 GateRecord::Stamped
             } else {
                 GateRecord::LeftUntouched
@@ -777,6 +872,10 @@ pub struct PoolGateInput {
     pub build_green: bool,
     /// True when HEAD's exact tree has a PASS review for this base.
     pub review_pass: bool,
+    /// Who stands behind the build/review verdicts, read from
+    /// the pool-stamp record. `unknown` never routes, however
+    /// green the verdicts read.
+    pub provenance: EvidenceProvenance,
     /// True when one of your PRs is already open on the base (so
     /// the route updates it instead of opening a new one).
     pub own_open_pr_on_base: bool,
@@ -848,7 +947,12 @@ pub fn pool_route(input: &PoolGateInput) -> PoolRoute {
     // An empty tree or base proves nothing: the stamp key is
     // `<tree>-<base>`, so a route on an empty half would open a PR
     // on verdicts read from no stamp at all. Fail closed.
-    if input.tree.is_empty() || input.base.is_empty() || !input.build_green || !input.review_pass {
+    if input.tree.is_empty()
+        || input.base.is_empty()
+        || !input.provenance.is_known()
+        || !input.build_green
+        || !input.review_pass
+    {
         return PoolRoute::NotReady {
             build_green: input.build_green,
             review_pass: input.review_pass,
@@ -892,14 +996,21 @@ pub fn record_pool_stamp_from_gate(
     let build_green = stamp
         .build
         .as_ref()
-        .is_some_and(|build| GateBuild::is_valid_kind(&build.kind));
+        .is_some_and(|build| GateBuild::is_valid_kind(&build.kind) && build.provenance.is_known());
     let review_pass = stamp
         .review
         .as_ref()
-        .is_some_and(|review| review.verdict == "PASS");
+        .is_some_and(|review| review.verdict == "PASS" && review.provenance.is_known());
+    // The pool bind reads the one shared derivation the
+    // submitter's stored leg reads (`GateStamp::derived_provenance`):
+    // an inconsistent stamp, a missing or unattributed build or
+    // review sub-record, or an unattributed RPM sub-record binds
+    // unknown here too, so the pool gate never routes on evidence
+    // the filing leg refuses.
+    let provenance = stamp.derived_provenance();
     let key = pool_stamp_key(&stamp.tree, base);
     queue
-        .record_pool_stamp(&key, build_green, review_pass, dry_run)
+        .record_pool_stamp(&key, build_green, review_pass, provenance, dry_run)
         .is_ok()
 }
 
@@ -940,6 +1051,7 @@ pub fn pool_gate_input(
         base: base.to_string(),
         build_green: pool.build_green,
         review_pass: pool.review_pass,
+        provenance: pool.provenance,
         own_open_pr_on_base,
         refusals: Vec::new(),
     })
@@ -950,20 +1062,16 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    fn all_pass() -> Vec<(GateCheck, CheckOutcome)> {
+    fn all_pass() -> Vec<GateOutcome> {
         GateCheck::all()
             .into_iter()
-            .map(|check| (check, CheckOutcome::Pass))
+            .map(|check| GateOutcome::proven(check, CheckOutcome::Pass))
             .collect()
     }
 
-    fn with_outcome(
-        results: &mut [(GateCheck, CheckOutcome)],
-        check: GateCheck,
-        outcome: CheckOutcome,
-    ) {
-        let position = results.iter().position(|(c, _)| *c == check).unwrap();
-        results[position].1 = outcome;
+    fn with_outcome(results: &mut [GateOutcome], check: GateCheck, outcome: CheckOutcome) {
+        let position = results.iter().position(|r| r.check == check).unwrap();
+        results[position].outcome = outcome;
     }
 
     #[test]
@@ -977,12 +1085,138 @@ mod tests {
     }
 
     #[test]
-    fn all_pass_is_green_and_proven() {
+    fn all_pass_is_green() {
         let run = evaluate_gate(all_pass());
         assert_eq!(run.verdict, GateVerdict::Green);
-        assert!(run.verdict.is_proven());
+        assert!(run.verdict.is_green());
         assert!(run.unproven_checks().is_empty());
         assert!(run.failed_checks().is_empty());
+    }
+
+    #[test]
+    fn green_run_with_attested_checks_stamps_attested_never_proven() {
+        let mut results = all_pass();
+        for result in &mut results {
+            if matches!(
+                result.check,
+                GateCheck::BranchAttestation | GateCheck::AdversarialAudit
+            ) {
+                result.provenance = EvidenceProvenance::Attested;
+            }
+        }
+        let run = evaluate_gate(results);
+        assert_eq!(run.verdict, GateVerdict::Green);
+        assert_eq!(run.provenance(), EvidenceProvenance::Attested);
+        assert_eq!(
+            run.attested_checks(),
+            vec!["branch-attestation", "adversarial-audit"]
+        );
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &crate::target::Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        assert_eq!(
+            record_gate_run(&mut entry, gate_files(), &run),
+            GateRecord::Stamped
+        );
+        let stamp = entry.gate_stamp.as_ref().unwrap();
+        assert_eq!(stamp.provenance, EvidenceProvenance::Attested);
+        assert_eq!(stamp.checks.len(), 16);
+        assert!(
+            stamp
+                .checks
+                .iter()
+                .any(|c| c.check == "changelog-validate"
+                    && c.provenance == EvidenceProvenance::Proven)
+        );
+    }
+
+    #[test]
+    fn run_provenance_missing_plus_duplicate_is_unknown() {
+        let mut results = all_pass();
+        results.retain(|r| r.check != GateCheck::Prep);
+        results.push(GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass));
+        let run = evaluate_gate(results);
+        assert_eq!(run.provenance(), EvidenceProvenance::Unknown);
+    }
+
+    #[test]
+    fn pool_stamp_from_inconsistent_stamp_binds_unknown() {
+        let mut queue = test_queue();
+        let dry = DryRun::new(false);
+        let mut entry = stamped_entry();
+        // Claim proven over attested checks, with proven
+        // sub-records: the stored leg proves nothing, and the
+        // pool derivation must bind unknown, never proven.
+        entry.gate_stamp.as_mut().unwrap().provenance = EvidenceProvenance::Proven;
+        let tree = stamp_tree(&entry);
+        assert!(entry.record_gate_build_stamped("obs", EvidenceProvenance::Proven));
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"e".repeat(64),
+            EvidenceProvenance::Proven
+        ));
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert_eq!(input.provenance, EvidenceProvenance::Unknown);
+        assert!(matches!(pool_route(&input), PoolRoute::NotReady { .. }));
+    }
+
+    #[test]
+    fn pool_stamp_from_unknown_rpms_binds_unknown() {
+        let mut queue = test_queue();
+        let dry = DryRun::new(false);
+        let mut entry = stamped_entry();
+        let tree = stamp_tree(&entry);
+        assert!(entry.record_gate_build_stamped("obs", EvidenceProvenance::Attested));
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"e".repeat(64),
+            EvidenceProvenance::Attested
+        ));
+        // A legacy RPM sub-record with no provenance: the stored
+        // leg refuses this evidence, so the pool bind must too.
+        assert!(entry.record_gate_rpms("/tmp/rpms"));
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert_eq!(input.provenance, EvidenceProvenance::Unknown);
+        assert!(matches!(pool_route(&input), PoolRoute::NotReady { .. }));
+        // The same leg stamped attested binds attested and routes.
+        assert!(entry.record_gate_rpms_stamped("/tmp/rpms", EvidenceProvenance::Attested));
+        assert!(record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
+        assert_eq!(input.provenance, EvidenceProvenance::Attested);
+        assert_eq!(pool_route(&input), PoolRoute::Open);
+    }
+
+    #[test]
+    fn pool_route_refuses_unknown_provenance() {
+        let input = PoolGateInput {
+            tree: "abc123".to_string(),
+            base: "leap-16.0".to_string(),
+            build_green: true,
+            review_pass: true,
+            provenance: EvidenceProvenance::Unknown,
+            own_open_pr_on_base: false,
+            refusals: vec![],
+        };
+        assert_eq!(
+            pool_route(&input),
+            PoolRoute::NotReady {
+                build_green: true,
+                review_pass: true
+            }
+        );
     }
 
     #[test]
@@ -992,7 +1226,7 @@ mod tests {
         // NOT-PROVEN, naming the duplicated check — never GREEN,
         // whatever the duplicated outcome is.
         let mut results = all_pass();
-        results.push((GateCheck::Target, CheckOutcome::Pass));
+        results.push(GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass));
         let run = evaluate_gate(results);
         assert_eq!(
             run.verdict,
@@ -1000,12 +1234,12 @@ mod tests {
                 unproven: vec![GateCheck::Target]
             }
         );
-        assert!(!run.verdict.is_proven());
+        assert!(!run.verdict.is_green());
         // A divergent duplicate is malformed input too: the
         // first-match scan would otherwise read the Pass copy and
         // report GREEN on an unproven tree.
         let mut results = all_pass();
-        results.push((
+        results.push(GateOutcome::proven(
             GateCheck::Target,
             CheckOutcome::Unknown {
                 reason: "not proven on this host".to_string(),
@@ -1018,7 +1252,7 @@ mod tests {
                 unproven: vec![GateCheck::Target]
             }
         );
-        assert!(!run.verdict.is_proven());
+        assert!(!run.verdict.is_green());
         // A duplicated Fail pair is malformed input too: the run
         // is NOT-PROVEN rather than RED.
         let mut results = all_pass();
@@ -1029,7 +1263,7 @@ mod tests {
                 reason: "spec-cleaner output differs".to_string(),
             },
         );
-        results.push((
+        results.push(GateOutcome::proven(
             GateCheck::SpecCleaner,
             CheckOutcome::Fail {
                 reason: "spec-cleaner output differs".to_string(),
@@ -1061,7 +1295,7 @@ mod tests {
                 failed: vec![GateCheck::SpecCleaner]
             }
         );
-        assert!(!run.verdict.is_proven());
+        assert!(!run.verdict.is_green());
         assert_eq!(run.failed_checks(), vec!["spec-cleaner"]);
     }
 
@@ -1082,7 +1316,7 @@ mod tests {
                 unproven: vec![GateCheck::Rpmspec]
             }
         );
-        assert!(!run.verdict.is_proven());
+        assert!(!run.verdict.is_green());
         assert_eq!(run.unproven_checks(), vec!["rpmspec"]);
         assert!(run.failed_checks().is_empty());
     }
@@ -1146,7 +1380,7 @@ mod tests {
                 unproven: vec![GateCheck::BuildSummary]
             }
         );
-        assert!(!run.verdict.is_proven());
+        assert!(!run.verdict.is_green());
         assert_eq!(run.unproven_checks(), vec!["build-summary"]);
     }
 
@@ -1167,7 +1401,7 @@ mod tests {
                 unproven: vec![GateCheck::SpecCleaner]
             }
         );
-        assert!(!run.verdict.is_proven());
+        assert!(!run.verdict.is_green());
     }
 
     #[test]
@@ -1185,7 +1419,7 @@ mod tests {
             }
         );
         let mut results = all_pass();
-        results.retain(|(c, _)| *c != GateCheck::Prep);
+        results.retain(|r| r.check != GateCheck::Prep);
         let run = evaluate_gate(results);
         assert_eq!(
             run.verdict,
@@ -1193,7 +1427,7 @@ mod tests {
                 unproven: vec![GateCheck::Prep]
             }
         );
-        assert!(!run.verdict.is_proven());
+        assert!(!run.verdict.is_green());
     }
 
     #[test]
@@ -2141,6 +2375,7 @@ mod tests {
             base: "leap-16.0".to_string(),
             build_green: true,
             review_pass: true,
+            provenance: EvidenceProvenance::Attested,
             own_open_pr_on_base: false,
             refusals: vec![],
         };
@@ -2244,6 +2479,7 @@ mod tests {
             base: "leap-16.0".to_string(),
             build_green: true,
             review_pass: true,
+            provenance: EvidenceProvenance::Attested,
             own_open_pr_on_base: false,
             refusals: vec![],
         };
@@ -2276,7 +2512,11 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         );
-        assert!(entry.record_gate_green(gate_files()));
+        assert!(entry.record_gate_green_stamped(
+            gate_files(),
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks()
+        ));
         entry
     }
 
@@ -2331,7 +2571,9 @@ mod tests {
         assert!(!input.build_green);
         assert!(!input.review_pass);
         // The build sub-record proves the build half only.
-        assert!(entry.record_gate_build("log"));
+        assert!(
+            entry.record_gate_build_stamped("log", crate::provenance::EvidenceProvenance::Attested)
+        );
         assert!(record_pool_stamp_from_gate(
             &mut queue, &entry, "slfo-1.2", &dry
         ));
@@ -2340,7 +2582,11 @@ mod tests {
         assert!(!input.review_pass);
         // The review PASS proves the review half.
         let tree = stamp_tree(&entry);
-        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"e".repeat(64),
+            crate::provenance::EvidenceProvenance::Attested
+        ));
         assert!(record_pool_stamp_from_gate(
             &mut queue, &entry, "slfo-1.2", &dry
         ));
@@ -2366,7 +2612,9 @@ mod tests {
         let mut queue = test_queue();
         let dry = DryRun::new(false);
         let mut entry = stamped_entry();
-        assert!(entry.record_gate_build("log"));
+        assert!(
+            entry.record_gate_build_stamped("log", crate::provenance::EvidenceProvenance::Attested)
+        );
         entry
             .gate_stamp
             .as_mut()
@@ -2376,7 +2624,11 @@ mod tests {
             .unwrap()
             .kind = "bogus".to_string();
         let tree = stamp_tree(&entry);
-        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"e".repeat(64),
+            crate::provenance::EvidenceProvenance::Attested
+        ));
         assert!(record_pool_stamp_from_gate(
             &mut queue, &entry, "slfo-1.2", &dry
         ));
@@ -2394,12 +2646,22 @@ mod tests {
         let mut queue = test_queue();
         let dry = DryRun::new(false);
         let mut entry = stamped_entry();
-        assert!(entry.record_gate_build("log"));
+        assert!(
+            entry.record_gate_build_stamped("log", crate::provenance::EvidenceProvenance::Attested)
+        );
         let old_tree = stamp_tree(&entry);
-        assert!(entry.record_gate_review(&old_tree[..12], &"e".repeat(64)));
+        assert!(entry.record_gate_review_stamped(
+            &old_tree[..12],
+            &"e".repeat(64),
+            crate::provenance::EvidenceProvenance::Attested
+        ));
         let mut changed = gate_files();
         changed.insert("foo.changes".to_string(), "d".repeat(32));
-        assert!(entry.record_gate_green(changed));
+        assert!(entry.record_gate_green_stamped(
+            changed,
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks()
+        ));
         let new_tree = stamp_tree(&entry);
         assert_ne!(new_tree, old_tree);
         assert!(record_pool_stamp_from_gate(
@@ -2408,7 +2670,11 @@ mod tests {
         let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
         assert!(input.build_green, "carried build proves the build half");
         assert!(!input.review_pass, "review is never carried");
-        assert!(entry.record_gate_review(&new_tree[..12], &"e".repeat(64)));
+        assert!(entry.record_gate_review_stamped(
+            &new_tree[..12],
+            &"e".repeat(64),
+            crate::provenance::EvidenceProvenance::Attested
+        ));
         assert!(record_pool_stamp_from_gate(
             &mut queue, &entry, "slfo-1.2", &dry
         ));

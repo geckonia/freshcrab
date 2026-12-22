@@ -1001,7 +1001,7 @@ fn status_queue_flag_reads_held_filings() {
     );
     assert!(
         stdout.contains(&format!(
-            "foo submit devel:languages:python tree {} gate GREEN branch home:alice:branches:devel:languages:python fingerprint testing-review:{} — Update foo to 2.0",
+            "foo submit devel:languages:python tree {} gate GREEN/attested branch home:alice:branches:devel:languages:python fingerprint testing-review:{} — Update foo to 2.0",
             &tree[..12], tree.as_str()
         )),
         "stdout was: {stdout}"
@@ -2297,10 +2297,20 @@ fn held_foo_store(
             "d41d8cd98f00b204e9800998ecf8427e".to_string(),
         ),
     ]);
-    assert!(entry.record_gate_green(files));
+    assert!(entry.record_gate_green_stamped(
+        files,
+        freshcrab::provenance::EvidenceProvenance::Attested,
+        freshcrab::test_support::attested_gate_checks()
+    ));
     let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-    assert!(entry.record_gate_build("obs"));
-    assert!(entry.record_gate_review(&tree[..12], &"0123456789abcdef".repeat(4)));
+    assert!(
+        entry.record_gate_build_stamped("obs", freshcrab::provenance::EvidenceProvenance::Attested)
+    );
+    assert!(entry.record_gate_review_stamped(
+        &tree[..12],
+        &"0123456789abcdef".repeat(4),
+        freshcrab::provenance::EvidenceProvenance::Attested
+    ));
     queue.add(entry, DedupChecks::none(), &dry).unwrap();
     queue
         .record_pending_filing(
