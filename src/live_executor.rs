@@ -2126,7 +2126,7 @@ mod tests {
         let err = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
-        assert!(err.contains("not configured"), "{err}");
+        assert!(err.contains("not configured"));
         assert!(spawned.borrow().is_empty());
         assert!(
             crate::test_support::test_tempdir_unowned_entry_names(dir.path())
@@ -2156,7 +2156,7 @@ mod tests {
             let err = executor
                 .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
                 .unwrap_err();
-            assert!(err.contains("backend opencode"), "{err}");
+            assert!(err.contains("backend opencode"));
             assert!(spawned.borrow().is_empty());
             assert!(
                 crate::test_support::test_tempdir_unowned_entry_names(dir.path())
@@ -2188,10 +2188,7 @@ mod tests {
             let err = executor
                 .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
                 .unwrap_err();
-            assert!(
-                err.contains(&format!("non-blank agent {field}")),
-                "{field}: {err}"
-            );
+            assert!(err.contains(&format!("non-blank agent {field}")), "{field}");
             assert!(spawned.borrow().is_empty());
             assert!(
                 crate::test_support::test_tempdir_unowned_entry_names(dir.path())
@@ -2216,7 +2213,7 @@ mod tests {
         let err = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
-        assert!(err.contains("must be absolute"), "{err}");
+        assert!(err.contains("must be absolute"));
         assert!(spawned.borrow().is_empty());
         assert!(
             crate::test_support::test_tempdir_unowned_entry_names(dir.path())
@@ -2240,7 +2237,7 @@ mod tests {
         let err = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
-        assert!(err.contains("must not contain ':'"), "{err}");
+        assert!(err.contains("must not contain ':'"));
         assert!(spawned.borrow().is_empty());
         assert!(
             crate::test_support::test_tempdir_unowned_entry_names(dir.path())
@@ -2468,7 +2465,7 @@ mod tests {
                 None,
             )
             .unwrap_err();
-        assert!(err.contains(".env"), "{err}");
+        assert!(err.contains(".env"));
         assert_eq!(spawned.borrow().len(), 0);
     }
 
@@ -2567,7 +2564,7 @@ mod tests {
                 None,
             )
             .unwrap_err();
-        assert!(err.contains("lock gone"), "{err}");
+        assert!(err.contains("lock gone"));
         assert!(spawned.borrow().is_empty());
         assert!(
             crate::test_support::test_tempdir_unowned_entry_names(dir.path())
@@ -2628,7 +2625,7 @@ mod tests {
         let err = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
-        assert!(err.contains("separator"), "{err}");
+        assert!(err.contains("separator"));
         assert!(spawned.borrow().is_empty());
     }
 
@@ -2643,16 +2640,10 @@ mod tests {
         let err = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
-        assert!(err.contains("no such image"), "{err}");
+        assert!(err.contains("no such image"));
         // The failure names the run and the workdir.
-        assert!(
-            err.contains("cannot spawn worker container for run"),
-            "{err}"
-        );
-        assert!(
-            err.contains(&dir.path().to_string_lossy().into_owned()),
-            "{err}"
-        );
+        assert!(err.contains("cannot spawn worker container for run"));
+        assert!(err.contains(&dir.path().to_string_lossy().into_owned()));
         // The brief and context stay behind: inert files, the
         // dispatcher escalates the item and a later leaf
         // reclaims the workdir.
