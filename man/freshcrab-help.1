@@ -39,6 +39,9 @@ take the assignment lock on a queue entry for an external worker, so heartbeat, 
 freshcrab\-help\-forward\-check(1)
 print the autoforward gate verdict and the forward verdict for one package, from live OBS reads, and exit with the gate verdict\*(Aqs code (0 ELIGIBLE, 3 BLOCKED, 4 NOT_YOURS, 5 UNREADABLE, 6 WRONG\-DEVEL, 2 usage); read\-only, it files nothing and writes nothing
 .TP
+freshcrab\-help\-gate\-stamp\-identity(1)
+capture the gate stamp identity for a stamped tree and print it as one JSON document ({"source_revs": {<package>: <expanded srcmd5>}, "gitea_head_sha": <sha|null>, "reason": <why|null>}): the OBS arms bracket the branch package with plain, expanded, plain, expanded listing reads and prove the expanded files hash to \-\-tree, the maintenance\-gitea arm reads the fork branch head; exit 0 when an identity is proven, 3 when none could be ({} plus the reason, never a guessed identity), 2 usage; read\-only, it files nothing and writes nothing
+.TP
 freshcrab\-help\-record\-tokens(1)
 record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry\-run by default, pass \-\-live before record\-tokens to write (\-\-live is a top\-level flag, not a record\-tokens flag)
 .TP

@@ -1547,6 +1547,10 @@ impl HttpClient for UreqClient {
 #[derive(Default)]
 pub struct FakeHttpClient {
     responses: HashMap<String, (u16, String)>,
+    /// Sequenced canned GET bodies by URL: each credentialed
+    /// GET pops the next body, the last one repeats. Models a
+    /// source that moves between two reads of the same URL.
+    response_sequences: Mutex<HashMap<String, std::collections::VecDeque<String>>>,
     /// Byte bodies for `get_stream` tests: a zstd dump fixture is
     /// not valid UTF-8, so it cannot live in `responses` (String).
     bytes_responses: HashMap<String, (u16, Vec<u8>)>,
@@ -1610,6 +1614,27 @@ impl FakeHttpClient {
 
     pub fn with(self, url: &str, body: &str) -> Self {
         self.with_status(url, 200, body)
+    }
+
+    /// Can a sequence of GET bodies for `url`: successive
+    /// credentialed GETs serve successive bodies, the last
+    /// repeats — a source moving between reads.
+    pub fn with_sequence(self, url: &str, bodies: &[&str]) -> Self {
+        self.response_sequences.lock().unwrap().insert(
+            url.to_string(),
+            bodies.iter().map(|body| body.to_string()).collect(),
+        );
+        self
+    }
+
+    fn sequenced_body(&self, url: &str) -> Option<String> {
+        let mut sequences = self.response_sequences.lock().unwrap();
+        let queue = sequences.get_mut(url)?;
+        if queue.len() > 1 {
+            queue.pop_front()
+        } else {
+            queue.front().cloned()
+        }
     }
 
     /// Add a canned response with an explicit status for a GET to `url`.
@@ -1948,6 +1973,9 @@ impl FakeHttpClient {
         self.authed_gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, true)?;
+        if let Some(body) = self.sequenced_body(url) {
+            return Ok(body);
+        }
         canned(
             &self.responses,
             Some(&self.response_headers),
@@ -1974,6 +2002,9 @@ impl FakeHttpClient {
         self.bearer_gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
         self.check_bearer_required(url, Some(token), true)?;
+        if let Some(body) = self.sequenced_body(url) {
+            return Ok(body);
+        }
         canned(
             &self.responses,
             Some(&self.response_headers),
@@ -2226,6 +2257,9 @@ impl HttpClient for FakeHttpClient {
         self.gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, true)?;
+        if let Some(body) = self.sequenced_body(url) {
+            return Ok(body);
+        }
         canned(
             &self.responses,
             Some(&self.response_headers),
@@ -2334,6 +2368,9 @@ impl HttpClient for FakeHttpClient {
             .push((url.to_string(), name.to_string()));
         self.check_header_required(url, Some((name, value)))?;
         self.check_bearer_required(url, None, true)?;
+        if let Some(body) = self.sequenced_body(url) {
+            return Ok(body);
+        }
         canned(
             &self.responses,
             Some(&self.response_headers),
@@ -4356,6 +4393,40 @@ mod tests {
             );
             server.join().unwrap()
         });
+    }
+
+    #[test]
+    fn sequence_serves_every_credentialed_get_path() {
+        // `with_sequence` promises successive credentialed GET
+        // bodies: Basic/Signature (get_auth), bearer (freshcrab
+        // and geectl domains), credential header, and keyed
+        // reads all consume the sequence; an unauthenticated
+        // read does not.
+        let url = "https://example.com/seq";
+        let http = FakeHttpClient::new()
+            .with(url, "canned")
+            .with_sequence(url, &["one", "two", "three", "four", "five"]);
+        assert_eq!(http.get(url).unwrap(), "canned");
+        assert_eq!(
+            http.get_auth(url, "u", &crate::test_support::fake_password())
+                .unwrap(),
+            "one"
+        );
+        assert_eq!(http.get_bearer(url, "tok").unwrap(), "two");
+        assert_eq!(
+            <FakeHttpClient as geectl::http::HttpClient>::get_with(
+                &http,
+                url,
+                &geectl::auth::Credentials::Bearer {
+                    token: "tok".to_string()
+                },
+            )
+            .unwrap(),
+            "three"
+        );
+        assert_eq!(http.get_header(url, "X-Key", "v").unwrap(), "four");
+        assert_eq!(http.get_keyed(url).unwrap(), "five");
+        assert_eq!(http.get_bearer(url, "tok").unwrap(), "five");
     }
 
     #[test]

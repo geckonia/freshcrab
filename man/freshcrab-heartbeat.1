@@ -4,7 +4,7 @@
 .SH NAME
 freshcrab\-heartbeat \- report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag). With \-\-watcher, report watcher liveness instead: touch the backend\*(Aqs liveness file, no queue item involved
 .SH SYNOPSIS
-\fBfreshcrab heartbeat\fR [\fB\-\-packages\fR] [\fB\-\-step\fR] [\fB\-\-branch\-project\fR] [\fB\-\-packages\-file\fR] [\fB\-\-gate\-stamp\-tree\fR] [\fB\-\-maintainer\fR] [\fB\-\-pending\-filing\fR] [\fB\-\-instance\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fItarget\fR|\fB\-\-watcher\fR> 
+\fBfreshcrab heartbeat\fR [\fB\-\-packages\fR] [\fB\-\-step\fR] [\fB\-\-branch\-project\fR] [\fB\-\-packages\-file\fR] [\fB\-\-gate\-stamp\-tree\fR] [\fB\-\-maintainer\fR] [\fB\-\-gate\-stamp\-source\-rev\fR] [\fB\-\-gate\-stamp\-gitea\-head\-sha\fR] [\fB\-\-pending\-filing\fR] [\fB\-\-instance\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fItarget\fR|\fB\-\-watcher\fR> 
 .SH DESCRIPTION
 report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag). With \-\-watcher, report watcher liveness instead: touch the backend\*(Aqs liveness file, no queue item involved
 .SH OPTIONS
@@ -39,6 +39,12 @@ the gate\-stamp tree key for the tree under work
 .TP
 \fB\-\-maintainer\fR \fI<login>\fR
 check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-\-gate\-stamp\-source\-rev\fR \fI<package=srcmd5>\fR
+the gate stamp\*(Aqs expanded identity for one source package, as <package>=<expanded\-srcmd5>, reported with the stamp tree when the stamp is known (repeat per source package; OBS arms)
+.TP
+\fB\-\-gate\-stamp\-gitea\-head\-sha\fR \fI<sha>\fR
+the gate stamp\*(Aqs fork head commit (maintenance\-gitea), reported with the stamp tree when the stamp is known
 .TP
 \fB\-\-pending\-filing\fR
 a filing is pending for this item

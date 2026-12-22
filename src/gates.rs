@@ -98,7 +98,7 @@ use crate::dry_run::DryRun;
 use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
 use crate::provenance::EvidenceProvenance;
-use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry};
+use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry, StampIdentity};
 use crate::scope::ValidationContext;
 use crate::waits::{BuildMatrix, SettledBuildState, settled_build_state};
 #[cfg(test)]
@@ -323,13 +323,19 @@ impl GateVerdict {
     }
 }
 
-/// One gate run: the per-check outcomes and the verdict they give.
+/// One gate run: the per-check outcomes, the verdict they
+/// give, and the expanded identity the evidence was stamped
+/// against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateRun {
     /// The per-check outcomes with their provenance, in check order.
     pub results: Vec<GateOutcome>,
     /// The verdict the outcomes give.
     pub verdict: GateVerdict,
+    /// The stamp identity bound to this run: set by the caller
+    /// that captured it, empty until then. A GREEN stamp
+    /// records it; an empty identity proves no filing.
+    pub identity: StampIdentity,
 }
 
 impl GateRun {
@@ -444,6 +450,7 @@ pub fn evaluate_gate(results: Vec<GateOutcome>) -> GateRun {
     if !duplicated.is_empty() {
         return GateRun {
             results,
+            identity: StampIdentity::default(),
             verdict: GateVerdict::NotProven {
                 unproven: duplicated,
             },
@@ -457,6 +464,7 @@ pub fn evaluate_gate(results: Vec<GateOutcome>) -> GateRun {
     if !failed.is_empty() {
         return GateRun {
             results,
+            identity: StampIdentity::default(),
             verdict: GateVerdict::Red { failed },
         };
     }
@@ -476,11 +484,13 @@ pub fn evaluate_gate(results: Vec<GateOutcome>) -> GateRun {
     if !unproven.is_empty() {
         return GateRun {
             results,
+            identity: StampIdentity::default(),
             verdict: GateVerdict::NotProven { unproven },
         };
     }
     GateRun {
         results,
+        identity: StampIdentity::default(),
         verdict: GateVerdict::Green,
     }
 }
@@ -511,6 +521,12 @@ pub fn record_gate_run(
     match &run.verdict {
         GateVerdict::Green => {
             if entry.record_gate_green_stamped(files, run.provenance(), run.check_provenance()) {
+                // The stamp carries the expanded identity its
+                // evidence judged, set from the current stamp
+                // evidence on every GREEN record: a stamp
+                // without identity is unknown provenance and
+                // proves no filing.
+                entry.record_gate_identity(&run.identity);
                 GateRecord::Stamped
             } else {
                 GateRecord::LeftUntouched

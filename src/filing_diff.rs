@@ -165,7 +165,7 @@ impl Budget {
     ) -> Result<Snapshot> {
         let revision = listing
             .srcmd5
-            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|s| crate::obs_gateway::is_srcmd5_digest(s))
             .ok_or("Missing pinned source revision")?;
         if listing.link_error.is_some() {
             return Err("Unresolved source link");

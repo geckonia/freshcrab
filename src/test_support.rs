@@ -2229,6 +2229,12 @@ pub fn tmp_path(suffix: &str) -> String {
 /// (own, package, devel).
 pub type ChangelogTargetCall = (String, String, Option<(String, String)>);
 
+/// The expanded srcmd5 the fake gateway reports by default:
+/// the checked revision test filings pin.
+pub const TEST_SOURCE_SRCMD5: &str = "0123456789abcdef0123456789abcdef";
+/// The head commit the fake gateway reports by default.
+pub const TEST_GITEA_HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
 /// A fake gateway for tests: canned results per operation, returned
 /// on every call. The filed-submit result carries the request id and
 /// the superseded ids (`FiledRequest` is not `Clone`, so the fake
@@ -2339,6 +2345,8 @@ pub struct FakeObsGateway {
     /// Factory does not hold has no Factory history to read).
     pub package_log_calls: std::cell::RefCell<Vec<(String, String)>>,
     pub source_file: Result<String, GeectlError>,
+    /// The revision each `source_file` read pinned, in call order.
+    pub source_file_revs: std::cell::RefCell<Vec<Option<String>>>,
     /// Leading transient failures to inject on `source_file`
     /// reads: each read consumes one and fails with a transient
     /// error before the canned answer, so a test can pin an
@@ -2372,6 +2380,22 @@ pub struct FakeObsGateway {
     /// reviewed revision to differ from the current one pin it
     /// here instead of the single canned listing.
     pub source_files_by_rev: BTreeMap<(String, String, String), BTreeMap<String, String>>,
+    /// The expanded srcmd5 `source_tree` reports: the checked
+    /// revision a filing pins. Tests that need the source moved
+    /// past the pin set a different value (or `None` for a
+    /// listing that carries no srcmd5).
+    pub source_srcmd5: Option<String>,
+    /// The expanded srcmd5 `source_tree_at_rev` reports per
+    /// (project, package, rev); absent keys fall back to
+    /// `source_srcmd5`.
+    pub source_srcmd5_by_rev: BTreeMap<(String, String, String), Option<String>>,
+    /// Whether `source_tree` / `source_tree_at_rev` report a
+    /// linked or serviced package whose expansion floats.
+    pub source_expansion_floats: bool,
+    /// The head commit `gitea_branch_tree` reports.
+    pub gitea_head_sha: String,
+    /// Payloads `file_submit` was called with, in call order.
+    pub file_submit_payloads: std::cell::RefCell<Vec<SrPayload>>,
     pub source_files_at_rev_err_by_key: BTreeMap<(String, String, String), GeectlError>,
     pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
@@ -2509,6 +2533,7 @@ impl FakeObsGateway {
             package_log: Ok(Vec::new()),
             package_log_calls: std::cell::RefCell::new(Vec::new()),
             source_file: Err(GeectlError::new(ErrorKind::NotFound, "no file canned")),
+            source_file_revs: std::cell::RefCell::new(Vec::new()),
             source_file_failures: std::cell::RefCell::new(0),
             source_file_by_key: BTreeMap::new(),
             display_listings: BTreeMap::new(),
@@ -2524,6 +2549,11 @@ impl FakeObsGateway {
             source_files_by_key: BTreeMap::new(),
             source_files_err_by_key: BTreeMap::new(),
             source_files_by_rev: BTreeMap::new(),
+            source_srcmd5: Some(TEST_SOURCE_SRCMD5.to_string()),
+            source_srcmd5_by_rev: BTreeMap::new(),
+            source_expansion_floats: false,
+            gitea_head_sha: TEST_GITEA_HEAD_SHA.to_string(),
+            file_submit_payloads: std::cell::RefCell::new(Vec::new()),
             source_files_at_rev_err_by_key: BTreeMap::new(),
             maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
@@ -2993,8 +3023,11 @@ impl ObsGateway for FakeObsGateway {
         project: &str,
         package: &str,
         file: &str,
-        _rev: Option<RevisionSpec>,
+        rev: Option<RevisionSpec>,
     ) -> Result<String, GeectlError> {
+        self.source_file_revs
+            .borrow_mut()
+            .push(rev.as_ref().map(ToString::to_string));
         {
             let mut failures = self.source_file_failures.borrow_mut();
             if *failures > 0 {
@@ -3086,6 +3119,48 @@ impl ObsGateway for FakeObsGateway {
         self.gitea_branch_files.clone()
     }
 
+    fn source_tree(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<crate::obs_gateway::SourceTree, GeectlError> {
+        Ok(crate::obs_gateway::SourceTree {
+            files: self.source_files(project, package)?,
+            srcmd5: self.source_srcmd5.clone(),
+            expansion_floats: self.source_expansion_floats,
+        })
+    }
+
+    fn source_tree_at_rev(
+        &self,
+        project: &str,
+        package: &str,
+        rev: &RevisionSpec,
+    ) -> Result<crate::obs_gateway::SourceTree, GeectlError> {
+        let srcmd5 = self
+            .source_srcmd5_by_rev
+            .get(&(project.to_string(), package.to_string(), rev.to_string()))
+            .cloned()
+            .unwrap_or_else(|| self.source_srcmd5.clone());
+        Ok(crate::obs_gateway::SourceTree {
+            files: self.source_files_at_rev(project, package, rev)?,
+            srcmd5,
+            expansion_floats: self.source_expansion_floats,
+        })
+    }
+
+    fn gitea_branch_tree(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<crate::obs_gateway::GiteaBranchTree, GeectlError> {
+        Ok(crate::obs_gateway::GiteaBranchTree {
+            files: self.gitea_branch_files(owner, repo, branch)?,
+            head_sha: self.gitea_head_sha.clone(),
+        })
+    }
+
     fn gitea_file(
         &self,
         owner: &str,
@@ -3117,9 +3192,10 @@ impl ObsGateway for FakeObsGateway {
 
     fn file_submit(
         &self,
-        _payload: &SrPayload,
+        payload: &SrPayload,
         _dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, crate::obs_gateway::FilingError> {
+        self.file_submit_payloads.borrow_mut().push(payload.clone());
         // Clone the hook out first: the borrow ends with this
         // statement, so a hook that touches the hook cell itself
         // (a one-shot hook clearing itself, say) does not panic

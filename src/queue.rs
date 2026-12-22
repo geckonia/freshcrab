@@ -421,11 +421,23 @@ impl ItemLock {
         let HandoffProgress {
             branch_project,
             gate_stamp_tree,
+            gate_stamp_source_revs,
+            gate_stamp_gitea_head_sha,
             pending_filing,
         } = progress;
         let merged = HandoffProgress {
             branch_project: branch_project.or_else(|| self.progress.branch_project.clone()),
             gate_stamp_tree: gate_stamp_tree.or_else(|| self.progress.gate_stamp_tree.clone()),
+            // An empty identity report keeps the recorded one,
+            // like a `None` ref: the worker reports what
+            // changed, never a full snapshot.
+            gate_stamp_source_revs: if gate_stamp_source_revs.is_empty() {
+                self.progress.gate_stamp_source_revs.clone()
+            } else {
+                gate_stamp_source_revs
+            },
+            gate_stamp_gitea_head_sha: gate_stamp_gitea_head_sha
+                .or_else(|| self.progress.gate_stamp_gitea_head_sha.clone()),
             pending_filing: self.progress.pending_filing || pending_filing,
         };
         let step = step.or_else(|| self.step.clone());
@@ -493,6 +505,13 @@ impl ItemLock {
             }
             if disk.progress.gate_stamp_tree.is_some() {
                 self.progress.gate_stamp_tree = disk.progress.gate_stamp_tree.clone();
+            }
+            if !disk.progress.gate_stamp_source_revs.is_empty() {
+                self.progress.gate_stamp_source_revs = disk.progress.gate_stamp_source_revs.clone();
+            }
+            if disk.progress.gate_stamp_gitea_head_sha.is_some() {
+                self.progress.gate_stamp_gitea_head_sha =
+                    disk.progress.gate_stamp_gitea_head_sha.clone();
             }
             self.progress.pending_filing =
                 self.progress.pending_filing || disk.progress.pending_filing;
@@ -1136,6 +1155,15 @@ pub struct HandoffProgress {
     pub branch_project: Option<String>,
     #[serde(default)]
     pub gate_stamp_tree: Option<String>,
+    /// The gate stamp's expanded identity per source package
+    /// (OBS arms), reported with the stamp tree when the stamp
+    /// is known: the heartbeat half of the stamp-binding
+    /// contract. Empty when unreported or legacy.
+    #[serde(default)]
+    pub gate_stamp_source_revs: BTreeMap<String, String>,
+    /// The gate stamp's fork head commit (`maintenance-gitea`).
+    #[serde(default)]
+    pub gate_stamp_gitea_head_sha: Option<String>,
     #[serde(default)]
     pub pending_filing: bool,
 }
@@ -1149,6 +1177,15 @@ impl HandoffProgress {
         HandoffProgress {
             branch_project: None,
             gate_stamp_tree: entry.gate_stamp.as_ref().map(|stamp| stamp.tree.clone()),
+            gate_stamp_source_revs: entry
+                .gate_stamp
+                .as_ref()
+                .map(|stamp| stamp.source_revs.clone())
+                .unwrap_or_default(),
+            gate_stamp_gitea_head_sha: entry
+                .gate_stamp
+                .as_ref()
+                .and_then(|stamp| stamp.gitea_head_sha.clone()),
             pending_filing: entry.pending_filing.is_some(),
         }
     }
@@ -1182,6 +1219,16 @@ impl HandoffProgress {
                 .gate_stamp_tree
                 .clone()
                 .or(entry_refs.gate_stamp_tree),
+            gate_stamp_source_revs: if lock.progress.gate_stamp_source_revs.is_empty() {
+                entry_refs.gate_stamp_source_revs
+            } else {
+                lock.progress.gate_stamp_source_revs.clone()
+            },
+            gate_stamp_gitea_head_sha: lock
+                .progress
+                .gate_stamp_gitea_head_sha
+                .clone()
+                .or(entry_refs.gate_stamp_gitea_head_sha),
             pending_filing: lock.progress.pending_filing || entry_refs.pending_filing,
         }
     }
@@ -2121,6 +2168,26 @@ pub struct PendingFiling {
     pub cves: Vec<String>,
     /// The gate-stamp tree key the filing was built from.
     pub tree: String,
+    /// The checked source revision pinned per source package
+    /// (OBS arms): the expanded source md5 (`srcmd5`) of the
+    /// tree the gate stamped, captured from the same listing
+    /// that stamped it. The submitter files exactly that
+    /// revision and drops the filing when the source moved past
+    /// it — the gate tree key drops `_link` and `_service:*`,
+    /// so a link retarget or service rerun is invisible to the
+    /// key but moves the expanded srcmd5. Empty on a filing
+    /// recorded before pins existed: the submitter drops it as
+    /// stale and the worker rebuilds it pinned, never files it
+    /// unpinned.
+    #[serde(default)]
+    pub source_revs: std::collections::BTreeMap<String, String>,
+    /// The checked head commit pinned for a `maintenance-gitea`
+    /// filing: the fork branch head the gate stamped. The
+    /// submitter creates the pull request only while the branch
+    /// still carries it. `None` on a filing recorded before
+    /// pins existed: dropped as stale, never filed unpinned.
+    #[serde(default)]
+    pub gitea_head_sha: Option<String>,
     /// The Gitea target (`maintenance-gitea` only): the repo owner
     /// and name, and the pull-request head, base, and title.
     #[serde(default)]
@@ -2153,6 +2220,120 @@ pub struct PendingFiling {
     pub validator_refusal_count: u32,
 }
 
+/// The expanded identity a gate stamp judged: the expanded
+/// srcmd5 per source package on the OBS arms, the fork head
+/// commit on the Gitea arm — the same shape as the filing's
+/// checked-revision pin, captured at gate time (the gate.sh
+/// `gate-stamp-identity` capture's `source_revs` /
+/// `gitea_head_sha`, carried
+/// through the heartbeat and completion contracts), never at
+/// the freeze. The tree key drops `_link` and `_service:*`, so
+/// a link retarget or service rerun between the gate stamp
+/// and the freeze leaves the tree standing while the expansion
+/// moves; this identity is what binds the freeze capture to
+/// the expansion the gate evidence judged. Empty on both arms
+/// is a legacy stamp of unknown provenance: it proves nothing
+/// and the filing drops to be rebuilt stamped, never files on
+/// the freeze pin alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StampIdentity {
+    /// Expanded srcmd5 per source package (OBS arms).
+    #[serde(default)]
+    pub source_revs: BTreeMap<String, String>,
+    /// Fork head commit (`maintenance-gitea` only).
+    #[serde(default)]
+    pub gitea_head_sha: Option<String>,
+}
+
+impl StampIdentity {
+    /// The OBS-arm identity for one source package.
+    pub fn obs(package: &str, srcmd5: &str) -> Self {
+        StampIdentity {
+            source_revs: [(package.to_string(), srcmd5.to_string())]
+                .into_iter()
+                .collect(),
+            gitea_head_sha: None,
+        }
+    }
+
+    /// The Gitea-arm identity for a fork head commit.
+    pub fn gitea(head_sha: &str) -> Self {
+        StampIdentity {
+            source_revs: BTreeMap::new(),
+            gitea_head_sha: Some(head_sha.to_string()),
+        }
+    }
+
+    /// True when no identity is recorded on either arm: a
+    /// legacy stamp or completion of unknown provenance.
+    pub fn is_empty(&self) -> bool {
+        self.source_revs.is_empty() && self.gitea_head_sha.is_none()
+    }
+
+    /// True when two identities name the same expansion:
+    /// exact package keys, digests and head compared
+    /// case-insensitively, like every identity leg.
+    pub fn agrees_with(&self, other: &StampIdentity) -> bool {
+        let revs_agree = self.source_revs.len() == other.source_revs.len()
+            && self.source_revs.iter().all(|(package, pin)| {
+                other
+                    .source_revs
+                    .get(package)
+                    .is_some_and(|other_pin| pin.eq_ignore_ascii_case(other_pin))
+            });
+        let head_agrees = match (&self.gitea_head_sha, &other.gitea_head_sha) {
+            (Some(head), Some(other_head)) => head.eq_ignore_ascii_case(other_head),
+            (None, None) => true,
+            _ => false,
+        };
+        revs_agree && head_agrees
+    }
+
+    /// True when this stamp identity proves `filing`'s pin:
+    /// well-formed, arm-consistent, covering exactly the
+    /// filing's source packages (every package of a
+    /// multi-package filing, no extra, none duplicated), and
+    /// naming the same expanded identity the filing pins,
+    /// case-insensitively with exact keys. A legacy identity
+    /// (empty), a malformed or cross-arm identity, and a
+    /// filing with no pin all prove nothing.
+    pub fn matches_filing(&self, filing: &PendingFiling) -> bool {
+        if filing.kind == "maintenance-gitea" {
+            if !self.source_revs.is_empty() || !filing.source_revs.is_empty() {
+                return false;
+            }
+            return match (&self.gitea_head_sha, &filing.gitea_head_sha) {
+                (Some(head), Some(pin)) => {
+                    crate::obs_gateway::is_commit_sha(head) && head.eq_ignore_ascii_case(pin)
+                }
+                _ => false,
+            };
+        }
+        if self.gitea_head_sha.is_some() || filing.gitea_head_sha.is_some() {
+            return false;
+        }
+        if filing.source_packages.is_empty()
+            || self.source_revs.len() != filing.source_packages.len()
+        {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        filing.source_packages.iter().all(|package| {
+            seen.insert(package.as_str())
+                && match (
+                    self.source_revs.get(package),
+                    filing.source_revs.get(package),
+                ) {
+                    (Some(stamp_pin), Some(pin)) => {
+                        crate::obs_gateway::is_srcmd5_digest(stamp_pin)
+                            && stamp_pin.eq_ignore_ascii_case(pin)
+                    }
+                    _ => false,
+                }
+        })
+    }
+}
+
 /// The pre-submit stamp (gate.sh) for one queued update: the exact
 /// tree a GREEN run judged, with the review, build and RPM-check as
 /// separable sub-records. A rerun of the same tree keeps all three; a
@@ -2176,6 +2357,16 @@ pub struct GateStamp {
     /// refuses a map with no present file at all).
     #[serde(default)]
     pub files: BTreeMap<String, String>,
+    /// The expanded identity this stamp judged, per source
+    /// package (OBS arms): see [`StampIdentity`]. Empty on a
+    /// stamp recorded before stamp identity existed — unknown
+    /// provenance, never silently trusted.
+    #[serde(default)]
+    pub source_revs: BTreeMap<String, String>,
+    /// The fork head commit this stamp judged
+    /// (`maintenance-gitea` only).
+    #[serde(default)]
+    pub gitea_head_sha: Option<String>,
     /// The change review recorded for this tree (gate.sh `--review`):
     /// binary PASS, bound to the tree.
     #[serde(default)]
@@ -2314,6 +2505,16 @@ impl GateStamp {
             );
         }
         None
+    }
+}
+
+impl GateStamp {
+    /// The expanded identity this stamp judged, as one value.
+    pub fn identity(&self) -> StampIdentity {
+        StampIdentity {
+            source_revs: self.source_revs.clone(),
+            gitea_head_sha: self.gitea_head_sha.clone(),
+        }
     }
 }
 
@@ -2606,6 +2807,25 @@ impl QueueEntry {
     /// two verdicts agree on everything except the live leg, which
     /// only the submitter checks.
     pub fn stored_stamp_proves_tree(&self, filing: &PendingFiling) -> bool {
+        // The stamp identity must name the filing's pin: a
+        // retarget between the gate stamp and the freeze
+        // leaves the tree standing, so tree agreement alone
+        // proves the wrong expansion. A legacy stamp without
+        // identity proves nothing and drops the filing to be
+        // rebuilt stamped.
+        self.stored_stamp_legs_prove_tree(filing)
+            && self
+                .gate_stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.identity().matches_filing(filing))
+    }
+
+    /// The stored stamp legs without the identity leg: tree,
+    /// build, and review. The submitter judges the pin shape
+    /// and the identity leg separately so each refusal names
+    /// its leg; display readers use
+    /// `stored_stamp_proves_tree`.
+    pub fn stored_stamp_legs_prove_tree(&self, filing: &PendingFiling) -> bool {
         let Some(stamp) = self.gate_stamp.as_ref() else {
             return false;
         };
@@ -2904,6 +3124,15 @@ impl QueueEntry {
                 stamp.files = files;
                 stamp.provenance = provenance;
                 stamp.checks = checks;
+                // A fresh GREEN run judged the current
+                // expansion, which may have moved under the
+                // same tree key: the old identity is stale
+                // evidence for it and never carries. The gate
+                // record sets the current identity beside this
+                // stamp (see `record_gate_identity`); without
+                // one the stamp is of unknown provenance.
+                stamp.source_revs.clear();
+                stamp.gitea_head_sha = None;
                 stamp.recorded_at = now;
                 self.gate_stamp = Some(stamp);
                 // The recorded verdict stays: it judged this tree.
@@ -2921,6 +3150,8 @@ impl QueueEntry {
                 self.gate_stamp = Some(GateStamp {
                     tree,
                     files,
+                    source_revs: BTreeMap::new(),
+                    gitea_head_sha: None,
                     review: None,
                     build,
                     rpms,
@@ -2937,6 +3168,8 @@ impl QueueEntry {
                 self.gate_stamp = Some(GateStamp {
                     tree,
                     files,
+                    source_revs: BTreeMap::new(),
+                    gitea_head_sha: None,
                     review: None,
                     build: None,
                     rpms: None,
@@ -2948,6 +3181,24 @@ impl QueueEntry {
                 self.blocked_ocr = None;
             }
         }
+        self.updated_at = now_iso();
+        true
+    }
+
+    /// Record the expanded identity the stamped tree's gate
+    /// evidence judged (see [`StampIdentity`]): set on every
+    /// GREEN gate record from the stamp evidence, never
+    /// carried from an earlier stamp — a `.changes`-only diff
+    /// carries the build and the RPM-check, but the expansion
+    /// it names is a new identity and only the current
+    /// capture proves it. Returns false when there is no
+    /// stamp.
+    pub fn record_gate_identity(&mut self, identity: &StampIdentity) -> bool {
+        let Some(stamp) = &mut self.gate_stamp else {
+            return false;
+        };
+        stamp.source_revs = identity.source_revs.clone();
+        stamp.gitea_head_sha = identity.gitea_head_sha.clone();
         self.updated_at = now_iso();
         true
     }
@@ -16135,6 +16386,8 @@ mod tests {
             changes_entry: String::new(),
             cves: Vec::new(),
             tree: "a".repeat(64),
+            source_revs: Default::default(),
+            gitea_head_sha: None,
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -24261,6 +24514,8 @@ third"
             devel_project: Some("devel:languages:python".to_string()),
             devel_package: Some("foo".to_string()),
             branch_project: "home:me:branches:foo-2.0".to_string(),
+            branch_package: "foo".to_string(),
+            gitea_fork: None,
             release_project: None,
             instance_alias: "default".to_string(),
             instance_alias_configured: false,
@@ -24359,6 +24614,8 @@ third"
                 devel_project: Some("devel:languages:python".to_string()),
                 devel_package: Some("foo".to_string()),
                 branch_project: "home:me:branches:foo-2.0".to_string(),
+                branch_package: "foo".to_string(),
+                gitea_fork: None,
                 release_project: None,
                 instance_alias: "default".to_string(),
                 instance_alias_configured: false,
@@ -26534,8 +26791,18 @@ third"
             EvidenceProvenance::Attested
         ));
         entry.ocr_verdict = Some(go_verdict(&tree));
+        assert!(entry.record_gate_identity(&StampIdentity::obs(
+            "foo",
+            crate::test_support::TEST_SOURCE_SRCMD5,
+        )));
         let mut filing = pending_filing();
         filing.tree = tree;
+        filing.source_revs = [(
+            "foo".to_string(),
+            crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+        )]
+        .into_iter()
+        .collect();
         assert!(entry.stored_stamp_proves_tree(&filing));
         assert_eq!(entry.evidence_provenance(), EvidenceProvenance::Attested);
         assert_eq!(entry.ocr_verdict_proof(&filing), VerdictProof::CleanGo);
@@ -27491,6 +27758,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("build".to_string()), progress.clone(), 2000);
@@ -27499,6 +27768,38 @@ third"
         assert_eq!(lock.last_progress_at, "2000");
         assert_eq!(lock.progress_at, "2000");
         assert_eq!(lock.progress_at_secs(), 2000);
+    }
+
+    #[test]
+    fn lock_progress_carries_the_stamp_identity() {
+        // The heartbeat half of the stamp-binding contract: a
+        // report carrying the stamp identity stores it, a bare
+        // report keeps it, and a disk merge adopts it.
+        let identity: BTreeMap<String, String> = [(
+            "foo".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.report_content(
+            Some("validate".to_string()),
+            HandoffProgress {
+                branch_project: None,
+                gate_stamp_tree: Some("abc123".to_string()),
+                gate_stamp_source_revs: identity.clone(),
+                gate_stamp_gitea_head_sha: None,
+                pending_filing: false,
+            },
+            2000,
+        );
+        assert_eq!(lock.progress.gate_stamp_source_revs, identity);
+        lock.report_content(None, HandoffProgress::default(), 3000);
+        assert_eq!(lock.progress.gate_stamp_source_revs, identity);
+        let mut merged = ItemLock::new("worker-1", 1000);
+        assert!(merged.merge_heartbeat(&lock));
+        assert_eq!(merged.progress.gate_stamp_source_revs, identity);
+        assert_eq!(merged.progress.gate_stamp_tree.as_deref(), Some("abc123"));
     }
 
     #[test]
@@ -27511,6 +27812,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("build".to_string()), progress.clone(), 2000);
@@ -27537,6 +27840,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("build".to_string()), progress.clone(), 2000);
@@ -27556,6 +27861,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: None,
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("handover".to_string()), progress.clone(), 2000);
@@ -27574,6 +27881,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("bogus".to_string()), progress, 2000);
@@ -27589,6 +27898,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("build".to_string()), progress.clone(), 2000);
@@ -27596,6 +27907,8 @@ third"
         let other = HandoffProgress {
             branch_project: Some("home:worker:branches:bar".to_string()),
             gate_stamp_tree: Some("def456".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: true,
         };
         lock.report_content(Some("bogus".to_string()), other, 3000);
@@ -27615,6 +27928,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("build".to_string()), progress.clone(), 2000);
@@ -27634,6 +27949,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("build".to_string()), progress.clone(), 2000);
@@ -27650,6 +27967,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("validate".to_string()), progress.clone(), 3000);
@@ -27670,6 +27989,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: None,
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: true,
         };
         lock.report_content(Some("file".to_string()), progress.clone(), 2000);
@@ -27682,6 +28003,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         lock.report_content(Some("build".to_string()), progress.clone(), 2000);
@@ -27704,6 +28027,8 @@ third"
             HandoffProgress {
                 branch_project: Some("home:worker:branches:foo".to_string()),
                 gate_stamp_tree: None,
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             2000,
@@ -27714,6 +28039,8 @@ third"
             HandoffProgress {
                 branch_project: None,
                 gate_stamp_tree: Some("abc123".to_string()),
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             3000,
@@ -27730,6 +28057,8 @@ third"
             HandoffProgress {
                 branch_project: None,
                 gate_stamp_tree: None,
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             4000,
@@ -27747,6 +28076,8 @@ third"
             HandoffProgress {
                 branch_project: None,
                 gate_stamp_tree: Some("def456".to_string()),
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             4500,
@@ -27767,6 +28098,8 @@ third"
             HandoffProgress {
                 branch_project: None,
                 gate_stamp_tree: None,
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: true,
             },
             5000,
@@ -27777,6 +28110,8 @@ third"
             HandoffProgress {
                 branch_project: None,
                 gate_stamp_tree: None,
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             6000,
@@ -27816,6 +28151,8 @@ third"
             HandoffProgress {
                 branch_project: Some("home:worker:branches:foo".to_string()),
                 gate_stamp_tree: None,
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             2000,
@@ -27847,6 +28184,8 @@ third"
             HandoffProgress {
                 branch_project: Some("home:worker:branches:foo".to_string()),
                 gate_stamp_tree: None,
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             2000,
@@ -27912,6 +28251,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:foo".to_string()),
             gate_stamp_tree: None,
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         q.heartbeat_entry(
@@ -28008,6 +28349,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: true,
         };
         q.heartbeat_entry(
@@ -28050,6 +28393,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: true,
         };
         heartbeat
@@ -28096,6 +28441,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         heartbeat
@@ -28234,6 +28581,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: true,
         };
         heartbeat
@@ -28307,6 +28656,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:worker:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         // A first report lands at 2000; the daemon reloads, so its
@@ -29305,6 +29656,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         daemon
@@ -30990,6 +31343,8 @@ third"
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:foo".to_string()),
             gate_stamp_tree: Some("abc123".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         q.heartbeat_entry(
@@ -32400,6 +32755,8 @@ third"
             HandoffProgress {
                 branch_project: Some("home:foo:branches:bar".to_string()),
                 gate_stamp_tree: Some("deadbeef".to_string()),
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: true,
             },
             1000,
@@ -32442,6 +32799,8 @@ third"
             HandoffProgress {
                 branch_project: Some("home:foo:branches:bar".to_string()),
                 gate_stamp_tree: Some("deadbeef".to_string()),
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             1000,
@@ -32488,6 +32847,8 @@ third"
                         HandoffProgress {
                             branch_project: Some("home:old".into()),
                             gate_stamp_tree: Some("old-tree".into()),
+                            gate_stamp_source_revs: Default::default(),
+                            gate_stamp_gitea_head_sha: None,
                             pending_filing: true,
                         },
                         old,
@@ -32583,6 +32944,8 @@ third"
             HandoffProgress {
                 branch_project: Some("home:foo:branches:bar".to_string()),
                 gate_stamp_tree: Some("deadbeef".to_string()),
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             1000,
@@ -32626,6 +32989,8 @@ third"
             HandoffProgress {
                 branch_project: Some("home:foo:branches:bar".to_string()),
                 gate_stamp_tree: Some("deadbeef".to_string()),
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             1000,
@@ -33420,6 +33785,61 @@ third"
     }
 
     #[test]
+    fn pending_filing_without_pins_reads_as_unpinned() {
+        // A filing recorded before checked-revision pins
+        // existed carries neither field: it still reads, with
+        // empty pins the submitter drops as stale instead of
+        // filing unpinned.
+        let text = r#"{
+            "kind": "submit",
+            "source_project": "home:scarabeus_iv:branches:foo",
+            "source_packages": ["foo"],
+            "target_project": "devel:languages:python",
+            "description": "Update foo to 2.0.",
+            "changes_entry": "- Update to 2.0.\n",
+            "cves": [],
+            "tree": "abc123"
+        }"#;
+        let filing: PendingFiling = serde_json::from_str(text).expect("legacy filing reads");
+        assert!(filing.source_revs.is_empty());
+        assert!(filing.gitea_head_sha.is_none());
+    }
+
+    #[test]
+    fn pending_filing_pins_round_trip() {
+        // A filing recorded with checked-revision pins reads
+        // back with them intact: the store is the only thing
+        // between the worker capturing the pin and the
+        // submitter judging it.
+        let text = r#"{
+            "kind": "maintenance-obs",
+            "source_project": "home:scarabeus_iv:branches:OBS_Maintained:foo",
+            "source_packages": ["foo.openSUSE_Leap_15.6_Update"],
+            "target_project": "openSUSE:Maintenance",
+            "description": "Update foo to 2.0.",
+            "changes_entry": "- Update to 2.0.\n",
+            "cves": [],
+            "tree": "abc123",
+            "source_revs": {
+                "foo.openSUSE_Leap_15.6_Update": "0123456789abcdef0123456789abcdef"
+            },
+            "gitea_head_sha": null
+        }"#;
+        let filing: PendingFiling = serde_json::from_str(text).expect("pinned filing reads");
+        assert_eq!(
+            filing
+                .source_revs
+                .get("foo.openSUSE_Leap_15.6_Update")
+                .map(String::as_str),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        let written = serde_json::to_string(&filing).expect("filing writes");
+        let reread: PendingFiling = serde_json::from_str(&written).expect("filing rereads");
+        assert_eq!(reread.source_revs, filing.source_revs);
+        assert_eq!(reread.gitea_head_sha, filing.gitea_head_sha);
+    }
+
+    #[test]
     fn pending_filing_rejects_unknown_fields() {
         // Low 2: the nested filing must reject typos like the
         // top-level completion does, instead of silently
@@ -33440,6 +33860,122 @@ third"
             parsed.is_err(),
             "unknown field must fail the read: {parsed:?}"
         );
+    }
+
+    #[test]
+    fn stamp_identity_matches_only_the_exact_filing_pin() {
+        // The stamp identity leg: exact source-package set,
+        // case-insensitive digests and heads, exact package
+        // keys. Missing, extra, duplicated, cross-arm, and
+        // malformed identities prove nothing.
+        let pin = "0123456789abcdef0123456789abcdef";
+        let mut filing = pending_filing();
+        filing.source_packages = vec!["foo".to_string(), "bar".to_string()];
+        filing.source_revs = [
+            ("foo".to_string(), pin.to_string()),
+            ("bar".to_string(), pin.to_uppercase()),
+        ]
+        .into_iter()
+        .collect();
+        let identity = StampIdentity {
+            source_revs: [
+                ("foo".to_string(), pin.to_uppercase()),
+                ("bar".to_string(), pin.to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            gitea_head_sha: None,
+        };
+        assert!(identity.matches_filing(&filing));
+        assert!(!StampIdentity::default().matches_filing(&filing));
+        let mut missing = identity.clone();
+        missing.source_revs.remove("bar");
+        assert!(!missing.matches_filing(&filing));
+        let mut extra = identity.clone();
+        extra.source_revs.insert("baz".to_string(), pin.to_string());
+        assert!(!extra.matches_filing(&filing));
+        let mut duplicated = filing.clone();
+        duplicated.source_packages.push("foo".to_string());
+        assert!(!identity.matches_filing(&duplicated));
+        let mut cross_arm = identity.clone();
+        cross_arm.gitea_head_sha = Some("a".repeat(40));
+        assert!(!cross_arm.matches_filing(&filing));
+        let mut malformed = identity.clone();
+        malformed
+            .source_revs
+            .insert("foo".to_string(), "not-a-digest".to_string());
+        assert!(!malformed.matches_filing(&filing));
+        let mut moved = identity;
+        moved.source_revs.insert("foo".to_string(), "e".repeat(32));
+        assert!(!moved.matches_filing(&filing));
+
+        let mut gitea_filing = pending_filing();
+        gitea_filing.kind = "maintenance-gitea".to_string();
+        gitea_filing.gitea_head_sha = Some("A".repeat(40));
+        assert!(StampIdentity::gitea(&"a".repeat(40)).matches_filing(&gitea_filing));
+        assert!(!StampIdentity::gitea(&"b".repeat(40)).matches_filing(&gitea_filing));
+        assert!(!StampIdentity::obs("foo", pin).matches_filing(&gitea_filing));
+        assert!(!StampIdentity::default().matches_filing(&gitea_filing));
+    }
+
+    #[test]
+    fn legacy_gate_stamp_without_identity_reads_as_unknown_provenance() {
+        // A stamp recorded before stamp identities existed
+        // carries neither field: it reads with an empty
+        // identity, which proves no filing.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        let mut value = serde_json::to_value(entry.gate_stamp.as_ref().unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("source_revs");
+        value.as_object_mut().unwrap().remove("gitea_head_sha");
+        let stamp: GateStamp = serde_json::from_value(value).expect("legacy stamp reads");
+        assert!(stamp.identity().is_empty());
+        let mut filing = pending_filing();
+        filing.tree = stamp.tree.clone();
+        filing.source_revs = [(
+            "foo".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        assert!(!stamp.identity().matches_filing(&filing));
+    }
+
+    #[test]
+    fn gate_green_rerun_clears_the_stamp_identity() {
+        // Identity is current evidence, never carried: a
+        // same-tree rerun and a changelog-only carry both
+        // clear it until the new GREEN records its own.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.record_gate_green(gate_files()));
+        assert!(entry.record_gate_identity(&StampIdentity::obs(
+            "foo",
+            "0123456789abcdef0123456789abcdef",
+        )));
+        assert!(entry.record_gate_green(gate_files()));
+        assert!(entry.gate_stamp.as_ref().unwrap().identity().is_empty());
+        assert!(entry.record_gate_identity(&StampIdentity::obs(
+            "foo",
+            "0123456789abcdef0123456789abcdef",
+        )));
+        let mut changed = gate_files();
+        changed.insert("foo.changes".to_string(), "d".repeat(32));
+        assert!(entry.record_gate_green(changed));
+        assert!(entry.gate_stamp.as_ref().unwrap().identity().is_empty());
     }
     /// One board event for the #632 tests: a transition by
     /// worker-1 unless the test overrides a field.

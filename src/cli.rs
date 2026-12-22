@@ -88,6 +88,44 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+/// Parse one `--gate-stamp-source-rev <package>=<srcmd5>`
+/// heartbeat ref: the package names a source package exactly
+/// and the revision is an expanded srcmd5 digest, so a
+/// malformed stamp identity is a usage error, never a stored
+/// ref collect must guess at.
+fn parse_gate_stamp_source_rev(value: &str) -> Result<String, String> {
+    let Some((package, srcmd5)) = value.split_once('=') else {
+        return Err(format!(
+            "gate stamp source rev {value:?} is not <package>=<srcmd5>"
+        ));
+    };
+    if package.is_empty() || package.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "gate stamp source rev {value:?} names no source package"
+        ));
+    }
+    if !crate::obs_gateway::is_srcmd5_digest(srcmd5) {
+        return Err(format!(
+            "gate stamp source rev {value:?} does not carry an expanded srcmd5 digest"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// Parse one `--gate-stamp-gitea-head-sha <sha>` heartbeat
+/// ref: the fork head is a commit SHA, so a malformed stamp
+/// identity is a usage error, never a stored ref collect
+/// must guess at — the same shape rule the source revs
+/// beside it carry.
+fn parse_gate_stamp_gitea_head_sha(value: &str) -> Result<String, String> {
+    if !crate::obs_gateway::is_commit_sha(value) {
+        return Err(format!(
+            "gate stamp gitea head sha {value:?} is not a commit SHA"
+        ));
+    }
+    Ok(value.to_string())
+}
+
 /// The known `heartbeat --step` names, in pipeline order: the
 /// updater steps (branch, bump, build, validate, file — see
 /// `worker/brief.md`, "The step names are fixed") then the review
@@ -282,6 +320,14 @@ pub enum Commands {
         #[arg(long, value_name = "tree", conflicts_with = "watcher")]
         gate_stamp_tree: Option<String>,
 
+        /// the gate stamp's expanded identity for one source package, as <package>=<expanded-srcmd5>, reported with the stamp tree when the stamp is known (repeat per source package; OBS arms)
+        #[arg(long = "gate-stamp-source-rev", value_name = "package=srcmd5", value_parser = parse_gate_stamp_source_rev, conflicts_with = "watcher")]
+        gate_stamp_source_revs: Vec<String>,
+
+        /// the gate stamp's fork head commit (maintenance-gitea), reported with the stamp tree when the stamp is known
+        #[arg(long, value_name = "sha", value_parser = parse_gate_stamp_gitea_head_sha, conflicts_with = "watcher")]
+        gate_stamp_gitea_head_sha: Option<String>,
+
         /// a filing is pending for this item
         #[arg(long, conflicts_with = "watcher")]
         pending_filing: bool,
@@ -366,6 +412,38 @@ pub enum Commands {
         /// print the verdicts as JSON instead of text
         #[arg(long)]
         json: bool,
+    },
+
+    /// capture the gate stamp identity for a stamped tree and print it as one JSON document ({"source_revs": {<package>: <expanded srcmd5>}, "gitea_head_sha": <sha|null>, "reason": <why|null>}): the OBS arms bracket the branch package with plain, expanded, plain, expanded listing reads and prove the expanded files hash to --tree, the maintenance-gitea arm reads the fork branch head; exit 0 when an identity is proven, 3 when none could be ({} plus the reason, never a guessed identity), 2 usage; read-only, it files nothing and writes nothing
+    #[command(group(ArgGroup::new("gate_stamp_identity_arm").args(["project", "gitea_owner"]).required(true)))]
+    GateStampIdentity {
+        /// the branch project the stamped package lives in (OBS arms; with --package and --tree)
+        #[arg(long, value_name = "project", requires_all = ["package", "tree"], conflicts_with_all = ["gitea_owner", "gitea_repo", "gitea_branch"])]
+        project: Option<String>,
+
+        /// the stamped package (OBS arms)
+        #[arg(long, value_name = "package", requires_all = ["project", "tree"], conflicts_with_all = ["gitea_owner", "gitea_repo", "gitea_branch"])]
+        package: Option<String>,
+
+        /// the stamped gate tree key the expanded files must hash to (OBS arms)
+        #[arg(long, value_name = "tree", requires_all = ["project", "package"], conflicts_with_all = ["gitea_owner", "gitea_repo", "gitea_branch"])]
+        tree: Option<String>,
+
+        /// the fork owner (maintenance-gitea; with --gitea-repo and --gitea-branch)
+        #[arg(long, value_name = "owner", requires_all = ["gitea_repo", "gitea_branch"])]
+        gitea_owner: Option<String>,
+
+        /// the fork repository (maintenance-gitea)
+        #[arg(long, value_name = "repo", requires_all = ["gitea_owner", "gitea_branch"])]
+        gitea_repo: Option<String>,
+
+        /// the fork branch whose head is the stamp identity (maintenance-gitea)
+        #[arg(long, value_name = "branch", requires_all = ["gitea_owner", "gitea_repo"])]
+        gitea_branch: Option<String>,
+
+        /// the instance to read on: the OBS instance on the OBS arms, the Gitea instance on maintenance-gitea (default: the default instance / the one buildable Gitea instance)
+        #[arg(long, value_name = "instance")]
+        instance: Option<String>,
     },
 
     /// record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)
@@ -484,6 +562,12 @@ pub enum WorkerObsOp {
         /// which scoped project: branch, devel, or release
         #[arg(long, value_name = "role", value_parser = ["branch", "devel", "release"])]
         project: String,
+    },
+    /// capture the gate stamp identity for the stamped tree through the broker and print it as one JSON document; exit 3 when no identity could be proven
+    GateStampIdentity {
+        /// the gate tree key the stamp judged
+        #[arg(long, value_name = "tree")]
+        tree: String,
     },
 }
 
@@ -671,6 +755,149 @@ mod tests {
     }
 
     #[test]
+    fn gate_stamp_identity_obs_flags_parsed() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "gate-stamp-identity",
+            "--project",
+            "home:alice:branches:foo",
+            "--package",
+            "foo",
+            "--tree",
+            "abc123",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::GateStampIdentity {
+                project,
+                package,
+                tree,
+                gitea_owner,
+                instance,
+                ..
+            }) => {
+                assert_eq!(project.as_deref(), Some("home:alice:branches:foo"));
+                assert_eq!(package.as_deref(), Some("foo"));
+                assert_eq!(tree.as_deref(), Some("abc123"));
+                assert_eq!(gitea_owner, None);
+                assert_eq!(instance, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gate_stamp_identity_gitea_flags_parsed() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "gate-stamp-identity",
+            "--gitea-owner",
+            "alice",
+            "--gitea-repo",
+            "foo",
+            "--gitea-branch",
+            "fix",
+            "--instance",
+            "staging",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::GateStampIdentity {
+                project,
+                gitea_owner,
+                gitea_repo,
+                gitea_branch,
+                instance,
+                ..
+            }) => {
+                assert_eq!(project, None);
+                assert_eq!(gitea_owner.as_deref(), Some("alice"));
+                assert_eq!(gitea_repo.as_deref(), Some("foo"));
+                assert_eq!(gitea_branch.as_deref(), Some("fix"));
+                assert_eq!(instance.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gate_stamp_identity_requires_one_complete_arm() {
+        // No arm, a partial OBS arm, and both arms are usage
+        // errors: the capture never guesses which identity it
+        // proves.
+        for args in [
+            vec!["freshcrab", "gate-stamp-identity"],
+            vec![
+                "freshcrab",
+                "gate-stamp-identity",
+                "--project",
+                "home:alice:branches:foo",
+                "--package",
+                "foo",
+            ],
+            vec![
+                "freshcrab",
+                "gate-stamp-identity",
+                "--project",
+                "home:alice:branches:foo",
+                "--package",
+                "foo",
+                "--tree",
+                "abc123",
+                "--gitea-owner",
+                "alice",
+                "--gitea-repo",
+                "foo",
+                "--gitea-branch",
+                "fix",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn heartbeat_gate_stamp_gitea_head_sha_must_be_a_commit_sha() {
+        // The stamp identity head is a commit SHA or a usage
+        // error, like the source revs beside it: a malformed
+        // head never lands as a stored ref collect must guess
+        // at.
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "heartbeat",
+            "foo",
+            "--step",
+            "build",
+            "--gate-stamp-gitea-head-sha",
+            head,
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Heartbeat {
+                gate_stamp_gitea_head_sha,
+                ..
+            }) => assert_eq!(gate_stamp_gitea_head_sha.as_deref(), Some(head)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        for bad in ["abc123", "0123456789abcdef0123456789abcdef0123456789abcdef"] {
+            assert!(
+                Cli::try_parse_from([
+                    "freshcrab",
+                    "heartbeat",
+                    "foo",
+                    "--step",
+                    "build",
+                    "--gate-stamp-gitea-head-sha",
+                    bad,
+                ])
+                .is_err(),
+                "{bad} is not a commit SHA"
+            );
+        }
+    }
+
+    #[test]
     fn heartbeat_full_flags_parsed() {
         let cli = Cli::try_parse_from([
             "freshcrab",
@@ -682,6 +909,10 @@ mod tests {
             "home:alice:branches:foo",
             "--gate-stamp-tree",
             "abc123",
+            "--gate-stamp-source-rev",
+            "foo=0123456789abcdef0123456789abcdef",
+            "--gate-stamp-source-rev",
+            "bar=fedcba9876543210fedcba9876543210",
             "--pending-filing",
             "--instance",
             "default",
@@ -693,6 +924,8 @@ mod tests {
                 step,
                 branch_project,
                 gate_stamp_tree,
+                gate_stamp_source_revs,
+                gate_stamp_gitea_head_sha,
                 pending_filing,
                 instance,
                 watcher,
@@ -702,6 +935,14 @@ mod tests {
                 assert_eq!(step.as_deref(), Some("build"));
                 assert_eq!(branch_project.as_deref(), Some("home:alice:branches:foo"));
                 assert_eq!(gate_stamp_tree.as_deref(), Some("abc123"));
+                assert_eq!(
+                    gate_stamp_source_revs,
+                    vec![
+                        "foo=0123456789abcdef0123456789abcdef".to_string(),
+                        "bar=fedcba9876543210fedcba9876543210".to_string(),
+                    ]
+                );
+                assert_eq!(gate_stamp_gitea_head_sha, None);
                 assert!(pending_filing);
                 assert_eq!(instance.as_deref(), Some("default"));
             }
@@ -745,6 +986,8 @@ mod tests {
                 step,
                 branch_project,
                 gate_stamp_tree,
+                gate_stamp_source_revs,
+                gate_stamp_gitea_head_sha,
                 pending_filing,
                 instance,
                 watcher,
@@ -754,6 +997,8 @@ mod tests {
                 assert_eq!(step, None);
                 assert_eq!(branch_project, None);
                 assert_eq!(gate_stamp_tree, None);
+                assert!(gate_stamp_source_revs.is_empty());
+                assert_eq!(gate_stamp_gitea_head_sha, None);
                 assert!(!pending_filing);
                 assert_eq!(instance, None);
             }
@@ -772,6 +1017,8 @@ mod tests {
                 step,
                 branch_project,
                 gate_stamp_tree,
+                gate_stamp_source_revs,
+                gate_stamp_gitea_head_sha,
                 pending_filing,
                 instance,
                 watcher,
@@ -780,6 +1027,8 @@ mod tests {
                 assert_eq!(step, None);
                 assert_eq!(branch_project, None);
                 assert_eq!(gate_stamp_tree, None);
+                assert!(gate_stamp_source_revs.is_empty());
+                assert_eq!(gate_stamp_gitea_head_sha, None);
                 assert!(!pending_filing);
                 assert_eq!(instance, None);
                 assert_eq!(watcher.as_deref(), Some("external"));
@@ -826,6 +1075,14 @@ mod tests {
             vec!["--step", "build"],
             vec!["--branch-project", "home:alice:branches:foo"],
             vec!["--gate-stamp-tree", "abc123"],
+            vec![
+                "--gate-stamp-source-rev",
+                "foo=0123456789abcdef0123456789abcdef",
+            ],
+            vec![
+                "--gate-stamp-gitea-head-sha",
+                "0123456789abcdef0123456789abcdef01234567",
+            ],
             vec!["--pending-filing"],
             vec!["--instance", "default"],
         ] {

@@ -7235,6 +7235,8 @@ mod tests {
             changes_entry: "- test".to_string(),
             cves: Vec::new(),
             tree: "abc123".to_string(),
+            source_revs: Default::default(),
+            gitea_head_sha: None,
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,

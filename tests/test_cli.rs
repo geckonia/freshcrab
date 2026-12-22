@@ -1920,6 +1920,8 @@ fn clear_backoff_clears_a_corrupt_wait_through_the_cli() {
         changes_entry: String::new(),
         cves: Vec::new(),
         tree: "a".repeat(64),
+        source_revs: Default::default(),
+        gitea_head_sha: None,
         gitea_owner: None,
         gitea_repo: None,
         gitea_head: None,
@@ -2359,6 +2361,12 @@ fn held_foo_store(
         freshcrab::provenance::EvidenceProvenance::Attested,
         freshcrab::test_support::attested_gate_checks()
     ));
+    assert!(
+        entry.record_gate_identity(&freshcrab::queue::StampIdentity::obs(
+            "foo",
+            freshcrab::test_support::TEST_SOURCE_SRCMD5,
+        ))
+    );
     let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
     assert!(
         entry.record_gate_build_stamped("obs", freshcrab::provenance::EvidenceProvenance::Attested)
@@ -2382,6 +2390,13 @@ fn held_foo_store(
                 changes_entry: "- Update to 2.0".to_string(),
                 cves: Vec::new(),
                 tree: tree.clone(),
+                source_revs: [(
+                    "foo".to_string(),
+                    freshcrab::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                )]
+                .into_iter()
+                .collect(),
+                gitea_head_sha: None,
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -2826,5 +2841,143 @@ fn scope_flags_with_bare_review_decide_are_rejected() {
             stderr.contains(&format!("{flag} has no effect on --review-decide")),
             "{flag}: {stderr}"
         );
+    }
+}
+
+#[test]
+fn gate_stamp_identity_gitea_arm_needs_no_obs_credentials() {
+    // The maintenance-gitea arm resolves only its own client:
+    // with no credentials at all it proves nothing for a Gitea
+    // reason, never an OBS-credentials one — the fork head read
+    // is not gated on OBS.
+    let out = freshcrab()
+        .args([
+            "gate-stamp-identity",
+            "--gitea-owner",
+            "alice",
+            "--gitea-repo",
+            "foo",
+            "--gitea-branch",
+            "fix",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(doc["source_revs"], serde_json::json!({}));
+    assert_eq!(doc["gitea_head_sha"], serde_json::Value::Null);
+    let reason = doc["reason"].as_str().expect("a reason");
+    assert!(reason.contains("Gitea"), "{reason}");
+    assert!(!reason.contains("invalid OBS credentials"), "{reason}");
+}
+
+#[test]
+fn gate_stamp_identity_obs_arm_without_credentials_exits_three() {
+    let out = freshcrab()
+        .args([
+            "gate-stamp-identity",
+            "--project",
+            "home:alice:branches:foo",
+            "--package",
+            "foo",
+            "--tree",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(doc["source_revs"], serde_json::json!({}));
+    assert!(doc["reason"].as_str().is_some_and(|r| !r.is_empty()));
+}
+
+#[test]
+fn gate_stamp_identity_unknown_instance_exits_two_on_both_arms() {
+    for args in [
+        vec![
+            "gate-stamp-identity",
+            "--project",
+            "home:alice:branches:foo",
+            "--package",
+            "foo",
+            "--tree",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--instance",
+            "nope",
+        ],
+        vec![
+            "gate-stamp-identity",
+            "--gitea-owner",
+            "alice",
+            "--gitea-repo",
+            "foo",
+            "--gitea-branch",
+            "fix",
+            "--instance",
+            "nope",
+        ],
+    ] {
+        let out = freshcrab().args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        assert!(out.stdout.is_empty(), "args: {args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("unknown instance"), "{stderr}");
+    }
+}
+
+#[test]
+fn gate_stamp_identity_refuses_unused_flags_and_bad_package() {
+    // Read-only leaf: --live/--config/scope flags are usage
+    // errors, an invalid package is usage, and clap enforces
+    // exactly one complete arm.
+    for args in [
+        vec![
+            "--live",
+            "gate-stamp-identity",
+            "--gitea-owner",
+            "alice",
+            "--gitea-repo",
+            "foo",
+            "--gitea-branch",
+            "fix",
+        ],
+        vec![
+            "--config",
+            "x.yaml",
+            "gate-stamp-identity",
+            "--gitea-owner",
+            "alice",
+            "--gitea-repo",
+            "foo",
+            "--gitea-branch",
+            "fix",
+        ],
+        vec![
+            "--packages",
+            "foo",
+            "gate-stamp-identity",
+            "--gitea-owner",
+            "alice",
+            "--gitea-repo",
+            "foo",
+            "--gitea-branch",
+            "fix",
+        ],
+        vec![
+            "gate-stamp-identity",
+            "--project",
+            "home:alice:branches:foo",
+            "--package",
+            "bad/name",
+            "--tree",
+            "abc",
+        ],
+        vec!["gate-stamp-identity"],
+        vec!["gate-stamp-identity", "--gitea-owner", "alice"],
+    ] {
+        let out = freshcrab().args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
     }
 }

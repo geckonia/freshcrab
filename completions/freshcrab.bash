@@ -34,6 +34,9 @@ _freshcrab() {
             freshcrab,forward-check)
                 cmd="freshcrab__subcmd__forward__subcmd__check"
                 ;;
+            freshcrab,gate-stamp-identity)
+                cmd="freshcrab__subcmd__gate__subcmd__stamp__subcmd__identity"
+                ;;
             freshcrab,heartbeat)
                 cmd="freshcrab__subcmd__heartbeat"
                 ;;
@@ -72,6 +75,9 @@ _freshcrab() {
                 ;;
             freshcrab__subcmd__help,forward-check)
                 cmd="freshcrab__subcmd__help__subcmd__forward__subcmd__check"
+                ;;
+            freshcrab__subcmd__help,gate-stamp-identity)
+                cmd="freshcrab__subcmd__help__subcmd__gate__subcmd__stamp__subcmd__identity"
                 ;;
             freshcrab__subcmd__help,heartbeat)
                 cmd="freshcrab__subcmd__help__subcmd__heartbeat"
@@ -115,6 +121,9 @@ _freshcrab() {
             freshcrab__subcmd__help__subcmd__worker__subcmd__obs,ensure-specified-repository)
                 cmd="freshcrab__subcmd__help__subcmd__worker__subcmd__obs__subcmd__ensure__subcmd__specified__subcmd__repository"
                 ;;
+            freshcrab__subcmd__help__subcmd__worker__subcmd__obs,gate-stamp-identity)
+                cmd="freshcrab__subcmd__help__subcmd__worker__subcmd__obs__subcmd__gate__subcmd__stamp__subcmd__identity"
+                ;;
             freshcrab__subcmd__help__subcmd__worker__subcmd__obs,list-repositories)
                 cmd="freshcrab__subcmd__help__subcmd__worker__subcmd__obs__subcmd__list__subcmd__repositories"
                 ;;
@@ -153,6 +162,9 @@ _freshcrab() {
                 ;;
             freshcrab__subcmd__worker__subcmd__obs,ensure-specified-repository)
                 cmd="freshcrab__subcmd__worker__subcmd__obs__subcmd__ensure__subcmd__specified__subcmd__repository"
+                ;;
+            freshcrab__subcmd__worker__subcmd__obs,gate-stamp-identity)
+                cmd="freshcrab__subcmd__worker__subcmd__obs__subcmd__gate__subcmd__stamp__subcmd__identity"
                 ;;
             freshcrab__subcmd__worker__subcmd__obs,help)
                 cmd="freshcrab__subcmd__worker__subcmd__obs__subcmd__help"
@@ -196,6 +208,9 @@ _freshcrab() {
             freshcrab__subcmd__worker__subcmd__obs__subcmd__help,ensure-specified-repository)
                 cmd="freshcrab__subcmd__worker__subcmd__obs__subcmd__help__subcmd__ensure__subcmd__specified__subcmd__repository"
                 ;;
+            freshcrab__subcmd__worker__subcmd__obs__subcmd__help,gate-stamp-identity)
+                cmd="freshcrab__subcmd__worker__subcmd__obs__subcmd__help__subcmd__gate__subcmd__stamp__subcmd__identity"
+                ;;
             freshcrab__subcmd__worker__subcmd__obs__subcmd__help,help)
                 cmd="freshcrab__subcmd__worker__subcmd__obs__subcmd__help__subcmd__help"
                 ;;
@@ -224,7 +239,7 @@ _freshcrab() {
 
     case "${cmd}" in
         freshcrab)
-            opts="-h -V --config --packages --packages-file --maintainer --queue --review-ruleset --review-decide --dry-run --live --testing --no-testing --help --version hygiene daemon status clear-backoff decide record-verdict heartbeat event claim forward-check record-tokens worker-obs help"
+            opts="-h -V --config --packages --packages-file --maintainer --queue --review-ruleset --review-decide --dry-run --live --testing --no-testing --help --version hygiene daemon status clear-backoff decide record-verdict heartbeat event claim forward-check gate-stamp-identity record-tokens worker-obs help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -505,8 +520,62 @@ _freshcrab() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        freshcrab__subcmd__gate__subcmd__stamp__subcmd__identity)
+            opts="-h --project --package --tree --gitea-owner --gitea-repo --gitea-branch --instance --packages --packages-file --maintainer --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tree)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --gitea-owner)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --gitea-repo)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --gitea-branch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --maintainer)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         freshcrab__subcmd__heartbeat)
-            opts="-h --watcher --step --branch-project --gate-stamp-tree --pending-filing --instance --packages --packages-file --maintainer --help"
+            opts="-h --watcher --step --branch-project --gate-stamp-tree --gate-stamp-source-rev --gate-stamp-gitea-head-sha --pending-filing --instance --packages --packages-file --maintainer --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -525,6 +594,14 @@ _freshcrab() {
                     return 0
                     ;;
                 --gate-stamp-tree)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --gate-stamp-source-rev)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --gate-stamp-gitea-head-sha)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -552,7 +629,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__help)
-            opts="hygiene daemon status clear-backoff decide record-verdict heartbeat event claim forward-check record-tokens worker-obs help"
+            opts="hygiene daemon status clear-backoff decide record-verdict heartbeat event claim forward-check gate-stamp-identity record-tokens worker-obs help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -636,6 +713,20 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__help__subcmd__forward__subcmd__check)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__help__subcmd__gate__subcmd__stamp__subcmd__identity)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -734,7 +825,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__help__subcmd__worker__subcmd__obs)
-            opts="branch maintenance-branch prjconf-show prjconf-set checkout commit build-display build-log rebuild download-rpms list-repositories ensure-specified-repository source-files"
+            opts="branch maintenance-branch prjconf-show prjconf-set checkout commit build-display build-log rebuild download-rpms list-repositories ensure-specified-repository source-files gate-stamp-identity"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -832,6 +923,20 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__help__subcmd__worker__subcmd__obs__subcmd__ensure__subcmd__specified__subcmd__repository)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__help__subcmd__worker__subcmd__obs__subcmd__gate__subcmd__stamp__subcmd__identity)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -1090,7 +1195,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__worker__subcmd__obs)
-            opts="-h --packages --packages-file --maintainer --help branch maintenance-branch prjconf-show prjconf-set checkout commit build-display build-log rebuild download-rpms list-repositories ensure-specified-repository source-files help"
+            opts="-h --packages --packages-file --maintainer --help branch maintenance-branch prjconf-show prjconf-set checkout commit build-display build-log rebuild download-rpms list-repositories ensure-specified-repository source-files gate-stamp-identity help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1325,8 +1430,38 @@ _freshcrab() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        freshcrab__subcmd__worker__subcmd__obs__subcmd__gate__subcmd__stamp__subcmd__identity)
+            opts="-h --tree --packages --packages-file --maintainer --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --tree)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --maintainer)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         freshcrab__subcmd__worker__subcmd__obs__subcmd__help)
-            opts="branch maintenance-branch prjconf-show prjconf-set checkout commit build-display build-log rebuild download-rpms list-repositories ensure-specified-repository source-files help"
+            opts="branch maintenance-branch prjconf-show prjconf-set checkout commit build-display build-log rebuild download-rpms list-repositories ensure-specified-repository source-files gate-stamp-identity help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1424,6 +1559,20 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__worker__subcmd__obs__subcmd__help__subcmd__ensure__subcmd__specified__subcmd__repository)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__worker__subcmd__obs__subcmd__help__subcmd__gate__subcmd__stamp__subcmd__identity)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

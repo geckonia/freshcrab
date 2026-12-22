@@ -165,6 +165,20 @@ pub struct CompletionFile {
     pub steps: CompletedSteps,
     /// The tree key from step 7 (gate.sh `key()`).
     pub gate_stamp_tree: String,
+    /// The expanded identity the gate stamp judged, per source
+    /// package (OBS arms): the `gate-stamp-identity` capture's
+    /// `source_revs`, read
+    /// at gate time, never a freeze capture. Empty on a legacy
+    /// completion recorded before stamp identity existed:
+    /// unknown provenance, collect escalates instead of trusting
+    /// the freeze pin alone.
+    #[serde(default)]
+    pub gate_stamp_source_revs: std::collections::BTreeMap<String, String>,
+    /// The fork head commit the gate stamp judged
+    /// (`maintenance-gitea`): the stamp's `gitea_head_sha`.
+    /// `None` on the OBS arms and on a legacy completion.
+    #[serde(default)]
+    pub gate_stamp_gitea_head_sha: Option<String>,
     /// The branch project the package lives in.
     pub branch_project: String,
     /// The filing for the submitter agent run, or `null` when no
@@ -1471,6 +1485,77 @@ impl UpdateExecutor for LiveExecutor {
                 ));
             }
         };
+        // Stamp the gate stamp identity coordinates too: the
+        // container worker captures the identity through the
+        // broker, naming only the tree it stamped, so the
+        // branch package (devel name on Factory, the
+        // maintained instance's target package on Leap OBS)
+        // and the Gitea fork (pool repo + login + conventional
+        // fix branch) resolve here, daemon-side, exactly as
+        // the collect step resolves them. A resolution failure
+        // fails the spawn closed instead of spawning a worker
+        // whose stamp identity can only escalate.
+        let (branch_package, gitea_fork) = match arm {
+            crate::worker_broker::BrokerArm::Factory => (
+                devel_package
+                    .clone()
+                    .unwrap_or_else(|| plan.package.clone()),
+                None,
+            ),
+            crate::worker_broker::BrokerArm::LeapObs => {
+                let update_project = release_project.clone().ok_or_else(|| {
+                    format!(
+                        "cannot spawn worker for {}: Leap OBS arm with no update project to stamp",
+                        plan.package
+                    )
+                })?;
+                let instances = gateway
+                    .maintained_instances(
+                        &plan.package,
+                        &geectl::obs::MaintenanceBranchOptions::new(),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot spawn worker for {}: maintained-instances lookup failed: {e}",
+                            plan.package
+                        )
+                    })?;
+                let instance = instances
+                    .iter()
+                    .find(|i| i.source_project == update_project)
+                    .ok_or_else(|| {
+                        format!(
+                            "cannot spawn worker for {}: no maintained instance on {update_project} to stamp",
+                            plan.package
+                        )
+                    })?;
+                (instance.target_package.clone(), None)
+            }
+            crate::worker_broker::BrokerArm::LeapGitea => {
+                let pool = gateway
+                    .maintenance_pool(&plan.package, &plan.target.to_string())
+                    .map_err(|e| {
+                        format!(
+                            "cannot spawn worker for {}: maintenance pool resolution failed: {e}",
+                            plan.package
+                        )
+                    })?;
+                let login = gateway.gitea_login().map_err(|e| {
+                    format!(
+                        "cannot spawn worker for {}: Gitea login resolution failed: {e}",
+                        plan.package
+                    )
+                })?;
+                (
+                    plan.package.clone(),
+                    Some(crate::worker_broker::GiteaForkScope {
+                        owner: login,
+                        repo: pool.repo,
+                        branch: crate::worker::gitea_fix_branch_name(&plan.package, &plan.target),
+                    }),
+                )
+            }
+        };
         let scope = crate::worker_broker::BrokerScope {
             run_id: run_id.clone(),
             package: plan.package.clone(),
@@ -1478,6 +1563,8 @@ impl UpdateExecutor for LiveExecutor {
             devel_project,
             devel_package,
             branch_project,
+            branch_package,
+            gitea_fork,
             release_project,
             instance_alias: resolved.alias.clone(),
             instance_alias_configured: resolved.alias_configured,
@@ -2480,10 +2567,14 @@ mod tests {
         };
         plan.devel_project = None;
         plan.devel_package = None;
+        // The spawn stamps the branch package from the
+        // maintained instance, like collect resolves it.
+        let mut gateway = FakeObsGateway::new();
+        gateway.maintained_instances = Ok(vec![crate::test_support::leap_15_6_instance()]);
         let execution = executor
             .execute(
                 &plan,
-                &FakeObsGateway::new(),
+                &gateway,
                 &DryRun::new(false),
                 &mut |_, _| Ok(()),
                 None,
@@ -2690,6 +2781,8 @@ mod tests {
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: "tree-abc".to_string(),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             branch_project: "home:user:branches:foo".to_string(),
             pending_filing: Some(PendingFiling {
                 kind: "submit".to_string(),
@@ -2701,6 +2794,8 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
+                source_revs: Default::default(),
+                gitea_head_sha: None,
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -3194,6 +3289,8 @@ mod tests {
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: "tree-abc".to_string(),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             branch_project: "home:user:branches:foo".to_string(),
             pending_filing: None,
             verdict: None,

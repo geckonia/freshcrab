@@ -15750,7 +15750,7 @@ fn check_validator_freshness(
         );
     };
     match source_listing.srcmd5.as_deref() {
-        Some(fresh) if fresh == stamp => {}
+        Some(fresh) if fresh.eq_ignore_ascii_case(stamp) => {}
         Some(fresh) => {
             return ValidatorFreshness::Stale(format!(
                 "validator freshness: the source moved since the graded run (srcmd5 {stamp} -> {fresh}); refusing accept so the next refresh re-grades it"
@@ -15795,7 +15795,10 @@ fn check_validator_freshness(
     // without a target at all) — so a target still absent now
     // is no change, and the fresh run would grade identically.
     let moved = match (&target_listing, validator.target_srcmd5.as_deref()) {
-        (Ok(listing), Some(stamp)) => listing.srcmd5.as_deref() != Some(stamp),
+        (Ok(listing), Some(stamp)) => !listing
+            .srcmd5
+            .as_deref()
+            .is_some_and(|fresh| fresh.eq_ignore_ascii_case(stamp)),
         (Ok(_), None) => true,
         (Err(e), _) if e.kind() == ErrorKind::NotFound => validator.target_srcmd5.is_some(),
         (Err(e), _) => {
@@ -33493,6 +33496,22 @@ mod tests {
             Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        assert!(matches!(
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
+            ValidatorFreshness::Fresh
+        ));
+    }
+
+    #[test]
+    fn validator_freshness_guard_binds_stamps_case_insensitively() {
+        // The stamp compares are identity compares like every
+        // other pin leg: uppercase source and target stamps bind
+        // the server's lowercase listing srcmd5s, not a move.
+        let source = freshness_source(
+            Ok(test_listing(Some(&"a".repeat(32)), &[], None)),
+            Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
+        );
+        let snapshot = graded_snapshot(Some("A".repeat(32)), Some("D".repeat(32)));
         assert!(matches!(
             check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
             ValidatorFreshness::Fresh
@@ -55790,6 +55809,8 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: Some("def456".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: true,
         };
         assert!(q.heartbeat_record(
@@ -55835,6 +55856,8 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: Some("def456".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: true,
         };
         assert!(hb.heartbeat_record(
@@ -55883,6 +55906,8 @@ mod tests {
             HandoffProgress {
                 branch_project: Some("home:fluff:branches:obs:123".to_string()),
                 gate_stamp_tree: Some("def456".to_string()),
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             1000,
@@ -55935,6 +55960,8 @@ mod tests {
             HandoffProgress {
                 branch_project: Some("home:fluff:branches:obs:123".to_string()),
                 gate_stamp_tree: Some("def456".to_string()),
+                gate_stamp_source_revs: Default::default(),
+                gate_stamp_gitea_head_sha: None,
                 pending_filing: false,
             },
             1000,
@@ -56090,6 +56117,8 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: Some("def456".to_string()),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         assert!(q.heartbeat_record(
@@ -56138,6 +56167,8 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: None,
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         assert!(
@@ -56232,6 +56263,8 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: None,
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             pending_filing: false,
         };
         assert!(q.heartbeat_record(

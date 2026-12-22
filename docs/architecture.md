@@ -193,12 +193,73 @@ flowchart TD
   filing. The submitter files a pending filing only while the
   entry's gate stamp still proves the filing's tree: the stamp
   names the tree, carries a GREEN build and a PASS review, and a
-  fresh branch listing re-hashes to the same tree. A moved tree
-  drops the filing; the worker rebuilds it next cycle. For the OBS
-  maintenance arm the tree listing and the changelog snapshot both
-  address the branch package by its dotted name
-  (`foo.openSUSE_Leap_15.6_Update`); the files inside keep the base
-  package's names (`foo.spec`, `foo.changes`).
+  fresh branch listing re-hashes to the same tree. The filing
+  also carries the checked revision captured with the listing
+  that stamped the tree — the expanded source md5 per source
+  package on the OBS arms, the fork head commit on the Gitea
+  arm — and the submitter pins the filing to it, so the POST
+  files exactly the checked tree or refuses. The plain
+  listing's own srcmd5 is the unexpanded revision, so the pin
+  is read from the expanded listing bound to it; the tree key
+  drops `_link` and `_service:*`, the expanded md5 does not,
+  so a link retarget or service rerun moves the pin and drops
+  the filing like any moved tree. The capture itself is
+  bracketed — the reported plain listing sits between two
+  expanded reads naming the same identity, the plain listing
+  itself names that identity (a link or service naming none
+  pins nothing), every link/service identity either listing
+  names agrees with the captured pin, and an expanded
+  listing whose binding contradicts the plain revision
+  carries no pin rather than deferring. When no pin can be
+  captured there is no filing: on collect the daemon's
+  captured pin must equal the identity the agent carried
+  from its freeze, or the run escalates for a re-check
+  instead of filing the moved expansion. The gate stamp
+  carries the same expanded identity captured when the gate
+  evidence was stamped — `source_revs` per source package
+  on the OBS arms, `gitea_head_sha` on the Gitea arm —
+  captured by the typed `gate-stamp-identity` capture the
+  worker runs when the gate stamps — through the daemon
+  broker (`worker-obs gate-stamp-identity --tree <tree>`)
+  for the container worker, which holds no credential and
+  names no coordinate, and through the `gate-stamp-identity`
+  leaf for the trusted-host and watcher variants (plain,
+  expanded, plain, expanded listing reads on the OBS arms,
+  the expanded files but `_link` and `_service:*` hashing
+  to the stamped tree; the fork branch head read on the
+  Gitea arm; else `{}` plus the reason) and
+  carried through the heartbeat and the
+  completion file into the stored stamp. The skill's gate.sh
+  stamps the tree only; the identity logic is freshcrab's. Collect
+  requires the stamp identity, the freeze pin, and the
+  daemon's capture to all agree, and the submitter requires
+  the stored stamp identity to name the filing's pin, so a
+  retarget between the gate stamp and the freeze escalates
+  or drops instead of filing an expansion nobody gated. A
+  legacy stamp or completion without the identity is
+  unknown provenance: it escalates or drops once and is
+  rebuilt stamped, never silently trusted. A run the daemon
+  executes itself stamps the identity from the same listing
+  it judges the gate evidence against, so that path has no
+  stamp-to-freeze window. A forward likewise compares
+  the devel tree's current expanded identity against the
+  reviewed revision's and pins the expanded identity; its
+  binding must prove that identity — a digest binding naming
+  it, or a numeric binding on a devel package that is
+  neither linked nor serviced, whose plain revision freezes
+  the tree. A numeric or unexpanded binding on a linked or
+  serviced devel package proves nothing, because the
+  expansion is recomputed whenever it is read, so the
+  forward escalates instead of filing today's expansion
+  under the reviewed approval. A filing with no pin
+  (recorded before pins existed) drops the same way and is
+  rebuilt pinned; it never files unpinned. A moved
+  tree drops the filing; the worker rebuilds it next cycle.
+  For the OBS maintenance arm the tree listing and the
+  changelog snapshot both address the branch package by its
+  dotted name (`foo.openSUSE_Leap_15.6_Update`); the files
+  inside keep the base package's names (`foo.spec`,
+  `foo.changes`).
 - The daily SR cap bounds the submitter run; Gitea pull requests
   are not SRs and do not count against it. A filed forward counts
   toward the cap like a direct filing (it is recorded as a `filed`
@@ -755,8 +816,8 @@ processes or machines.
 
 The lock carries the progress signal (`src/queue.rs`): `ItemLock`
 holds the step reached (`step`), the artifact refs produced
-(`progress: HandoffProgress` — branch project, gate stamp tree,
-pending filing), and two timestamps — `progress_at`, when the
+(`progress: HandoffProgress` — branch project, gate stamp tree
+and stamp identity, pending filing), and two timestamps — `progress_at`, when the
 content last advanced, and `last_progress_at`, when the last
 heartbeat arrived. A report with new content refreshes both; a
 report with no new content is still a heartbeat and refreshes
@@ -774,7 +835,9 @@ The CLI is the contract surface the live executor programs
 against: `freshcrab heartbeat <package-or-reference>` with
 `--step` (one of `branch`, `bump`, `build`, `validate`, `file`,
 `comment`, `request-changes`, `accept`, `follow-up`),
-`--branch-project`, `--gate-stamp-tree`, `--pending-filing`, and
+`--branch-project`, `--gate-stamp-tree`,
+`--gate-stamp-source-rev` (repeatable, `<package>=<srcmd5>`),
+`--gate-stamp-gitea-head-sha`, `--pending-filing`, and
 `--instance`. A bare heartbeat is a keep-alive: no step, no refs,
 just the progress timestamp. Heartbeat writes are dry-run by
 default; `--live` goes before `heartbeat` to write.

@@ -91,6 +91,16 @@ pub struct BrokerScope {
     pub devel_package: Option<String>,
     /// The per-submission branch project every write targets.
     pub branch_project: String,
+    /// The package name in the branch project the gate stamp
+    /// identity capture reads: the devel package on the
+    /// Factory arm (a rename lands under its devel name), the
+    /// maintained instance's target package on the Leap OBS
+    /// arm, the entry package on the Gitea arm.
+    pub branch_package: String,
+    /// The fork the Gitea arm's stamp identity reads, stamped
+    /// at spawn from the pool resolution and the Gitea login.
+    /// `Some` exactly on the Leap Gitea arm.
+    pub gitea_fork: Option<GiteaForkScope>,
     /// The release project a Leap candidate builds against, for
     /// the specified-repository operations. `Some` exactly on
     /// the Leap arms.
@@ -153,6 +163,32 @@ impl BrokerScope {
             return Err(
                 "worker broker scope branch project is not a plain project name".to_string(),
             );
+        }
+        if !plain_package_name(&self.branch_package) {
+            return Err(
+                "worker broker scope branch package is not a plain package name".to_string(),
+            );
+        }
+        match (&self.arm, &self.gitea_fork) {
+            (BrokerArm::LeapGitea, Some(fork)) => {
+                if !plain_package_name(&fork.owner)
+                    || !plain_package_name(&fork.repo)
+                    || !plain_package_name(&fork.branch)
+                {
+                    return Err("worker broker scope Gitea fork is not plain names".to_string());
+                }
+            }
+            (BrokerArm::LeapGitea, None) => {
+                return Err(
+                    "worker broker scope is a Leap Gitea arm with no fork stamped".to_string(),
+                );
+            }
+            (_, Some(_)) => {
+                return Err(
+                    "worker broker scope carries a Gitea fork on a non-Gitea arm".to_string(),
+                );
+            }
+            (_, None) => {}
         }
         if self.instance_alias.trim().is_empty() {
             return Err("worker broker scope has no instance alias".to_string());
@@ -227,6 +263,17 @@ impl BrokerScope {
     }
 }
 
+/// The fork branch a Leap Gitea run's gate stamp identity
+/// captures: the fork owner (the Gitea login), the pool repo
+/// name, and the conventional fix branch. Stamped by the
+/// daemon at spawn; the worker names none of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GiteaForkScope {
+    pub owner: String,
+    pub repo: String,
+    pub branch: String,
+}
+
 /// Which project a read operation targets, resolved from the
 /// scope. The worker selects a role, never a project name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +336,13 @@ pub enum BrokerOp {
     /// List the source files of a scoped project package with
     /// their md5s.
     SourceFiles { project: ScopeProject },
+    /// Capture the gate stamp identity for the stamped tree:
+    /// the expanded srcmd5 of the branch package (OBS arms,
+    /// bracket-read daemon-side) or the fork head commit
+    /// (Gitea arm), as the `gate-stamp-identity` leaf's JSON
+    /// document. The worker names only the tree it stamped;
+    /// every coordinate resolves from the scope.
+    GateStampIdentity { tree: String },
 }
 
 impl BrokerOp {
@@ -308,6 +362,7 @@ impl BrokerOp {
             BrokerOp::ListRepositories { .. } => "list-repositories",
             BrokerOp::EnsureSpecifiedRepository => "ensure-specified-repository",
             BrokerOp::SourceFiles { .. } => "source-files",
+            BrokerOp::GateStampIdentity { .. } => "gate-stamp-identity",
         }
     }
 }
@@ -412,6 +467,11 @@ pub fn authorize(scope: &BrokerScope, op: &BrokerOp) -> Result<(), String> {
                     "ensure-specified-repository is not authorized for this run: the plan is not a Leap plan"
                         .to_string(),
                 );
+            }
+        }
+        BrokerOp::GateStampIdentity { tree } => {
+            if tree.len() != 64 || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("gate-stamp-identity tree is not a gate tree key".to_string());
             }
         }
         BrokerOp::PrjconfShow | BrokerOp::Checkout => {}
@@ -1034,6 +1094,7 @@ fn policy_checked_obs_credentials(
 /// form for the commit gate). Resolved once per operation so
 /// no arm re-reads the config file mid-operation.
 struct ScopedExecution<'a> {
+    http: &'a dyn geectl::http::HttpClient,
     client: &'a crate::credential_policy::SshObsClient<'a>,
     instance_url: &'a str,
     file_config: &'a geectl::config::Config,
@@ -1170,6 +1231,42 @@ fn plain_scope_allowed(scope: &BrokerScope) -> bool {
     scope.instance_is_default
 }
 
+/// Resolve the Gitea token for the stamped instance at
+/// `url`: the alias's own token when the alias is configured
+/// in `[instances]`, with the plain scope as fallback only
+/// for the default instance (configured or synthesized) —
+/// never the plain credential for another instance. Shared
+/// by the git transport and the stamp identity head read,
+/// so both present the same credential scope.
+fn gitea_token(
+    scope: &BrokerScope,
+    file_config: &geectl::config::Config,
+    url: &str,
+) -> Result<Option<geectl::auth::Credentials>, String> {
+    let plain_token = |url: &str| {
+        geectl::auth::EnvGiteaAuth::credentials_for_url_optional(url, url, &file_config.instances)
+            .map_err(|e| e.to_string())
+    };
+    if scope.instance_alias_configured {
+        match geectl::auth::EnvGiteaAuth::credentials_for_instance_optional(
+            &scope.instance_alias,
+            &file_config.instances,
+        )
+        .map_err(|e| e.to_string())?
+        {
+            Some(token) => Ok(Some(token)),
+            // A configured default alias with only the plain
+            // token set still resolves: the plain scope is the
+            // default instance's own. A non-default alias
+            // never falls back.
+            None if plain_scope_allowed(scope) => plain_token(url),
+            None => Ok(None),
+        }
+    } else {
+        plain_token(url)
+    }
+}
+
 /// Resolve the Gitea transport credential for the stamped
 /// instance: the alias's own token and SSH key when the alias
 /// is configured in `[instances]`, with the plain scope as
@@ -1196,29 +1293,8 @@ fn gitea_transport(
     let url = gitea_url
         .map(str::to_string)
         .unwrap_or_else(|| geectl::config::DEFAULT_GITEA_URL.to_string());
-    let plain_token = |url: &str| {
-        geectl::auth::EnvGiteaAuth::credentials_for_url_optional(url, url, &file_config.instances)
-            .map_err(|e| e.to_string())
-    };
-    let token = if scope.instance_alias_configured {
-        match geectl::auth::EnvGiteaAuth::credentials_for_instance_optional(
-            &scope.instance_alias,
-            &file_config.instances,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            Some(token) => Some(token),
-            // A configured default alias with only the plain
-            // token set still resolves: the plain scope is the
-            // default instance's own. A non-default alias
-            // never falls back.
-            None if plain_scope_allowed(scope) => plain_token(&url)?,
-            None => None,
-        }
-    } else {
-        plain_token(&url)?
-    };
-    let token = token.filter(|_| token_covers_clone_url(&url, &destination.clone_url));
+    let token = gitea_token(scope, file_config, &url)?
+        .filter(|_| token_covers_clone_url(&url, &destination.clone_url));
     let key = if scope.instance_alias_configured {
         // Geectl's per-instance key resolution falls back to
         // the plain key for any alias; the descriptor names
@@ -1650,6 +1726,7 @@ impl GeectlBrokerOps {
             scope,
             op,
             &ScopedExecution {
+                http: &http,
                 client: &scoped.client,
                 instance_url: &scoped.instance_url,
                 file_config: &scoped.file_config,
@@ -2178,6 +2255,100 @@ impl GeectlBrokerOps {
                     "files": files,
                 }))
             }
+            BrokerOp::GateStampIdentity { tree } => {
+                // The typed capture, daemon-side: the worker
+                // names only the tree it stamped, and every
+                // coordinate resolves from the stamped scope —
+                // the branch project/package on the OBS arms,
+                // the fork on the Gitea arm. An unproven
+                // identity is the capture document with its
+                // reason, never a guessed identity; the
+                // worker escalates on it like the leaf's
+                // exit 3.
+                let capture = match scope.arm {
+                    BrokerArm::Factory | BrokerArm::LeapObs => {
+                        crate::gate_identity::capture_obs_stamp_identity(
+                            branch,
+                            &scope.branch_package,
+                            tree,
+                            &mut |expand| {
+                                let read = if expand {
+                                    client.list_files_expanded(branch, &scope.branch_package, None)
+                                } else {
+                                    client.list_files(branch, &scope.branch_package, None, false)
+                                };
+                                read.inspect_err(|e| {
+                                    // Latch like every OBS
+                                    // read; the capture
+                                    // carries the error
+                                    // itself as its reason.
+                                    if matches!(
+                                        e.kind(),
+                                        geectl::error::ErrorKind::AuthFailed
+                                            | geectl::error::ErrorKind::MissingCredentials
+                                    ) {
+                                        auth_failed.set(true);
+                                    }
+                                })
+                            },
+                        )
+                    }
+                    BrokerArm::LeapGitea => {
+                        let fork = scope
+                            .gitea_fork
+                            .as_ref()
+                            .ok_or_else(|| "this run has no Gitea fork stamped".to_string())?;
+                        let url = execution
+                            .config
+                            .gitea_url
+                            .clone()
+                            .unwrap_or_else(|| geectl::config::DEFAULT_GITEA_URL.to_string());
+                        match gitea_token(scope, execution.file_config, &url) {
+                            Ok(Some(token)) => {
+                                match geectl::gitea::GiteaClient::with_base(
+                                    execution.http,
+                                    &url,
+                                    token,
+                                ) {
+                                    Ok(gitea) => {
+                                        crate::gate_identity::capture_gitea_stamp_identity(
+                                            &fork.owner,
+                                            &fork.repo,
+                                            &fork.branch,
+                                            &mut || {
+                                                gitea.branch_head(
+                                                    &fork.owner,
+                                                    &fork.repo,
+                                                    &fork.branch,
+                                                )
+                                            },
+                                        )
+                                    }
+                                    Err(e) => {
+                                        crate::gate_identity::StampIdentityCapture::unproven(
+                                            format!(
+                                                "cannot build the Gitea client for the stamp identity read: {e}"
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                crate::gate_identity::StampIdentityCapture::unproven(
+                                    "no Gitea token resolves for this run's instance to read the fork head"
+                                        .to_string(),
+                                )
+                            }
+                            Err(e) => {
+                                crate::gate_identity::StampIdentityCapture::unproven(format!(
+                                    "cannot resolve the Gitea token for the stamp identity read: {e}"
+                                ))
+                            }
+                        }
+                    }
+                };
+                serde_json::to_value(&capture).map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -2194,6 +2365,8 @@ mod tests {
             devel_project: Some("devel:languages:python".to_string()),
             devel_package: Some("foo".to_string()),
             branch_project: "home:me:branches:foo-2.0".to_string(),
+            branch_package: "foo".to_string(),
+            gitea_fork: None,
             release_project: None,
             instance_alias: "default".to_string(),
             instance_alias_configured: false,
@@ -2207,6 +2380,11 @@ mod tests {
             arm,
             devel_project: None,
             devel_package: None,
+            gitea_fork: (arm == BrokerArm::LeapGitea).then(|| GiteaForkScope {
+                owner: "scarabeus_iv".to_string(),
+                repo: "foo".to_string(),
+                branch: "foo-leap-16.0".to_string(),
+            }),
             release_project: Some("openSUSE:Leap:16.0".to_string()),
             ..scope()
         }
@@ -2422,6 +2600,120 @@ mod tests {
         let mut leap_with_devel = leap_scope(BrokerArm::LeapGitea);
         leap_with_devel.devel_project = Some("devel:languages:python".to_string());
         assert!(leap_with_devel.validate().is_err());
+    }
+
+    #[test]
+    fn gate_stamp_identity_authorizes_only_a_tree_key_and_a_stamped_fork() {
+        // The worker names only the tree: a malformed tree
+        // refuses before any read, on every arm. The fork is
+        // scope state, stamped exactly on the Gitea arm: a
+        // Gitea scope without one, and an OBS scope carrying
+        // one, never validate.
+        let tree = "a".repeat(64);
+        for scope in [
+            scope(),
+            leap_scope(BrokerArm::LeapObs),
+            leap_scope(BrokerArm::LeapGitea),
+        ] {
+            assert!(authorize(&scope, &BrokerOp::GateStampIdentity { tree: tree.clone() }).is_ok());
+            assert!(
+                authorize(
+                    &scope,
+                    &BrokerOp::GateStampIdentity {
+                        tree: "not-a-tree".to_string()
+                    }
+                )
+                .is_err()
+            );
+        }
+        let mut no_fork = leap_scope(BrokerArm::LeapGitea);
+        no_fork.gitea_fork = None;
+        assert!(no_fork.validate().is_err());
+        let mut obs_fork = scope();
+        obs_fork.gitea_fork = Some(GiteaForkScope {
+            owner: "scarabeus_iv".to_string(),
+            repo: "foo".to_string(),
+            branch: "foo-leap-16.0".to_string(),
+        });
+        assert!(obs_fork.validate().is_err());
+        let mut no_branch_package = scope();
+        no_branch_package.branch_package = "a/b".to_string();
+        assert!(no_branch_package.validate().is_err());
+    }
+
+    #[test]
+    fn executor_gate_stamp_identity_captures_the_stamped_branch() {
+        // The OBS capture reads the stamped branch
+        // project/package bracketed daemon-side and returns
+        // the leaf's document: the expanded srcmd5 keyed by
+        // the branch package, no reason. A tree OBS does not
+        // hold returns the unproven document, never an
+        // identity.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let srcmd5 = "a".repeat(32);
+        let spec_md5 = "f".repeat(32);
+        let body = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{srcmd5}\"><entry name=\"foo.spec\" md5=\"{spec_md5}\" size=\"100\" mtime=\"1700000000\"/></directory>"
+        );
+        let base = "https://api.opensuse.org/source/home:me:branches:foo-2.0/foo";
+        let http = crate::http::FakeHttpClient::new()
+            .with(base, &body)
+            .with(&format!("{base}?expand=1"), &body);
+        let tree = crate::queue::QueueEntry::gate_tree_key(
+            &[(("foo.spec".to_string()), spec_md5.clone())]
+                .into_iter()
+                .collect(),
+        );
+        let mut ops = GeectlBrokerOps::new(dir.path().to_path_buf());
+        let result = execute_broker(
+            &mut ops,
+            &scope(),
+            &http,
+            &BrokerOp::GateStampIdentity { tree },
+        )
+        .unwrap();
+        assert_eq!(result["source_revs"]["foo"], srcmd5);
+        assert!(result["gitea_head_sha"].is_null());
+        assert!(result["reason"].is_null(), "{result}");
+        let result = execute_broker(
+            &mut ops,
+            &scope(),
+            &http,
+            &BrokerOp::GateStampIdentity {
+                tree: "b".repeat(64),
+            },
+        )
+        .unwrap();
+        assert!(result["source_revs"].as_object().unwrap().is_empty());
+        assert!(
+            result["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("does not hold this tree")),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn executor_gate_stamp_identity_gitea_unproven_without_a_token() {
+        // The Gitea capture resolves the fork from the scope
+        // and the token daemon-side; with no token resolving
+        // for the stamped instance it returns the unproven
+        // document instead of guessing a head.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = crate::http::FakeHttpClient::new();
+        let mut ops = GeectlBrokerOps::new(dir.path().to_path_buf());
+        let result = execute_broker(
+            &mut ops,
+            &leap_scope(BrokerArm::LeapGitea),
+            &http,
+            &BrokerOp::GateStampIdentity {
+                tree: "a".repeat(64),
+            },
+        )
+        .unwrap();
+        assert!(result["source_revs"].as_object().unwrap().is_empty());
+        assert!(result["gitea_head_sha"].is_null());
+        assert!(result["reason"].is_string(), "{result}");
     }
 
     #[test]
@@ -2869,6 +3161,7 @@ mod tests {
             scope,
             op,
             &ScopedExecution {
+                http,
                 client: &client,
                 instance_url: "https://api.opensuse.org",
                 file_config: &config,
