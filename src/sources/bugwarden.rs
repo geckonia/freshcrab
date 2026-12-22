@@ -185,7 +185,10 @@ impl<'a> BugwardenSource<'a> {
     /// travels in the request URL, so with a key the request
     /// failure is a fixed string — the error text may echo the URL,
     /// and the key with it. Without a key there is nothing to leak,
-    /// so the diagnostic text is kept.
+    /// so the diagnostic text is kept, and a public 403 is a
+    /// local Down: no credential was presented, so it cannot
+    /// be a rejected one and must not escape as Forbidden,
+    /// which the registry reads as an auth rejection.
     fn fetch_page(&self, offset: u32, limit: u32) -> Result<Vec<BugzillaBug>, SourceError> {
         let mut url = search_url(&self.search, &self.assignees, limit);
         if offset > 0 {
@@ -207,7 +210,9 @@ impl<'a> BugwardenSource<'a> {
             HttpError::NotFound(_) => {
                 SourceError::Down("bugzilla search endpoint not found".to_string())
             }
-            HttpError::Other(msg) | HttpError::BadRequest(msg) if self.api_key.is_none() => {
+            HttpError::Other(msg) | HttpError::BadRequest(msg) | HttpError::Forbidden(msg)
+                if self.api_key.is_none() =>
+            {
                 SourceError::Down(msg)
             }
             error => map_keyed_error(
@@ -268,7 +273,9 @@ impl<'a> BugwardenSource<'a> {
             Err(HttpError::NotFound(_)) => return Ok(None),
             Err(e) => {
                 return Err(match e {
-                    HttpError::Other(msg) | HttpError::BadRequest(msg)
+                    HttpError::Other(msg)
+                    | HttpError::BadRequest(msg)
+                    | HttpError::Forbidden(msg)
                         if self.api_key.is_none() =>
                     {
                         SourceError::Down(msg)
@@ -887,6 +894,43 @@ mod tests {
         assert!(matches!(err, SourceError::Down(_)));
         assert!(err.to_string().contains("http status: 400"));
         assert!(err.to_string().contains("bugzilla.opensuse.org"));
+    }
+
+    #[test]
+    fn public_forbidden_is_down_not_an_auth_rejection() {
+        // No key is configured, so a public 403 cannot be a
+        // rejected credential: it stays local to this source
+        // (Down, a registry skip) instead of escaping as
+        // Forbidden, which the registry reads as an auth
+        // rejection and drops the whole poll for. The by-id
+        // re-check read is the same public shape.
+        let search = "foo";
+        let http = FakeHttpClient::new()
+            .with_status(
+                &search_url(search, &assignees(), POLL_LIMIT + 1),
+                403,
+                "forbidden",
+            )
+            .with_status(&bug_url(1234567), 403, "forbidden");
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::Down(_)), "{err}");
+        assert!(err.to_string().contains("http status: 403"), "{err}");
+        let err = source.fetch_bug(1234567).unwrap_err();
+        assert!(matches!(err, SourceError::Down(_)), "{err}");
+        // With a key configured the same 403 is a credentialed
+        // refusal and stays Forbidden.
+        let key = "secret-key-9";
+        let url = format!(
+            "{}&Bugzilla_api_key={}",
+            search_url(search, &assignees(), POLL_LIMIT + 1),
+            encode_query(key)
+        );
+        let http = FakeHttpClient::new().with_status(&url, 403, "forbidden");
+        let source = BugwardenSource::new(&http, search, &assignees(), Some(key.to_string()));
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::Forbidden(_)), "{err}");
+        assert!(!err.to_string().contains(key), "{err}");
     }
 
     #[test]
