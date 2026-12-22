@@ -402,6 +402,89 @@ pub enum Commands {
         #[arg(long, value_name = "n", default_value_t = 0)]
         cache_write: u64,
     },
+
+    /// run one daemon-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON
+    WorkerObs {
+        /// the broker operation
+        #[command(subcommand)]
+        op: WorkerObsOp,
+    },
+}
+
+/// The `worker-obs` operations: the brief's OBS surface, scoped
+/// by the daemon broker to the run's stamped assignment.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum WorkerObsOp {
+    /// branch the devel package into the stamped branch project with the source repositories
+    Branch,
+    /// branch the package as a maintenance incident into the stamped branch project
+    MaintenanceBranch,
+    /// print the stamped branch project's prjconf as JSON
+    PrjconfShow,
+    /// set the stamped branch project's prjconf from a file
+    PrjconfSet {
+        /// the candidate prjconf file
+        #[arg(long, value_name = "path")]
+        from_file: String,
+    },
+    /// check the stamped branch package out under /work/checkout
+    Checkout,
+    /// commit the checkout working copy to the stamped branch project
+    Commit {
+        /// the commit message
+        #[arg(long, value_name = "text")]
+        message: String,
+    },
+    /// print the revision-bound build display for the stamped branch package as JSON
+    BuildDisplay {
+        /// the committed unexpanded source srcmd5
+        #[arg(long, value_name = "srcmd5")]
+        revision: String,
+    },
+    /// print the build log tail for one stamped branch cell as JSON
+    BuildLog {
+        /// the repository name
+        #[arg(long, value_name = "name")]
+        repository: String,
+        /// the architecture name
+        #[arg(long, value_name = "name")]
+        arch: String,
+        /// the multibuild flavor, when the cell is a flavor build
+        #[arg(long, value_name = "name")]
+        flavor: Option<String>,
+    },
+    /// rebuild one stamped branch cell
+    Rebuild {
+        /// the repository name
+        #[arg(long, value_name = "name")]
+        repository: String,
+        /// the architecture name
+        #[arg(long, value_name = "name")]
+        arch: String,
+    },
+    /// download the built RPMs of one stamped branch cell into /work/rpms
+    DownloadRpms {
+        /// the repository name
+        #[arg(long, value_name = "name")]
+        repository: String,
+        /// the architecture name
+        #[arg(long, value_name = "name")]
+        arch: String,
+    },
+    /// list the repositories of a scoped project as JSON
+    ListRepositories {
+        /// which scoped project: branch, devel, or release
+        #[arg(long, value_name = "role", value_parser = ["branch", "devel", "release"])]
+        project: String,
+    },
+    /// add the specified repository to the stamped branch project when absent
+    EnsureSpecifiedRepository,
+    /// list the source files of a scoped project package as JSON
+    SourceFiles {
+        /// which scoped project: branch, devel, or release
+        #[arg(long, value_name = "role", value_parser = ["branch", "devel", "release"])]
+        project: String,
+    },
 }
 
 /// The `freshcrab-ui` command line: defined here, beside the

@@ -32,8 +32,10 @@
 # GitHub/GitLab tokens, the Bugzilla/Redmine/Jira source keys,
 # the webhook URLs, the provider key) are injected at run time
 # via environment variables: the daemon holds the forge tokens
-# and source keys, the worker container receives only its OBS
-# instance's credentials and the model provider key.
+# and source keys, and the worker container receives only the
+# model provider key plus a per-run broker token — OBS
+# operations go through the daemon broker, so no OBS
+# credential enters the worker.
 
 # --- Pinned worker tooling -------------------------------------------------
 # Exact pins from crates.io/PyPI/npm, not distro packages: a

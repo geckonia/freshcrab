@@ -1,0 +1,52 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-worker-obs-help 1  "freshcrab-worker-obs-help 0.2.2" 
+.SH NAME
+freshcrab\-worker\-obs\-help \- Print this message or the help of the given subcommand(s)
+.SH SYNOPSIS
+\fBfreshcrab worker\-obs help\fR [\fIsubcommands\fR]
+.SH DESCRIPTION
+Print this message or the help of the given subcommand(s)
+.SH SUBCOMMANDS
+.TP
+freshcrab\-worker\-obs\-help\-branch(1)
+branch the devel package into the stamped branch project with the source repositories
+.TP
+freshcrab\-worker\-obs\-help\-maintenance\-branch(1)
+branch the package as a maintenance incident into the stamped branch project
+.TP
+freshcrab\-worker\-obs\-help\-prjconf\-show(1)
+print the stamped branch project\*(Aqs prjconf as JSON
+.TP
+freshcrab\-worker\-obs\-help\-prjconf\-set(1)
+set the stamped branch project\*(Aqs prjconf from a file
+.TP
+freshcrab\-worker\-obs\-help\-checkout(1)
+check the stamped branch package out under /work/checkout
+.TP
+freshcrab\-worker\-obs\-help\-commit(1)
+commit the checkout working copy to the stamped branch project
+.TP
+freshcrab\-worker\-obs\-help\-build\-display(1)
+print the revision\-bound build display for the stamped branch package as JSON
+.TP
+freshcrab\-worker\-obs\-help\-build\-log(1)
+print the build log tail for one stamped branch cell as JSON
+.TP
+freshcrab\-worker\-obs\-help\-rebuild(1)
+rebuild one stamped branch cell
+.TP
+freshcrab\-worker\-obs\-help\-download\-rpms(1)
+download the built RPMs of one stamped branch cell into /work/rpms
+.TP
+freshcrab\-worker\-obs\-help\-list\-repositories(1)
+list the repositories of a scoped project as JSON
+.TP
+freshcrab\-worker\-obs\-help\-ensure\-specified\-repository(1)
+add the specified repository to the stamped branch project when absent
+.TP
+freshcrab\-worker\-obs\-help\-source\-files(1)
+list the source files of a scoped project package as JSON
+.TP
+freshcrab\-worker\-obs\-help\-help(1)
+Print this message or the help of the given subcommand(s)

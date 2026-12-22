@@ -1,0 +1,49 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-help-worker-obs 1  "freshcrab-help-worker-obs 0.2.2" 
+.SH NAME
+freshcrab\-help\-worker\-obs \- run one daemon\-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON
+.SH SYNOPSIS
+\fBfreshcrab help worker\-obs\fR [\fIsubcommands\fR]
+.SH DESCRIPTION
+run one daemon\-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON
+.SH SUBCOMMANDS
+.TP
+freshcrab\-help\-worker\-obs\-branch(1)
+branch the devel package into the stamped branch project with the source repositories
+.TP
+freshcrab\-help\-worker\-obs\-maintenance\-branch(1)
+branch the package as a maintenance incident into the stamped branch project
+.TP
+freshcrab\-help\-worker\-obs\-prjconf\-show(1)
+print the stamped branch project\*(Aqs prjconf as JSON
+.TP
+freshcrab\-help\-worker\-obs\-prjconf\-set(1)
+set the stamped branch project\*(Aqs prjconf from a file
+.TP
+freshcrab\-help\-worker\-obs\-checkout(1)
+check the stamped branch package out under /work/checkout
+.TP
+freshcrab\-help\-worker\-obs\-commit(1)
+commit the checkout working copy to the stamped branch project
+.TP
+freshcrab\-help\-worker\-obs\-build\-display(1)
+print the revision\-bound build display for the stamped branch package as JSON
+.TP
+freshcrab\-help\-worker\-obs\-build\-log(1)
+print the build log tail for one stamped branch cell as JSON
+.TP
+freshcrab\-help\-worker\-obs\-rebuild(1)
+rebuild one stamped branch cell
+.TP
+freshcrab\-help\-worker\-obs\-download\-rpms(1)
+download the built RPMs of one stamped branch cell into /work/rpms
+.TP
+freshcrab\-help\-worker\-obs\-list\-repositories(1)
+list the repositories of a scoped project as JSON
+.TP
+freshcrab\-help\-worker\-obs\-ensure\-specified\-repository(1)
+add the specified repository to the stamped branch project when absent
+.TP
+freshcrab\-help\-worker\-obs\-source\-files(1)
+list the source files of a scoped project package as JSON

@@ -497,6 +497,75 @@ where
     Err(ExitCode::from(1))
 }
 
+/// Run one `worker-obs` operation through the daemon broker
+/// and print the result as JSON. A refusal or a missing broker
+/// exits non-zero with the reason on stderr.
+fn run_worker_obs(op: &freshcrab::cli::WorkerObsOp) -> ExitCode {
+    use freshcrab::cli::WorkerObsOp;
+    use freshcrab::worker_broker::{BrokerOp, ScopeProject};
+    let project = |role: &str| match role {
+        "devel" => ScopeProject::Devel,
+        "release" => ScopeProject::Release,
+        _ => ScopeProject::Branch,
+    };
+    let broker_op = match op {
+        WorkerObsOp::Branch => BrokerOp::Branch,
+        WorkerObsOp::MaintenanceBranch => BrokerOp::MaintenanceBranch,
+        WorkerObsOp::PrjconfShow => BrokerOp::PrjconfShow,
+        WorkerObsOp::PrjconfSet { from_file } => match std::fs::read_to_string(from_file) {
+            Ok(config) => BrokerOp::PrjconfSet { config },
+            Err(e) => {
+                eprintln!("worker-obs prjconf-set: cannot read {from_file}: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        WorkerObsOp::Checkout => BrokerOp::Checkout,
+        WorkerObsOp::Commit { message } => BrokerOp::Commit {
+            message: message.clone(),
+        },
+        WorkerObsOp::BuildDisplay { revision } => BrokerOp::BuildDisplay {
+            revision: revision.clone(),
+        },
+        WorkerObsOp::BuildLog {
+            repository,
+            arch,
+            flavor,
+        } => BrokerOp::BuildLog {
+            repository: repository.clone(),
+            arch: arch.clone(),
+            flavor: flavor.clone(),
+        },
+        WorkerObsOp::Rebuild { repository, arch } => BrokerOp::Rebuild {
+            repository: repository.clone(),
+            arch: arch.clone(),
+        },
+        WorkerObsOp::DownloadRpms { repository, arch } => BrokerOp::DownloadRpms {
+            repository: repository.clone(),
+            arch: arch.clone(),
+        },
+        WorkerObsOp::ListRepositories { project: role } => BrokerOp::ListRepositories {
+            project: project(role),
+        },
+        WorkerObsOp::EnsureSpecifiedRepository => BrokerOp::EnsureSpecifiedRepository,
+        WorkerObsOp::SourceFiles { project: role } => BrokerOp::SourceFiles {
+            project: project(role),
+        },
+    };
+    match freshcrab::worker_broker::call(&broker_op) {
+        Ok(result) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).unwrap_or_else(|_| "null".to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("worker-obs {}: {error}", broker_op.name());
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // The prioritize subcommand predates the clap CLI: intercept it
     // before parsing so it keeps its hand-rolled parsing. It is the
@@ -531,6 +600,13 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(err) => err.exit(),
     };
+    // The worker-obs subcommand runs inside the worker
+    // container: it needs no config, queue, or mode — the
+    // daemon broker token in the environment authorizes the
+    // one operation against the stamped assignment.
+    if let Some(freshcrab::cli::Commands::WorkerObs { op }) = &cli.command {
+        return run_worker_obs(op);
+    }
     // The daemon subcommand is detected before the hygiene branch
     // (which moves `cli.command`): the daemon shares the one-shot
     // setup below (config load, dry-run resolve, clients), so only

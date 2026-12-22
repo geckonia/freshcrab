@@ -1,0 +1,37 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-worker-obs-source-files 1  "freshcrab-worker-obs-source-files 0.2.2" 
+.SH NAME
+freshcrab\-worker\-obs\-source\-files \- list the source files of a scoped project package as JSON
+.SH SYNOPSIS
+\fBfreshcrab worker\-obs source\-files\fR [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> 
+.SH DESCRIPTION
+list the source files of a scoped project package as JSON
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<role>\fR
+which scoped project: branch, devel, or release
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+branch
+.IP \(bu 2
+devel
+.IP \(bu 2
+release
+.RE
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

@@ -1387,6 +1387,7 @@ fn collect_runs(
         };
         // Filing can stay cap-held after Podman has confirmed the worker stopped.
         if dry_run.live() {
+            crate::worker_broker::abandon(&spawn.run_id);
             crate::worker_log::stopped(&spawn.run_id);
         }
         if let Some(reason) = crash_reason {

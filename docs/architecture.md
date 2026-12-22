@@ -1142,21 +1142,32 @@ never logged.
   secrets, separate volumes for state, memory, toolstate and scratch,
   restart on failure, and a nightly update timer the operator enables
   deliberately.
-- Credentials enter the daemon process as its environment. The
-  live executor passes only the winning OBS credential form's
-  names (plain names for the default instance, per-instance
-  alias names for any other) and the agent provider key on to
-  worker containers: process-environment values by `-e NAME`,
-  `.env`-supplied values materialized into the podman child's
-  environment and passed by the same `-e NAME`, never in argv.
-  The winning form's credential file — an SSH key file with its
-  companion private key or agent socket, or a `_FILE` secret —
-  mounts read-only under `/run/secrets/freshcrab/` with its
-  variable set to the mount path. The GitHub/GitLab tokens
-  (plain and per-host names), the Gitea token, the
+- Credentials enter the daemon process as its environment and
+  stay there. The opencode worker container holds no OBS
+  credential, no geectl config, and no agent socket: OBS
+  operations go through the daemon broker (`freshcrab
+  worker-obs` over a Unix socket in the per-run workdir),
+  authorized by a per-run token scoped to the assignment
+  stamped at spawn (instance URL, package, devel project,
+  branch project) and expiring at the run deadline. A broker
+  request names no project or package; the daemon resolves
+  every coordinate from the stamp and executes the typed
+  operation with its own credential. The operation set is the
+  brief's OBS surface only — branch, prjconf, checkout,
+  commit, build display/log, rebuild, RPM download,
+  repository and source-file reads — with no filing, delete,
+  or credential-read operation. The one secret that passes to
+  the worker is the agent provider key: a process-environment
+  value by `-e NAME`, a `.env`-supplied value materialized
+  into the podman child's environment and passed by the same
+  `-e NAME`, never in argv. The GitHub/GitLab tokens (plain
+  and per-host names), the Gitea token, the
   Bugzilla/Redmine/Jira source keys and the webhook URLs stay
-  daemon-only — no forge token passes to a worker, and no other
-  secret is mounted as a file into an agent or worker sandbox.
+  daemon-only. Worker egress remains for the model provider
+  and upstream fetches; it carries no OBS credential, and
+  authenticated OBS operations exist only through the broker.
+  The provider key is the remaining readable secret in the
+  container.
 
 ## Web UI
 

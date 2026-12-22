@@ -707,10 +707,9 @@ maintenance_gitea_host: ""
 # (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD_<ALIAS>` /
 # `GEECTL_OBS_APIKEY_<ALIAS>`). An entry whose instance has no
 # client escalates instead of filing through another instance's
-# credentials. Worker containers receive the effective scope's winning
-# credential form (see Credentials) and the config file,
-# mounted read-only, so the worker's geectl reads the same
-# instances table.
+# credentials. Worker containers receive no OBS credential:
+# OBS operations go through the daemon broker scoped to the
+# resolved instance (see Credentials).
 
 # The Bugzilla search the bugwarden source polls (quicksearch text,
 # e.g. a product/component query). Empty (the default) leaves the
@@ -1780,31 +1779,12 @@ A username/password pair works the same way (`GEECTL_OBS_USERNAME` /
 `GEECTL_OBS_PASSWORD`), and a username with an SSH key file
 (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, the public key
 registered on the OBS profile) authenticates with HTTP Signature and
-no password. Host-path variables — the `_FILE` variants and the SSH
-key — never pass into a worker container by name: the daemon mounts
-the named file read-only under `/run/secrets/freshcrab/` in the
-worker and sets the variable to the mount path, scoped to the
-resolved instance like the value variables. Only the winning
-credential form's file mounts — Signature wins over Bearer,
-which wins over Basic, a password beside an SSH key is refused,
-and any variable of a configured alias set selects that alias
-scope wholesale over the plain variables, as geectl resolves
-it — the synthesized `default` instance has no alias scope, so
-stray `_DEFAULT` variables are ignored and the plain variables
-apply — so a shadowed scope's or losing form's file is neither
-mounted nor validated. The Signature key kind decides the
-private half's route into the worker: a private key file mounts
-alone (ideally a dedicated OBS-only key, mode 0600, readable by
-the worker container user, since the worker agent can read the
-mounted file); a public-key file mounts with its companion
-private key beside it when one exists (the companion must not
-be group- or other-readable), and with the agent socket when no
-companion exists; an agent fingerprint (`SHA256:...`) mounts
-the agent socket alone, the fingerprint variable itself passing
-through. The socket is the one `SSH_AUTH_SOCK` names in the
-daemon's environment, mounted read-only with the variable set
-to the mount path; no socket, or a path that is not a socket,
-fails the worker spawn closed naming both variables.
+no password. Host-path variables — the `_FILE` variants and the SSH key —
+stay in the daemon: the worker container receives no OBS
+credential name, file, agent socket, or geectl config, and OBS
+operations go through the daemon broker (see below). A
+Signature private key file therefore needs to be readable only
+by the daemon user, never by the worker container user.
 Blank geectl credentials are rejected, not read as
 unconfigured, when they are the winning form: a blank
 `GEECTL_OBS_APIKEY` with no Signature credential configured
@@ -1852,44 +1832,48 @@ The source keys are `BUGZILLA_API_KEY`, `REDMINE_API_KEY` and the
 unset reads as unconfigured: Bugzilla falls back to public reads,
 and a half-configured Jira pair reads as no credential.
 
-Host resolution and worker passthrough are different steps. On the host,
-the daemon resolves the default instance's credentials through the
-per-URL resolver above and constructs the shared OBS client with them.
-The live executor passes only the credentials the worker task reads
-into the worker container: the winning credential form's names in the
-resolved instance's effective scope — the alias scope when any alias
-variable is set, else the plain scope for the default instance, with
-Signature winning over Bearer, Bearer over Basic, and a password
-beside an SSH key refused, exactly as the credential-file mounts
-select — and the provider key derived from the configured model
-(`<PROVIDER>_API_KEY`). A shadowed scope's variables and a losing
-form's secret never pass, and neither does another instance's; the
-username passes beside a password source or SSH key, never beside
-an API key, which needs none. A blank winning credential refuses
-resolution and fails the spawn closed instead of shadowing the
-losing forms. No forge token passes: the worker task is an
-OBS package update, forge polling runs in the daemon, and the plan
-names no forge host a GitHub or GitLab token could be scoped to, so
-plain and per-host forge tokens stay in the daemon. The Gitea
-token, the Bugzilla, Redmine and Jira source keys, and the
-notification webhooks stay in the daemon the same way — including when the model prefix would
-derive `BUGZILLA_API_KEY` or `REDMINE_API_KEY` as the provider key:
-those names are reserved, no provider key passes, and the agent
-fails at its first LLM call instead of running on a daemon
-credential. Only names present with a non-blank value are passed.
-A process-environment value reaches the worker through podman's
-`-e NAME` passthrough; a value supplied by the opt-in `.env` file
-is not in the process environment to forward, so it materializes
-into the podman child's environment and passes by the same
-`-e NAME` — the value itself never enters the podman argv either
-way, and a blank `.env` provider key is dropped like a blank
-process-environment one. Host-path credential files (the SSH key,
-its companion private key, the agent socket, and the `_FILE`
-variants) reach the worker only as the read-only mounts above,
-never as a host path in the environment. The worker
-re-resolves from the names in its own environment, pinned to the URL
-the daemon resolved, as an explicit `GEECTL_OBS_URL` value on the
-container.
+Host resolution and the worker broker are different steps. On the
+host, the daemon resolves each instance's credentials through the
+per-URL resolver above and constructs its OBS clients with them.
+The opencode worker container receives no OBS credential at all:
+no `GEECTL_OBS_*` name, no credential file mount, no agent socket,
+and no geectl config mount. Instead the daemon serves a per-run
+broker on a Unix socket in the run workdir and stamps the
+assignment at spawn (resolved instance URL, package, devel
+project, branch project). The worker runs `freshcrab worker-obs
+<operation>`; the per-run token in its environment authorizes
+only the typed operations for that assignment (branch,
+maintenance-branch, prjconf-show/set, checkout, commit,
+build-display, build-log, rebuild, download-rpms,
+list-repositories, ensure-specified-repository, source-files),
+and the daemon executes them with its own credential through
+geectl's typed library. A request names no project or package, so
+a compromised worker cannot reach another project, file a submit
+request, or read the daemon credential; the token expires at the
+run deadline and stops when the container exits or the spawn is
+cleared. A daemon restart orphans the socket and the worker's
+next broker call fails closed. An unresolved branch project fails
+the spawn closed before anything is written, because the worker
+holds no credential to resolve one with.
+
+The one secret that passes is the provider key derived from the
+configured model (`<PROVIDER>_API_KEY`), present with a non-blank
+value: a process-environment value reaches the worker through
+podman's `-e NAME` passthrough; a value supplied by the opt-in
+`.env` file materializes into the podman child's environment and
+passes by the same `-e NAME` — the value itself never enters the
+podman argv either way, and a blank `.env` provider key is
+dropped like a blank process-environment one. No forge token
+passes, and neither do the Gitea token, the Bugzilla, Redmine and
+Jira source keys, or the notification webhooks — including when
+the model prefix would derive `BUGZILLA_API_KEY` or
+`REDMINE_API_KEY` as the provider key: those names are reserved,
+no provider key passes, and the agent fails at its first LLM call
+instead of running on a daemon credential. Worker egress remains
+for the model provider and upstream fetches; it carries no OBS
+credential, and authenticated OBS operations exist only through
+the broker. The provider key is the remaining readable secret in
+the container.
 
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,

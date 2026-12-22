@@ -52,17 +52,13 @@ published image.
 Create every podman secret the unit names before the first
 start: a missing secret stops the unit starting, and podman
 secrets cannot be empty. The secrets enter the daemon process
-as its environment. The live executor passes a subset on to
-worker containers as environment variables: the OBS login/API
-key (the plain names for the default instance, the selected
-instance's alias names for any other) and the agent provider
-key. The forge tokens (plain and per-host), the Gitea token,
-the Bugzilla, Redmine and Jira source keys, and the webhook
-URLs stay in the daemon process only — no forge token passes
-to a worker. Only the winning OBS credential form's file (an
-SSH key file with its companion private key or agent socket,
-or a `_FILE` secret) mounts read-only into a worker sandbox;
-no other secret is mounted as a file.
+as its environment. Worker containers receive only the agent
+provider key and a per-run broker token: OBS operations go
+through the daemon broker scoped to the run's assignment, so
+no OBS credential name, file, agent socket, or geectl config
+enters a worker. The forge tokens (plain and per-host), the
+Gitea token, the Bugzilla, Redmine and Jira source keys, and
+the webhook URLs stay in the daemon process only.
 
 The OBS login is required in one of its forms, in geectl's
 precedence order — Signature, then Bearer, then Basic. With a
