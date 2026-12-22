@@ -13271,8 +13271,8 @@ impl Queue {
 
     /// Record a gate run on the unlabeled entry for `package` and, when the
     /// run is GREEN, bind the build and review sub-records for the
-    /// stamped tree: the build kind is `obs` (the executor's OBS
-    /// build of the branch tree was green) and the review is the
+    /// stamped tree: the build kind is `obs` (the daemon-read OBS
+    /// build state of the branch tree) and the review is the
     /// executor's adversarial audit, bound by `review_sha256` (the
     /// sha of the audited plan) to the tree's 12-hex prefix. The
     /// RPM sub-record is not set here: the daemon records no local
@@ -13320,11 +13320,20 @@ impl Queue {
                 return GateRecord::LeftUntouched;
             };
             let tree = stamp.tree.clone();
-            // The build and the adversarial audit are the
-            // executor's attested steps: the daemon did not read
-            // the OBS build state or run the grader here, so both
-            // sub-records stamp attested, never proven.
-            entry.record_gate_build_stamped("obs", EvidenceProvenance::Attested);
+            // The build sub-record stamps proven only when the
+            // run's build-summary leg is a daemon-proven Pass (the
+            // daemon read OBS build state itself); a run whose
+            // build leg rests on attestation stamps attested. The
+            // adversarial audit is the grader's attested step: the
+            // daemon did not run the grader, so the review
+            // sub-record stamps attested, never proven.
+            let build_provenance = run
+                .results
+                .iter()
+                .find(|result| result.check == crate::gates::GateCheck::BuildSummary)
+                .filter(|result| result.outcome == crate::gates::CheckOutcome::Pass)
+                .map_or(EvidenceProvenance::Attested, |result| result.provenance);
+            entry.record_gate_build_stamped("obs", build_provenance);
             entry.record_gate_review_stamped(
                 &tree[..12],
                 review_sha256,

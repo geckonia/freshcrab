@@ -12379,7 +12379,7 @@ mod delta_watch_tests {
         }
     }
 
-    /// The two-file tree the gate stamps read (mirrors the
+    /// The branch tree the gate stamps read (mirrors the
     /// dispatcher's own fixture): the md5s of the 2.0 branch bytes
     /// `pin_changelog` pins, never empty-file hashes — the changelog
     /// gate verifies the validated bytes against the stamped hashes
@@ -12394,6 +12394,10 @@ mod delta_watch_tests {
             (
                 format!("{package}.changes"),
                 crate::worker::obs_content_md5(&changelog_branch_changes()),
+            ),
+            (
+                format!("{package}-2.0.tar.gz"),
+                crate::worker::obs_content_md5("tarball"),
             ),
         ])
     }
@@ -23919,7 +23923,7 @@ pub(crate) mod tests {
     }
 
     // The maintenance fixture, mirroring worker.rs's: the spec and
-    // changes files the gate reads, and the two-file tree it stamps.
+    // changes files the gate reads, and the branch tree it stamps.
     fn changelog_spec(version: &str) -> String {
         format!(
             "Name:           foo\nVersion:        {version}\nRelease:        0\nSummary:        Foo test package\nLicense:        MIT\nSource0:        foo-{version}.tar.gz\n\n%description\nFoo test package.\n\n%changelog\n"
@@ -23951,6 +23955,10 @@ pub(crate) mod tests {
                 (
                     "foo.changes".to_string(),
                     crate::worker::obs_content_md5(&branch_changes),
+                ),
+                (
+                    "foo-1.9.tar.gz".to_string(),
+                    crate::worker::obs_content_md5("tarball"),
                 ),
             ]),
         );

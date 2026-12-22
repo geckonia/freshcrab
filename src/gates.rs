@@ -32,10 +32,8 @@
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
 //! `spec-header`, `spec-comments`, `patch-tags` — plus two
-//! daemon-side attestation checks, `branch-attestation` and
-//! `adversarial-audit`, which keep the executor's branch and
-//! adversarial-audit attestations mandatory independently of
-//! template text (see below). Sixteen red-able checks in all.
+//! daemon-side checks, `branch-attestation` and
+//! `adversarial-audit`. Sixteen red-able checks in all.
 //! Four checks are absent from the inventory, and the inventory
 //! is pinned to the merged skill state: `changes-patches` is
 //! not a gate check — the patch-mention rule is rule V4
@@ -99,7 +97,11 @@ use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry};
 use geectl::changelog::validate::ValidationReport;
 use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
-use geectl::validators::{ChangelogInputs, ChangelogValidator, EffectivePackage, ValidationCtx};
+use geectl::validators::{
+    ChangelogInputs, ChangelogValidator, CopyrightHolderValidator, EffectivePackage, Severity,
+    SourceFilesValidator, SourceValidator, ValidationCtx, VersionDowngradeValidator,
+    target_kind_for,
+};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::path::Path;
@@ -785,6 +787,371 @@ fn local_spec_version(local: &PackageSnapshot) -> Option<String> {
         .and_then(|(_, text)| parse_spec_version(text))
 }
 
+/// The daemon-computed gate evidence for one completed plan: the
+/// exact branch listing the stamp binds, the hash-verified local
+/// snapshot read from that listing, the filing target's snapshot
+/// when one exists, and the outcomes the daemon already computed
+/// itself (changelog validation, the OBS build-state read, the
+/// pinned spec-cleaner run). The worker's claimed steps are not
+/// evidence here: only the two attested legs (adversarial audit,
+/// rpmcrab spec notices) read a claim, passed as plain booleans.
+pub struct DaemonGateEvidence<'a> {
+    /// The exact branch listing: file name to content hash.
+    pub listing: &'a BTreeMap<String, String>,
+    /// The local snapshot (spec + changes) verified against the
+    /// listing, or `None` when it could not be read or the branch
+    /// moved between reads: every snapshot leg then reads Unknown.
+    pub local: Option<&'a PackageSnapshot>,
+    /// The filing target's snapshot, when the target carries one.
+    pub target: Option<&'a PackageSnapshot>,
+    /// The filing target's project, for the version-downgrade
+    /// rule's target kind. `None` leaves that rule unjudged.
+    pub target_project: Option<&'a str>,
+    /// The daemon-run changelog validation outcome.
+    pub changelog: CheckOutcome,
+    /// The daemon-read OBS build-state outcome
+    /// ([`build_gate_outcome`] over the gateway read, or Unknown
+    /// when the read failed).
+    pub build: CheckOutcome,
+    /// The daemon-run pinned spec-cleaner outcome
+    /// ([`spec_cleaner_outcome`]).
+    pub spec_cleaner: CheckOutcome,
+}
+
+/// The effective package the typed validators judge: every name in
+/// the exact listing, with the snapshot's bytes for the files the
+/// daemon read (spec + changes) and no bytes for the rest — the
+/// source-files validator judges names and spec entries, never
+/// tarball bytes. Link and service-generated entries are not
+/// committed sources and stay out; the `_service` definition
+/// itself stays in, so generated-source resolution can see it.
+fn listing_package(
+    listing: &BTreeMap<String, String>,
+    local: &PackageSnapshot,
+) -> EffectivePackage {
+    let pairs = listing
+        .keys()
+        .filter(|name| name.as_str() != "_link" && !name.starts_with("_service:"))
+        .map(|name| {
+            let content = local.files.get(name).cloned().unwrap_or_default();
+            (name.clone(), content)
+        })
+        .collect();
+    EffectivePackage::new(pairs)
+}
+
+/// The `source_validator` outcome, computed by the daemon through
+/// geectl's typed validators — copyright holder, source files,
+/// version downgrade — over the exact listing and snapshot. An
+/// error finding is Fail; warnings alone pass (the registry's own
+/// severity contract: a warning is reported, an error refuses).
+/// The changelog validator is the separate `changelog-validate`
+/// leg and the source-URL download comparison does not run here:
+/// the daemon holds no downloader or committed-bytes input for it,
+/// so that rule stays unjudged rather than attested. A missing
+/// snapshot is Unknown, never Pass.
+fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
+    let Some(local) = evidence.local else {
+        return CheckOutcome::Unknown {
+            reason: "no verified branch snapshot to validate".to_string(),
+        };
+    };
+    if !local.files.keys().any(|name| name.ends_with(".spec")) {
+        return CheckOutcome::Unknown {
+            reason: "branch snapshot carries no spec to validate".to_string(),
+        };
+    }
+    let new_files = listing_package(evidence.listing, local);
+    let base_files = evidence
+        .target
+        .map(|target| EffectivePackage::new(snapshot_pairs(target)));
+    let ctx = ValidationCtx {
+        target_kind: evidence.target_project.map(target_kind_for),
+        ..ValidationCtx::default()
+    };
+    let findings: Vec<_> = [
+        &CopyrightHolderValidator as &dyn SourceValidator,
+        &SourceFilesValidator,
+        &VersionDowngradeValidator,
+    ]
+    .iter()
+    .flat_map(|validator| validator.validate(&new_files, base_files.as_ref(), ctx))
+    .collect();
+    let errors: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.severity == Severity::Error)
+        .collect();
+    if errors.is_empty() {
+        return CheckOutcome::Pass;
+    }
+    let pairs: Vec<(String, String)> = errors
+        .iter()
+        .map(|finding| (finding.rule.to_string(), finding.message.clone()))
+        .collect();
+    CheckOutcome::Fail {
+        reason: fail_reason(&pairs, &[]),
+    }
+}
+
+/// The `download_files` outcome from the exact listing: the
+/// service-generated download output is present
+/// (`_service:download_files:<file>` entries), or the package
+/// carries no download service output to prove and its committed
+/// sources are the source-files leg's judgement. A `_service`
+/// definition with no generated download output and a source that
+/// resolves to no committed file is Unknown — the download the
+/// filing depends on is not proven — never an attested Pass.
+fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
+    let Some(local) = evidence.local else {
+        return CheckOutcome::Unknown {
+            reason: "no verified branch snapshot to judge download output".to_string(),
+        };
+    };
+    if evidence
+        .listing
+        .keys()
+        .any(|name| name.starts_with("_service:download_files:"))
+    {
+        return CheckOutcome::Pass;
+    }
+    if !evidence.listing.contains_key("_service") {
+        return CheckOutcome::Pass;
+    }
+    // A service definition exists but generated no download
+    // output in the listing: proven only when every spec source
+    // already resolves to a committed file (the source-files
+    // validator's own judgement over the same listing).
+    let new_files = listing_package(evidence.listing, local);
+    let unresolved = SourceFilesValidator
+        .validate(&new_files, None, ValidationCtx::default())
+        .iter()
+        .any(|finding| finding.rule == "source-entry-unresolved");
+    if unresolved {
+        CheckOutcome::Unknown {
+            reason: "service definition present but no download_files output in the branch listing and a source resolves to no committed file".to_string(),
+        }
+    } else {
+        CheckOutcome::Pass
+    }
+}
+
+/// The build legs' outcome from the OBS build state the daemon
+/// read itself through the gateway: a non-dirty succeeded cell
+/// proves the spec parsed, `%prep` ran and the build summary is
+/// determined; every settled cell failed, unresolvable or broken
+/// with none succeeded is Fail, whatever the worker claimed; no
+/// cells, or only unsettled (scheduled, building, dirty) cells,
+/// is Unknown — not proven, never filed on. A mixed matrix passes
+/// this leg: the submitter's parity (devel) and 1:1 (maintenance)
+/// judges remain the filing authority over broken cells, so a
+/// pre-existing broken cell is not re-judged stricter here.
+pub fn build_gate_outcome(results: &geectl::obs::BuildResults) -> CheckOutcome {
+    let mut succeeded = false;
+    let mut settled_failed = false;
+    for cell in &results.results {
+        if cell.dirty {
+            continue;
+        }
+        for status in &cell.statuses {
+            match status.code.as_str() {
+                "succeeded" => succeeded = true,
+                "failed" | "unresolvable" | "broken" => settled_failed = true,
+                _ => {}
+            }
+        }
+    }
+    if succeeded {
+        CheckOutcome::Pass
+    } else if settled_failed {
+        CheckOutcome::Fail {
+            reason: "OBS build state read by the daemon: no succeeded cell, settled cells failed"
+                .to_string(),
+        }
+    } else {
+        CheckOutcome::Unknown {
+            reason: "OBS build state read by the daemon carries no settled cell".to_string(),
+        }
+    }
+}
+
+/// Runs the pinned spec-cleaner over one spec's exact bytes and
+/// judges whether full mode would change it. The daemon image
+/// carries the pinned tool beside the worker tooling; a host
+/// without it reads Unknown, never an attested fallback.
+pub trait SpecCleanerRunner {
+    /// Pass when full-mode spec-cleaner leaves `spec_text`
+    /// byte-identical, Fail when it would rewrite it, Unknown
+    /// when the tool cannot run or errors.
+    fn check(&self, spec_name: &str, spec_text: &str) -> CheckOutcome;
+}
+
+/// The system spec-cleaner: `spec-cleaner -i --remove-groups
+/// --suse-copyright` over a temp copy of the exact snapshot spec,
+/// byte-compared after. The spec name is reduced to its file name
+/// inside a fresh temp dir, so a crafted name cannot escape it.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+pub struct SystemSpecCleaner;
+
+/// The shared system spec-cleaner runner.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+pub static SYSTEM_SPEC_CLEANER: SystemSpecCleaner = SystemSpecCleaner;
+
+impl SpecCleanerRunner for SystemSpecCleaner {
+    fn check(&self, spec_name: &str, spec_text: &str) -> CheckOutcome {
+        let Some(file_name) = std::path::Path::new(spec_name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.ends_with(".spec"))
+        else {
+            return CheckOutcome::Unknown {
+                reason: format!("spec name {spec_name:?} names no spec file"),
+            };
+        };
+        let dir = match tempfile::tempdir().map_err(|e| CheckOutcome::Unknown {
+            reason: format!("cannot stage spec for spec-cleaner: {e}"),
+        }) {
+            Ok(dir) => dir,
+            Err(outcome) => return outcome,
+        };
+        let path = dir.path().join(file_name);
+        if let Err(err) = std::fs::write(&path, spec_text) {
+            return CheckOutcome::Unknown {
+                reason: format!("cannot stage spec for spec-cleaner: {err}"),
+            };
+        }
+        let mut child = match std::process::Command::new("spec-cleaner")
+            .args(["-i", "--remove-groups", "--suse-copyright"])
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                return CheckOutcome::Unknown {
+                    reason: format!("pinned spec-cleaner cannot run on this host: {err}"),
+                };
+            }
+        };
+        // Bounded wait: a hung tool is Unknown, never a wedged gate.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return CheckOutcome::Unknown {
+                        reason: "pinned spec-cleaner did not finish within 120s".to_string(),
+                    };
+                }
+                Err(err) => {
+                    return CheckOutcome::Unknown {
+                        reason: format!("pinned spec-cleaner wait failed: {err}"),
+                    };
+                }
+            }
+        };
+        if !status.success() {
+            return CheckOutcome::Unknown {
+                reason: format!("pinned spec-cleaner exited {status} on the branch spec"),
+            };
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(cleaned) if cleaned == spec_text => CheckOutcome::Pass,
+            Ok(_) => CheckOutcome::Fail {
+                reason: "daemon-run spec-cleaner full mode would rewrite the branch spec"
+                    .to_string(),
+            },
+            Err(err) => CheckOutcome::Unknown {
+                reason: format!("cannot read spec-cleaner output: {err}"),
+            },
+        }
+    }
+}
+
+/// The spec-cleaner family outcome over the verified snapshot:
+/// the snapshot's spec judged by `runner`. No snapshot or no spec
+/// is Unknown.
+pub fn spec_cleaner_outcome(
+    runner: &dyn SpecCleanerRunner,
+    local: Option<&PackageSnapshot>,
+) -> CheckOutcome {
+    let Some(local) = local else {
+        return CheckOutcome::Unknown {
+            reason: "no verified branch snapshot to clean".to_string(),
+        };
+    };
+    let Some((name, text)) = local.files.iter().find(|(name, _)| name.ends_with(".spec")) else {
+        return CheckOutcome::Unknown {
+            reason: "branch snapshot carries no spec to clean".to_string(),
+        };
+    };
+    runner.check(name, text)
+}
+
+/// The gate outcomes for a completed plan, daemon-computed from
+/// the exact checked tree: every leg the daemon can judge reads
+/// Pass only on daemon evidence and carries `proven` provenance,
+/// whatever the worker claimed. The two residual attested legs —
+/// `adversarial-audit` and `spec-notices` — read Pass only on the
+/// executor's attested step and carry `attested`; unattested they
+/// read Unknown and the run stays NOT-PROVEN. `branch-attestation`
+/// is proven by construction here: the daemon itself read the
+/// exact branch tree this evidence binds.
+pub fn daemon_gate_outcomes(
+    evidence: DaemonGateEvidence<'_>,
+    adversarial_audit_attested: bool,
+    rpmcrab_attested: bool,
+) -> Vec<GateOutcome> {
+    let attested_or_unknown = |check: GateCheck, attested: bool, step: &str| {
+        if attested {
+            GateOutcome::attested(check, CheckOutcome::Pass)
+        } else {
+            GateOutcome::attested(
+                check,
+                CheckOutcome::Unknown {
+                    reason: format!("no {step} attested by the executor"),
+                },
+            )
+        }
+    };
+    let source_validator = source_validator_outcome(&evidence);
+    let download_files = download_files_outcome(&evidence);
+    vec![
+        GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass),
+        GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
+        GateOutcome::proven(GateCheck::SkillScripts, CheckOutcome::Pass),
+        GateOutcome::proven(GateCheck::ParseSurface, CheckOutcome::Pass),
+        GateOutcome::proven(GateCheck::SourceValidator, source_validator),
+        GateOutcome::proven(GateCheck::DownloadFiles, download_files),
+        GateOutcome::proven(GateCheck::Rpmspec, evidence.build.clone()),
+        GateOutcome::proven(GateCheck::Prep, evidence.build.clone()),
+        GateOutcome::proven(GateCheck::SpecCleaner, evidence.spec_cleaner.clone()),
+        GateOutcome::proven(GateCheck::ChangelogValidate, evidence.changelog),
+        GateOutcome::proven(GateCheck::BranchAttestation, CheckOutcome::Pass),
+        attested_or_unknown(
+            GateCheck::AdversarialAudit,
+            adversarial_audit_attested,
+            "adversarial-audit step",
+        ),
+        GateOutcome::proven(
+            GateCheck::ChangesRange,
+            CheckOutcome::Note {
+                detail: "one entry".to_string(),
+            },
+        ),
+        GateOutcome::proven(GateCheck::BuildSummary, evidence.build),
+        attested_or_unknown(GateCheck::SpecNotices, rpmcrab_attested, "rpmcrab step"),
+        GateOutcome::proven(GateCheck::SpecHeader, evidence.spec_cleaner.clone()),
+        GateOutcome::proven(GateCheck::SpecComments, evidence.spec_cleaner.clone()),
+        GateOutcome::proven(GateCheck::PatchTags, evidence.spec_cleaner),
+    ]
+}
+
 /// Why a pool PR may not open: the skill's refusal set, plus the
 /// no-double-filing refusals. No production path constructs one
 /// yet: the daemon evaluates none of the local-worktree guards
@@ -1072,6 +1439,254 @@ mod tests {
     fn with_outcome(results: &mut [GateOutcome], check: GateCheck, outcome: CheckOutcome) {
         let position = results.iter().position(|r| r.check == check).unwrap();
         results[position].outcome = outcome;
+    }
+
+    fn daemon_evidence<'a>(
+        listing: &'a BTreeMap<String, String>,
+        local: Option<&'a PackageSnapshot>,
+        build: CheckOutcome,
+        spec_cleaner: CheckOutcome,
+    ) -> DaemonGateEvidence<'a> {
+        DaemonGateEvidence {
+            listing,
+            local,
+            target: None,
+            target_project: Some("openSUSE:Factory"),
+            changelog: CheckOutcome::Pass,
+            build,
+            spec_cleaner,
+        }
+    }
+
+    fn clean_listing_and_snapshot() -> (BTreeMap<String, String>, PackageSnapshot) {
+        let spec = "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\n\n%description\nFoo.\n";
+        let listing = BTreeMap::from([
+            ("foo.spec".to_string(), "a".repeat(32)),
+            ("foo.changes".to_string(), "b".repeat(32)),
+            ("foo-2.0.tar.gz".to_string(), "c".repeat(32)),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([
+                ("foo.spec".to_string(), spec.to_string()),
+                ("foo.changes".to_string(), "entry".to_string()),
+            ]),
+        };
+        (listing, local)
+    }
+
+    #[test]
+    fn daemon_gate_agreement_is_green_with_only_residual_attested() {
+        // Daemon evidence clean and the two attested legs claimed:
+        // GREEN, and the only attested checks are the named
+        // residuals — every daemon-computable leg is proven.
+        let (listing, local) = clean_listing_and_snapshot();
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        ));
+        assert_eq!(run.verdict, GateVerdict::Green, "{run:?}");
+        assert_eq!(
+            run.attested_checks(),
+            vec!["adversarial-audit", "spec-notices"]
+        );
+        assert_eq!(run.provenance(), EvidenceProvenance::Attested);
+    }
+
+    #[test]
+    fn daemon_gate_forged_build_claim_recomputes_red() {
+        // Worker claims every step; the daemon build-state read
+        // says settled-failed. The claim is not evidence: RED.
+        let (listing, local) = clean_listing_and_snapshot();
+        let build = build_gate_outcome(&geectl::obs::BuildResults {
+            state: None,
+            results: vec![geectl::obs::BuildResult {
+                project: "home:u:branches:foo-2.0".to_string(),
+                repository: "openSUSE_Factory".to_string(),
+                arch: "x86_64".to_string(),
+                code: "published".to_string(),
+                state: "published".to_string(),
+                dirty: false,
+                details: None,
+                statuses: vec![geectl::obs::PackageBuildStatus {
+                    package: "foo".to_string(),
+                    code: "failed".to_string(),
+                    details: None,
+                }],
+            }],
+        });
+        assert!(matches!(build, CheckOutcome::Fail { .. }), "{build:?}");
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(&listing, Some(&local), build, CheckOutcome::Pass),
+            true,
+            true,
+        ));
+        assert_eq!(
+            run.failed_checks(),
+            vec!["rpmspec", "prep", "build-summary"]
+        );
+    }
+
+    #[test]
+    fn daemon_gate_forged_spec_and_source_claims_recompute_red() {
+        // Spec-cleaner would rewrite the exact spec, and the
+        // listing carries no tarball the spec sources: both legs
+        // Fail on daemon evidence despite a full claim.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.remove("foo-2.0.tar.gz");
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Fail {
+                    reason: "would rewrite".to_string(),
+                },
+            ),
+            true,
+            true,
+        ));
+        assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
+        assert!(run.failed_checks().contains(&"spec-cleaner"), "{run:?}");
+        assert!(run.failed_checks().contains(&"spec-header"), "{run:?}");
+        assert!(run.failed_checks().contains(&"patch-tags"), "{run:?}");
+    }
+
+    #[test]
+    fn daemon_gate_missing_snapshot_is_not_proven_never_attested_pass() {
+        // Moved/missing identity: no verified snapshot, so the
+        // snapshot legs read Unknown proven — a full worker claim
+        // cannot stamp them.
+        let (listing, _local) = clean_listing_and_snapshot();
+        let spec = spec_cleaner_outcome(&SystemSpecCleaner, None);
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(&listing, None, CheckOutcome::Pass, spec),
+            true,
+            true,
+        ));
+        match &run.verdict {
+            GateVerdict::NotProven { unproven } => {
+                for check in [
+                    GateCheck::SourceValidator,
+                    GateCheck::DownloadFiles,
+                    GateCheck::SpecCleaner,
+                ] {
+                    assert!(unproven.contains(&check), "{check:?} in {unproven:?}");
+                }
+            }
+            other => panic!("expected NOT-PROVEN, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn daemon_gate_unattested_residuals_stay_not_proven() {
+        // Daemon legs clean but no audit/rpmcrab claim: NOT-PROVEN
+        // naming only the residuals; daemon legs still Pass proven.
+        let (listing, local) = clean_listing_and_snapshot();
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            false,
+            false,
+        );
+        for result in &outcomes {
+            if matches!(
+                result.check,
+                GateCheck::AdversarialAudit | GateCheck::SpecNotices
+            ) {
+                assert!(matches!(result.outcome, CheckOutcome::Unknown { .. }));
+                assert_eq!(result.provenance, EvidenceProvenance::Attested);
+            } else if result.check.is_red_able() {
+                assert_eq!(result.outcome, CheckOutcome::Pass, "{:?}", result.check);
+                assert_eq!(result.provenance, EvidenceProvenance::Proven);
+            }
+        }
+        let run = evaluate_gate(outcomes);
+        assert!(matches!(run.verdict, GateVerdict::NotProven { .. }));
+    }
+
+    #[test]
+    fn build_gate_outcome_settled_states() {
+        let cell = |code: &str, dirty: bool| geectl::obs::BuildResults {
+            state: None,
+            results: vec![geectl::obs::BuildResult {
+                project: "p".to_string(),
+                repository: "openSUSE_Factory".to_string(),
+                arch: "x86_64".to_string(),
+                code: "published".to_string(),
+                state: "published".to_string(),
+                dirty,
+                details: None,
+                statuses: vec![geectl::obs::PackageBuildStatus {
+                    package: "foo".to_string(),
+                    code: code.to_string(),
+                    details: None,
+                }],
+            }],
+        };
+        assert_eq!(
+            build_gate_outcome(&cell("succeeded", false)),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            build_gate_outcome(&cell("unresolvable", false)),
+            CheckOutcome::Fail { .. }
+        ));
+        assert!(matches!(
+            build_gate_outcome(&cell("scheduled", false)),
+            CheckOutcome::Unknown { .. }
+        ));
+        // A dirty succeeded cell is the previous build's state.
+        assert!(matches!(
+            build_gate_outcome(&cell("succeeded", true)),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            build_gate_outcome(&geectl::obs::BuildResults {
+                state: None,
+                results: vec![],
+            }),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn download_files_service_without_output_is_unknown() {
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.remove("foo-2.0.tar.gz");
+        listing.insert("_service".to_string(), "d".repeat(32));
+        let outcome = download_files_outcome(&daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        ));
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        listing.insert(
+            "_service:download_files:foo-2.0.tar.gz".to_string(),
+            "e".repeat(32),
+        );
+        assert_eq!(
+            download_files_outcome(&daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            )),
+            CheckOutcome::Pass
+        );
     }
 
     #[test]

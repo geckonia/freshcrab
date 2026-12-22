@@ -7682,6 +7682,10 @@ mod tests {
                 "foo.changes".to_string(),
                 crate::worker::gitea_blob_sha(&branch_changes),
             ),
+            (
+                "foo-1.9.tar.gz".to_string(),
+                crate::worker::gitea_blob_sha("tarball"),
+            ),
         ]));
         let executor = CompletedExecutor;
         let worker = crate::worker::Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
