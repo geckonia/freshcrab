@@ -82,13 +82,16 @@ report_only: true
 # restart.
 testing: false
 
-# Dry-run mode: when true, nothing is filed and no queue state is
-# written — the watcher, queue, dispatcher and worker only print what
-# they WOULD do. The one write that still happens is the Repology
-# collector's daily counter and dump cache beside the queue file,
-# updated by the polls themselves. Overridable by --dry-run / --live
-# on the command line and by the FRESHCRAB_DRY_RUN env var. A config
-# reload may turn it on, never off: going live takes a restart.
+# Dry-run mode: when true, nothing is filed and no live state file is
+# written — preview state persists to the .dry-run shadow fork beside
+# the live queue/budget/auth-breaker/Repology state, and status/API/CLI
+# show that preview. Shadow is never adopted into live. Overridable by
+# --dry-run / --live and by the FRESHCRAB_DRY_RUN env var. A config
+# reload may turn it on, never off: on a live daemon the dry gate
+# engages at once (would-do, no live writes) but the shadow preview
+# persists only after a restart into the shadow namespace; going
+# live takes a restart. Live state paths must not end in .dry-run
+# (that suffix names the shadow namespace).
 dry_run: true
 
 # The OBS home project the worker branches into (e.g.

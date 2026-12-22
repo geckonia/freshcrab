@@ -607,19 +607,24 @@ pub struct Config {
     /// Report-only mode: the watcher runs and the dispatcher does not.
     /// This gates ONLY the dispatcher — the watcher still enqueues, and
     /// in live mode the queue state file is still written (the queue is
-    /// the watcher's staging state, not a filing). `dry_run` is the flag
-    /// that prevents all writes. Default: true. A config reload may
-    /// turn it on, never off: leaving report-only takes a restart
-    /// (see `ModeBoundary`).
+    /// the watcher's staging state, not a filing). `dry_run` is
+    /// the flag that keeps writes out of live state: they land
+    /// in the shadow preview instead. Default: true. A config
+    /// reload may turn it on, never off: leaving report-only
+    /// takes a restart (see `ModeBoundary`).
     pub report_only: bool,
-    /// Dry-run mode: when true, nothing is written or filed; components
-    /// print what they WOULD do. Default true (the watcher
+    /// Dry-run mode: when true, nothing live is written or filed;
+    /// state mutations land in the `.dry-run` shadow preview and
+    /// external actions are planned. Default true (the watcher
     /// is report-only anyway). Overridable by `--dry-run` / `--live` and
     /// by the `FRESHCRAB_DRY_RUN` env var. A config reload may turn
     /// it on, never off: going live takes a restart, with the
     /// explicit `--live` / `FRESHCRAB_DRY_RUN=false` startup
     /// override or a config that already says `dry_run: false` at
-    /// startup (see `ModeBoundary`).
+    /// startup (see `ModeBoundary`). The state namespace is the
+    /// startup fork: turning it on over a live daemon engages
+    /// the dry gate (would-do, no live writes) and the shadow
+    /// preview persists only after a restart into it.
     pub dry_run: bool,
     /// Testing mode: when true, the daemon does the real work and
     /// files nothing — the submitter holds every filing for human
@@ -4174,6 +4179,11 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
 /// and the explicit flag/env overrides are the operator's
 /// deliberate choice; a config file edit alone never flips a
 /// running daemon live. Every other field reloads as written.
+/// The boundary moves the operating gate only: the state
+/// namespace (live or `.dry-run` shadow fork) is fixed at
+/// startup, so a dry-on reload over a live daemon stops
+/// filing and live writes at once while the shadow preview
+/// persists only after a restart into that namespace.
 #[derive(Debug, Clone)]
 pub struct ModeBoundary {
     dry_run_override: Option<bool>,

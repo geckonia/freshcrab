@@ -241,11 +241,12 @@ fn save_and_load_roundtrip() {
 }
 
 #[test]
-fn dry_run_add_and_save_write_nothing() {
+fn dry_run_on_live_store_writes_nothing() {
     let path = tmp_path();
     let mut q = Queue::open(&path).unwrap();
     let dry_run = DryRun::new(true);
-    // The dedup decision is printed, nothing is added, nothing is saved.
+    // A dry call against the live store records the would-do and
+    // mutates nothing; the plan names the shadow path.
     assert!(
         q.add(
             QueueEntry::new(
@@ -265,11 +266,12 @@ fn dry_run_add_and_save_write_nothing() {
     assert!(q.entries().is_empty());
     q.save(&dry_run).unwrap();
     assert!(!Path::new(&path).exists());
+    assert!(!Path::new(&format!("{path}.dry-run")).exists());
     assert_eq!(
         dry_run.plan(),
         vec![
             "[dry-run] would: enqueue foo 1.9 -> 2.0 (source: repology)".to_string(),
-            format!("[dry-run] would: write queue state file {path}"),
+            format!("[dry-run] would: write queue state file {path}.dry-run"),
         ]
     );
     let _ = fs::remove_file(&path);

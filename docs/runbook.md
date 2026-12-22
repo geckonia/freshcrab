@@ -297,16 +297,17 @@ by the UI on bridge deployments. The
 item page carries the priority form for updater entries and
 review records alike, posting to `POST /api/priority` with
 the session or loopback CSRF header (Basic needs none) like the decision forms. In dry-run
-the decisions validate and report would-do instead of
-writing. Escalated items carry an interactive-review form
+the decisions record into the shadow preview with `-shadow`
+labels; a mode/namespace mismatch answers 409 and records
+nothing. Escalated items carry an interactive-review form
 on their item page — the escalation reason and time, the
 handoff options (or a free-text answer) for updater
 entries, approve/decline/dismiss for review records —
 recording through the same endpoints; non-escalated items
 expose no decision actions. The form binds by fingerprint
 hash, so a stale page refuses as a stale question instead of
-deciding a re-escalated question. In dry-run the form shows
-the simulated outcome and records nothing. From the CLI,
+deciding a re-escalated question. In dry-run the form records
+the simulated outcome in the shadow preview. From the CLI,
 `freshcrab decide --instance <instance>` names the entry when
 a package exists on several instances (`--instance ''` is
 the default instance); without it an ambiguous package
@@ -1008,7 +1009,7 @@ The daemon reads its config from `--config` (`freshcrab daemon --config d.yaml`,
 
 Dry-run is the default, like the one-shot path: the daemon polls and plans but files nothing until it starts live — `--live` / `FRESHCRAB_DRY_RUN=false`, or `dry_run: false` already in the config at startup. A live run needs a finite observer budget — `token_cap` and/or `money_cap_micros` in the `observer:` section — and refuses to start without one. The kill switch (`kill_switch: true`) pauses the loop: nothing is polled or filed, and the daemon sleeps and re-checks each cycle.
 
-The mode boundary: a config reload may move only toward safe, never away from it. `dry_run`, `report_only`, `kill_switch`, and `testing` may turn on on reload but not off; the review stages may turn off but not on. The daemon loop and the API share one boundary, so a safe window either side observes binds both, however the file flips between a cycle and a request. Once a reload has moved toward safe, a later edit cannot move back — going live, leaving report-only, lifting the kill switch, ending testing, or enabling a review stage takes a restart, where the startup config and the explicit flag/env overrides are the deliberate choice. A refused flip is logged (`config reload refused to move away from safe mode …`) and the effective mode is served in the API config view (`mode`, `report_only`, `testing`, `dry_run`, `kill_switch`, `config_error`). Changing the observer budget caps (`token_cap`, `money_cap_micros`), prices, or the action-unit estimate is picked up on the next cycle, like other config changes. `budget_file` needs a restart: the ledger file is fixed at startup, so switching files mid-run would split the month's spend across two ledgers. Other config changes — forges, priorities, poll interval, review-action caps — are picked up on the next cycle.
+The mode boundary: a config reload may move only toward safe, never away from it. `dry_run`, `report_only`, `kill_switch`, and `testing` may turn on on reload but not off; the review stages may turn off but not on. The daemon loop and the API share one boundary, so a safe window either side observes binds both, however the file flips between a cycle and a request. Once a reload has moved toward safe, a later edit cannot move back — going live, leaving report-only, lifting the kill switch, ending testing, or enabling a review stage takes a restart, where the startup config and the explicit flag/env overrides are the deliberate choice. A refused flip is logged (`config reload refused to move away from safe mode …`) and the effective mode is served in the API config view (`mode`, `report_only`, `testing`, `dry_run`, `kill_switch`, `config_error`; `dry_run` labels the snapshot namespace, `mode` the operating gate, so a dry-on reload over a live store serves `dry_run: false` with `mode: dry-run` until the restart into the shadow namespace). Changing the observer budget caps (`token_cap`, `money_cap_micros`), prices, or the action-unit estimate is picked up on the next cycle, like other config changes. `budget_file` needs a restart: the ledger file is fixed at startup, so switching files mid-run would split the month's spend across two ledgers. Other config changes — forges, priorities, poll interval, review-action caps — are picked up on the next cycle.
 
 Each dispatched action unit also reserves observer budget before the worker runs, and commits its estimated spend when the unit finishes — so the budget covers the work, not just the per-cycle headroom probe. The estimate comes from the `observer:` section: `action_unit_model` (the model the unit runs on, priced under `prices`) plus `action_unit_estimate_input_tokens` / `action_unit_estimate_output_tokens` (the tokens one unit is estimated to cost). A nonzero estimate needs a priced model, or the config fails at load. The `prices:` values are hand-written by the lab, copied from the provider's published pricing page — there is no price table in the repo, no provider fetch, and no default price. A nonzero spend for a model with no price fails at cost time as well; zero-token records cost nothing and need no price. With no estimate configured the reservations are still taken, but hold nothing and record no spend.
 
@@ -1030,17 +1031,46 @@ observer:
 ## Dry-run
 
 Dry-run is the default, and it is global: one mode governs the
-watcher, the queue, the dispatcher, and the worker. In dry-run
-nothing is written or filed anywhere — the watcher polls the collectors
-and prints what it WOULD queue (package, Factory version, newest
-upstream version, collector source), the queue evaluates the dedup
-rules and prints the decision for each candidate (would-enqueue /
-would-skip + reason), and the dispatcher and worker print the full
-plan for each queued entry (the update steps, the SR description, the
-one `.changes` entry, and the exact SR payload — source/target
-project and package, the full request XML) and take no action. Every
-mutating operation goes through the single dry-run guard
-(`src/dry_run.rs`); every component consults it before mutating state.
+watcher, the queue, the dispatcher, and the worker. Dry-run persists preview state to the `.dry-run` shadow fork beside
+the live files (`queue.json.dry-run`, `budget.json.dry-run`, the
+auth-breaker shadow, and `repology.dry-run/` for the Repology counter
+and dump). Live state files are never written by dry-run and shadow
+state is never adopted into live. A dry writer reseeds the queue and
+budget shadow from live at startup; status, the API, and CLI operator
+actions read and record the shadow preview with explicit labels.
+Filing, dispatch, handover publication, notifications, and deletions
+stay blocked as would-do. A fresh live Repology dump may be read
+through; downloads land only in shadow. Explicit operator config
+edits (scope apply, priority override) still write the config file:
+they are config edits, not queue state. Running live and dry daemons
+in parallel is possible (separate locks) but presents credentials and
+consumes Repology quota twice. The namespace is fixed at startup:
+a config reload may turn dry-run on over a live daemon (the gate
+engages at once — would-do, no live writes, API mutations answer
+409) but the shadow preview persists only after a restart into
+the shadow namespace, and turning dry-run off always takes a
+restart.
+
+Live state paths must not end in `.dry-run`: that suffix names the
+shadow namespace, and startup refuses such a path. A dry writer
+takes the shadow writer lock before reseeding, so a second dry
+writer fails instead of clobbering the running preview; the queue
+comparisons sidecars seed with the queue shadow. Shadow seeding
+and merging fail closed: a non-regular or dangling state file is
+refused instead of read as missing or empty, a Repology shadow
+seed failure blocks Repology for the day in that process instead
+of granting a fresh quota, an auth-breaker trip for the current
+credential is never discarded for a later trip for a different
+one, and a state mutation whose mode does not match the store
+namespace is refused in both directions. `freshcrab status`
+selects its namespace from `FRESHCRAB_DRY_RUN` or the config (the
+`--dry-run`/`--live` flags are refused there), reads the shadow
+when present, otherwise shows live bytes as the preview, and
+writes nothing. The env var selects even when the config is
+unreadable; without it, an unreadable config reads live. API mutations whose mode does not match the
+store namespace answer 409; restart to change mode. Planned
+review actions and preview grace record in the shadow history
+and count toward preview caps, so a re-run does not re-plan them.
 
 The mode resolves as CLI flag > env var > config file:
 
@@ -1055,7 +1085,7 @@ For the daemon the mode boundary applies on top of this resolution: a config rel
 The effective mode is logged loudly at startup:
 
 ```
-=== freshcrab DRY-RUN mode: no changes will be made ===
+=== freshcrab DRY-RUN mode: no live changes will be made; state writes go to the .dry-run shadow ===
 ```
 
 or, in live mode:
@@ -1203,8 +1233,8 @@ works it: `freshcrab heartbeat <package-or-reference>` with
 `--instance`. Report at every step boundary and at least every 10
 minutes inside a long step; a bare heartbeat with no flags is a
 keep-alive that refreshes the progress timestamp only. Heartbeat
-writes are dry-run by default — pass `--live` before `heartbeat`
-to write. The daemon judges liveness on the heartbeat (no
+writes are dry-run by default and land in the shadow preview —
+pass `--live` before `heartbeat` to write live. The daemon judges liveness on the heartbeat (no
 heartbeat for 30 minutes means stale) and the takeover on the
 content: a lock whose heartbeat continues but whose content is
 unchanged for an hour escalates for human judgment with the frozen
@@ -1215,8 +1245,9 @@ progress-signal section in `docs/architecture.md`.
 
 A worker freshcrab did not spawn — an external watcher, a
 handover worker — drives the queue through the same store the
-daemon owns. All three commands are dry-run by default; pass
-`--live` before the subcommand to write. Bad input exits 2.
+daemon owns. All three commands are dry-run by default and
+record in the shadow preview; pass `--live` before the
+subcommand to write live. Bad input exits 2.
 
 Record a board transition:
 
@@ -1236,8 +1267,9 @@ takes at most 10 choices. A `blocked` event on a `done` or
 `escalated` entry is refused. A decision resolves through
 `decide`, never through `event` — there is no `--resolve` flag.
 The command prints `<package> <old>→<new>: <event>` on success;
-in dry-run mode it prints `would record event: <package>
-<old>→<new>: <event>` instead of recording. Every accepted
+in dry-run mode it records into the shadow preview and prints
+`recorded in dry-run shadow: event: <package> <old>→<new>: <event>`.
+Every accepted
 transition appends to the entry's event journal, visible in
 `status --json` and on the item page.
 
@@ -1287,8 +1319,19 @@ exits 0 when idle and 1 when work is in flight (an
 `in_progress` entry with a live lock, or a spawn record with
 no lock) or when the store is missing or unreadable and idle
 cannot be proven; `--json` prints
-`{"in_flight": bool, "entries": [...], "verdict": {...}}`.
+`{"in_flight": bool, "entries": [...], "verdict": {...},
+"shadow": bool, "queue_path": path}` (the fail-closed form
+adds `error`).
 Both read the store only, so they survive a container restart.
+In dry-run mode (`FRESHCRAB_DRY_RUN` or config `dry_run`) status
+reads the `.dry-run` shadow fork instead — every surface labels
+it: the text view and the `--in-flight` text answer carry a
+shadow banner, and both JSON forms (`--json` and
+`--in-flight --json`) carry `"shadow": true` and the shadow
+queue path — seeding nothing on
+disk: a missing shadow previews the live seed in memory and is
+not a missing store, while missing both shadow and live seed
+degrades the verdict like a missing live store.
 
 Metered collection resumes after an interruption on the daemon or a
 one-shot run: both carry the same budget observer and ledger, and a

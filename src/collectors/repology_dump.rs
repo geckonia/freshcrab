@@ -233,6 +233,12 @@ const MAX_META_BYTES: u64 = 64 * 1024;
 
 fn read_bounded_string(path: &Path) -> Option<String> {
     use std::io::Read as _;
+    // A non-regular meta file (a FIFO would block the open)
+    // reads as no meta, so the dump re-downloads or fails
+    // closed instead of hanging.
+    if !path.metadata().is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     // Bound the raw bytes before decoding: a multi-byte
     // character spanning the cutoff must read as oversized,
@@ -709,6 +715,11 @@ fn scan_dump_bounded<R: std::io::BufRead>(
 }
 
 fn scan_file(path: &Path) -> Result<HashMap<String, Candidate>, HttpError> {
+    if !path.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(HttpError::Other(
+            "repology dump open failed: not a regular file".to_string(),
+        ));
+    }
     let file = std::fs::File::open(path)
         .map_err(|e| HttpError::Other(format!("repology dump open failed: {e}")))?;
     let decoder = zstd::stream::read::Decoder::new(file)
@@ -789,8 +800,18 @@ fn lock_dump(dir: &Path) -> Result<std::fs::File, HttpError> {
 /// it can publish the replacement only after the reader's scan has
 /// failed, instead of sleeping and hoping the reader was scheduled
 /// inside the window.
-fn invalidate_dump_with_hook(dir: &Path, scanned: DumpIdentity, on_invalidate: &mut dyn FnMut()) {
+fn invalidate_dump_with_hook(
+    dir: &Path,
+    shadow: bool,
+    scanned: DumpIdentity,
+    on_invalidate: &mut dyn FnMut(),
+) {
     on_invalidate();
+    // A shadow dir swapped for a symlink since construction
+    // must not let the delete land in the live dir it aliases.
+    if shadow && crate::dry_run::validate_shadow_dir(dir).is_err() {
+        return;
+    }
     let Ok(_lock) = lock_dump(dir) else {
         return;
     };
@@ -811,8 +832,9 @@ fn fresh_dump(dir: &Path, generation: &str) -> Option<(PathBuf, String)> {
         return None;
     }
     let len = std::fs::metadata(dir.join(DUMP_FILE))
-        .map(|m| m.len())
-        .ok()?;
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())?;
     if len != meta.size {
         return None;
     }
@@ -876,6 +898,10 @@ fn is_corrupt_dump_error(error: &HttpError) -> bool {
 struct ScanCache {
     map: Option<(String, Arc<HashMap<String, Candidate>>)>,
     failure: Option<(String, DumpIdentity, HttpError)>,
+    /// A corrupt read-through (live) dump identity rejected in
+    /// dry-run: never deleted, never served again this process;
+    /// the next lookup downloads into the shadow instead.
+    rejected_read: Option<DumpIdentity>,
 }
 
 type DumpCache = Arc<Mutex<ScanCache>>;
@@ -900,6 +926,11 @@ fn lock_cache(cache: &DumpCache) -> MutexGuard<'_, ScanCache> {
 pub struct RepologyDump<'a> {
     http: &'a dyn HttpClient,
     state_dir: Option<PathBuf>,
+    /// Dry-run read-through dir (live cache): a fresh dump there
+    /// is served read-only, avoiding a duplicate multi-GB shadow
+    /// download; downloads/invalidation only ever touch
+    /// `state_dir` (the shadow).
+    read_dir: Option<PathBuf>,
     cache: DumpCache,
 }
 
@@ -908,6 +939,43 @@ impl<'a> RepologyDump<'a> {
         RepologyDump {
             http,
             state_dir,
+            read_dir: None,
+            cache: Arc::new(Mutex::new(ScanCache::default())),
+        }
+    }
+
+    /// Dry-run dump: write/download only in `shadow_dir`, serve a
+    /// fresh live dump from `live_dir` read-only when present.
+    pub fn shadow(http: &'a dyn HttpClient, live_dir: PathBuf, shadow_dir: PathBuf) -> Self {
+        // A shadow dir that cannot be created as a real
+        // directory (a planted symlink aliasing the live dir
+        // included) is logged and dropped: downloads and
+        // invalidation then fail closed, and only a fresh live
+        // dump reads through. Keeping the aliased path would
+        // write and delete live files as if they were shadow.
+        let state_dir = match crate::dry_run::ensure_shadow_dir(&shadow_dir) {
+            Ok(()) => Some(shadow_dir),
+            Err(e) => {
+                eprintln!("cannot use repology dry-run shadow dump dir: {e}");
+                None
+            }
+        };
+        RepologyDump {
+            http,
+            state_dir,
+            read_dir: Some(live_dir),
+            cache: Arc::new(Mutex::new(ScanCache::default())),
+        }
+    }
+
+    /// Read-only dump for a gate/namespace mismatch: a fresh
+    /// live dump reads through, downloads and invalidation
+    /// write neither namespace (no state dir at all).
+    pub fn read_only(http: &'a dyn HttpClient, live_dir: PathBuf) -> Self {
+        RepologyDump {
+            http,
+            state_dir: None,
+            read_dir: Some(live_dir),
             cache: Arc::new(Mutex::new(ScanCache::default())),
         }
     }
@@ -988,8 +1056,27 @@ impl<'a> RepologyDump<'a> {
                     // cannot be fixed by re-downloading the same
                     // dump, so that file stays and the failure is
                     // remembered below.
-                    if let (Some(dir), Some(scanned)) = (&self.state_dir, scanned) {
-                        invalidate_dump_with_hook(dir, scanned, on_invalidate);
+                    if let Some(scanned) = scanned {
+                        if let Some(dir) = &self.state_dir
+                            && path.parent() == Some(dir.as_path())
+                        {
+                            invalidate_dump_with_hook(
+                                dir,
+                                self.read_dir.is_some(),
+                                scanned,
+                                on_invalidate,
+                            );
+                        } else {
+                            // Read-through live dump: never delete
+                            // it in dry-run; reject this identity
+                            // and download into the shadow next.
+                            // Remembered even with no writable
+                            // state dir (shadow creation failed,
+                            // or the read-only mismatch fallback):
+                            // without it every fallback rescans
+                            // the same broken dump.
+                            lock_cache(&self.cache).rejected_read = Some(scanned);
+                        }
                     }
                 } else if let Some(scanned) = scanned {
                     // A structural failure is deterministic for this
@@ -1032,20 +1119,51 @@ impl<'a> RepologyDump<'a> {
     /// replacement published after its scan.
     fn ensure_dump(&self, generation: &str) -> Result<(PathBuf, String), HttpError> {
         let Some(dir) = &self.state_dir else {
+            // No usable shadow dir (refused at construction):
+            // a fresh live dump still reads through, downloads
+            // fail closed.
+            if let Some(read_dir) = &self.read_dir
+                && let Some(fresh) = fresh_dump(read_dir, generation)
+                && lock_cache(&self.cache).rejected_read != dump_identity(&fresh.0)
+            {
+                return Ok(fresh);
+            }
             return Err(HttpError::Other(
                 "repology dump fallback has no state directory".to_string(),
             ));
         };
+        // A shadow dir swapped for a symlink since construction
+        // is not served as shadow and never downloaded into:
+        // only the live read-through may still answer.
+        let shadow_ok = self.read_dir.is_none() || crate::dry_run::validate_shadow_dir(dir).is_ok();
         // A fresh cached dump needs no lock: serve it even when
         // the state dir is read-only and no lock file can be
         // created there. Anything else takes the lock and rechecks
         // under it, so two concurrent cold lookups still share one
         // download.
-        if let Some(fresh) = fresh_dump(dir, generation) {
+        if shadow_ok && let Some(fresh) = fresh_dump(dir, generation) {
             return Ok(fresh);
+        }
+        if let Some(read_dir) = &self.read_dir
+            && let Some(fresh) = fresh_dump(read_dir, generation)
+            && lock_cache(&self.cache).rejected_read != dump_identity(&fresh.0)
+        {
+            return Ok(fresh);
+        }
+        if !shadow_ok {
+            return Err(HttpError::Other(format!(
+                "repology dry-run shadow dump dir {} is not a directory; refusing to use it",
+                dir.display()
+            )));
         }
         let _lock = lock_dump(dir)?;
         if let Some(fresh) = fresh_dump(dir, generation) {
+            return Ok(fresh);
+        }
+        if let Some(read_dir) = &self.read_dir
+            && let Some(fresh) = fresh_dump(read_dir, generation)
+            && lock_cache(&self.cache).rejected_read != dump_identity(&fresh.0)
+        {
             return Ok(fresh);
         }
         let meta_path = dir.join(DUMP_META_FILE);
@@ -2217,6 +2335,107 @@ mod tests {
         assert!(dir.path().join(DUMP_META_FILE).exists());
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(http.gets().len(), 1);
+    }
+
+    fn seed_dump(dir: &std::path::Path, body: &[u8]) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(DUMP_FILE), body).unwrap();
+        let meta = serde_json::json!({
+            "date": dump_generation_date_now(),
+            "size": body.len(),
+        });
+        std::fs::write(
+            dir.join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shadow_dump_serves_fresh_live_dump_read_only() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        let shadow = dir.path().join("shadow");
+        seed_dump(&live, &compress(&fixture_sql()));
+        let live_bytes = std::fs::read(live.join(DUMP_FILE)).unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::shadow(&http, live.clone(), shadow.clone());
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(http.gets().len(), 0, "fresh live dump needs no download");
+        assert!(!shadow.join(DUMP_FILE).exists(), "no shadow copy written");
+        assert_eq!(std::fs::read(live.join(DUMP_FILE)).unwrap(), live_bytes);
+    }
+
+    #[test]
+    fn shadow_dump_rejects_corrupt_live_dump_and_downloads_to_shadow() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        let shadow = dir.path().join("shadow");
+        let garbage = vec![0x7fu8; 64];
+        seed_dump(&live, &garbage);
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::shadow(&http, live.clone(), shadow.clone());
+        assert!(dump.lookup("tmux").is_err());
+        // Corrupt live dump is never deleted by dry-run.
+        assert_eq!(std::fs::read(live.join(DUMP_FILE)).unwrap(), garbage);
+        // Next lookup downloads into the shadow only.
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(http.gets().len(), 1);
+        assert!(shadow.join(DUMP_FILE).exists());
+        assert_eq!(std::fs::read(live.join(DUMP_FILE)).unwrap(), garbage);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_dump_symlinked_shadow_dir_never_writes_live() {
+        // A planted symlink aliasing the shadow dump dir onto
+        // the live dir must not let invalidation or download
+        // delete or overwrite the live dump.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        let garbage = vec![0x7fu8; 64];
+        seed_dump(&live, &garbage);
+        let shadow = dir.path().join("repology.dry-run");
+        std::os::unix::fs::symlink(&live, &shadow).unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::shadow(&http, live.clone(), shadow);
+        let first = dump.lookup("tmux").unwrap_err();
+        // The corrupt identity is remembered even though the
+        // shadow dir was refused (no writable state dir): the
+        // second fallback answers without rescanning the same
+        // broken live dump.
+        let second = dump.lookup("tmux").unwrap_err();
+        assert!(
+            second.to_string().contains("no state directory"),
+            "second lookup must not rescan the rejected dump: first={first} second={second}"
+        );
+        assert_eq!(http.gets().len(), 0);
+        assert_eq!(std::fs::read(live.join(DUMP_FILE)).unwrap(), garbage);
+    }
+
+    #[test]
+    fn read_only_dump_rejects_corrupt_live_dump_without_rescan() {
+        // Gate/namespace mismatch fallback: fresh live dump
+        // reads through, a corrupt one is rejected by identity
+        // and never rescanned or deleted, nothing downloads.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        let garbage = vec![0x7fu8; 64];
+        seed_dump(&live, &garbage);
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::read_only(&http, live.clone());
+        assert!(dump.lookup("tmux").is_err());
+        let second = dump.lookup("tmux").unwrap_err();
+        assert!(
+            second.to_string().contains("no state directory"),
+            "{second}"
+        );
+        assert_eq!(http.gets().len(), 0);
+        assert_eq!(std::fs::read(live.join(DUMP_FILE)).unwrap(), garbage);
     }
 
     #[test]

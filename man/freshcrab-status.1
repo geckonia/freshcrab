@@ -19,13 +19,13 @@ rows shown per instance (default 40; 0 = uncapped). Declines take at most half t
 check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
 .TP
 \fB\-\-json\fR
-print the store\-read JSON document instead of the live view: open items in the board\*(Aqs open shape, counts, the budget with its attribution breakdown, the in\-flight answer, the paths read, and a verdict (ok, or degraded with reasons); no live forge scan; exit 1 when degraded
+print the store\-read JSON document instead of the live view: open items in the board\*(Aqs open shape, counts, the budget with its attribution breakdown, the in\-flight answer, the paths read, a verdict (ok, or degraded with reasons), and the namespace read (`shadow` and `queue_path`: in dry\-run the document previews the `.dry\-run` shadow fork); no live forge scan; exit 1 when degraded
 .TP
 \fB\-\-packages\-file\fR \fI<path>\fR
 check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
 .TP
 \fB\-\-in\-flight\fR
-answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live or when the queue store is missing or unreadable and idle cannot be proven; store\-read only, so the answer survives a container restart
+answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live or when the queue store is missing or unreadable and idle cannot be proven; store\-read only, so the answer survives a container restart; in dry\-run the answer reads the `.dry\-run` shadow preview and labels it (JSON `shadow`/`queue_path`, text banner)
 .TP
 \fB\-\-maintainer\fR \fI<login>\fR
 check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too

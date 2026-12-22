@@ -9,9 +9,10 @@
 //! concurrency limit and the daily SR cap), drives each through the
 //! worker, and prints the dispatch report as JSON. Dry-run mode
 //! (default true) is global: the watcher polls the collectors and
-//! prints what it WOULD queue, the queue evaluates the dedup rules and
-//! prints the decision for each candidate, and the dispatcher logs the
-//! would-do plan and the exact SR payload and files nothing. The
+//! records what it WOULD queue in the shadow preview, the queue
+//! evaluates the dedup rules against the preview, and the
+//! dispatcher logs the would-do plan and the exact SR payload and
+//! files nothing. The
 //! effective mode is resolved as CLI flag (`--dry-run` / `--live`) >
 //! env var (`FRESHCRAB_DRY_RUN`) > config (`dry_run`) and is logged
 //! loudly at startup. All plan output goes to stderr, so stdout stays
@@ -241,6 +242,81 @@ fn refuse_operator_unused(
                 ("review_decide", review_decide_reason),
                 ("testing", testing_reason),
                 ("no_testing", testing_reason),
+            ],
+        )
+    })
+}
+
+/// The unused-flag row for `worker-obs`: the broker client is
+/// live-only — the daemon broker executes the operation live
+/// against the assignment stamped at spawn, so there is no
+/// would-do preview an explicit dry-run selection could select.
+/// `--dry-run` is refused, and so is a `FRESHCRAB_DRY_RUN` that
+/// selects dry-run (an invalid value fails closed, like the
+/// mode resolve); `--live` is the one consumed mode flag: it
+/// states the live-only contract and outranks the env var, like
+/// the flag > env precedence everywhere else. A bare invocation
+/// proceeds: the broker token is the authorization, and the
+/// daemon only serves the broker on the live executor path, so
+/// the global dry-run default has nothing to preview here.
+/// Every other top-level flag is refused too: the client reads
+/// no config, queue store, or ruleset, records no decision, and
+/// takes no scope or testing mode.
+fn refuse_worker_obs_unused(
+    matches: &clap::ArgMatches,
+    cli: &Cli,
+    env_dry_run: Option<String>,
+) -> Option<ExitCode> {
+    if let Some(code) = refuse_unused(
+        cli.dry_run,
+        "dry-run",
+        "worker-obs",
+        "worker-obs is live-only: the daemon broker executes the operation live against the stamped assignment, with no would-do preview",
+    ) {
+        return Some(code);
+    }
+    if !cli.live
+        && let Some(value) = env_dry_run.filter(|v| !v.trim().is_empty())
+    {
+        match parse_env_bool(&value) {
+            Some(true) => {
+                eprintln!(
+                    "FRESHCRAB_DRY_RUN selects dry-run, but worker-obs is live-only: the daemon broker executes the operation live against the stamped assignment, with no would-do preview; pass --live to override the env var"
+                );
+                return Some(ExitCode::from(2));
+            }
+            Some(false) => {}
+            None => {
+                eprintln!(
+                    "invalid FRESHCRAB_DRY_RUN value: {value:?} (expected true/false/1/0/yes/no)"
+                );
+                return Some(ExitCode::from(2));
+            }
+        }
+    }
+    refuse_unused_flag(
+        matches,
+        "config",
+        "worker-obs",
+        "worker-obs reads no freshcrab config; the broker token authorizes the operation",
+    )
+    .or_else(|| {
+        refuse_scope_flags(
+            matches,
+            "worker-obs",
+            "the operation is scoped by the stamped assignment",
+        )
+    })
+    .or_else(|| {
+        refuse_unused_flags(
+            matches,
+            "worker-obs",
+            &[
+                ("queue", "worker-obs reads no queue store"),
+                ("review_ruleset", "worker-obs reads no ruleset"),
+                ("review_decide", "worker-obs records no human decision"),
+                ("testing", "worker-obs files nothing itself"),
+                ("no_testing", "worker-obs files nothing itself"),
             ],
         )
     })
@@ -526,10 +602,19 @@ fn main() -> ExitCode {
         Err(err) => err.exit(),
     };
     // The worker-obs subcommand runs inside the worker
-    // container: it needs no config, queue, or mode — the
-    // daemon broker token in the environment authorizes the
-    // one operation against the stamped assignment.
+    // container: it needs no config or queue — the daemon
+    // broker token in the environment authorizes the one
+    // operation against the stamped assignment. It is
+    // live-only, so the unused-flag row refuses an explicit
+    // dry-run selection (flag or env) and every other
+    // top-level flag it does not consume, before the broker
+    // is contacted; `--live` is consumed.
     if let Some(freshcrab::cli::Commands::WorkerObs { op }) = &cli.command {
+        if let Some(code) =
+            refuse_worker_obs_unused(&matches, &cli, std::env::var("FRESHCRAB_DRY_RUN").ok())
+        {
+            return code;
+        }
         return run_worker_obs(op);
     }
     // The daemon subcommand is detected before the hygiene branch
@@ -635,7 +720,10 @@ fn main() -> ExitCode {
             &matches,
             "status",
             &[
-                ("dry_run", "the view is read-only"),
+                (
+                    "dry_run",
+                    "status reads the shadow when FRESHCRAB_DRY_RUN or config dry_run selects it; the flag does not select a namespace",
+                ),
                 ("review_ruleset", "the view takes no review ruleset"),
                 ("review_decide", "record decisions with the one-shot path"),
                 ("testing", "the view is read-only"),
@@ -1378,8 +1466,9 @@ fn main() -> ExitCode {
     // daemon re-resolves the config-sourced value every cycle, so
     // the CLI/env override is kept alongside the resolved mode:
     // Some(v) when the CLI or env fixed the mode at startup, None
-    // when the config decides it (a reload may move it only
-    // toward safe; leaving dry-run takes a restart).
+    // when the config decides it (a reload may move the gate
+    // only toward safe; leaving dry-run takes a restart, and
+    // the state namespace opened here never switches).
     let env_dry_run = std::env::var("FRESHCRAB_DRY_RUN").ok();
     let dry_run_override = cli_dry_run.or_else(|| env_dry_run.as_deref().and_then(parse_env_bool));
     let dry_run = match resolve_dry_run(cli_dry_run, env_dry_run, config.dry_run) {
@@ -1422,8 +1511,9 @@ fn main() -> ExitCode {
     // an operator action on local state, not a pipeline stage, so
     // it runs before the kill switch like --review-decide: a paused
     // pipeline must not block healing a stuck entry. Only unreadable
-    // waits are cleared — a live wait is never shortened. Dry-run
-    // by default: pass --live before clear-backoff to write.
+    // waits are cleared — a live wait is never shortened.
+    // Dry-run by default writes the shadow preview; pass
+    // --live before clear-backoff to write live.
     if let Some(package) = &clear_backoff_package {
         let outcome = match run_queue_action(
             &queue_path,
@@ -1494,7 +1584,9 @@ fn main() -> ExitCode {
             },
             stamp_key: stamp_key.clone(),
         };
-        let would_message = format!("would stage {verdict} verdict for {reference} ({instance})");
+        let would_message = format!(
+            "recorded in dry-run shadow: staged {verdict} verdict for {reference} ({instance})"
+        );
         let did_message = format!("staged {verdict} verdict for {reference} ({instance})");
         return run_review_record_action(
             &queue_path,
@@ -1528,8 +1620,9 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         };
-        let would_message =
-            format!("would record human decision {decision} on {reference} ({instance})");
+        let would_message = format!(
+            "recorded in dry-run shadow: human decision {decision} on {reference} ({instance})"
+        );
         let did_message = format!("recorded human decision {decision} on {reference} ({instance})");
         return run_review_record_action(
             &queue_path,
@@ -1601,7 +1694,7 @@ fn main() -> ExitCode {
             };
             if dry_run.enabled() {
                 eprintln!(
-                    "would record graduation decision for {package} (fingerprint {fingerprint})"
+                    "recorded in dry-run shadow: graduation decision for {package} (fingerprint {fingerprint})"
                 );
             } else if graduated {
                 eprintln!("recorded graduation for {package}; it files live in testing runs");
@@ -1633,7 +1726,9 @@ fn main() -> ExitCode {
             Err(code) => return code,
         };
         if dry_run.enabled() {
-            eprintln!("would record handoff decision for {package} (fingerprint {fingerprint})");
+            eprintln!(
+                "recorded in dry-run shadow: handoff decision for {package} (fingerprint {fingerprint})"
+            );
         } else {
             match outcome {
                 freshcrab::queue::HandoffDecisionOutcome::Unparked => {
@@ -1661,11 +1756,12 @@ fn main() -> ExitCode {
 
     // Record one board event (`event`): an operator action on
     // the queue store, like decide — it runs after the dry-run
-    // mode resolves. Dry-run by default: pass --live before event
-    // to write. The backend prints the board's line; a store
-    // error exits 1, the input errors were refused at detection
-    // (exit 2). A dry run prints the would-do form of the line,
-    // so its output never reads as a recorded transition.
+    // mode resolves. Dry-run by default writes the shadow
+    // preview; pass --live before event to write live. The
+    // backend prints the board's line; a store error exits 1,
+    // the input errors were refused at detection (exit 2). A
+    // dry run prints the shadow-recorded form of the line, so
+    // its output never reads as a live transition.
     if let Some((
         package,
         to,
@@ -1701,7 +1797,7 @@ fn main() -> ExitCode {
         ) {
             Ok(line) => {
                 if dry_run.enabled() {
-                    println!("would record event: {line}");
+                    println!("recorded in dry-run shadow: event: {line}");
                 } else {
                     println!("{line}");
                 }
@@ -1728,7 +1824,7 @@ fn main() -> ExitCode {
         ) {
             Ok(()) => {
                 if dry_run.enabled() {
-                    eprintln!("would claim {package} for {worker}");
+                    eprintln!("recorded in dry-run shadow: claimed {package} for {worker}");
                 } else {
                     eprintln!("claimed {package} for {worker}");
                 }
@@ -1742,9 +1838,9 @@ fn main() -> ExitCode {
     // (`record-tokens`): an operator action on the budget ledger,
     // like event on the queue store. The observer initializes
     // with the config's budget settings — the daemon's bootstrap,
-    // so a missing ledger is created instead of failing the
-    // first record; a rollover saves in live mode (the load
-    // takes the dry-run guard). An unpriced model errors
+    // so a missing ledger is created in the selected namespace
+    // instead of failing the first record; dry-run records in
+    // the shadow ledger. An unpriced model errors
     // (exit 1): the watcher must use a priced model.
     if let Some((package, step, model, backend, input, output, cache_read, cache_write)) =
         record_tokens_args
@@ -1766,7 +1862,7 @@ fn main() -> ExitCode {
             Ok(cost) => {
                 if dry_run.enabled() {
                     eprintln!(
-                        "would record {input} input + {output} output + {cache_read} cache-read + {cache_write} cache-write tokens for {package} ({step})"
+                        "recorded in dry-run shadow: {input} input + {output} output + {cache_read} cache-read + {cache_write} cache-write tokens for {package} ({step})"
                     );
                 } else {
                     eprintln!(
@@ -1790,8 +1886,9 @@ fn main() -> ExitCode {
     // The target resolves as an updater entry by package first,
     // then as a review record by reference; `--instance` pins the
     // lookup to one instance, and an ambiguous target without one
-    // is refused, never guessed. Dry-run by default: pass --live
-    // before heartbeat to write.
+    // is refused, never guessed. Dry-run by default writes the
+    // shadow preview; pass --live before heartbeat to write
+    // live.
     if let Some((
         target,
         step,
@@ -1808,17 +1905,22 @@ fn main() -> ExitCode {
         // touches the backend's liveness file under the queue's
         // handover dir, so the backend-down check reads the
         // watcher, not the age of unclaimed handovers. Dry-run
-        // logs the would-do like every other heartbeat write;
-        // `--live` before heartbeat writes.
+        // touches the shadow handover directory, like every
+        // other heartbeat write lands in the shadow preview;
+        // `--live` before heartbeat writes live.
         if let Some(watcher) = watcher {
             let backend = match watcher.as_str() {
                 "muse" => freshcrab::config::AgentBackend::Muse,
                 "external" => freshcrab::config::AgentBackend::External,
                 _ => unreachable!("--watcher values are validated by Clap"),
             };
-            let handover_dir = match Queue::open_read(&queue_path) {
+            let handover_dir = match Queue::open_read_for_mode(&queue_path, &dry_run) {
                 Ok(store) => match store.data_dir() {
-                    Ok(dir) => dir.join("handover"),
+                    Ok(dir) => dir.join(if dry_run.enabled() {
+                        "handover.dry-run"
+                    } else {
+                        "handover"
+                    }),
                     Err(e) => {
                         eprintln!("cannot resolve queue data dir for watcher liveness: {e}");
                         return ExitCode::from(1);
@@ -1829,18 +1931,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            if dry_run.enabled() {
-                eprintln!(
-                    "would record watcher liveness for {} in {}",
-                    watcher,
-                    handover_dir.display()
-                );
-                return ExitCode::from(0);
-            }
             return match freshcrab::handover::touch_watcher_liveness(&handover_dir, backend) {
                 Ok(()) => {
                     eprintln!(
-                        "recorded watcher liveness for {} in {}",
+                        "recorded watcher liveness{} for {} in {}",
+                        if dry_run.enabled() {
+                            " in dry-run shadow"
+                        } else {
+                            ""
+                        },
                         watcher,
                         handover_dir.display()
                     );
@@ -1880,7 +1979,7 @@ fn main() -> ExitCode {
             gate_stamp_gitea_head_sha,
             pending_filing,
         };
-        match Queue::open_read(&queue_path) {
+        match Queue::open_read_for_mode(&queue_path, &dry_run) {
             Ok(mut store) => {
                 // An updater entry by package first: the live
                 // executor reports the update it is running. The
@@ -1939,11 +2038,11 @@ fn main() -> ExitCode {
                     },
                 };
                 if let Some(updater_instance) = updater_instance {
-                    // The store call logs the would-do and returns Ok
-                    // in dry-run without checking the lock, so the
-                    // arm checks it first: a dry-run report on an
-                    // unlocked entry errors, like the review-record
-                    // path, instead of exiting 0.
+                    // The arm checks the lock first, so a report
+                    // on an unlocked entry errors with this
+                    // message, like the review-record path,
+                    // instead of entering the guarded-save retry.
+                    // Dry-run reports land in the shadow preview.
                     if store
                         .entries()
                         .iter()
@@ -2073,7 +2172,7 @@ fn main() -> ExitCode {
         // a restart lifting it cannot file them unreviewed.
         let mut drain_failed = false;
         if dry_run.live() {
-            match Queue::open(&queue_path) {
+            match Queue::open_for_mode(&queue_path, &dry_run) {
                 Ok(mut queue) => {
                     let filing_alias = freshcrab::pipeline::filing_alias();
                     let (direct, forwards) =
@@ -2108,17 +2207,19 @@ fn main() -> ExitCode {
         return ExitCode::from(u8::from(drain_failed));
     }
 
-    if config.report_only
-        && dry_run.live()
-        && daemon_config.is_none()
-        && let Ok(mut queue) = Queue::open(&queue_path)
-    {
-        let filing_alias = freshcrab::pipeline::filing_alias();
-        let (direct, forwards) = queue.drain_hold_pending(&dry_run, filing_alias.as_deref());
-        if direct + forwards > 0
-            && let Err(e) = queue.save(&dry_run)
-        {
-            eprintln!("report-only drain hold save failed: {e}");
+    if config.report_only && dry_run.live() && daemon_config.is_none() {
+        match Queue::open_for_mode(&queue_path, &dry_run) {
+            Ok(mut queue) => {
+                let filing_alias = freshcrab::pipeline::filing_alias();
+                let (direct, forwards) =
+                    queue.drain_hold_pending(&dry_run, filing_alias.as_deref());
+                if direct + forwards > 0
+                    && let Err(e) = queue.save(&dry_run)
+                {
+                    eprintln!("report-only drain hold save failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("report-only drain hold failed: {e}"),
         }
     }
 
@@ -2256,7 +2357,11 @@ fn main() -> ExitCode {
     // queue file. Only a path with no parent at all keeps the
     // in-memory limiter and a disabled dump fallback.
     if let Some(dir) = freshcrab::watcher::repology_state_dir(&queue_path) {
-        watcher = watcher.with_repology_state_dir(dir);
+        // One-shot: the queue opens for this same mode below
+        // (and the daemon builds its own watcher per cycle
+        // with the store namespace), so gate and namespace
+        // match by construction here.
+        watcher = watcher.with_repology_state_dir(dir, dry_run.enabled());
     }
     // Upstream confirmation presents the configured forge
     // tokens: unauthenticated GitHub reads cap at 60/hour and
@@ -2280,7 +2385,7 @@ fn main() -> ExitCode {
             testing_override,
         );
     }
-    let mut queue = match Queue::open(&queue_path) {
+    let mut queue = match Queue::open_for_mode(&queue_path, &dry_run) {
         Ok(queue) => queue,
         Err(e) => {
             eprintln!("{e}");
@@ -2331,8 +2436,8 @@ fn main() -> ExitCode {
             // pass (--packages, --packages-file, --maintainer) does not overwrite it — its counts
             // cover only the scoped packages, and the view would
             // read a partial pass as the last cycle. The save
-            // persists the record; in dry-run the save is a no-op,
-            // so nothing is recorded.
+            // persists the record; in dry-run it persists in the
+            // shadow preview.
             // The final save persists the queue, including the
             // mutations the mid-run discovery/delta saves failed
             // to persist: a successful save clears the save_failed
@@ -3097,10 +3202,12 @@ fn report_resolution_error(e: &str) {
 /// enforce the due entries — and print what it did as JSON on
 /// stdout. The guards are the daemon path's own: the open-requests
 /// guard (deletes never force), the 7-day grace, and
-/// delivery-gated notifications. Dry-run is the default: the run
-/// sweeps, plans, and lists what it would delete, and executes
-/// nothing. `--live` runs it live. The kill switch pauses the run
-/// before anything is resolved or read, like the pipeline, and
+/// delivery-gated notifications. Dry-run is the default: the
+/// run sweeps, plans, and lists what it would delete, records
+/// first-seen and last-run state in the shadow preview, and
+/// deletes nothing. `--live` runs it live. The kill switch
+/// pauses the run before anything is resolved or read, like
+/// the pipeline, and
 /// still prints a report (with `ran: false`) so callers always get
 /// JSON. Exit code 1 when the sweep or the queue save fails, or
 /// when any entry failed to enforce; 0 otherwise.
@@ -3193,7 +3300,7 @@ fn run_hygiene_enforce_cli(
     // environment, like the one-shot path: without a channel the
     // run notifies nothing, records no first-seen, and enforces
     // nothing — the daemon path's fail-closed shape.
-    let mut queue = match Queue::open(&queue_path) {
+    let mut queue = match Queue::open_for_mode(&queue_path, &dry_run) {
         Ok(queue) => queue,
         Err(e) => {
             eprintln!("{e}");

@@ -86,6 +86,7 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
 pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
     DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
+            shadow: state.config_view.dry_run,
             check_instance: state.snapshot.check_instance.clone(),
             update_checks: state.snapshot.update_checks.clone(),
             outcomes: Default::default(),
@@ -1694,9 +1695,11 @@ fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
 /// and is enabled only once this handler is attached —
 /// without the script the form cannot submit at all. A 2xx
 /// is read back: a decision reloads only on
-/// `recorded: true` (a dry-run `recorded: false` shows the
-/// simulated outcome without implying anything was
-/// persisted), a priority change only when the read-back
+/// `recorded: true` (dry-run records into the shadow preview
+/// and reloads the same way; `recorded: false` shows the
+/// outcome without implying anything was persisted, and a
+/// namespace-mismatch 409 names the restart), a priority
+/// change only when the read-back
 /// `effective` priority is the one submitted and no warning
 /// rides along. A decision form whose revision is missing
 /// or empty never submits: empty fields drop out of the
@@ -1755,11 +1758,15 @@ var mutationSection = document.currentScript && document.currentScript.closest("
         button.removeAttribute("aria-busy");
         button.disabled = false;
         if (response.ok && data && data.recorded === false) {
-          result.textContent = "Dry run: simulated outcome " + (data.outcome || "would-record") + " — not recorded, nothing was persisted.";
+          result.textContent = "Not recorded: outcome " + (data.outcome || "unknown") + " — nothing was persisted.";
           return;
         }
         if (response.ok) {
           result.textContent = "The daemon answered without confirming the decision was recorded; reload the page to check.";
+          return;
+        }
+        if (data && data.error && data.error.indexOf("namespace mismatch") !== -1) {
+          result.textContent = "Dry-run namespace mismatch: the decision was not recorded. Restart the daemon to change mode, then reload.";
           return;
         }
         if (data && (data.kind === "stale_decision" || data.error === "stale decision")) {

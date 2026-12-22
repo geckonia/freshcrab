@@ -166,6 +166,18 @@ fn apply(
     if !enabled {
         return Response::service_unavailable(true, "live planner unavailable");
     }
+    // Enabled means effective live; a shadow daemon store is a
+    // namespace mismatch (config flipped without restart):
+    // refuse whole instead of landing the control on the live
+    // disk fork beside the preview.
+    if published
+        .load()
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.shadow)
+    {
+        return Response::namespace_mismatch(true);
+    }
     // The published snapshot is the viewed state the control
     // was rendered from. When it already shows a replacement
     // run (or the entry left the actionable state), the click
@@ -234,10 +246,20 @@ fn apply(
     };
     for attempt in 1..=crate::queue::HEARTBEAT_SAVE_ATTEMPTS {
         let stamp = store_stamp(queue_path);
-        let mut queue = match operator_queue(queue, queue_path, config.ui_base_url.clone()) {
+        let mut queue = match operator_queue(
+            queue,
+            queue_path,
+            config.ui_base_url.clone(),
+            &DryRun::new(false),
+        ) {
             Ok(q) => q,
             Err(response) => return response,
         };
+        // A shadow daemon store with no snapshot to name it
+        // still refuses whole (see the snapshot check above).
+        if queue.is_shadow() {
+            return Response::namespace_mismatch(true);
+        }
         if matches!(action, RunAction::Retry(_)) && !retry_allowed(&queue, config, action, body) {
             if attempt < crate::queue::HEARTBEAT_SAVE_ATTEMPTS && store_stamp(queue_path) != stamp {
                 std::thread::sleep(crate::queue::HEARTBEAT_SAVE_RETRY_DELAY);

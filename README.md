@@ -114,13 +114,9 @@ and Leap SR filing are still open. Do not add a Leap target.
 
    Stdout is machine-readable JSON (the feed envelope: candidates
    plus coverage); the would-do plan goes to stderr. Nothing is
-   filed and the queue file is not written. One honest exception
-   to "dry-run writes nothing": the Repology collector keeps its
-   daily request counter and its dump cache beside the queue file
-   (`state/` here), and dry-run polls still update them — that
-   cache is what keeps a sweep inside Repology's rate limits
-   across restarts. Point `--queue` at a scratch directory if you
-   want even that kept apart.
+   filed and no live state file is written: preview state lands in
+   the `.dry-run` shadow fork beside the live files (see Dry-run
+   below), so status can show what would queue.
 
 5. **Look at status, then decide anything escalated.**
 
@@ -430,21 +426,55 @@ See `worker/brief.md` and `docs/runbook.md`.
 
 ## Dry-run
 
-Dry-run is the default, and it is global: one mode
-governs the watcher, the queue, the dispatcher, and the worker. In
-dry-run nothing is filed and no queue state is written — the watcher
-polls the collectors and prints what it WOULD queue, the queue
-evaluates the dedup rules and prints the decision for each candidate
-(would-enqueue / would-skip + reason), the dispatcher logs the
-would-do plan for each entry, and the worker prints the full plan
-and takes no action. The one write dry-run still makes is the
-Repology collector's daily counter and dump cache beside the queue
-file, updated by the polls themselves. The effective mode is
-logged loudly at startup, so it is always obvious which mode is running.
+Dry-run is the default, and it is global: one mode governs the
+watcher, the queue, the dispatcher, and the worker. Dry-run persists preview state to the `.dry-run` shadow fork beside
+the live files (`queue.json.dry-run`, `budget.json.dry-run`, the
+auth-breaker shadow, and `repology.dry-run/` for the Repology counter
+and dump). Live state files are never written by dry-run and shadow
+state is never adopted into live. A dry writer reseeds the queue and
+budget shadow from live at startup; status, the API, and CLI operator
+actions read and record the shadow preview with explicit labels.
+Filing, dispatch, handover publication, notifications, and deletions
+stay blocked as would-do. A fresh live Repology dump may be read
+through; downloads land only in shadow. Explicit operator config
+edits (scope apply, priority override) still write the config file:
+they are config edits, not queue state. Running live and dry daemons
+in parallel is possible (separate locks) but presents credentials and
+consumes Repology quota twice. The namespace is fixed at startup:
+a config reload may turn dry-run on over a live daemon (the gate
+engages at once — would-do, no live writes, API mutations answer
+409) but the shadow preview persists only after a restart into
+the shadow namespace, and turning dry-run off always takes a
+restart.
+
+Live state paths must not end in `.dry-run`: that suffix names the
+shadow namespace, and startup refuses such a path. A dry writer
+takes the shadow writer lock before reseeding, so a second dry
+writer fails instead of clobbering the running preview; the queue
+comparisons sidecars seed with the queue shadow. Shadow seeding
+and merging fail closed: a non-regular or dangling state file is
+refused instead of read as missing or empty, a Repology shadow
+seed failure blocks Repology for the day in that process instead
+of granting a fresh quota, an auth-breaker trip for the current
+credential is never discarded for a later trip for a different
+one, and a state mutation whose mode does not match the store
+namespace is refused in both directions. `freshcrab status`
+selects its namespace from `FRESHCRAB_DRY_RUN` or the config (the
+`--dry-run`/`--live` flags are refused there), reads the shadow
+when present, otherwise shows live bytes as the preview, and
+writes nothing. Every status surface labels the namespace: the
+text view and the `--in-flight` text answer carry a shadow
+banner, and both JSON forms (`--json`, `--in-flight --json`)
+carry `shadow` and the queue path read. The env var selects even when the config is
+unreadable; without it, an unreadable config reads live. API mutations whose mode does not match the
+store namespace answer 409; restart to change mode. Planned
+review actions and preview grace record in the shadow history
+and count toward preview caps, so a re-run does not re-plan them.
+The effective mode is logged loudly at startup.
 
 ```sh
-# Dry-run (default): prints the would-do plan, files nothing, writes no
-# queue state (the Repology counter/cache beside the queue still update).
+# Dry-run (default): prints the would-do plan, files nothing, writes
+# only the .dry-run shadow preview.
 podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo --packages bar
 
 # Live: writes the queue state file; with report_only: false, a finite
@@ -543,8 +573,9 @@ disabled), delete head branches on merge, auto-merge allowed.
 - `daily_sr_cap`: maximum submit requests filed per day.
 - `kill_switch`: when `true`, the pipeline pauses entirely.
 - `report_only` / `dry_run` / `testing`: the mode gates — report-only
-  queues and reports but files nothing, dry-run prints the would-do
-  plan and writes no queue state, testing does the real work and
+  queues and reports but files nothing, dry-run records the
+  would-do plan in the `.dry-run` shadow preview, testing does
+  the real work and
   holds filings for review. The shipped defaults are report-only
   and dry-run on, testing off.
 - `observer`: the token/money budget; a live run needs a finite cap.
@@ -572,8 +603,8 @@ src/
   config.rs            load + validate config.yaml (noyalib + strict subset validation)
   version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
-  dry_run.rs           global dry-run mode + the single guard every
-                       mutation consults (CLI > env > config)
+  dry_run.rs           global dry-run mode + shadow namespace
+                       guards (CLI > env > config)
   collectors/          Repology, Anitya, PyPI, npm, crates.io, Distrowatch, upstream check
   factory.rs           Factory version via geectl's authenticated reads
                        (`cat` for the spec, `list_packages` for the list)

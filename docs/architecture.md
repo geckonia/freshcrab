@@ -768,8 +768,9 @@ processes or machines.
    (security first, respecting the concurrency limit and the daily SR
    cap) and drives one worker per package. Applies the outcome to the
    queue status (`done` when the SR was filed or the update was already
-   handled, `escalated` when a human must look, unchanged when the run
-   was a dry-run plan) and saves the queue. Runs only when
+   handled, `escalated` when a human must look, unchanged in the
+   shadow preview when the run was a dry-run plan) and saves the
+   queue in the selected namespace. Runs only when
    `report_only` is false.
 4. **Worker** (`src/worker.rs`). For one queue entry: resolves the
    devel project, re-checks the deduplication rules (fail-closed),
@@ -840,7 +841,8 @@ against: `freshcrab heartbeat <package-or-reference>` with
 `--gate-stamp-gitea-head-sha`, `--pending-filing`, and
 `--instance`. A bare heartbeat is a keep-alive: no step, no refs,
 just the progress timestamp. Heartbeat writes are dry-run by
-default; `--live` goes before `heartbeat` to write.
+default and land in the shadow preview; `--live` goes before
+`heartbeat` to write live.
 
 Staleness is judged on the heartbeat, exactly as before: no
 heartbeat for the worker limit (30 minutes) means stale, and stale
@@ -1119,18 +1121,54 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
 
 ## Dry-run
 
-Dry-run is the default, and it is global: one mode
-governs the watcher, the queue, the dispatcher, and the worker. Every mutating
-operation goes through the single dry-run guard (`src/dry_run.rs`:
-`DryRun::allow`) before any write, API call, or external action. Reads
-are not gated (the watcher still polls the collectors; the queue still
-evaluates the dedup rules). In dry-run, the operation is skipped and
-every would-do line is printed (to stderr); only the latest 4096
-lines are retained for `plan()`. In live mode, the operation proceeds. The effective mode resolves as CLI flag
-(`--dry-run` / `--live`) > env var (`FRESHCRAB_DRY_RUN`) > config
-(`dry_run`, default `true`) and is logged loudly at startup.
-Testing mode has no effect under dry-run: dry-run plans, never
-holds — the hold engages only in a live run.
+Dry-run is the default, and it is global: one mode governs the
+watcher, the queue, the dispatcher, and the worker. The guard splits
+state mutation (`allow_state`: proceeds against the shadow fork in
+dry-run) from external/irreversible action (`allow`: blocked in
+dry-run). Dry-run persists preview state to the `.dry-run` shadow fork beside
+the live files (`queue.json.dry-run`, `budget.json.dry-run`, the
+auth-breaker shadow, and `repology.dry-run/` for the Repology counter
+and dump). Live state files are never written by dry-run and shadow
+state is never adopted into live. A dry writer reseeds the queue and
+budget shadow from live at startup; status, the API, and CLI operator
+actions read and record the shadow preview with explicit labels.
+Filing, dispatch, handover publication, notifications, and deletions
+stay blocked as would-do. A fresh live Repology dump may be read
+through; downloads land only in shadow. Explicit operator config
+edits (scope apply, priority override) still write the config file:
+they are config edits, not queue state. Running live and dry daemons
+in parallel is possible (separate locks) but presents credentials and
+consumes Repology quota twice. The namespace is fixed at startup:
+a config reload may turn dry-run on over a live daemon (the gate
+engages at once — would-do, no live writes, API mutations answer
+409) but the shadow preview persists only after a restart into
+the shadow namespace, and turning dry-run off always takes a
+restart.
+
+Live state paths must not end in `.dry-run`: that suffix names the
+shadow namespace, and startup refuses such a path. A dry writer
+takes the shadow writer lock before reseeding, so a second dry
+writer fails instead of clobbering the running preview; the queue
+comparisons sidecars seed with the queue shadow. Shadow seeding
+and merging fail closed: a non-regular or dangling state file is
+refused instead of read as missing or empty, a Repology shadow
+seed failure blocks Repology for the day in that process instead
+of granting a fresh quota, an auth-breaker trip for the current
+credential is never discarded for a later trip for a different
+one, and a state mutation whose mode does not match the store
+namespace is refused in both directions. `freshcrab status`
+selects its namespace from `FRESHCRAB_DRY_RUN` or the config (the
+`--dry-run`/`--live` flags are refused there), reads the shadow
+when present, otherwise shows live bytes as the preview, and
+writes nothing. Every status surface labels the namespace: the
+text view and the `--in-flight` text answer carry a shadow
+banner, and both JSON forms (`--json`, `--in-flight --json`)
+carry `shadow` and the queue path read. The env var selects even when the config is
+unreadable; without it, an unreadable config reads live. API mutations whose mode does not match the
+store namespace answer 409; restart to change mode. Planned
+review actions and preview grace record in the shadow history
+and count toward preview caps, so a re-run does not re-plan them.
+Testing mode has no effect under dry-run.
 
 ## Project hygiene
 
@@ -1435,8 +1473,9 @@ deployment, the daemon bearer token server-side (see Auth).
   pre-decision publication.
   The response names the outcome (`unparked`,
   `testing-review-approved`, `forward-approved`, `recorded`,
-  `graduated`, `graduation-recorded`, or the `would-` forms in
-  dry-run) plus whether it was recorded and the next-cycle bound.
+  `graduated`, `graduation-recorded`, or the `-shadow` forms when
+  recorded into the dry-run preview) plus whether it was recorded
+  and the next-cycle bound.
   A direct fingerprint decide for a package with no entry and
   no answering forward record is 404; a revision-bound decide
   whose viewed entry no longer resolves (gone, no longer
@@ -1475,10 +1514,12 @@ deployment, the daemon bearer token server-side (see Auth).
   instance-scan failure, and cycle-in-progress or stale
   snapshot age — each its own line, none hiding another; the
   dashboard cycle tab omits the banner cycle/poll lines
-  because its own section states them. In dry-run the decision
-  validates and reports would-do like the CLI instead of writing;
-  the review-decide recorder has no dry-run gate, so the handler
-  validates without calling it. Each decision is logged to stderr
+  because its own section states them. A decision whose mode
+  matches the store namespace records there (the shadow preview
+  in dry-run, labelled `-shadow`, on the disk fork while a
+  cycle holds the lock); a mode/namespace mismatch is
+  409 and records nothing — restart to change mode. Each decision
+  is logged to stderr
   (package, decision, outcome, remote address). The item page
   shows the recorded decision afterwards.
 - Auth: browser password auth is opt-in on loopback and
@@ -1674,8 +1715,8 @@ crates/
                        shared HTTP client), bugwarden.rs, jira.rs (live
                        Jira Cloud source, direct REST over the shared
                        HTTP client)
-  dry_run.rs           global dry-run mode + the single guard every
-                       mutation consults (CLI > env > config)
+  dry_run.rs           global dry-run mode + shadow namespace
+                       guards (CLI > env > config)
   collectors/          Repology, Anitya, PyPI, npm, crates.io, Distrowatch, upstream check
   factory.rs           Factory version via geectl's authenticated reads
                        (`cat` for the spec, `list_packages` for the list)

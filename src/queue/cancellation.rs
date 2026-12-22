@@ -316,7 +316,10 @@ impl Queue {
         body: &RunRequest,
         dry: &DryRun,
     ) -> Result<Option<(DiskRows, DiskRows)>, QueueError> {
-        if !dry.live() {
+        // Cancellation is a live external action on the live
+        // store only: dry previews nothing here, and a live
+        // call on the shadow store moves no preview phase.
+        if !dry.live() || self.shadow {
             return Ok(None);
         }
         // A rejected click can still adopt a CLI replacement. Advance the
@@ -482,6 +485,7 @@ impl Queue {
             .ok_or_else(|| Self::no_entry_error(&item.package, &item.instance))?;
         let entry = &mut self.entries[at];
         if !dry.live()
+            || self.shadow
             || !entry.cancelling()
             || entry.spawn_record != item.spawn_record
             || entry.run_generation != item.run_generation
@@ -514,7 +518,11 @@ impl Queue {
             .iter_mut()
             .find(|e| e.matches_identity(&item.package, &item.instance))
             .ok_or_else(|| Self::no_entry_error(&item.package, &item.instance))?;
-        if !dry.live() || !entry.cancelling() || entry.spawn_record != item.spawn_record {
+        if !dry.live()
+            || self.shadow
+            || !entry.cancelling()
+            || entry.spawn_record != item.spawn_record
+        {
             return Err(QueueError("stale cancellation".into()));
         }
         let c = entry.cancellation.as_mut().expect("pending cancellation");

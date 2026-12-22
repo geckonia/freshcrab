@@ -14,10 +14,12 @@
 //! The OBS-backed checkers live in the geectl OBS client; the queue
 //! takes closures so the tests can inject fakes.
 //!
-//! In dry-run mode every mutation goes through the dry-run guard
-//! (`crate::dry_run::DryRun`): the dedup rules are still evaluated (reads
-//! run ungated) and the decision is printed (would-enqueue / would-skip
-//! + reason); the queue stays unchanged.
+//! In dry-run mode state mutations apply only to the shadow store
+//! (`<queue>.dry-run`, seeded from live at writer open): the dedup
+//! rules are evaluated, would-queue state persists in the shadow for
+//! status/API/CLI readers, and the live store is never written.
+//! External actions (handover revoke, worktree deletion, notify
+//! delivery) stay gated by `DryRun::allow`.
 //!
 //! An escalated entry is parked with its reason and timestamp (see
 //! `QueueEntry::escalation_reason`): re-adding the same update skips
@@ -3974,6 +3976,10 @@ pub struct Queue {
     pub(crate) check_wake: Option<std::sync::mpsc::SyncSender<()>>,
     pub(crate) update_checks: Vec<Check>,
     path: String,
+    /// True when this store is the dry-run shadow fork. Inferred
+    /// from the `.dry-run` suffix at construction so a directly
+    /// opened shadow can never be saved live by mistake.
+    shadow: bool,
     pub(crate) staged_comparison: Option<crate::filing_diff::Record>,
     // Queue snapshots advance even when their display sidecar could not be written.
     comparisons_dirty: bool,
@@ -4140,8 +4146,9 @@ pub struct ClearWaitsOutcome {
     /// for the package; false means the package is unknown and
     /// nothing was cleared.
     pub known: bool,
-    /// One entry per unreadable wait cleared (or that would be
-    /// cleared, in dry-run), in file order.
+    /// One entry per unreadable wait cleared, in file order. In
+    /// dry-run the clear lands in the shadow preview; a dry call
+    /// on the live store lists the waits without clearing them.
     pub cleared: Vec<ClearedWait>,
 }
 
@@ -4504,7 +4511,9 @@ const SUPPRESSED_SIBLING_TRACE: &str =
 /// so this coordinated path is how an operator action (a CLI decide,
 /// a dashboard mutation during a cycle) lands while a cycle runs;
 /// the daemon's next save merges the landed change field by field
-/// (see `Queue::merge_disk_changes`). The act runs once per attempt,
+/// (see `Queue::merge_disk_changes`). In dry-run the disk store
+/// is the shadow fork, so the act records in the preview and
+/// live state is never written. The act runs once per attempt,
 /// so it must re-validate its binding against the queue it is given
 /// and be re-runnable. It returns its value and whether it changed
 /// the store, so a read-only act never writes. A landed save flushes
@@ -4523,7 +4532,8 @@ where
     F: FnMut(&mut Queue) -> Result<(T, bool), E>,
 {
     for attempt in 1..=HEARTBEAT_SAVE_ATTEMPTS {
-        let mut queue = Queue::open_read(queue_path).map_err(CoordinatedError::Store)?;
+        let mut queue =
+            Queue::open_read_for_mode(queue_path, dry_run).map_err(CoordinatedError::Store)?;
         queue.set_notifier(notifier.clone());
         let before = DiskRows::of(&queue);
         match act(&mut queue) {
@@ -4589,7 +4599,7 @@ fn persist_delivered_markers(
                     break;
                 }
                 std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
-                match Queue::open_read(queue_path) {
+                match Queue::open_read_for_mode(queue_path, dry_run) {
                     Ok(fresh) => {
                         *queue = fresh;
                         queue.set_notifier(notifier.clone());
@@ -4656,6 +4666,23 @@ impl std::ops::Deref for StatusQueue {
     }
 }
 
+/// The queue error for a state file whose presence refuses an
+/// absence decision (see `crate::atomic::verified_state_file_presence`).
+fn queue_file_refusal(path: &str, refusal: crate::atomic::FilePresenceRefusal) -> QueueError {
+    use crate::atomic::FilePresenceRefusal;
+    match refusal {
+        FilePresenceRefusal::NotRegular => {
+            QueueError(format!("queue file {path} is not a regular file"))
+        }
+        FilePresenceRefusal::Unresolvable => QueueError(format!(
+            "queue file {path} does not resolve to a regular file"
+        )),
+        FilePresenceRefusal::Unverifiable(e) => {
+            QueueError(format!("cannot inspect queue file {path}: {e}"))
+        }
+    }
+}
+
 impl StatusQueue {
     pub(crate) fn open(path: &str) -> Result<Self, QueueError> {
         let (queue, missing) = Queue::read_store(path)?;
@@ -4664,6 +4691,28 @@ impl StatusQueue {
 
     pub(crate) fn missing(&self) -> bool {
         self.missing
+    }
+
+    /// Status view for the resolved namespace. Live reads the live
+    /// store. Dry-run reads the shadow fork; when no shadow exists
+    /// yet it reads the live bytes in memory as the preview seed.
+    /// Status never writes: it seeds nothing on disk.
+    pub(crate) fn open_for_mode(path: &str, dry: bool) -> Result<Self, QueueError> {
+        crate::dry_run::validate_live_path_str(path, "queue").map_err(QueueError)?;
+        if dry {
+            let shadow = crate::dry_run::shadow_path_str(path);
+            // Only verified absence of the shadow previews the
+            // live seed: a dangling shadow symlink refuses
+            // instead of reading as no shadow yet.
+            match crate::atomic::verified_state_file_presence(Path::new(&shadow)) {
+                Ok(crate::atomic::FilePresence::Regular) => return Self::open(&shadow),
+                Ok(crate::atomic::FilePresence::VerifiedAbsent) => {}
+                Err(refusal) => return Err(queue_file_refusal(&shadow, refusal)),
+            }
+            let (queue, missing) = Queue::read_store_as(&shadow, path)?;
+            return Ok(StatusQueue { queue, missing });
+        }
+        Self::open(path)
     }
 }
 
@@ -5152,6 +5201,19 @@ impl Queue {
         on_would_block: &mut dyn FnMut(),
         sleep: &mut dyn FnMut(std::time::Duration),
     ) -> Result<Self, QueueError> {
+        let lock_file = Self::acquire_writer_lock(path, on_would_block, sleep)?;
+        Self::open_locked(path, lock_file)
+    }
+
+    /// Take the writer lock for `path` without reading the store:
+    /// the dry writer open locks the shadow before reseeding it,
+    /// so a second dry writer fails here instead of clobbering a
+    /// running daemon's preview and then failing.
+    fn acquire_writer_lock(
+        path: &str,
+        on_would_block: &mut dyn FnMut(),
+        sleep: &mut dyn FnMut(std::time::Duration),
+    ) -> Result<std::fs::File, QueueError> {
         // Take the exclusive lock before reading: the open → add →
         // save sequence is a read-modify-write, and the lock is what
         // makes it atomic against a second writer. The lock is taken
@@ -5182,8 +5244,22 @@ impl Queue {
                 }
             }
         }
+        Ok(lock_file)
+    }
+
+    /// Construct and load the store at `path` under a writer lock
+    /// already held.
+    fn open_locked(path: &str, lock_file: std::fs::File) -> Result<Self, QueueError> {
         let mut queue = Self::empty(path, Some(lock_file));
-        if Path::new(path).exists() {
+        // Only verified absence opens an empty store: a
+        // dangling symlink or an unverifiable path must not
+        // open empty over state a later save would overwrite.
+        let exists = match crate::atomic::verified_state_file_presence(Path::new(path)) {
+            Ok(crate::atomic::FilePresence::Regular) => true,
+            Ok(crate::atomic::FilePresence::VerifiedAbsent) => false,
+            Err(refusal) => return Err(queue_file_refusal(path, refusal)),
+        };
+        if exists {
             queue.load()?;
             // A previous process may have exited after rename but before directory sync.
             queue.run_sync_pending = queue.entries.iter().any(|e| {
@@ -5212,16 +5288,121 @@ impl Queue {
         Ok(queue)
     }
 
+    /// Open the store for the resolved mode. Dry-run takes the
+    /// shadow writer lock first, then reseeds the shadow (queue
+    /// plus comparisons sidecars) from current live state under
+    /// it: a second dry writer fails on the lock before touching
+    /// the running daemon's preview, exactly like a second live
+    /// writer. Live opens the live store as before. A live path
+    /// ending in `.dry-run` is refused in both modes.
+    pub fn open_for_mode(path: &str, dry_run: &DryRun) -> Result<Self, QueueError> {
+        crate::dry_run::validate_live_path_str(path, "queue").map_err(QueueError)?;
+        if dry_run.enabled() {
+            let shadow = crate::dry_run::shadow_path_str(path);
+            let lock_file =
+                Self::acquire_writer_lock(&shadow, &mut || {}, &mut std::thread::sleep)?;
+            Self::seed_shadow_unit(path, true)?;
+            return Self::open_locked(&shadow, lock_file);
+        }
+        Self::open(path)
+    }
+
+    /// Read-open for the resolved mode: dry-run seeds the shadow
+    /// only when missing (a CLI action must not clobber a running
+    /// dry daemon's preview) and opens it for guarded saves.
+    pub fn open_read_for_mode(path: &str, dry_run: &DryRun) -> Result<Self, QueueError> {
+        crate::dry_run::validate_live_path_str(path, "queue").map_err(QueueError)?;
+        if dry_run.enabled() {
+            Self::seed_shadow_unit(path, false)?;
+            return Self::open_read(&crate::dry_run::shadow_path_str(path));
+        }
+        Self::open_read(path)
+    }
+
+    /// Seed the shadow queue and its comparisons sidecars as one
+    /// unit under the shadow queue's guard lock, so a shadow save
+    /// cannot interleave between the queue and sidecar seeds and
+    /// lose the filing-diff record. The live files are only read.
+    fn seed_shadow_unit(live: &str, reseed: bool) -> Result<(), QueueError> {
+        let shadow = crate::dry_run::shadow_path_str(live);
+        let _guard = crate::atomic::guard_lock(Path::new(&shadow)).map_err(QueueError)?;
+        crate::dry_run::seed_shadow_file(Path::new(live), Path::new(&shadow), reseed)
+            .map_err(QueueError)?;
+        for suffix in [".comparisons", ".comparisons.pending"] {
+            crate::dry_run::seed_shadow_file(
+                Path::new(&format!("{live}{suffix}")),
+                Path::new(&format!("{shadow}{suffix}")),
+                reseed,
+            )
+            .map_err(QueueError)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this store is the dry-run shadow fork.
+    pub fn is_shadow(&self) -> bool {
+        self.shadow
+    }
+
+    /// The state-mutation gate for this store: the mode must
+    /// match the namespace. Live proceeds on the live store,
+    /// dry-run proceeds only on the shadow fork (recording the
+    /// would-do). A dry call against the live store keeps the
+    /// old no-mutation preview instead of moving live memory
+    /// that a later live save could adopt; a live call against
+    /// the shadow fork is refused the same way, instead of
+    /// moving preview memory a later dry save would persist
+    /// as if it had been planned.
+    pub(crate) fn state_allowed(&self, dry_run: &DryRun, action: &str) -> bool {
+        match dry_run.gate_state(self.shadow, action, action) {
+            crate::dry_run::StateGate::Allowed => true,
+            crate::dry_run::StateGate::DryOnLive => false,
+            crate::dry_run::StateGate::LiveOnShadow => {
+                eprintln!(
+                    "refusing live state mutation on dry-run shadow {}: {action}",
+                    self.path
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether `dry_run`'s mode matches this store's namespace:
+    /// the one predicate state mutations and their accounting
+    /// share, so a mismatch counts nothing as done.
+    pub(crate) fn namespace_matches(&self, dry_run: &DryRun) -> bool {
+        dry_run.matches_shadow(self.shadow)
+    }
+
     fn read_store(path: &str) -> Result<(Self, bool), QueueError> {
+        Self::read_store_as(path, path)
+    }
+
+    /// Read the store bytes at `source` as the store at `path`:
+    /// the status preview fallback, where a missing shadow reads
+    /// the live seed in memory under the shadow name. Comparisons
+    /// restore from the source sidecars. Nothing is written.
+    /// The bool reports the source file missing at the single
+    /// stat that decided the read: for the shadow fallback the
+    /// source is the live seed, so a missing shadow over a
+    /// present live store is not missing, and missing both is.
+    fn read_store_as(path: &str, source: &str) -> Result<(Self, bool), QueueError> {
         let mut queue = Self::empty(path, None);
         // One stat decides missing-vs-present for the whole
         // read: a second stat elsewhere could disagree with
-        // what was actually loaded.
-        let exists = Path::new(path)
-            .try_exists()
-            .map_err(|e| QueueError(format!("cannot inspect queue file {path}: {e}")))?;
+        // what was actually loaded. Only verified absence is
+        // missing: a dangling symlink or a non-regular file
+        // (a FIFO would block the read) fails closed instead
+        // of reading as an empty store.
+        let exists = match crate::atomic::verified_state_file_presence(Path::new(source)) {
+            Ok(crate::atomic::FilePresence::Regular) => true,
+            Ok(crate::atomic::FilePresence::VerifiedAbsent) => false,
+            Err(refusal) => return Err(queue_file_refusal(source, refusal)),
+        };
         if exists {
-            queue.load_from_text(&queue.read_text()?)?;
+            let text = fs::read_to_string(source)
+                .map_err(|e| QueueError(format!("cannot read queue file {source}: {e}")))?;
+            queue.load_from_text_with_comparisons(&text, source)?;
         }
         Ok((queue, !exists))
     }
@@ -5232,6 +5413,7 @@ impl Queue {
     fn empty(path: &str, lock_file: Option<std::fs::File>) -> Self {
         Queue {
             on_progress: None,
+            shadow: crate::dry_run::is_shadow_path(Path::new(path)),
             path: path.to_string(),
             staged_comparison: None,
             comparisons_dirty: false,
@@ -5305,9 +5487,11 @@ impl Queue {
     /// Load the queue state file: the store object (`entries` plus
     /// `reviews`), or a legacy bare array of updater entries.
     pub fn load(&mut self) -> Result<(), QueueError> {
-        let parked = self
-            .lock_file
-            .is_some()
+        // Broker/log retirement is a live external action: a
+        // shadow load never captures the seeded live spawns
+        // for retirement, or a preview reload would stop the
+        // live run's broker.
+        let parked = (self.lock_file.is_some() && !self.shadow)
             .then(|| crate::worker_log::parked(&self.entries));
         self.load_from_text(&self.read_text()?)?;
         if let Some(parked) = parked {
@@ -5319,6 +5503,20 @@ impl Queue {
     }
 
     fn read_text(&self) -> Result<String, QueueError> {
+        // A non-regular or dangling store (a FIFO would block
+        // the read) fails closed instead of hanging the writer
+        // open or reading as missing.
+        match crate::atomic::verified_state_file_presence(Path::new(&self.path)) {
+            Ok(crate::atomic::FilePresence::Regular) => {}
+            Ok(crate::atomic::FilePresence::VerifiedAbsent) => {
+                return Err(QueueError(format!(
+                    "cannot read queue file {}: {}",
+                    self.path,
+                    std::io::Error::from(std::io::ErrorKind::NotFound)
+                )));
+            }
+            Err(refusal) => return Err(queue_file_refusal(&self.path, refusal)),
+        }
         fs::read_to_string(&self.path)
             .map_err(|e| QueueError(format!("cannot read queue file {}: {e}", self.path)))
     }
@@ -5331,6 +5529,15 @@ impl Queue {
     /// The stamps are recorded only once the parse succeeded, so they
     /// name the bytes just adopted.
     fn load_from_text(&mut self, text: &str) -> Result<(), QueueError> {
+        let comparisons_from = self.path.clone();
+        self.load_from_text_with_comparisons(text, &comparisons_from)
+    }
+
+    fn load_from_text_with_comparisons(
+        &mut self,
+        text: &str,
+        comparisons_from: &str,
+    ) -> Result<(), QueueError> {
         if let Some(refusal) = store_refusal(text, &self.path) {
             return Err(refusal);
         }
@@ -5388,7 +5595,8 @@ impl Queue {
         // item on the next save.
         self.entries = compact(store.entries);
         self.staged_comparison = None;
-        self.comparisons_dirty |= crate::filing_diff::restore(&self.path, text, &mut self.entries);
+        self.comparisons_dirty |=
+            crate::filing_diff::restore(comparisons_from, text, &mut self.entries);
         if self.comparisons_dirty {
             // A reload between retries must not lose the only copy of a pending patch.
             for old in self.loaded_entries.values() {
@@ -5476,7 +5684,7 @@ impl Queue {
     /// guarded save, never after a failed or refused write.
     fn refresh_loaded_snapshots(&mut self) {
         self.pending_target_cleanups = self.committed_target_cleanups();
-        if !self.merged_away_spawns.is_empty() {
+        if !self.shadow && !self.merged_away_spawns.is_empty() {
             crate::worker_log::reconcile(
                 std::mem::take(&mut self.merged_away_spawns),
                 &self.entries,
@@ -5642,12 +5850,33 @@ impl Queue {
     }
 
     fn merge_disk_state(&mut self) -> Result<(bool, Option<String>), QueueError> {
-        // One read: this text is both the existence check and the
-        // parse input, so the merge can never approve one version of
-        // the file and parse another that landed in between.
+        // Only verified absence merges as missing: a store
+        // replaced by a dangling symlink or a non-regular file
+        // fails the save closed instead of blocking the merge
+        // read (a FIFO) or healing over it.
+        match crate::atomic::verified_state_file_presence(Path::new(&self.path)) {
+            Ok(crate::atomic::FilePresence::Regular) => {}
+            Ok(crate::atomic::FilePresence::VerifiedAbsent) => return Ok((false, None)),
+            Err(refusal) => return Err(queue_file_refusal(&self.path, refusal)),
+        }
+        // One read: this text is the parse input, so the merge
+        // can never approve one version of the file and parse
+        // another that landed in between.
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Removed or swapped after the presence check:
+                // only a recheck that verifies absence merges
+                // as missing; a dangling replacement refuses.
+                return match crate::atomic::verified_state_file_presence(Path::new(&self.path)) {
+                    Ok(crate::atomic::FilePresence::VerifiedAbsent) => Ok((false, None)),
+                    Ok(crate::atomic::FilePresence::Regular) => Err(QueueError(format!(
+                        "cannot read queue file {} for the disk merge: {e}",
+                        self.path
+                    ))),
+                    Err(refusal) => Err(queue_file_refusal(&self.path, refusal)),
+                };
+            }
             Err(e) => {
                 return Err(QueueError(format!(
                     "cannot read queue file {} for the disk merge: {e}",
@@ -5963,6 +6192,7 @@ impl Queue {
             let daemon_took = self.entry_locks_taken.contains(&key);
             let parked = snapshot.filter(|old| {
                 self.lock_file.is_some()
+                    && !self.shadow
                     && old.spawn_record.is_some()
                     && old.spawn_record == entry.spawn_record
             });
@@ -6049,7 +6279,7 @@ impl Queue {
                         // receiver and stops its broker, while a
                         // preview or rolled-back merge stops
                         // nothing.
-                        if self.lock_file.is_some() {
+                        if self.lock_file.is_some() && !self.shadow {
                             self.merged_away_spawns
                                 .extend(crate::worker_log::parked(std::slice::from_ref(entry)));
                         }
@@ -6719,8 +6949,9 @@ impl Queue {
         Ok(changed)
     }
 
-    /// Write the queue state file atomically. In dry-run, prints what it
-    /// WOULD write and writes nothing. Before writing, the changes a
+    /// Write the queue state file atomically. In dry-run the write
+    /// lands on the shadow store; a dry save against the live store
+    /// writes nothing. Before writing, the changes a
     /// lock-bypassing writer landed on disk since the load are merged
     /// in (see `merge_disk_changes`), so a daemon save never silently
     /// discards a mid-cycle CLI mutation. Terminal review
@@ -6821,8 +7052,25 @@ impl Queue {
                 "cannot save a read-only queue: open_read takes no lock".to_string(),
             ));
         }
-        if !dry_run.allow(&format!("write queue state file {}", self.path)) {
-            return Ok(false);
+        // A dry save against the live store writes nothing:
+        // production dry writers hold the shadow fork, so
+        // reaching here is a routing bug kept harmless.
+        match dry_run.gate_state(
+            self.shadow,
+            &format!(
+                "write queue state file {}",
+                crate::dry_run::shadow_path_str(&self.path)
+            ),
+            &format!("write queue state file {}", self.path),
+        ) {
+            crate::dry_run::StateGate::Allowed => {}
+            crate::dry_run::StateGate::DryOnLive => return Ok(false),
+            crate::dry_run::StateGate::LiveOnShadow => {
+                return Err(QueueError(format!(
+                    "refusing to save dry-run shadow {} in live mode: shadow state is never adopted",
+                    self.path
+                )));
+            }
         }
         // Serialize the merge-plus-write against guarded saves: the
         // CLI's guarded save takes the same guard lock inside
@@ -6958,8 +7206,10 @@ impl Queue {
     /// the daemon holds it for its whole run, so the heartbeat CLI loads
     /// read-only and saves optimistically instead. The hash is the gate that
     /// makes the check reliable: the mtime alone cannot tell a concurrent save
-    /// apart, two back-to-back writes can share one tick. In dry-run, logs the
-    /// would-do like `save` and writes nothing (nothing to race). Returns
+    /// apart, two back-to-back writes can share one tick. In
+    /// dry-run on the shadow store it writes the shadow like
+    /// `save`, guard included; a dry save against the live store
+    /// logs the would-do and writes nothing. Returns
     /// `Changed` when the file moved under the caller (nothing was written):
     /// the caller reloads, re-applies its mutation, and retries, bounded by
     /// `HEARTBEAT_SAVE_ATTEMPTS`. A successful write refreshes the load-time
@@ -6983,8 +7233,22 @@ impl Queue {
         dry_run: &DryRun,
     ) -> Result<crate::atomic::GuardedWrite, QueueError> {
         use crate::atomic::GuardedWrite;
-        if !dry_run.allow(&format!("write queue state file {}", self.path)) {
-            return Ok(GuardedWrite::Renamed);
+        match dry_run.gate_state(
+            self.shadow,
+            &format!(
+                "write queue state file {}",
+                crate::dry_run::shadow_path_str(&self.path)
+            ),
+            &format!("write queue state file {}", self.path),
+        ) {
+            crate::dry_run::StateGate::Allowed => {}
+            crate::dry_run::StateGate::DryOnLive => return Ok(GuardedWrite::Renamed),
+            crate::dry_run::StateGate::LiveOnShadow => {
+                return Err(QueueError(format!(
+                    "refusing to save dry-run shadow {} in live mode: shadow state is never adopted",
+                    self.path
+                )));
+            }
         }
         // Persist deliveries from earlier flushes first (see
         // `save`): the guarded save writes the delivered
@@ -7267,16 +7531,16 @@ impl Queue {
     /// collect, a revoked run with an unattested completion stays
     /// parked for watcher attestation, a permanently unreadable
     /// file stays for triage, a transient failure stays for the
-    /// next cycle. One mapping for both the read-only inspect and
-    /// the live revoke, so the two never drift apart — except the
-    /// revoked-with-completion and revoked-with-unusable-completion
-    /// arms, which only the live revoke reports (the inspect never
-    /// checks for a sidecar), so a dry-run eligibility check passes
-    /// the entry and the live reconcile refuses it; the live path
-    /// is the enforcement point. A plain revoked handover is
-    /// likewise live-only: the reconcile refuses it inside the
-    /// attestation window and only takes over past it. A revocable
-    /// or gone file carries no refusal.
+    /// next cycle. One mapping for the read-only inspect, the
+    /// dry-run preview, and the live revoke, so the three never
+    /// drift apart: the inspect never checks for a sidecar, so
+    /// the live eligibility passes a sidecar entry to the live
+    /// revoke, which reports the revoked-with-completion arms
+    /// and refuses; the dry preview computes those arms
+    /// read-only and refuses the same way. A plain revoked
+    /// handover carries no refusal here: the reconcile refuses
+    /// it inside the attestation window and only takes over
+    /// past it. A removed or gone file carries no refusal.
     fn handover_takeover_refusal(
         package: &str,
         path: &str,
@@ -7316,21 +7580,24 @@ impl Queue {
     /// finished handover stays parked for collect, an
     /// unreconciled action intent stays for the reclaim cycle,
     /// and an unreadable handover stays for triage or retry —
-    /// without revoking, clearing, or dropping anything, except
-    /// a revoked handover — with an unattested or unusable
-    /// completion, or inside the attestation window — which only
-    /// the live revoke reports and the live reconcile refuses.
-    /// A dry-run claim or event reports those refusals
-    /// like the live path; only the revoke, the spawn clear, and
-    /// the lock drop are live-only. Returns `true` when a stale
-    /// lock is present and may be taken over, `false` when no
-    /// stale lock is present.
+    /// without revoking, clearing, or dropping anything. A
+    /// dry gate previews the revoke outcome read-only, so a
+    /// dry-run claim or event refuses a sidecar or unusable
+    /// completion like the live reconcile, and a dry-on-live
+    /// gate also refuses a plain revocable handover inside
+    /// the attestation window (it cannot anchor the window on
+    /// the live store; the shadow reconcile anchors it in the
+    /// preview instead). The live gate keeps the inspect, so
+    /// the live revoke stays the enforcement point. Returns
+    /// `true` when a stale lock is present and may be taken
+    /// over, `false` when no stale lock is present.
     fn stale_takeover_eligible(
         &self,
         package: &str,
         instance: &str,
         worker: &str,
         now: u64,
+        dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
         let (stale, finished, intent) = match self
             .entries
@@ -7370,9 +7637,52 @@ impl Queue {
         }
         if let Some(path) = self.spawn_handover_path_for(package, instance) {
             let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
-            let outcome =
-                crate::handover::inspect_handover_for_revoke(std::path::Path::new(&path), &run_id);
-            Self::handover_takeover_refusal(package, &path, outcome)?;
+            if dry_run.enabled() {
+                // Preview the revoke outcome: the inspect cannot
+                // distinguish a plain revoke from a sidecar or
+                // unusable completion, or a removed requested
+                // file, so it would pass a run collect owns and
+                // park one live takes over at once. Where the
+                // live revoke would mutate — a refusal, or a
+                // plain revoke past the attestation window
+                // live re-revokes before clearing — the plan
+                // records the would-revoke; the shadow
+                // reconcile records its own for a plain revoke
+                // it parks or clears.
+                match crate::handover::preview_revoke_outcome(std::path::Path::new(&path), &run_id)
+                {
+                    Ok(crate::handover::RevokeOutcome::Revoked) if !self.shadow => {
+                        let elapsed =
+                            self.revoked_at_for(package, instance)
+                                .is_some_and(|revoked_at| {
+                                    now.saturating_sub(revoked_at)
+                                        > crate::handover::ATTESTATION_WINDOW_SECS
+                                });
+                        dry_run.allow(&format!("revoke handover file {path}"));
+                        if !elapsed {
+                            return Err(QueueError(format!(
+                                "cannot take over {package}: its handover would be revoked and awaits watcher attestation for the attestation window; run reclaim first"
+                            )));
+                        }
+                    }
+                    Ok(
+                        outcome @ (crate::handover::RevokeOutcome::RevokedWithCompletion
+                        | crate::handover::RevokeOutcome::RevokedWithUnusableCompletion),
+                    ) => {
+                        dry_run.allow(&format!("revoke handover file {path}"));
+                        Self::handover_takeover_refusal(package, &path, Ok(Some(outcome)))?;
+                    }
+                    outcome => {
+                        Self::handover_takeover_refusal(package, &path, outcome.map(Some))?;
+                    }
+                }
+            } else {
+                let outcome = crate::handover::inspect_handover_for_revoke(
+                    std::path::Path::new(&path),
+                    &run_id,
+                );
+                Self::handover_takeover_refusal(package, &path, outcome)?;
+            }
         }
         Ok(true)
     }
@@ -7418,10 +7728,57 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !self.stale_takeover_eligible(package, instance, worker, now)? {
+        if !self.stale_takeover_eligible(package, instance, worker, now, dry_run)? {
             return Ok(());
         }
-        if !dry_run.allow(&format!("reconcile stale lock for {package}")) {
+        if !self.state_allowed(dry_run, &format!("reconcile stale lock for {package}")) {
+            return Ok(());
+        }
+        if dry_run.enabled() {
+            // Shadow preview: the live handover is never revoked.
+            // Preview the revoke outcome read-only; a finished
+            // run refuses like live, a sidecar or unusable
+            // completion refuses for reclaim, a removed or gone
+            // file proceeds at once, and a plain revocable one
+            // parks for attestation in the shadow, clearing
+            // only past the elapsed shadow window.
+            if let Some(path) = self.spawn_handover_path_for(package, instance) {
+                let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
+                let outcome =
+                    crate::handover::preview_revoke_outcome(std::path::Path::new(&path), &run_id);
+                match outcome {
+                    Ok(crate::handover::RevokeOutcome::Revoked) => {
+                        dry_run.allow(&format!("revoke handover file {path}"));
+                        if self.park_revoked_for_attestation(package, instance, now, dry_run)? {
+                            return Err(QueueError(format!(
+                                "cannot take over {package}: its handover would be revoked and awaits watcher attestation for the attestation window; run reclaim first"
+                            )));
+                        }
+                    }
+                    Ok(
+                        outcome @ (crate::handover::RevokeOutcome::RevokedWithCompletion
+                        | crate::handover::RevokeOutcome::RevokedWithUnusableCompletion),
+                    ) => {
+                        // The eligibility preview refuses these
+                        // before the gate; a sidecar landing
+                        // between the two probes refuses here,
+                        // recording the would-revoke live
+                        // performs before refusing.
+                        dry_run.allow(&format!("revoke handover file {path}"));
+                        Self::handover_takeover_refusal(package, &path, Ok(Some(outcome)))?;
+                    }
+                    other => Self::handover_takeover_refusal(package, &path, other.map(Some))?,
+                }
+            }
+            self.cancel_run_except(package, instance, continuing);
+            self.clear_spawn_for(package, instance, dry_run)?;
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|e| e.matches_identity(package, instance))
+                .ok_or_else(|| Self::no_entry_error(package, instance))?;
+            entry.lock = None;
+            entry.updated_at = now_iso();
             return Ok(());
         }
         if let Some(path) = self.spawn_handover_path_for(package, instance) {
@@ -7480,17 +7837,16 @@ impl Queue {
     /// filing may be pending, a stale lock must be takeable (see
     /// `stale_takeover_eligible`), and a lock held by another
     /// live holder refuses — the same refusals the live
-    /// transition enforces, except a revoked handover — with an
-    /// unattested or unusable completion, or inside the
-    /// attestation window — which only the live revoke reports
-    /// and the live transition refuses — checked before the
-    /// dry-run gate so a dry-run claim or event reports them.
+    /// transition enforces, checked before the dry-run gate so
+    /// a dry-run claim or event reports them, sidecar and
+    /// attestation-window refusals included.
     fn working_transition_eligible(
         &self,
         package: &str,
         instance: &str,
         executor: &str,
         now: u64,
+        dry_run: &DryRun,
     ) -> Result<(), QueueError> {
         let entry = self
             .entries
@@ -7508,7 +7864,7 @@ impl Queue {
                 "cannot start work on {package}: a filing is pending; file it or clear it via collect/reclaim first"
             )));
         }
-        self.stale_takeover_eligible(package, instance, executor, now)?;
+        self.stale_takeover_eligible(package, instance, executor, now, dry_run)?;
         if let Some(lock) = &entry.lock
             && lock.locked_by != executor
             && !lock.reclaimable(now)
@@ -7559,8 +7915,8 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<Option<&mut QueueEntry>, QueueError> {
-        self.working_transition_eligible(package, instance, executor, now)?;
-        if !dry_run.allow(&format!("start work on {package} for {executor}")) {
+        self.working_transition_eligible(package, instance, executor, now, dry_run)?;
+        if !self.state_allowed(dry_run, &format!("start work on {package} for {executor}")) {
             return Ok(None);
         }
         self.reconcile_stale_assignment(package, instance, executor, run, now, dry_run)?;
@@ -7592,8 +7948,8 @@ impl Queue {
         Ok(Some(entry))
     }
 
-    /// Set the status of the entry for `package`. In dry-run, prints what
-    /// it WOULD set and changes nothing. Matches the entry with no
+    /// Set the status of the entry for `package`. In dry-run the
+    /// change lands in the shadow preview. Matches the entry with no
     /// instance (see `set_status_for`).
     pub fn set_status(
         &mut self,
@@ -7607,8 +7963,8 @@ impl Queue {
     /// Set the status of the entry for the (package, instance)
     /// pair. Matches strictly (see `QueueEntry::matches_identity`),
     /// so the dispatcher acting on the entry it holds never marks
-    /// another instance's entry done. In dry-run, prints what it
-    /// WOULD set and changes nothing.
+    /// another instance's entry done. In dry-run the change lands
+    /// in the shadow preview.
     pub fn set_status_for(
         &mut self,
         package: &str,
@@ -7616,10 +7972,11 @@ impl Queue {
         status: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        // The dry-run guard comes first: in dry-run an invalid status
-        // is a would-do, not an error (the guard records the plan and
-        // returns Ok). Validation applies in live mode only.
-        if !dry_run.allow(&format!("set {package} status to {status}")) {
+        // The state gate comes first: a dry call on the live
+        // store is a would-do, not an error (the gate records the
+        // plan and returns Ok, so an invalid status never
+        // validates). Live and dry-on-shadow validate below.
+        if !self.state_allowed(dry_run, &format!("set {package} status to {status}")) {
             return Ok(());
         }
         if !STATUSES.contains(&status) {
@@ -7692,9 +8049,11 @@ impl Queue {
     /// instead of pushing a duplicate — one entry per work item,
     /// always (see `QueueEntry::matches_work_item`).
     ///
-    /// In dry-run, the dedup rules are still evaluated and the decision is
-    /// printed (would-enqueue / would-skip + reason), but nothing is
-    /// added. Returns None in dry-run (nothing was enqueued).
+    /// In dry-run, the dedup rules are still evaluated and the
+    /// decision is printed (would-enqueue / would-skip + reason);
+    /// a passing candidate is added to the shadow preview. A dry
+    /// call on the live store adds nothing and returns None, as
+    /// does a dedup skip.
     pub fn add(
         &mut self,
         entry: QueueEntry,
@@ -7951,7 +8310,9 @@ impl Queue {
             if let Some(declined) = self.entries[at].declined_filing.clone() {
                 {
                     let reason = declined.escalation_reason();
-                    if !dry_run.allow(&format!("escalate {}: {reason}", entry.package)) {
+                    if !self
+                        .state_allowed(dry_run, &format!("escalate {}: {reason}", entry.package))
+                    {
                         // Dry-run: the entry is unchanged, but the
                         // notification the escalation would have
                         // sent is still previewed, like
@@ -8039,10 +8400,13 @@ impl Queue {
             .min_by_key(|(_, e)| !e.matches_identity(&entry.package, &entry.instance))
             .map(|(at, _)| at)
         {
-            if !dry_run.allow(&format!(
-                "update {} {} -> {} (source: {}){kind_suffix}",
-                entry.package, entry.factory_version, entry.upstream_version, entry.source
-            )) {
+            if !self.state_allowed(
+                dry_run,
+                &format!(
+                    "update {} {} -> {} (source: {}){kind_suffix}",
+                    entry.package, entry.factory_version, entry.upstream_version, entry.source
+                ),
+            ) {
                 return Ok(None);
             }
             // An unreconciled action intent parks the refresh:
@@ -8097,6 +8461,72 @@ impl Queue {
                         self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
                         return Ok(None);
                     }
+                    Some(path) if dry_run.enabled() => {
+                        // Shadow preview: compute the revoke
+                        // outcome read-only, never revoke the
+                        // retained live handover. Revoked parks
+                        // for the shadow attestation window,
+                        // unusable escalates for triage, and
+                        // removed/gone/terminal clears the spawn
+                        // in the shadow and refreshes, mirroring
+                        // the live arm.
+                        match crate::handover::preview_revoke_outcome(
+                            std::path::Path::new(path),
+                            &spawn.run_id,
+                        ) {
+                            Ok(
+                                crate::handover::RevokeOutcome::Revoked
+                                | crate::handover::RevokeOutcome::RevokedWithCompletion,
+                            ) => {
+                                dry_run.allow(&format!("revoke handover file {path}"));
+                                match self.park_revoked_for_attestation(
+                                    &package,
+                                    &instance,
+                                    now_unix(),
+                                    dry_run,
+                                ) {
+                                    Ok(true) => return Ok(None),
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        eprintln!(
+                                            "refresh: {}: attestation park failed ({e}); parking the refresh",
+                                            entry.package
+                                        );
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                            Ok(
+                                crate::handover::RevokeOutcome::Gone
+                                | crate::handover::RevokeOutcome::Completed
+                                | crate::handover::RevokeOutcome::Failed
+                                | crate::handover::RevokeOutcome::Removed,
+                            ) => {}
+                            Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
+                                dry_run.allow(&format!("revoke handover file {path}"));
+                                let reason = format!(
+                                    "handover file {path} would revoke with an unusable completion sidecar; escalating for triage, the newer-version refresh is parked until triage clears it"
+                                );
+                                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                                return Ok(None);
+                            }
+                            Err(e) if e.is_permanent() => {
+                                let reason = format!(
+                                    "handover file {path} permanently unreadable: {}; escalating for triage, the newer-version refresh is parked until triage clears it",
+                                    e.message()
+                                );
+                                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                                return Ok(None);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "refresh: cannot inspect handover file {path}: {}; parking the refresh",
+                                    e.message()
+                                );
+                                return Ok(None);
+                            }
+                        }
+                    }
                     Some(path) => {
                         let reason = "superseded by a newer upstream version";
                         match crate::handover::revoke_handover_file(
@@ -8108,14 +8538,7 @@ impl Queue {
                                 crate::handover::RevokeOutcome::Revoked
                                 | crate::handover::RevokeOutcome::RevokedWithCompletion,
                             ) => {
-                                // This branch is live-only: the
-                                // dry-run allow above returns
-                                // before the spawn retirement,
-                                // so the park diagnostic goes
-                                // to stderr like the other park
-                                // branches — a dry-run note
-                                // here would print in neither
-                                // mode.
+                                // Live revoke: park diagnostic to stderr.
                                 match self.park_revoked_for_attestation(
                                     &package,
                                     &instance,
@@ -8303,10 +8726,13 @@ impl Queue {
             existing.updated_at = now_iso();
             return Ok(Some(existing.clone()));
         }
-        if !dry_run.allow(&format!(
-            "enqueue {} {} -> {} (source: {}){kind_suffix}",
-            entry.package, entry.factory_version, entry.upstream_version, entry.source
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!(
+                "enqueue {} {} -> {} (source: {}){kind_suffix}",
+                entry.package, entry.factory_version, entry.upstream_version, entry.source
+            ),
+        ) {
             return Ok(None);
         }
         self.entries.push(entry.clone());
@@ -8536,7 +8962,7 @@ impl Queue {
                 continue;
             }
             self.escalate_for(package, instance, reason, dry_run)?;
-            if dry_run.live()
+            if self.namespace_matches(dry_run)
                 && let Some(record) = legacy
                     .as_ref()
                     .and_then(|source| self.legacy_fix_review_mut(instance, source))
@@ -8766,12 +9192,13 @@ impl Queue {
     /// caller notifies once, keyed on `declared_at`). Re-declaring
     /// while one is in force replaces it. Declaring clears the
     /// accumulated package set, so the next detection starts
-    /// from fresh evidence. In dry-run, logs the would-do and
-    /// changes nothing.
+    /// from fresh evidence. In dry-run, records the would-do and
+    /// mutates the shadow preview.
     pub fn declare_llm_outage(&mut self, declared_at: String, packages: usize, dry_run: &DryRun) {
-        if !dry_run.allow(&format!(
-            "declare LLM backend outage ({packages} distinct packages)"
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("declare LLM backend outage ({packages} distinct packages)"),
+        ) {
             return;
         }
         self.llm_backend_outage = Some(LlmBackendOutage {
@@ -8785,10 +9212,10 @@ impl Queue {
     /// and the next dispatch resumes full LLM dispatch, re-driving
     /// the parked items with their handoff records. Clearing also
     /// clears the accumulated package set, so the next
-    /// detection starts from fresh evidence. In dry-run, logs the
-    /// would-do and changes nothing.
+    /// detection starts from fresh evidence. In dry-run, records
+    /// the would-do and mutates the shadow preview.
     pub fn clear_llm_outage(&mut self, dry_run: &DryRun) {
-        if !dry_run.allow("clear LLM backend outage") {
+        if !self.state_allowed(dry_run, "clear LLM backend outage") {
             return;
         }
         self.llm_backend_outage = None;
@@ -8969,8 +9396,8 @@ impl Queue {
     }
 
     /// Record that an SR was filed for `package`: set the SR id and
-    /// mark the entry done. In dry-run, logs the would-do and changes
-    /// nothing.
+    /// mark the entry done. In dry-run, records the would-do and
+    /// mutates the shadow preview.
     pub fn mark_filed(
         &mut self,
         package: &str,
@@ -9008,7 +9435,7 @@ impl Queue {
         filed_package: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("record filed SR {sr_id} for {package}")) {
+        if !self.state_allowed(dry_run, &format!("record filed SR {sr_id} for {package}")) {
             return Ok(());
         }
         let entry = self
@@ -9127,7 +9554,7 @@ impl Queue {
             filed_package,
             dry_run,
         )?;
-        if dry_run.live() {
+        if self.namespace_matches(dry_run) {
             let entry = self
                 .entries
                 .iter_mut()
@@ -9149,9 +9576,9 @@ impl Queue {
     /// decline was recorded (or was already recorded for the same
     /// request), false when no done, pending, or blocked entry
     /// matches the filing — including a second observation after
-    /// the entry escalated, whose decline stays recorded. In dry-run it
-    /// returns true without recording anything (the would-do is
-    /// only logged). The entry is matched on the filing evidence
+    /// the entry escalated, whose decline stays recorded. In
+    /// dry-run the decline records in the shadow preview. The
+    /// entry is matched on the filing evidence
     /// `mark_filed_for` retained — (OBS instance, request id,
     /// filed package, filed version) — never guessed from the
     /// entry's current state: the refresh clears the SR id before
@@ -9250,9 +9677,10 @@ impl Queue {
             upstream_version: filed_version.clone(),
         };
         let reason = declined.escalation_reason();
-        if !dry_run.allow(&format!(
-            "record declined filing obs:{sr_id} for {package}: {reason}"
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record declined filing obs:{sr_id} for {package}: {reason}"),
+        ) {
             return Ok(true);
         }
         // A pending entry escalates at once (see the doc
@@ -9282,7 +9710,7 @@ impl Queue {
     /// submitter files it. The lock is cleared on success, like
     /// `mark_filed`: the worker's unit is done, and the submitter
     /// takes the entry from the queue, never from a lock. In
-    /// dry-run, logs the would-do and changes nothing.
+    /// dry-run, records the would-do and mutates the shadow preview.
     pub fn record_pending_filing(
         &mut self,
         package: &str,
@@ -9303,7 +9731,7 @@ impl Queue {
         filing: PendingFiling,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("record pending filing for {package}")) {
+        if !self.state_allowed(dry_run, &format!("record pending filing for {package}")) {
             return Ok(());
         }
         let entry = self
@@ -9424,7 +9852,7 @@ impl Queue {
         state: crate::outcomes::Run,
         dry_run: &DryRun,
     ) {
-        if dry_run.live() {
+        if self.namespace_matches(dry_run) {
             self.outcomes.finish_claim(entry, state);
             if let Some(spawn) = &entry.spawn_record {
                 self.outcomes
@@ -9469,7 +9897,7 @@ impl Queue {
     /// Record the live-executor spawn for the (package, instance)
     /// pair: the spawn record the executor
     /// wrote the handover file (or spawned the container) for.
-    /// In dry-run, logs the would-do and changes nothing, like
+    /// In dry-run, records the would-do and mutates the shadow preview, like
     /// every other queue mutator. A spawn record already on the
     /// entry fails closed: a live spawn exists, and only the
     /// reclaim integration may clear
@@ -9482,7 +9910,7 @@ impl Queue {
         spawn: SpawnRecord,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("record spawn for {package}")) {
+        if !self.state_allowed(dry_run, &format!("record spawn for {package}")) {
             return Ok(());
         }
         let at = self.vacant_spawn(package, instance)?;
@@ -9570,8 +9998,8 @@ impl Queue {
     /// original revoke instead of restarting. `record_spawn_for`
     /// alone cannot do this: a fresh spawn supersedes any earlier
     /// revoke and clears `revoked_at`, so restoring through it
-    /// would lose the deadline. In dry-run, logs the would-do
-    /// and changes nothing, like every other queue mutator.
+    /// would lose the deadline. In dry-run, records the would-do
+    /// and mutates the shadow preview, like every other queue mutator.
     pub fn restore_spawn_for(
         &mut self,
         package: &str,
@@ -9592,7 +10020,7 @@ impl Queue {
         updated_at: String,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("restore spawn for {package}")) {
+        if !self.state_allowed(dry_run, &format!("restore spawn for {package}")) {
             return Ok(());
         }
         let at = self.vacant_spawn(package, instance)?;
@@ -9620,7 +10048,7 @@ impl Queue {
         original: &QueueEntry,
         dry: &DryRun,
     ) -> Result<(), QueueError> {
-        if dry.live()
+        if self.namespace_matches(dry)
             && let Some(spawn) = self
                 .entries
                 .iter_mut()
@@ -9643,7 +10071,7 @@ impl Queue {
         dry: &DryRun,
     ) -> Result<(), QueueError> {
         // A heartbeat alone would turn a stale lock into a content-silent one.
-        if dry.live()
+        if self.namespace_matches(dry)
             && let Some(spawn) = self
                 .entries
                 .iter_mut()
@@ -9696,7 +10124,7 @@ impl Queue {
     /// (`record_spawn_for` fails closed on a live spawn). Returns
     /// the cleared spawn's handover path, if it had one, so the
     /// caller can remove the orphaned handover file. In dry-run,
-    /// logs the would-do and changes nothing, like every other
+    /// records the would-do and mutates the shadow preview, like every other
     /// queue mutator.
     /// The run worktree's build cache goes only for a confirmed-
     /// terminal run (see `run_worktree_cleanup_safe`): a still-
@@ -9712,7 +10140,9 @@ impl Queue {
         let Some((spawn, _)) = self.take_spawn_for(package, instance, dry_run)? else {
             return Ok(None);
         };
-        if self.lock_file.is_some()
+        if dry_run.live()
+            && !self.shadow
+            && self.lock_file.is_some()
             && let Some(entry) = self.find_for(package, instance)
         {
             crate::worker_log::finish(entry, &spawn.run_id);
@@ -9746,7 +10176,7 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<Option<(SpawnRecord, Option<String>)>, QueueError> {
-        if !dry_run.allow(&format!("clear spawn for {package}")) {
+        if !self.state_allowed(dry_run, &format!("clear spawn for {package}")) {
             return Ok(None);
         }
         let entry = self
@@ -9764,9 +10194,13 @@ impl Queue {
         // reclaim requeue and cancellation escalation all take
         // the spawn here, so the run's worker broker stops
         // here too — a cleared run authorizes no further OBS
-        // operation, whichever path cleared it. A dry-run take
-        // returned above and stops nothing.
-        crate::worker_broker::abandon(&spawn.run_id);
+        // operation, whichever path cleared it. The broker is
+        // a live external action: a shadow take updates only
+        // the preview spawn and stops nothing, or previewing a
+        // reclaim would kill the live run's broker and socket.
+        if dry_run.live() && !self.shadow {
+            crate::worker_broker::abandon(&spawn.run_id);
+        }
         // The spawn is gone, so the attestation window is moot:
         // a later spawn starts its own window from its own
         // revoke, never from this run's.
@@ -9778,6 +10212,21 @@ impl Queue {
     }
 
     pub(crate) fn cleanup_spawn_target(&mut self, spawn: &SpawnRecord, dry_run: &DryRun) {
+        // The pending-list mutation is state and the deletion
+        // external: a namespace mismatch in either direction
+        // does neither, so live memory never gains a preview
+        // cleanup and the preview never loses one to live.
+        if !self.namespace_matches(dry_run) {
+            if dry_run.live() {
+                eprintln!(
+                    "refusing live target cleanup on dry-run shadow {}",
+                    self.path
+                );
+            } else {
+                dry_run.allow("clean run worktree target");
+            }
+            return;
+        }
         // A cleared Muse spawn's worktree is dead: the run id
         // is never reused (see `new_run_id`), so no later run
         // re-enters it — drop its build cache here, at the one
@@ -9953,11 +10402,22 @@ impl Queue {
     /// unreadable file never cleans up (it stays for human
     /// triage). A deletion that fails transiently stays pending
     /// too: the retry is kept, not discarded, so the next cycle
-    /// deletes the cache once the failure heals. Live only
-    /// through the `allow` gate, like every other queue mutator;
-    /// in dry-run nothing is deleted and nothing leaves the list.
+    /// deletes the cache once the failure heals. Deletions are
+    /// external actions through the `allow` gate, unlike state
+    /// mutators: in dry-run nothing is deleted and nothing
+    /// leaves the list, shadow included.
     pub(crate) fn sweep_pending_target_cleanups(&mut self, dry_run: &DryRun) {
         if self.pending_target_cleanups.is_empty() || self.pending_collection.is_some() {
+            return;
+        }
+        // Deletion is external (the `allow` gate), but the
+        // namespace must also match: a live call on the shadow
+        // store deletes nothing and drains no preview list.
+        if dry_run.live() && self.shadow {
+            eprintln!(
+                "refusing live target-cleanup sweep on dry-run shadow {}",
+                self.path
+            );
             return;
         }
         if !dry_run.allow("sweep deferred run worktree target cleanups") {
@@ -10052,9 +10512,9 @@ impl Queue {
     }
 
     /// Record the revoke time that starts the attestation window
-    /// for the (package, instance) pair. In dry-run, logs the
-    /// would-do and changes nothing, like every other queue
-    /// mutator. The cycle-end save persists it, so the window
+    /// for the (package, instance) pair. In dry-run, records the
+    /// would-do and mutates the shadow preview, like every other
+    /// queue mutator. The cycle-end save persists it, so the window
     /// survives daemon restarts.
     fn set_revoked_at_for(
         &mut self,
@@ -10063,7 +10523,7 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("record revoke time for {package}")) {
+        if !self.state_allowed(dry_run, &format!("record revoke time for {package}")) {
             return Ok(());
         }
         let entry = self
@@ -10086,9 +10546,8 @@ impl Queue {
     /// already older than the window at revoke time escalates at
     /// once. Anchors `revoked_at` on the first park when nothing
     /// anchored it yet, like `park_revoked_for_attestation`, so
-    /// the cap survives daemon restarts. In dry-run nothing is
-    /// recorded and the elapsed time reads from the sidecar age
-    /// alone.
+    /// the cap survives daemon restarts. In dry-run the anchor
+    /// records in the shadow preview only.
     pub(crate) fn revoked_sidecar_wait_elapsed_secs(
         &mut self,
         package: &str,
@@ -10131,7 +10590,13 @@ impl Queue {
         reason: &str,
         dry_run: &DryRun,
     ) {
-        if dry_run.live()
+        // The anchor clears on the matching namespace, shadow
+        // included: a seeded preview entry parked for triage
+        // must not keep the live revoke time, or the next
+        // attestation wait counts from before triage instead
+        // of the first clean revoke. A mismatched gate clears
+        // nothing in either direction.
+        if self.namespace_matches(dry_run)
             && let Some(entry) = self
                 .entries
                 .iter_mut()
@@ -10165,7 +10630,7 @@ impl Queue {
             }
             return;
         }
-        if !dry_run.allow(&format!("escalate {package}: {reason}")) {
+        if !self.state_allowed(dry_run, &format!("escalate {package}: {reason}")) {
             let event = NotifyEvent::blocked_package(&self.entries[at], reason);
             self.notifier.notify(&event);
             return;
@@ -10257,7 +10722,10 @@ impl Queue {
         completion_tree: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("record blocked OCR summary for {}", entry.package)) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record blocked OCR summary for {}", entry.package),
+        ) {
             return Ok(());
         }
         verdict.validate().map_err(QueueError)?;
@@ -10303,7 +10771,7 @@ impl Queue {
             original.updated_at.clone(),
             dry_run,
         )?;
-        if !staged || !dry_run.live() {
+        if !staged || !self.namespace_matches(dry_run) {
             return Ok(());
         }
         let stored = self
@@ -10326,9 +10794,9 @@ impl Queue {
     /// contradictory verdict is refused — and refused when its
     /// tree is not the passed `tree`: the caller passes the
     /// filing's tree, so a verdict on another tree never binds to
-    /// this filing. In dry-run, logs the
-    /// would-do and changes nothing, like every other queue
-    /// mutator.
+    /// this filing. In dry-run, records the
+    /// would-do and mutates the shadow preview, like every other
+    /// queue mutator.
     pub fn record_ocr_verdict(
         &mut self,
         package: &str,
@@ -10337,7 +10805,7 @@ impl Queue {
         tree: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("record OCR verdict for {package}")) {
+        if !self.state_allowed(dry_run, &format!("record OCR verdict for {package}")) {
             return Ok(());
         }
         verdict.validate().map_err(QueueError)?;
@@ -10401,7 +10869,9 @@ impl Queue {
         dry_run: &DryRun,
         filing_instance: Option<&str>,
     ) -> (usize, usize) {
-        if !dry_run.allow("drain-hold pending filings") {
+        // A state mutation like every other: dry holds the
+        // shadow preview, a namespace mismatch holds nothing.
+        if !self.state_allowed(dry_run, "drain-hold pending filings") {
             return (0, 0);
         }
         let mut direct = 0;
@@ -10470,7 +10940,7 @@ impl Queue {
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
         self.mark_testing_for(package, instance, dry_run)?;
-        if dry_run.live()
+        if self.namespace_matches(dry_run)
             && let Some(entry) = self
                 .entries
                 .iter_mut()
@@ -10484,7 +10954,7 @@ impl Queue {
     /// Mark the entry as a testing entry: its pending filing was
     /// recorded (or held) in a testing run and stays held for human
     /// review until a decision files it. Idempotent. In dry-run,
-    /// logs the would-do and changes nothing, like every other
+    /// records the would-do and mutates the shadow preview, like every other
     /// queue mutator.
     pub fn mark_testing_for(
         &mut self,
@@ -10492,7 +10962,7 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("mark {package} as a testing entry")) {
+        if !self.state_allowed(dry_run, &format!("mark {package} as a testing entry")) {
             return Ok(());
         }
         let entry = self
@@ -10508,7 +10978,7 @@ impl Queue {
     /// Drop the pending filing for `package` without filing it (the
     /// submitter refuses a filing whose gate stamp moved, or the
     /// worker hands a fresh one over). The entry stays pending. In
-    /// dry-run, logs the would-do and changes nothing, like every
+    /// dry-run, records the would-do and mutates the shadow preview, like every
     /// other queue mutator.
     pub fn clear_pending_filing(&mut self, package: &str, dry_run: &DryRun) -> bool {
         self.clear_pending_filing_for(package, "", dry_run)
@@ -10524,7 +10994,7 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) -> bool {
-        if !dry_run.allow(&format!("clear pending filing for {package}")) {
+        if !self.state_allowed(dry_run, &format!("clear pending filing for {package}")) {
             return false;
         }
         match self
@@ -10551,8 +11021,8 @@ impl Queue {
     /// `done`, with its pending filing, handoff and wait
     /// dropped. The entry record stays as evidence; a newer
     /// upstream version refreshes it in place through `add`.
-    /// Returns true when an entry was retired. Dry-run changes
-    /// nothing.
+    /// Returns true when an entry was retired. Dry-run retires
+    /// in the shadow preview.
     ///
     /// Refuses (returns false, entry untouched) while the
     /// entry carries an unreconciled action intent — a write
@@ -10562,7 +11032,7 @@ impl Queue {
     /// would steal the entry mid-work. The caller escalates
     /// the intent and re-gates the lock next cycle.
     pub fn retire_landed_for(&mut self, package: &str, instance: &str, dry_run: &DryRun) -> bool {
-        if !dry_run.allow(&format!("retire landed entry for {package}")) {
+        if !self.state_allowed(dry_run, &format!("retire landed entry for {package}")) {
             return false;
         }
         let Some(at) = self.entries.iter().position(|e| {
@@ -10606,7 +11076,7 @@ impl Queue {
     /// missing value is left alone. The waits still hold until
     /// cleared (see `still_waiting`): this is the operator-initiated
     /// healing path for a corrupt backoff, never a silent auto-clear.
-    /// In dry-run, logs the would-do and changes nothing, like every
+    /// In dry-run, records the would-do and mutates the shadow preview, like every
     /// other queue mutator, and reports what would be cleared.
     pub fn clear_unreadable_waits(&mut self, package: &str, dry_run: &DryRun) -> ClearWaitsOutcome {
         let mut outcome = ClearWaitsOutcome {
@@ -10658,10 +11128,13 @@ impl Queue {
         if outcome.cleared.is_empty() {
             return outcome;
         }
-        if !dry_run.allow(&format!(
-            "clear {} unreadable wait(s) for {package}",
-            outcome.cleared.len()
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!(
+                "clear {} unreadable wait(s) for {package}",
+                outcome.cleared.len()
+            ),
+        ) {
             return outcome;
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.package == package)
@@ -10710,7 +11183,7 @@ impl Queue {
     /// triage reads the reason from the entry — and the entry stays parked
     /// (see `add`) until a newer upstream version arrives or a human
     /// decision unparks it (see `record_handoff_decision`). In dry-run,
-    /// logs the would-do and changes nothing on the entry — but the
+    /// records the would-do and mutates the shadow preview on the entry — but the
     /// notification the escalation would have sent is still recorded,
     /// so the flush notes the would-notify, like the review stages do.
     /// An unknown package notifies nothing and stays `Ok` in dry-run;
@@ -10781,7 +11254,7 @@ impl Queue {
                 "cannot escalate {package}: entry is done"
             )));
         }
-        if !dry_run.allow(&format!("escalate {package}: {reason}")) {
+        if !self.state_allowed(dry_run, &format!("escalate {package}: {reason}")) {
             // Dry-run: the entry is unchanged, but the notification
             // the escalation would have sent is still previewed —
             // record it so the flush notes the would-notify, like
@@ -10920,8 +11393,8 @@ impl Queue {
     /// context. The assignment count is not bumped here: locking
     /// the entry at the next dispatch bumps it, so one stuck cycle
     /// counts as one assignment. Errors when there is no entry for
-    /// the package. In dry-run, logs the would-do and changes
-    /// nothing.
+    /// the package. In dry-run, records the would-do and mutates
+    /// the shadow preview.
     pub fn record_stuck_handoff(
         &mut self,
         package: &str,
@@ -10943,10 +11416,13 @@ impl Queue {
         handoff: HandoffRecord,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!(
-            "park stuck handoff for {package} at step {} (attempt {})",
-            handoff.step, handoff.attempt
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!(
+                "park stuck handoff for {package} at step {} (attempt {})",
+                handoff.step, handoff.attempt
+            ),
+        ) {
             return Ok(());
         }
         let entry = self
@@ -10980,16 +11456,18 @@ impl Queue {
         Ok(())
     }
 
-    /// The shared record tail of the decide paths: the dry-run
+    /// The shared record tail of the decide paths: the state
     /// gate, the decision assignment, and the `updated_at` stamp.
-    /// Returns false when the dry-run gate refuses (nothing
-    /// recorded); the arms supply only their status transition and
-    /// return value. The assignment is a closure — which decision
+    /// Returns false when the mode does not match the store
+    /// namespace in either direction (nothing recorded); dry on
+    /// the shadow records the preview decision. The arms supply only their status
+    /// transition and return value. The assignment is a closure — which decision
     /// field gets the value, plus the graduation flag where
     /// applicable — so the handoff arms, the graduation path, and
     /// the forward path all record through this one tail instead
     /// of restating its three steps.
     fn record_decision_tail<T: DecisionTarget>(
+        shadow: bool,
         target: &mut T,
         action: &str,
         subject: &str,
@@ -10997,8 +11475,14 @@ impl Queue {
         dry_run: &DryRun,
         assign: impl FnOnce(&mut T, HandoffDecision),
     ) -> bool {
-        if !dry_run.allow(&format!("{action} for {subject}: {}", decision.decision)) {
-            return false;
+        let gate_action = format!("{action} for {subject}: {}", decision.decision);
+        match dry_run.gate_state(shadow, &gate_action, &gate_action) {
+            crate::dry_run::StateGate::Allowed => {}
+            crate::dry_run::StateGate::DryOnLive => return false,
+            crate::dry_run::StateGate::LiveOnShadow => {
+                eprintln!("refusing live state mutation on dry-run shadow: {gate_action}");
+                return false;
+            }
         }
         assign(target, decision);
         target.stamp_updated_at();
@@ -11137,8 +11621,8 @@ impl Queue {
     /// and no held forward answers it, or when the fingerprint
     /// does not match the stored handoff. Those checks run before
     /// the dry-run gate, so a dry-run decision errors the same
-    /// way; a valid decision in dry-run logs the would-do and
-    /// changes nothing.
+    /// way; a valid decision in dry-run records the would-do and
+    /// mutates the shadow preview.
     pub fn record_handoff_decision(
         &mut self,
         package: &str,
@@ -11276,6 +11760,7 @@ impl Queue {
             let decided_by = decision.decided_by.clone();
             let decision_text = decision.decision.clone();
             if !Self::record_decision_tail(
+                self.shadow,
                 &mut self.entries[at],
                 "record handoff decision",
                 package,
@@ -11338,6 +11823,7 @@ impl Queue {
             let decided_by = decision.decided_by.clone();
             let decision_text = decision.decision.clone();
             if !Self::record_decision_tail(
+                self.shadow,
                 &mut self.entries[at],
                 "record handoff decision",
                 package,
@@ -11393,6 +11879,7 @@ impl Queue {
             let decided_by = decision.decided_by.clone();
             let decision_text = decision.decision.clone();
             let recorded = Self::record_decision_tail(
+                self.shadow,
                 &mut self.entries[at],
                 "record handoff decision",
                 package,
@@ -11464,6 +11951,7 @@ impl Queue {
         let reference = self.reviews[i].reference.clone();
         let approved = decision.decision.trim().eq_ignore_ascii_case("approve");
         if !Self::record_decision_tail(
+            self.shadow,
             &mut self.reviews[i],
             "record handoff decision",
             &reference,
@@ -11498,9 +11986,9 @@ impl Queue {
     /// global. Returns true when the package graduated, false when
     /// a non-approve decision was recorded. The entry-existence,
     /// Hotfix, fingerprint, already-graduated, and eligibility
-    /// checks run before the dry-run gate, so a dry-run decision
-    /// errors the same way; a valid decision in dry-run logs the
-    /// would-do and changes nothing.
+    /// checks run before the state gate, so a dry-run decision
+    /// errors the same way; a valid decision in dry-run records
+    /// the would-do and mutates the shadow preview.
     pub fn record_graduation_decision(
         &mut self,
         package: &str,
@@ -11544,6 +12032,7 @@ impl Queue {
             )));
         }
         if !Self::record_decision_tail(
+            self.shadow,
             &mut self.entries[at],
             "record graduation decision",
             package,
@@ -11565,8 +12054,7 @@ impl Queue {
     /// `pending`, so the next dispatch retries them instead of losing
     /// them (`pending()` only matches `pending`). The dispatcher calls
     /// this at the start of every run. Each reset goes
-    /// through the dry-run guard, so in dry-run it only records the
-    /// would-do. Returns how many entries were reset.
+    /// through the state gate, so dry-run resets the shadow preview. Returns how many entries were reset.
     /// Entries with a live spawn record are never reset here: a
     /// parked live-executor run keeps its lock and its spawn until
     /// the collect step finishes it — resetting one would drop
@@ -11599,7 +12087,7 @@ impl Queue {
         for (package, instance) in stranded {
             let run = self.requeue_run(&package, &instance);
             self.set_status_for(&package, &instance, "pending", dry_run)?;
-            if dry_run.live() {
+            if self.namespace_matches(dry_run) {
                 self.note_stale_requeue((package, instance), run);
             }
         }
@@ -11646,8 +12134,8 @@ impl Queue {
     /// entries can be locked (an allowlist, not a refusal list):
     /// reclaim only looks at those two statuses, so a lock on any
     /// other status would pin until the prune — including a status
-    /// no code writes any more. In dry-run, logs the would-do and
-    /// changes nothing.
+    /// no code writes any more. In dry-run, records the would-do and
+    /// mutates the shadow preview.
     pub fn lock_entry(
         &mut self,
         package: &str,
@@ -11671,7 +12159,7 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("lock {package} for {executor}")) {
+        if !self.state_allowed(dry_run, &format!("lock {package} for {executor}")) {
             return Ok(());
         }
         let entry = self
@@ -12054,10 +12542,10 @@ impl Queue {
                     "blocked" | "ready-to-file" | "waiting-user"
                 ) =>
             {
-                self.stale_takeover_eligible(package, instance, &agent, now_unix())?;
+                self.stale_takeover_eligible(package, instance, &agent, now_unix(), dry_run)?;
             }
             Some(_) if BOARD_WORKING_PHASES.contains(&event.to.as_str()) => {
-                self.working_transition_eligible(package, instance, &agent, now_unix())?;
+                self.working_transition_eligible(package, instance, &agent, now_unix(), dry_run)?;
             }
             None => {
                 // A queued event for an unknown item creates it:
@@ -12093,7 +12581,10 @@ impl Queue {
             }
             _ => {}
         }
-        if !dry_run.allow(&format!("record event for {package}: {}", event.event)) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record event for {package}: {}", event.event),
+        ) {
             return Ok(line);
         }
         match at {
@@ -12397,7 +12888,7 @@ impl Queue {
         // eligibility runs in dry-run too, so the gate below
         // guards only the journal, never the refusals.
         self.start_work_for(package, instance, worker, run_id, now, dry_run)?;
-        if !dry_run.allow(&format!("claim {package} for {worker}")) {
+        if !self.state_allowed(dry_run, &format!("claim {package} for {worker}")) {
             return Ok(());
         }
         let entry = &mut self.entries[at];
@@ -12487,7 +12978,7 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("heartbeat {package}")) {
+        if !self.state_allowed(dry_run, &format!("heartbeat {package}")) {
             return Ok(());
         }
         let entry = self
@@ -12527,7 +13018,7 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("unlock {package}")) {
+        if !self.state_allowed(dry_run, &format!("unlock {package}")) {
             return Ok(());
         }
         let entry = self
@@ -12552,14 +13043,14 @@ impl Queue {
     /// as if it had been. Saturating, and only for a take this
     /// call made (a heartbeat re-acquire takes no attempt, so
     /// callers only restore one they know they took). In dry-run,
-    /// logs the would-do and changes nothing.
+    /// records the would-do and mutates the shadow preview.
     pub fn unspend_attempt_for(
         &mut self,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("unspend attempt for {package}")) {
+        if !self.state_allowed(dry_run, &format!("unspend attempt for {package}")) {
             return Ok(());
         }
         let entry = self
@@ -12606,7 +13097,10 @@ impl Queue {
         intent: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("record action intent for {package}: {intent}")) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record action intent for {package}: {intent}"),
+        ) {
             return Ok(());
         }
         let entry = self
@@ -12641,7 +13135,10 @@ impl Queue {
     /// there is no such entry: clearing is a repair step, never a
     /// store operation. No lock needed: the intent lives on the
     /// entry, not the lock.
-    pub fn clear_action_intent_for(&mut self, package: &str, instance: &str) {
+    pub fn clear_action_intent_for(&mut self, package: &str, instance: &str, dry_run: &DryRun) {
+        if !self.state_allowed(dry_run, &format!("clear action intent for {package}")) {
+            return;
+        }
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -12658,7 +13155,18 @@ impl Queue {
     /// of filing clean. In memory only, like
     /// `clear_action_intent_for` — the caller's outcome save
     /// persists it with the retained intent.
-    pub fn note_foreign_duplicate_intent_for(&mut self, package: &str, instance: &str) {
+    pub fn note_foreign_duplicate_intent_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("note foreign duplicate intent for {package}"),
+        ) {
+            return;
+        }
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -12685,8 +13193,9 @@ impl Queue {
     /// `escalate_for` / `set_status_for`, so a stale lock on one
     /// instance never touches another instance's entry for the
     /// same package. Each reclaim goes through the
-    /// dry-run guard. Returns what happened (in dry-run the report
-    /// is all zeros: nothing was requeued or parked, only planned).
+    /// state gate. Returns what happened; in dry-run the reclaim
+    /// lands in the shadow preview and the report counts it
+    /// (handover revocation stays live-only, below).
     /// A live, unclaimed request is preserved, never reclaimed: a
     /// spawn whose handover file is still `requested` and whose
     /// watcher touched its liveness marker within the claim window
@@ -12760,10 +13269,7 @@ impl Queue {
                     claim_window(backend),
                 )
             {
-                // Live only: in dry-run nothing would have
-                // been reclaimed anyway, so there is no
-                // preservation to report.
-                if dry_run.live() {
+                if self.namespace_matches(dry_run) {
                     eprintln!(
                         "reclaim: {package}: handover still requested with a fresh watcher liveness signal; preserving the live request"
                     );
@@ -12796,6 +13302,7 @@ impl Queue {
             // already gone. In dry-run nothing is revoked and the
             // report carries none.
             if dry_run.live()
+                && !self.shadow
                 && let Some(path) = self.spawn_handover_path_for(&package, &instance)
             {
                 let run_id = self
@@ -12965,8 +13472,128 @@ impl Queue {
                     }
                 }
             }
+            // Shadow preview: the live revoke above is skipped,
+            // but its decision is not — the outcome is computed
+            // read-only from the retained handover, so a seeded
+            // stale spawn parks, escalates, or requeues exactly
+            // where live reclaim would, instead of requeuing a
+            // run collect owns. Nothing live is revoked or
+            // removed. A permanently unreadable file escalates
+            // in the preview like live; a transient read parks
+            // the entry untouched for the next cycle.
+            if dry_run.enabled()
+                && self.shadow
+                && let Some(path) = self.spawn_handover_path_for(&package, &instance)
+            {
+                let run_id = self
+                    .spawn_run_id_for(&package, &instance)
+                    .unwrap_or_default();
+                // The plan records a would-revoke only where
+                // live reclaim revokes; terminal, removed, gone,
+                // and unreadable outcomes revoke nothing.
+                match crate::handover::preview_revoke_outcome(std::path::Path::new(&path), &run_id)
+                {
+                    Ok(crate::handover::RevokeOutcome::Completed) => {
+                        eprintln!("reclaim: handover file {path} already completed, left parked");
+                        continue;
+                    }
+                    Ok(crate::handover::RevokeOutcome::Failed) => {
+                        eprintln!(
+                            "reclaim: handover file {path} already failed, left parked for collect"
+                        );
+                        continue;
+                    }
+                    Ok(crate::handover::RevokeOutcome::RevokedWithCompletion) => {
+                        dry_run.allow(&format!("revoke handover file {path}"));
+                        // Mirror the live sidecar park, bounded
+                        // by the same elapsed wait: past the
+                        // window the preview escalates for triage
+                        // like live, inside it the spawn stays
+                        // parked for collect.
+                        match crate::handover::unattested_completion_age_secs(
+                            std::path::Path::new(&path),
+                            &run_id,
+                            now,
+                        ) {
+                            Some(age) => {
+                                let elapsed = self.revoked_sidecar_wait_elapsed_secs(
+                                    &package, &instance, age, now, dry_run,
+                                )?;
+                                if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
+                                    let escalate_reason = format!(
+                                        "handover file {path} would revoke with an unattested completion sidecar {age}s old; the attestation wait has run {elapsed}s and the watcher never attested the pair, escalating for triage"
+                                    );
+                                    eprintln!("reclaim: {escalate_reason}");
+                                    self.escalate_for(
+                                        &package,
+                                        &instance,
+                                        &escalate_reason,
+                                        dry_run,
+                                    )?;
+                                    let _ = self.clear_spawn_for(&package, &instance, dry_run)?;
+                                    report.parked += 1;
+                                    continue;
+                                }
+                                eprintln!(
+                                    "reclaim: handover file {path} would revoke with an unattested completion, left parked for collect"
+                                );
+                                continue;
+                            }
+                            None => {
+                                if self.park_revoked_for_attestation(
+                                    &package, &instance, now, dry_run,
+                                )? {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Ok(crate::handover::RevokeOutcome::Revoked) => {
+                        dry_run.allow(&format!("revoke handover file {path}"));
+                        // Mirror the live attestation park: the
+                        // spawn survives for the bounded window,
+                        // then falls through to requeue/escalate.
+                        if self.park_revoked_for_attestation(&package, &instance, now, dry_run)? {
+                            eprintln!(
+                                "reclaim: handover file {path} would revoke, left parked for the attestation window"
+                            );
+                            continue;
+                        }
+                    }
+                    Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
+                        dry_run.allow(&format!("revoke handover file {path}"));
+                        let escalate_reason = format!(
+                            "handover file {path} would revoke with an unusable completion sidecar (not a regular file); escalating for triage"
+                        );
+                        eprintln!("reclaim: {escalate_reason}");
+                        self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
+                        let _ = self.clear_spawn_for(&package, &instance, dry_run)?;
+                        report.parked += 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.is_permanent() => {
+                        let escalate_reason = format!(
+                            "handover file {path} permanently unreadable: {}",
+                            e.message()
+                        );
+                        eprintln!("reclaim: {escalate_reason}; escalating for triage");
+                        self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
+                        let _ = self.clear_spawn_for(&package, &instance, dry_run)?;
+                        report.parked += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "reclaim: cannot inspect handover file {path}: {}",
+                            e.message()
+                        );
+                        continue;
+                    }
+                }
+            }
             let run = self.requeue_run(&package, &instance);
-            if dry_run.live() {
+            if self.namespace_matches(dry_run) {
                 self.cancel_run_except(&package, &instance, None);
             }
             match intent {
@@ -12976,10 +13603,12 @@ impl Queue {
                     // stale lock is gone, so a lingering spawn
                     // record would refuse the next spawn when the
                     // entry is re-queued.
-                    if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
+                    if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)?
+                        && dry_run.live()
+                    {
                         report.cleared_handover_paths.push((path, reason));
                     }
-                    if dry_run.live() {
+                    if self.namespace_matches(dry_run) {
                         report.parked += 1;
                     }
                 }
@@ -12987,6 +13616,7 @@ impl Queue {
                     self.set_status_for(&package, &instance, "pending", dry_run)?;
                     // Retire the receiver only after a save confirms the spawn is gone.
                     if dry_run.live()
+                        && !self.shadow
                         && self.lock_file.is_some()
                         && let Some(entry) = self
                             .find_for(&package, &instance)
@@ -12998,10 +13628,11 @@ impl Queue {
                     if let Some((spawn, _)) =
                         self.take_spawn_for_route(&package, &instance, dry_run)?
                         && let Some(path) = spawn.handover_path
+                        && dry_run.live()
                     {
                         report.cleared_handover_paths.push((path, reason));
                     }
-                    if dry_run.live() {
+                    if self.namespace_matches(dry_run) {
                         self.note_stale_requeue((package, instance), run);
                         report.requeued += 1;
                     }
@@ -13066,7 +13697,11 @@ impl Queue {
             }
         };
         crate::handover::watcher_liveness_fresh(
-            &dir.join("handover"),
+            &dir.join(if self.shadow {
+                "handover.dry-run"
+            } else {
+                "handover"
+            }),
             backend,
             now,
             claim_window_secs,
@@ -13107,7 +13742,7 @@ impl Queue {
     /// after it would see nothing. Only `in_progress`
     /// and `pending` entries carry locks; a stale lock is not
     /// content-silent (reclaim owns it). Returns the escalated
-    /// count; in dry-run nothing moves and the count is zero.
+    /// count; dry-run escalates in the shadow preview.
     pub fn escalate_content_silence(
         &mut self,
         now: u64,
@@ -13146,7 +13781,7 @@ impl Queue {
         let mut escalated = 0;
         for (package, instance, reason) in silent {
             self.escalate_for(&package, &instance, &reason, dry_run)?;
-            if dry_run.live() {
+            if self.namespace_matches(dry_run) {
                 escalated += 1;
             }
         }
@@ -13156,8 +13791,8 @@ impl Queue {
     /// Apply one per-source state update (see
     /// `crate::discovery::SourceStateUpdate`): record what the
     /// source last reported for the package. Errors when there is
-    /// no entry for the package. In dry-run, logs the would-do and
-    /// changes nothing.
+    /// no entry for the package. In dry-run, records the would-do and
+    /// mutates the shadow preview.
     pub fn set_source_state(
         &mut self,
         package: &str,
@@ -13181,9 +13816,10 @@ impl Queue {
         state: SourceState,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!(
-            "record source {source} state {state:?} for {package}"
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record source {source} state {state:?} for {package}"),
+        ) {
             return Ok(());
         }
         let entry = self
@@ -13197,10 +13833,10 @@ impl Queue {
     }
 
     /// Record a reviewer-discovery run, replacing the
-    /// previous record wholesale. In dry-run the record is not
-    /// persisted.
+    /// previous record wholesale. In dry-run the record persists
+    /// in the shadow preview only.
     pub fn record_reviewer_discovery(&mut self, record: ReviewerDiscoveryRecord, dry_run: &DryRun) {
-        if !dry_run.allow("record reviewer discovery") {
+        if !self.state_allowed(dry_run, "record reviewer discovery") {
             return;
         }
         self.reviewer_discovery = Some(record);
@@ -13249,9 +13885,9 @@ impl Queue {
     /// another instance's listed key stays, even when this
     /// poll is complete, because only that instance's own
     /// poll can prove its items closed.
-    /// In dry-run the list is not recorded. Returns (added,
-    /// removed), counting pruned and retired keys together as
-    /// removed.
+    /// In dry-run the list records in the shadow preview only.
+    /// Returns (added, removed), counting pruned and retired
+    /// keys together as removed.
     pub fn merge_unknown_items(
         &mut self,
         alias: &str,
@@ -13261,7 +13897,7 @@ impl Queue {
         now: &str,
         dry_run: &DryRun,
     ) -> (usize, usize) {
-        if !dry_run.allow("record unknown items") {
+        if !self.state_allowed(dry_run, "record unknown items") {
             return (0, 0);
         }
         // Every fresh unknown counts against pruning — a listed
@@ -13350,10 +13986,10 @@ impl Queue {
     }
 
     /// Record a submission baseline, replacing the
-    /// previous baseline wholesale. In dry-run the baseline is not
-    /// persisted.
+    /// previous baseline wholesale. In dry-run the baseline
+    /// persists in the shadow preview only.
     pub fn set_submission_baseline(&mut self, baseline: SubmissionBaseline, dry_run: &DryRun) {
-        if !dry_run.allow("record submission baseline") {
+        if !self.state_allowed(dry_run, "record submission baseline") {
             return;
         }
         self.submission_baseline = Some(baseline);
@@ -13368,12 +14004,12 @@ impl Queue {
     /// per dispatched package, with the landed SR id when the
     /// decision filed one. The ledger is capped at
     /// `DECISION_LEDGER_CAP` entries — the oldest drop first. In
-    /// dry-run the record is not persisted.
+    /// dry-run the record persists in the shadow preview.
     pub fn record_decision(&mut self, record: DecisionRecord, dry_run: &DryRun) {
-        if !dry_run.allow(&format!(
-            "record decision {} for {}",
-            record.decision, record.package
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record decision {} for {}", record.decision, record.package),
+        ) {
             return;
         }
         self.decisions.push(record);
@@ -13398,7 +14034,7 @@ impl Queue {
     /// Record a bounded-wait state for `package`, on
     /// the entry with no instance (see `set_wait_state_for`).
     /// Errors when there is no entry for the package. In dry-run,
-    /// logs the would-do and changes nothing.
+    /// records the would-do and mutates the shadow preview.
     pub fn set_wait_state(
         &mut self,
         package: &str,
@@ -13413,7 +14049,7 @@ impl Queue {
     /// `QueueEntry::matches_identity`): a wait recorded for one
     /// instance never lands on another instance's entry for the
     /// same package. Errors when there is no entry for the pair.
-    /// In dry-run, logs the would-do and changes nothing.
+    /// In dry-run, records the would-do and mutates the shadow preview.
     /// Re-recording the same verdict keeps the original
     /// `recorded_at`: the window start is the first recheck that
     /// saw this verdict, so the STUCK window in `judge_build` can
@@ -13427,10 +14063,10 @@ impl Queue {
         state: WaitState,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!(
-            "record wait state {:?} for {package}",
-            state.verdict
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record wait state {:?} for {package}", state.verdict),
+        ) {
             return Ok(());
         }
         let entry = self
@@ -13451,8 +14087,8 @@ impl Queue {
 
     /// Clear the bounded-wait state for `package`: the
     /// build recovered, so the entry waits no longer. Errors when
-    /// there is no entry for the package. In dry-run, logs the
-    /// would-do and changes nothing.
+    /// there is no entry for the package. In dry-run, records the
+    /// would-do and mutates the shadow preview.
     pub fn clear_wait_state(&mut self, package: &str, dry_run: &DryRun) -> Result<(), QueueError> {
         self.clear_wait_state_for(package, "", dry_run)
     }
@@ -13466,7 +14102,7 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("clear wait state for {package}")) {
+        if !self.state_allowed(dry_run, &format!("clear wait state for {package}")) {
             return Ok(());
         }
         let entry = self
@@ -13481,8 +14117,8 @@ impl Queue {
 
     /// Record a pool-stamp verdict (see `PoolStamp`): the daemon
     /// core's proof for one pool tree. Recording again for the same
-    /// key replaces the verdicts. In dry-run, logs the would-do and
-    /// changes nothing.
+    /// key replaces the verdicts. In dry-run, records the would-do and
+    /// mutates the shadow preview.
     pub fn record_pool_stamp(
         &mut self,
         key: &str,
@@ -13491,9 +14127,12 @@ impl Queue {
         provenance: EvidenceProvenance,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!(
-            "record pool stamp {key}: build_green={build_green} review_pass={review_pass}"
-        )) {
+        if !self.state_allowed(
+            dry_run,
+            &format!(
+                "record pool stamp {key}: build_green={build_green} review_pass={review_pass}"
+            ),
+        ) {
             return Ok(());
         }
         let now = now_iso();
@@ -13530,9 +14169,9 @@ impl Queue {
     /// RPM sub-record is not set here: the daemon records no local
     /// RPM directory, and the shipped-binary check is the
     /// executor's rpmcrab step, recorded as the run's SpecNotices
-    /// outcome, not as a stamp sub-record. In dry-run logs the
-    /// would-do and changes nothing. Returns the record: Stamped
-    /// when the tree is stamped (the caller reads the tree back
+    /// outcome, not as a stamp sub-record. In dry-run, records
+    /// the would-do and mutates the shadow preview. Returns the
+    /// record: Stamped when the tree is stamped (the caller reads the tree back
     /// from the entry), Dropped when the run was RED,
     /// LeftUntouched otherwise (not proven, or no entry for the
     /// package).
@@ -13556,7 +14195,7 @@ impl Queue {
         review_sha256: &str,
         dry_run: &DryRun,
     ) -> GateRecord {
-        if !dry_run.allow(&format!("record gate run for {package}")) {
+        if !self.state_allowed(dry_run, &format!("record gate run for {package}")) {
             return GateRecord::LeftUntouched;
         }
         let Some(entry) = self
@@ -13604,8 +14243,7 @@ impl Queue {
     }
 
     /// Record the last cleanup run time (unix seconds). The store
-    /// persists it on the next save (through the dry-run guard, so
-    /// a dry-run records it in memory only).
+    /// persists it on the next save (the shadow store in dry-run).
     pub fn set_cleanup_last_run(&mut self, now: Option<u64>) {
         self.cleanup_last_run_unix = now;
     }
@@ -15553,7 +16191,7 @@ mod tests {
         // its fresh read (seen, no longer unknown for any reason)
         // leaves; a listed item absent from the poll stays, and so
         // does a listed item unknown again for a transient reason.
-        // A dry run records nothing.
+        // Dry on the live store records nothing.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert!(q.unknown_items().is_empty());
@@ -15628,7 +16266,7 @@ mod tests {
             q.merge_unknown_items("default", &[], &seen, true, "2026-12-14T16:00:00Z", &live());
         assert_eq!((added, removed), (0, 1));
         assert!(q.unknown_items().is_empty());
-        // Dry run records nothing.
+        // Dry on the live store records nothing.
         let (added, removed) = q.merge_unknown_items(
             "default",
             &[UnknownItem {
@@ -16555,7 +17193,9 @@ mod tests {
         q.reviews_mut().push(corrupt);
         q.reviews_mut().push(live_wait);
         q.reviews_mut().push(other_package);
-        // Dry-run first: reports what would be cleared, changes nothing.
+        // Dry on the live store first: reports what would be
+        // cleared, changes nothing. (Dry on the shadow clears
+        // the preview.)
         let outcome = q.clear_unreadable_waits("foo", &dry());
         assert!(outcome.known);
         assert_eq!(outcome.cleared.len(), 3);
@@ -16758,8 +17398,9 @@ mod tests {
 
     #[test]
     fn clear_pending_filing_respects_dry_run() {
-        // The dry-run guard: a dry run keeps the filing and
-        // reports nothing cleared; a live run clears it.
+        // The state gate: dry on the live store keeps the
+        // filing and reports nothing cleared; a live run clears
+        // it. (Dry on the shadow clears the preview.)
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_pending_entry(&mut q, "foo");
@@ -17002,11 +17643,13 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_add_evaluates_dedup_prints_decision_writes_nothing() {
+    fn dry_run_on_live_store_add_evaluates_dedup_and_adds_nothing() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let dry_run = dry();
-        // Would-enqueue: the decision is printed, nothing is added.
+        // Would-enqueue on the live store: the decision is
+        // printed, nothing is added. (Dry on the shadow adds to
+        // the preview.)
         assert!(
             q.add(
                 QueueEntry::new(
@@ -17107,13 +17750,1177 @@ mod tests {
         assert!(!Path::new(&path).exists());
         assert_eq!(
             dry_run.plan(),
-            vec![format!("[dry-run] would: write queue state file {path}")]
+            vec![format!(
+                "[dry-run] would: write queue state file {path}.dry-run"
+            )]
         );
         let _ = fs::remove_file(&path);
     }
 
     #[test]
-    fn dry_run_set_status_changes_nothing() {
+    fn dry_writer_persists_shadow_and_leaves_live_untouched() {
+        let path = tmp_path();
+        let mut live_q = Queue::open(&path).unwrap();
+        live_q
+            .add(
+                QueueEntry::new(
+                    "livepkg",
+                    "1.0",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        live_q.save(&live()).unwrap();
+        drop(live_q);
+        let live_before = fs::read(&path).unwrap();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(&path, &dry_run).unwrap();
+        assert!(q.is_shadow());
+        assert!(q.find("livepkg").is_some(), "shadow seeded from live");
+        q.add(
+            QueueEntry::new(
+                "shadowpkg",
+                "1.0",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &dry_run,
+        )
+        .unwrap();
+        q.save(&dry_run).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), live_before, "live untouched");
+        let shadow = format!("{path}.dry-run");
+        let reopened = Queue::open_read(&shadow).unwrap();
+        assert!(reopened.find("shadowpkg").is_some());
+        // Live save from shadow refused: never adopted.
+        assert!(q.save(&live()).is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&shadow);
+    }
+
+    #[test]
+    fn live_on_shadow_store_set_status_changes_nothing() {
+        let path = tmp_path();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(&path, &dry_run).unwrap();
+        assert!(q.is_shadow());
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &dry_run,
+        )
+        .unwrap();
+        // A live call against the shadow fork is a namespace
+        // mismatch: it must not move preview memory a later
+        // dry save would persist as if planned.
+        q.set_status("foo", "done", &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "pending");
+        let shadow = format!("{path}.dry-run");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&shadow);
+        let _ = fs::remove_file(format!("{shadow}.lock"));
+    }
+
+    #[test]
+    fn shadow_reclaim_parks_completed_and_failed_handovers() {
+        // Seeded stale spawns whose retained handover already
+        // finished stay parked in the preview, like live
+        // reclaim: the shadow reclaim inspects the retained
+        // file read-only instead of requeuing a run collect
+        // owns, and the live handover bytes are untouched.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path_str = path.to_str().unwrap();
+        let mut live_q = Queue::open(path_str).unwrap();
+        let mut handovers = Vec::new();
+        for (package, run, state) in [
+            ("foo", "run-foo", "completed"),
+            ("bar", "run-bar", "failed"),
+        ] {
+            let workdir = dir.path().join(run);
+            std::fs::create_dir_all(&workdir).unwrap();
+            let handover_path = dir.path().join(format!("{run}.json"));
+            write_muse_handover_for_test(&handover_path, &workdir, state, run);
+            handovers.push(handover_path.clone());
+            live_q
+                .add(
+                    QueueEntry::new(
+                        package,
+                        "1.9",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+            live_q.set_status(package, "in_progress", &live()).unwrap();
+            live_q
+                .lock_entry(package, "worker-1", 1000, &live())
+                .unwrap();
+            live_q
+                .record_spawn_for(
+                    package,
+                    "",
+                    SpawnRecord::new_muse(
+                        run,
+                        handover_path.to_str().unwrap(),
+                        workdir.to_str().unwrap(),
+                    ),
+                    &live(),
+                )
+                .unwrap();
+        }
+        live_q.save(&live()).unwrap();
+        drop(live_q);
+        let before: Vec<Vec<u8>> = handovers.iter().map(|h| fs::read(h).unwrap()).collect();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(path_str, &dry_run).unwrap();
+        assert!(q.is_shadow());
+        let report = q
+            .reclaim_stale(4600, &dry_run, &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
+        assert_eq!(report.requeued, 0, "finished handovers park, never requeue");
+        assert!(
+            !dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("would: revoke handover file")),
+            "terminal handovers revoke nothing, so the plan claims no revoke: {:?}",
+            dry_run.plan()
+        );
+        for package in ["foo", "bar"] {
+            let entry = q.find(package).unwrap();
+            assert_eq!(entry.status, "in_progress", "{package}");
+            assert!(entry.spawn_record.is_some(), "{package} spawn retained");
+            assert!(entry.lock.is_some(), "{package} lock retained");
+        }
+        for (handover, bytes) in handovers.iter().zip(&before) {
+            assert_eq!(
+                &fs::read(handover).unwrap(),
+                bytes,
+                "live handover untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_takeover_mirrors_revoke_outcomes() {
+        // The takeover sibling of the shadow refresh/reclaim
+        // preview: a sidecar or unusable sidecar refuses past
+        // the attestation window too (collect/reclaim owns the
+        // run), a requested handover proceeds at once, and a
+        // plain working handover parks for the shadow window
+        // and clears only past it. The retained live handovers
+        // stay byte-identical throughout.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path_str = path.to_str().unwrap();
+        let mut live_q = Queue::open(path_str).unwrap();
+        let mut handovers = Vec::new();
+        for (package, run, state) in [
+            ("sidecar", "run-sidecar", "working"),
+            ("unusable", "run-unusable", "working"),
+            ("requested", "run-requested", "requested"),
+            ("plain", "run-plain", "working"),
+        ] {
+            let handover_path = write_test_handover(dir.path(), &format!("{run}.json"), run, state);
+            handovers.push(handover_path.clone());
+            live_q
+                .add(
+                    QueueEntry::new(
+                        package,
+                        "1.9",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+            live_q.set_status(package, "in_progress", &live()).unwrap();
+            live_q
+                .lock_entry(package, "worker-1", 1000, &live())
+                .unwrap();
+            live_q
+                .record_spawn_for(
+                    package,
+                    "",
+                    SpawnRecord::new_muse(
+                        run,
+                        handover_path.to_str().unwrap(),
+                        dir.path().join("work").join(run).to_str().unwrap(),
+                    ),
+                    &live(),
+                )
+                .unwrap();
+        }
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-sidecar")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::create_dir(
+            dir.path()
+                .join("work")
+                .join("run-unusable")
+                .join("completion.json"),
+        )
+        .unwrap();
+        live_q.save(&live()).unwrap();
+        drop(live_q);
+        let before: Vec<Vec<u8>> = handovers.iter().map(|h| fs::read(h).unwrap()).collect();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(path_str, &dry_run).unwrap();
+        assert!(q.is_shadow());
+        for (package, needle) in [
+            ("sidecar", "unattested completion"),
+            ("unusable", "unusable completion sidecar"),
+        ] {
+            for now in [4600, 8201] {
+                let err = q
+                    .reconcile_stale_lock_for(package, "", "worker-2", now, &dry_run)
+                    .unwrap_err();
+                assert!(err.0.contains(needle), "{package} at {now}: {err}");
+                assert!(err.0.contains("run reclaim first"), "{package}: {err}");
+            }
+            let entry = q.find(package).unwrap();
+            assert_eq!(
+                entry.lock.as_ref().unwrap().locked_by,
+                "worker-1",
+                "{package}"
+            );
+            assert!(entry.spawn_record.is_some(), "{package} spawn retained");
+            assert_eq!(entry.revoked_at, None, "{package} anchors no window");
+        }
+        q.reconcile_stale_lock_for("requested", "", "worker-2", 4600, &dry_run)
+            .unwrap();
+        let entry = q.find("requested").unwrap();
+        assert!(entry.lock.is_none(), "requested takeover proceeds at once");
+        assert!(entry.spawn_record.is_none());
+        assert_eq!(entry.revoked_at, None);
+        for now in [4600, 8200] {
+            let err = q
+                .reconcile_stale_lock_for("plain", "", "worker-2", now, &dry_run)
+                .unwrap_err();
+            assert!(
+                err.0.contains("attestation window"),
+                "plain at {now}: {err}"
+            );
+            let entry = q.find("plain").unwrap();
+            assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+            assert!(entry.spawn_record.is_some());
+            assert_eq!(entry.revoked_at.as_deref(), Some("4600"));
+        }
+        q.reconcile_stale_lock_for("plain", "", "worker-2", 8201, &dry_run)
+            .unwrap();
+        let entry = q.find("plain").unwrap();
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
+        for (handover, bytes) in handovers.iter().zip(&before) {
+            assert_eq!(
+                &fs::read(handover).unwrap(),
+                bytes,
+                "live handover untouched: {}",
+                handover.display()
+            );
+        }
+        let revoke_lines: Vec<String> = dry_run
+            .plan()
+            .into_iter()
+            .filter(|line| line.contains("would: revoke handover file"))
+            .collect();
+        for run in ["run-sidecar", "run-unusable", "run-plain"] {
+            assert!(
+                revoke_lines.iter().any(|line| line.contains(run)),
+                "plan records the would-revoke for {run}: {revoke_lines:?}"
+            );
+        }
+        assert!(
+            !revoke_lines
+                .iter()
+                .any(|line| line.contains("run-requested")),
+            "a removed handover records no would-revoke: {revoke_lines:?}"
+        );
+    }
+
+    #[test]
+    fn dry_on_live_takeover_refuses_sidecar_unusable_and_window() {
+        // Dry-on-live claim/event pre-checks report the same
+        // takeover refusals as live: sidecar and unusable
+        // refuse for reclaim, a plain working handover refuses
+        // for the attestation window without anchoring it on
+        // the live store, a plain handover past the window
+        // proceeds with the would-revoke live re-revokes
+        // recorded once, and a requested handover reports the
+        // would-claim with no would-revoke. Nothing live
+        // mutates.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        let now = now_unix();
+        let mut handovers = Vec::new();
+        for (package, run, state) in [
+            ("sidecar", "run-sidecar", "working"),
+            ("unusable", "run-unusable", "working"),
+            ("plain", "run-plain", "working"),
+            ("requested", "run-requested", "requested"),
+            ("elapsed", "run-elapsed", "working"),
+        ] {
+            let handover_path = write_test_handover(dir.path(), &format!("{run}.json"), run, state);
+            handovers.push(handover_path.clone());
+            q.add(
+                QueueEntry::new(
+                    package,
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+            q.set_status(package, "in_progress", &live()).unwrap();
+            q.lock_entry(package, "worker-1", now - 7200, &live())
+                .unwrap();
+            q.record_spawn_for(
+                package,
+                "",
+                SpawnRecord::new_muse(
+                    run,
+                    handover_path.to_str().unwrap(),
+                    dir.path().join("work").join(run).to_str().unwrap(),
+                ),
+                &live(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-sidecar")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::create_dir(
+            dir.path()
+                .join("work")
+                .join("run-unusable")
+                .join("completion.json"),
+        )
+        .unwrap();
+        let before: Vec<Vec<u8>> = handovers.iter().map(|h| fs::read(h).unwrap()).collect();
+        for (package, needle) in [
+            ("sidecar", "unattested completion"),
+            ("unusable", "unusable completion sidecar"),
+            ("plain", "attestation window"),
+        ] {
+            let err = q
+                .claim_entry_for(package, "", "worker-2", Some("run-10"), &dry())
+                .unwrap_err();
+            assert!(err.0.contains(needle), "claim {package}: {err}");
+            let mut blocked = board_event("blocked");
+            blocked.agent = "worker-2".to_string();
+            let err = q
+                .record_external_event(package, "", &blocked, &dry())
+                .unwrap_err();
+            assert!(err.0.contains(needle), "event {package}: {err}");
+            let entry = q.find(package).unwrap();
+            assert_eq!(
+                entry.lock.as_ref().unwrap().locked_by,
+                "worker-1",
+                "{package}"
+            );
+            assert!(entry.spawn_record.is_some(), "{package}");
+            assert_eq!(entry.revoked_at, None, "{package} anchors nothing live");
+        }
+        // Past the attestation window the takeover proceeds:
+        // live re-revokes the handover before clearing, so the
+        // dry-on-live plan records the would-revoke exactly
+        // once, like the shadow reconcile does.
+        q.entries
+            .iter_mut()
+            .find(|e| e.package == "elapsed")
+            .unwrap()
+            .revoked_at = Some((now - 7200).to_string());
+        let dry_run = dry();
+        q.claim_entry_for("elapsed", "", "worker-2", Some("run-10"), &dry_run)
+            .unwrap();
+        let revoke_lines: Vec<String> = dry_run
+            .plan()
+            .into_iter()
+            .filter(|line| line.contains("would: revoke handover file"))
+            .collect();
+        assert_eq!(revoke_lines.len(), 1, "{revoke_lines:?}");
+        assert!(revoke_lines[0].contains("run-elapsed"), "{revoke_lines:?}");
+        let entry = q.find("elapsed").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        let dry_run = dry();
+        q.claim_entry_for("requested", "", "worker-2", Some("run-10"), &dry_run)
+            .unwrap();
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("would: claim requested for worker-2")),
+            "{:?}",
+            dry_run.plan()
+        );
+        assert!(
+            !dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("would: revoke handover file")),
+            "a removed handover records no would-revoke: {:?}",
+            dry_run.plan()
+        );
+        let entry = q.find("requested").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        for (handover, bytes) in handovers.iter().zip(&before) {
+            assert_eq!(
+                &fs::read(handover).unwrap(),
+                bytes,
+                "live handover untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_reclaim_plan_records_only_revoked_outcomes() {
+        // The shadow reclaim plan names a would-revoke only
+        // where live reclaim revokes: sidecar and unusable
+        // record it; removed, gone, failed, and permanently
+        // unreadable record none, while their park, requeue,
+        // and escalate dispositions mirror live.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path_str = path.to_str().unwrap();
+        let mut live_q = Queue::open(path_str).unwrap();
+        let mut handovers = Vec::new();
+        for (package, run, state) in [
+            ("sidecar", "run-sidecar", "working"),
+            ("unusable", "run-unusable", "working"),
+            ("removed", "run-removed", "requested"),
+            ("gone", "run-gone", "working"),
+            ("permanent", "run-permanent", "working"),
+            ("failed", "run-failed", "failed"),
+        ] {
+            let handover_path = write_test_handover(dir.path(), &format!("{run}.json"), run, state);
+            if package == "gone" {
+                std::fs::remove_file(&handover_path).unwrap();
+            }
+            if package == "permanent" {
+                std::fs::write(&handover_path, "{not json").unwrap();
+            }
+            handovers.push(handover_path.clone());
+            live_q
+                .add(
+                    QueueEntry::new(
+                        package,
+                        "1.9",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+            live_q.set_status(package, "in_progress", &live()).unwrap();
+            live_q
+                .lock_entry(package, "worker-1", 1000, &live())
+                .unwrap();
+            live_q
+                .record_spawn_for(
+                    package,
+                    "",
+                    SpawnRecord::new_muse(
+                        run,
+                        handover_path.to_str().unwrap(),
+                        dir.path().join("work").join(run).to_str().unwrap(),
+                    ),
+                    &live(),
+                )
+                .unwrap();
+        }
+        let sidecar = dir
+            .path()
+            .join("work")
+            .join("run-sidecar")
+            .join("completion.json");
+        std::fs::write(&sidecar, "{}").unwrap();
+        std::fs::File::open(&sidecar)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4000),
+            ))
+            .unwrap();
+        std::fs::create_dir(
+            dir.path()
+                .join("work")
+                .join("run-unusable")
+                .join("completion.json"),
+        )
+        .unwrap();
+        live_q.save(&live()).unwrap();
+        drop(live_q);
+        let before: Vec<Option<Vec<u8>>> = handovers.iter().map(|h| fs::read(h).ok()).collect();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(path_str, &dry_run).unwrap();
+        let report = q
+            .reclaim_stale(4600, &dry_run, &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
+        assert_eq!(report.requeued, 2, "removed and gone requeue");
+        assert_eq!(report.parked, 2, "unusable and permanent escalate");
+        for package in ["sidecar", "failed"] {
+            let entry = q.find(package).unwrap();
+            assert_eq!(entry.status, "in_progress", "{package} parks");
+            assert!(entry.spawn_record.is_some(), "{package}");
+            assert!(entry.lock.is_some(), "{package}");
+        }
+        for package in ["removed", "gone"] {
+            let entry = q.find(package).unwrap();
+            assert_eq!(entry.status, "pending", "{package} requeues");
+            assert!(entry.spawn_record.is_none(), "{package}");
+        }
+        for package in ["unusable", "permanent"] {
+            let entry = q.find(package).unwrap();
+            assert_eq!(entry.status, "escalated", "{package} escalates");
+            assert!(entry.spawn_record.is_none(), "{package}");
+        }
+        for (handover, bytes) in handovers.iter().zip(&before) {
+            assert_eq!(
+                &fs::read(handover).ok(),
+                bytes,
+                "live handover untouched: {}",
+                handover.display()
+            );
+        }
+        let revoke_lines: Vec<String> = dry_run
+            .plan()
+            .into_iter()
+            .filter(|line| line.contains("would: revoke handover file"))
+            .collect();
+        assert_eq!(revoke_lines.len(), 2, "{revoke_lines:?}");
+        for run in ["run-sidecar", "run-unusable"] {
+            assert!(
+                revoke_lines.iter().any(|line| line.contains(run)),
+                "plan records the would-revoke for {run}: {revoke_lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_refresh_unusable_records_would_revoke() {
+        // The refresh preview escalates an unusable sidecar
+        // like live, and the plan records the would-revoke
+        // live refresh performs before escalating; the
+        // retained live handover stays byte-identical.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path_str = path.to_str().unwrap();
+        let mut live_q = Queue::open(path_str).unwrap();
+        add_entry(&mut live_q, "foo", UpdateKind::Routine);
+        let claimed = write_test_handover(dir.path(), "run-1.claimed.json", "run-1", "requested");
+        std::fs::create_dir(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+        )
+        .unwrap();
+        let handover_path = dir.path().join("run-1.json");
+        live_q
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "."),
+                &live(),
+            )
+            .unwrap();
+        live_q.escalate("foo", "worker stuck", &live()).unwrap();
+        live_q.save(&live()).unwrap();
+        drop(live_q);
+        let before = fs::read(&claimed).unwrap();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(path_str, &dry_run).unwrap();
+        assert!(q.is_shadow());
+        let newer = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.1",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(
+            q.add(newer, DedupChecks::none(), &dry_run)
+                .unwrap()
+                .is_none()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.upstream_version, "2.0");
+        assert!(entry.spawn_record.is_some());
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("would revoke with an unusable completion sidecar"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(
+            dry_run.plan().iter().any(|line| {
+                line.contains("would: revoke handover file") && line.contains("run-1.json")
+            }),
+            "{:?}",
+            dry_run.plan()
+        );
+        assert_eq!(
+            fs::read(&claimed).unwrap(),
+            before,
+            "live handover untouched"
+        );
+    }
+
+    #[test]
+    fn shadow_park_for_triage_clears_seeded_revoked_anchor() {
+        // The triage park clears the attestation anchor on the
+        // matching namespace, shadow included; a mismatched
+        // live gate on the shadow store clears nothing.
+        let path = tmp_path();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(&path, &dry_run).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &dry_run,
+        )
+        .unwrap();
+        q.entries[0].revoked_at = Some("1000".to_string());
+        q.park_refresh_for_triage("foo", "", "anomaly", &live());
+        assert_eq!(
+            q.find("foo").unwrap().revoked_at.as_deref(),
+            Some("1000"),
+            "mismatched gate clears nothing"
+        );
+        q.park_refresh_for_triage("foo", "", "anomaly", &dry_run);
+        assert_eq!(
+            q.find("foo").unwrap().revoked_at,
+            None,
+            "shadow park clears the seeded anchor"
+        );
+        let shadow = format!("{path}.dry-run");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&shadow);
+        let _ = fs::remove_file(format!("{shadow}.lock"));
+    }
+
+    #[test]
+    fn shadow_take_spawn_stops_no_live_broker() {
+        // A shadow take updates the preview spawn only: the
+        // live run's broker keeps serving, socket included.
+        struct FakeOps;
+        impl crate::worker_broker::BrokerOps for FakeOps {
+            fn execute(
+                &mut self,
+                _scope: &crate::worker_broker::BrokerScope,
+                op: &crate::worker_broker::BrokerOp,
+            ) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({"op": op.name()}))
+            }
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(path.to_str().unwrap(), &dry_run).unwrap();
+        assert!(q.is_shadow());
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &dry_run,
+        )
+        .unwrap();
+        let run_id = format!(
+            "run-shadow-take-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let workdir = dir.path().join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let scope = crate::worker_broker::BrokerScope {
+            run_id: run_id.clone(),
+            package: "foo".to_string(),
+            arm: crate::worker_broker::BrokerArm::Factory,
+            devel_project: Some("devel:languages:python".to_string()),
+            devel_package: Some("foo".to_string()),
+            branch_project: "home:me:branches:foo-2.0".to_string(),
+            branch_package: "foo".to_string(),
+            gitea_fork: None,
+            release_project: None,
+            instance_alias: "default".to_string(),
+            instance_alias_configured: false,
+            instance_is_default: true,
+            obs_url: "https://api.opensuse.org".to_string(),
+        };
+        let handle = crate::worker_broker::serve(
+            &workdir,
+            scope,
+            "token-1".to_string(),
+            std::time::Duration::from_secs(30),
+            Box::new(FakeOps),
+        )
+        .unwrap();
+        crate::worker_broker::register(&run_id, &handle);
+        let socket = workdir.join(crate::worker_broker::BROKER_SOCKET_FILE);
+        let call = || {
+            crate::worker_broker::call_at(
+                &socket,
+                "token-1",
+                &crate::worker_broker::BrokerOp::Branch,
+            )
+        };
+        assert!(call().is_ok());
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(&run_id, "cid", "cname", workdir.to_str().unwrap()),
+            &dry_run,
+        )
+        .unwrap();
+        assert!(q.clear_spawn_for("foo", "", &dry_run).unwrap().is_none());
+        assert!(
+            q.find("foo").unwrap().spawn_record.is_none(),
+            "preview spawn cleared"
+        );
+        assert!(call().is_ok(), "shadow take must not stop the live broker");
+        assert!(socket.exists(), "shadow take must not remove the socket");
+        crate::worker_broker::abandon(&run_id);
+        handle.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_queue_symlink_to_live_refuses_status_preview() {
+        // A shadow symlink with a valid target aliases the
+        // live store: status refuses it, never previews live
+        // entries labelled as shadow.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("queue.json");
+        let shadow = dir.path().join("queue.json.dry-run");
+        fs::write(&live, "{\"entries\":[]}").unwrap();
+        std::os::unix::fs::symlink(&live, &shadow).unwrap();
+        let Err(err) = StatusQueue::open_for_mode(live.to_str().unwrap(), true) else {
+            panic!("shadow symlink to live must refuse the preview");
+        };
+        assert!(err.0.contains("queue.json.dry-run"), "{}", err.0);
+        assert!(err.0.contains("not a regular file"), "{}", err.0);
+    }
+
+    #[test]
+    fn shadow_filed_escalated_and_spawn_stamps_record_in_preview() {
+        // Main's filed-foreign escalation and spawn settlement
+        // stamps are state mutations: on the shadow store they
+        // record in the preview like live, never skip as
+        // live-only, and a live-mode call on the shadow store
+        // changes nothing.
+        let path = tmp_path();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(&path, &dry_run).unwrap();
+        assert!(q.is_shadow());
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &dry_run,
+        )
+        .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("run-1", "cid-1", "freshcrab-worker-run-1", "/tmp/run-1"),
+            &dry_run,
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap().clone();
+        q.defer_settlement(&entry, &live()).unwrap();
+        let spawn = q.find("foo").unwrap().spawn_record.as_ref().unwrap();
+        assert!(
+            !spawn.finished && !spawn.settlement_deferred,
+            "live mode on shadow stamps nothing"
+        );
+        q.defer_settlement(&entry, &dry_run).unwrap();
+        let spawn = q.find("foo").unwrap().spawn_record.as_ref().unwrap();
+        assert!(
+            spawn.finished && spawn.settlement_deferred,
+            "dry mode on shadow stamps the preview"
+        );
+        q.mark_filed_escalated_for(
+            "foo",
+            "",
+            "1400001",
+            "",
+            "foo",
+            "foreign duplicate stands",
+            &dry_run,
+        )
+        .unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().status,
+            "escalated",
+            "filed-foreign preview escalates like live"
+        );
+        let shadow = format!("{path}.dry-run");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&shadow);
+        let _ = fs::remove_file(format!("{shadow}.lock"));
+    }
+
+    #[test]
+    fn shadow_intent_mutators_refuse_live_mode() {
+        // The intent clear/note mutators carry the same
+        // namespace rule as every state mutation: a live-mode
+        // call on the shadow store leaves the preview intent
+        // untouched.
+        let path = tmp_path();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(&path, &dry_run).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &dry_run,
+        )
+        .unwrap();
+        q.lock_entry("foo", "submitter", now_unix(), &dry_run)
+            .unwrap();
+        q.record_action_intent("foo", "file SR for foo", &dry_run)
+            .unwrap();
+        q.note_foreign_duplicate_intent_for("foo", "", &live());
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR for foo"),
+            "live mode on shadow notes nothing"
+        );
+        q.clear_action_intent_for("foo", "", &live());
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR for foo"),
+            "live mode on shadow clears nothing"
+        );
+        q.note_foreign_duplicate_intent_for("foo", "", &dry_run);
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .action_intent
+                .as_deref()
+                .is_some_and(|intent| intent.contains("foreign duplicate")),
+            "dry mode on shadow notes the preview"
+        );
+        q.clear_action_intent_for("foo", "", &dry_run);
+        assert!(q.find("foo").unwrap().action_intent.is_none());
+        let shadow = format!("{path}.dry-run");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&shadow);
+        let _ = fs::remove_file(format!("{shadow}.lock"));
+    }
+
+    #[test]
+    fn shadow_decision_tail_and_drain_refuse_live_mode() {
+        // The decision tail and the drain-hold mutators carry
+        // the same namespace rule as every state mutation: a
+        // live-mode call on the shadow store changes nothing,
+        // and a dry call holds the preview like live holds.
+        let path = tmp_path();
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(&path, &dry_run).unwrap();
+        assert!(q.is_shadow());
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &dry_run,
+        )
+        .unwrap();
+        q.escalate_with_handoff(
+            "foo",
+            "build failure needs judgment",
+            Some(handoff_record()),
+            &dry_run,
+        )
+        .unwrap();
+        let fingerprint = "build:is this build failure mechanical?";
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(fingerprint, "go", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        assert!(
+            q.find("foo").unwrap().handoff_decision.is_none(),
+            "live mode on shadow records no decision"
+        );
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(fingerprint, "go", "tom", None, None),
+            &dry_run,
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().handoff_decision.is_some());
+        q.entries[0].pending_filing = Some(pending_filing());
+        q.entries[0].testing = false;
+        q.entries[0].testing_graduated = true;
+        assert_eq!(q.drain_hold_pending(&live(), None), (0, 0));
+        assert!(!q.find("foo").unwrap().testing);
+        assert!(q.find("foo").unwrap().testing_graduated);
+        let (direct, _) = q.drain_hold_pending(&dry_run, None);
+        assert_eq!(direct, 1, "dry drain holds the preview");
+        assert!(q.find("foo").unwrap().testing);
+        assert!(!q.find("foo").unwrap().testing_graduated);
+        q.entries[0].testing_graduated = true;
+        q.mark_drain_held_for("foo", "", &live()).unwrap();
+        assert!(
+            q.find("foo").unwrap().testing_graduated,
+            "live mode on shadow revokes no graduation"
+        );
+        q.mark_drain_held_for("foo", "", &dry_run).unwrap();
+        assert!(
+            !q.find("foo").unwrap().testing_graduated,
+            "dry drain-held revokes graduation in the preview"
+        );
+        let shadow = format!("{path}.dry-run");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&shadow);
+        let _ = fs::remove_file(format!("{shadow}.lock"));
+    }
+
+    #[test]
+    fn shadow_sweep_cleanup_and_cancel_refuse_live_mode() {
+        // The target-cleanup sweep/clear and the cancellation
+        // mutators are external-action shaped, but a live-mode
+        // call on the shadow store must still delete nothing,
+        // drain no pending list, and move no phase.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live_path = dir.path().join("queue.json");
+        let dry_run = dry();
+        let mut q = Queue::open_for_mode(live_path.to_str().unwrap(), &dry_run).unwrap();
+        assert!(q.is_shadow());
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &dry_run,
+        )
+        .unwrap();
+        let target = dir
+            .path()
+            .join("worktrees")
+            .join("freshcrab-muse-run-1")
+            .join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("cache"), b"x").unwrap();
+        let handover = dir.path().join("handover").join("run-1.json");
+        q.record_pending_target_cleanup("run-1", handover.to_str().unwrap(), "probe");
+        q.sweep_pending_target_cleanups(&live());
+        assert!(target.exists(), "live sweep on shadow deletes nothing");
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        let spawn = SpawnRecord::new_muse("run-1", handover.to_str().unwrap(), "work");
+        q.cleanup_spawn_target(&spawn, &live());
+        assert!(target.exists(), "live cleanup on shadow deletes nothing");
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        q.entries[0].spawn_record = Some(spawn);
+        q.entries[0].cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-1".into(),
+            generation: 0,
+            requested_at: 1,
+            updated_at: 1,
+            phase: crate::queue::CancelPhase::Requested,
+            reconciled_at: None,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        let item = q.find("foo").unwrap().clone();
+        assert!(
+            q.reconcile_cancel(&item, crate::queue::CancelPhase::Escalated, 99, &live())
+                .is_err(),
+            "live reconcile on shadow refuses"
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(
+            entry.cancellation.as_ref().unwrap().phase,
+            crate::queue::CancelPhase::Requested
+        );
+        assert_eq!(entry.cancellation.as_ref().unwrap().updated_at, 1);
+        assert!(
+            q.save_kill_progress(&item, crate::queue::KillProgress::Attempting, &live())
+                .is_err(),
+            "live kill progress on shadow refuses"
+        );
+        assert_eq!(
+            q.find("foo").unwrap().cancellation.as_ref().unwrap().kill,
+            crate::queue::KillProgress::Unsent
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_shadow_fifo_refuses_instead_of_blocking() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("queue.json");
+        let shadow = dir.path().join("queue.json.dry-run");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&shadow)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        assert!(StatusQueue::open_for_mode(live.to_str().unwrap(), true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_live_queue_symlink_refuses_writer_open() {
+        // A dangling symlink is present state that does not
+        // resolve, not a missing store: opening empty over it
+        // would let the first save replace it with the empty
+        // store.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("queue.json");
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &live).unwrap();
+        let Err(err) = Queue::open(live.to_str().unwrap()) else {
+            panic!("dangling live queue symlink must refuse the writer open");
+        };
+        assert!(
+            err.0.contains("does not resolve to a regular file"),
+            "{}",
+            err.0
+        );
+        assert!(
+            live.symlink_metadata().unwrap().file_type().is_symlink(),
+            "the dangling symlink must survive the refused open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_shadow_queue_symlink_refuses_status_preview() {
+        // A dangling shadow over a present live store must not
+        // preview the live seed as if no shadow existed.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("queue.json");
+        let shadow = dir.path().join("queue.json.dry-run");
+        fs::write(&live, "{\"entries\":[]}").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &shadow).unwrap();
+        let Err(err) = StatusQueue::open_for_mode(live.to_str().unwrap(), true) else {
+            panic!("dangling shadow queue symlink must refuse the preview");
+        };
+        assert!(
+            err.0.contains("does not resolve to a regular file"),
+            "{}",
+            err.0
+        );
+        assert!(err.0.contains("queue.json.dry-run"), "{}", err.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_replaced_by_dangling_symlink_refuses_save_merge() {
+        // Mid-run, a store replaced by a dangling symlink must
+        // not merge as missing and heal over the link on save.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let store = dir.path().join("queue.json");
+        let path = store.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        queue.save(&live()).unwrap();
+        fs::remove_file(&store).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &store).unwrap();
+        let err = queue.save(&live()).unwrap_err();
+        assert!(
+            err.0.contains("does not resolve to a regular file"),
+            "{}",
+            err.0
+        );
+        assert!(
+            store.symlink_metadata().unwrap().file_type().is_symlink(),
+            "the dangling symlink must survive the refused save"
+        );
+    }
+
+    #[test]
+    fn dry_run_on_live_store_set_status_changes_nothing() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let dry_run = dry();
@@ -17460,7 +19267,7 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_update_in_place_prints_decision_writes_nothing() {
+    fn dry_run_on_live_store_update_in_place_changes_nothing() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let live_run = live();
@@ -17505,9 +19312,10 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_set_status_invalid_status_is_ok() {
-        // In dry-run an invalid status is a would-do, not an error:
-        // the guard records the plan and returns Ok.
+    fn dry_run_on_live_store_set_status_invalid_status_is_ok() {
+        // Dry on the live store: an invalid status is a would-do,
+        // not an error — the state gate records the plan and
+        // returns Ok before validation.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let dry_run = dry();
@@ -17948,7 +19756,7 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &dry()).unwrap();
-        // Dry-run changed nothing.
+        // Dry on the live store changed nothing.
         assert_eq!(q.find("foo").unwrap().status, "pending");
         assert_eq!(q.find("foo").unwrap().sr_id, None);
         assert_eq!(q.srs_filed_today(), 0);
@@ -18626,7 +20434,8 @@ mod tests {
         assert_eq!(entry.status, "pending");
         assert!(entry.lock.is_none());
         assert_eq!(entry.handoff.as_ref().unwrap().step, "build");
-        // Unknown package errors; dry-run changes nothing.
+        // Unknown package errors; dry on the live store
+        // changes nothing.
         assert!(
             q.record_stuck_handoff("nope", handoff_record(), &live())
                 .is_err()
@@ -19163,8 +20972,8 @@ mod tests {
     fn record_handoff_decision_answers_a_held_forward() {
         // A decision for a held forward records on the
         // review record — a forward has no queue entry to decide
-        // on. A wrong fingerprint errors, and a dry-run decision
-        // changes nothing.
+        // on. A wrong fingerprint errors, and a dry decision on
+        // the live store changes nothing.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         q.reviews_mut().push(held_forward_record());
@@ -19711,9 +21520,10 @@ mod tests {
     }
 
     #[test]
-    fn record_handoff_decision_testing_dry_run_changes_nothing() {
-        // A valid testing decision in dry-run logs the would-do and
-        // changes nothing, like the escalated path.
+    fn record_handoff_decision_testing_dry_run_on_live_store_changes_nothing() {
+        // A valid testing decision, dry on the live store, logs
+        // the would-do and changes nothing, like the escalated
+        // path. (Dry on the shadow records the preview.)
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let fingerprint = add_testing_held(&mut q);
@@ -20534,13 +22344,14 @@ mod tests {
     }
 
     #[test]
-    fn record_graduation_decision_dry_run_changes_nothing() {
+    fn record_graduation_decision_dry_run_on_live_store_changes_nothing() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert_eq!(approve_held(&mut q, go_verdict), 1);
         let graduation = q.find("foo").unwrap().testing_graduation_fingerprint();
         // The approve that built the streak is already recorded;
-        // the dry-run graduation must leave it exactly as it was.
+        // dry graduation on the live store must leave it exactly
+        // as it was.
         let before = q
             .find("foo")
             .unwrap()
@@ -20963,11 +22774,11 @@ mod tests {
     }
 
     #[test]
-    fn graduation_decision_dry_run_changes_nothing() {
-        // The graduation path records through the shared
-        // tail, so the dry-run gate refuses there exactly as on
-        // the handoff arms — a valid decision logs the would-do
-        // and changes nothing.
+    fn graduation_decision_dry_run_on_live_store_changes_nothing() {
+        // The graduation path records through the shared tail,
+        // so the state gate refuses a dry call on the live store
+        // exactly as on the handoff arms — a valid decision logs
+        // the would-do and changes nothing.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert_eq!(approve_held(&mut q, go_verdict), 1);
@@ -20992,7 +22803,8 @@ mod tests {
         // Dry-run validates like live: a decision for a missing
         // package, a non-escalated entry, or a mismatched
         // fingerprint errors instead of reporting a would-do. A
-        // valid decision in dry-run succeeds and changes nothing.
+        // valid decision, dry on the live store, succeeds and
+        // changes nothing.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
@@ -22872,7 +24684,7 @@ mod tests {
         let back: QueueEntry =
             serde_json::from_value(serde_json::to_value(&entry).unwrap()).unwrap();
         assert_eq!(back.declined_filing, entry.declined_filing);
-        // A dry run records nothing.
+        // Dry on the live store records nothing.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         q.add(
@@ -26548,7 +28360,9 @@ third"
         )
         .unwrap();
         q.set_status("foo", "in_progress", &live()).unwrap();
-        // Dry-run records the would-do and changes nothing.
+        // Dry on the live store records the would-do and
+        // changes nothing. (Dry on the shadow resets the
+        // preview.)
         assert_eq!(q.reset_stale_in_progress(&dry()).unwrap(), 1);
         assert_eq!(q.find("foo").unwrap().status, "in_progress");
         drop(q);
@@ -31307,10 +33121,11 @@ third"
     }
 
     #[test]
-    fn heartbeat_guarded_save_in_dry_run_writes_nothing() {
-        // Dry-run logs the would-do and writes nothing: there is no race
-        // to guard, so the guarded save reports written without touching
-        // the file.
+    fn heartbeat_guarded_save_dry_run_on_live_store_writes_nothing() {
+        // Dry on the live store logs the would-do and writes
+        // nothing: there is no race to guard, so the guarded
+        // save reports written without touching the file. (Dry
+        // on the shadow writes the shadow, guard included.)
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
@@ -34606,9 +36421,10 @@ third"
     }
 
     #[test]
-    fn external_event_dry_run_writes_nothing() {
-        // A dry-run event returns the board line for a valid
-        // transition and leaves the store untouched.
+    fn external_event_dry_run_on_live_store_writes_nothing() {
+        // A dry event on the live store returns the board line
+        // for a valid transition and leaves the store untouched.
+        // (Dry on the shadow journals the preview.)
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
@@ -35507,7 +37323,7 @@ third"
         // unknown entries and wrong states refuse, the same
         // worker heartbeats, another live holder is refused,
         // and a stale lock is reclaimed with an attempts bump.
-        // A dry-run claim writes nothing.
+        // A dry claim on the live store writes nothing.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
@@ -35706,7 +37522,7 @@ third"
         // a live holder all refuse the dry-run claim, and the
         // handover file stays byte-identical — no revoke, no
         // removal. A stale lock with neither still reports the
-        // would-do and changes nothing.
+        // would-do and changes nothing on the live store.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
@@ -35797,7 +37613,8 @@ third"
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
         assert_eq!(entry.events.len(), events_before);
         // Neither present: the stale lock reports the would-do
-        // and changes nothing — no lock take, no journal.
+        // and changes nothing on the live store — no lock take,
+        // no journal. (Dry on the shadow claims the preview.)
         q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
         let dry_run = dry();
         q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry_run)
@@ -36424,10 +38241,10 @@ third"
     }
 
     #[test]
-    fn handoff_decision_dry_run_journals_nothing() {
-        // A dry-run decision validates and returns without
-        // recording: the journal stays empty and the entry
-        // stays escalated.
+    fn handoff_decision_dry_run_on_live_store_journals_nothing() {
+        // A dry decision on the live store validates and returns
+        // without recording: the journal stays empty and the
+        // entry stays escalated.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);

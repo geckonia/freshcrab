@@ -1115,8 +1115,8 @@ event cannot write (`filed`, `landed`, `forwarded`), bad package
 names, control characters, text over 300 characters, blank agent,
 ask or option text and more than 10 options are refused; `--ask`
 needs `--to waiting-user`; `--options` needs `--ask`; versions
-only with `--to queued`. A dry run prints `would record event:
-...` instead of recording. A
+only with `--to queued`. A dry run records in the shadow
+preview and prints `recorded in dry-run shadow: event: ...`. A
 `queued` event for an unknown item creates the entry and needs
 `--factory-version` and `--upstream-version` — freshcrab entries
 are watcher-created with versions, so the board's bare creation
@@ -1171,7 +1171,10 @@ and a zero split records no row.
 alone, so it survives a container restart: exit 0 when idle,
 exit 1 when work is in flight. In flight means an `in_progress`
 entry whose lock is live, or a spawn record with no lock; a
-stale/reclaimable lock does not count.
+stale/reclaimable lock does not count. In dry-run it answers
+from the `.dry-run` shadow preview and labels it (JSON
+`shadow`/`queue_path`, text banner), like every status
+surface.
 
 ### Not built here
 

@@ -278,6 +278,32 @@ impl<'a> RepologyCollector<'a> {
             RepologyClient::with_limiter(http, RepologyLimiter::production(Some(dir.clone())));
         self.dump = RepologyDump::new(http, Some(dir));
     }
+
+    /// Dry-run state: limiter counter/block and dump downloads go
+    /// to `<dir>/repology.dry-run/`; a fresh live dump is read
+    /// through read-only. Live limiter/dump files are never
+    /// written, removed, or renamed.
+    pub fn with_shadow_state_dir(&mut self, dir: PathBuf) {
+        let http = self.client.http();
+        let shadow = dir.join("repology.dry-run");
+        self.client = RepologyClient::with_limiter(
+            http,
+            RepologyLimiter::production_shadow(dir.clone(), shadow.clone()),
+        );
+        self.dump = RepologyDump::shadow(http, dir, shadow);
+    }
+
+    /// Gate/namespace mismatch state (dry gate over the live
+    /// namespace after a reload flip): Repology reads through
+    /// the live counter and dump read-only and writes neither
+    /// namespace — the shadow preview persists only after a
+    /// restart opens the shadow namespace.
+    pub fn with_read_only_state_dir(&mut self, dir: PathBuf) {
+        let http = self.client.http();
+        self.client =
+            RepologyClient::with_limiter(http, RepologyLimiter::production_read_only(dir.clone()));
+        self.dump = RepologyDump::read_only(http, dir);
+    }
 }
 
 impl<'a> Collector for RepologyCollector<'a> {

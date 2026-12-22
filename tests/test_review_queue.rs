@@ -161,7 +161,7 @@ fn discovery_persists_and_reloads() {
 }
 
 #[test]
-fn discovery_in_dry_run_writes_nothing() {
+fn discovery_dry_run_on_live_store_writes_nothing() {
     let path = tmp_path("dryrun");
     let dry_run = dry();
     let mut store = Queue::open(&path).unwrap();

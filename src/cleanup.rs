@@ -688,8 +688,9 @@ fn delete_message() -> String {
 }
 
 /// Execute the due entries through the geectl leaves: delete the
-/// due stale packages, remove the due obsolete repositories. In
-/// dry-run nothing is executed — the due entries are listed under
+/// due stale packages, remove the due obsolete repositories.
+/// Deletions are external: in dry-run none is executed — the
+/// due entries are listed under
 /// `skipped_dry_run` instead, and no OBS call is made (the geectl
 /// leaves would only record plans, so the executor does not even
 /// call them). A failure on one entry is recorded and the rest

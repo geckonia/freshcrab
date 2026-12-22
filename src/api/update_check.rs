@@ -184,10 +184,14 @@ fn post(
         };
         boundary.clamp_reload(&mut config);
         let resolved = resolve();
-        let mut locked = match operator_queue(queue, queue_path, config.ui_base_url.clone()) {
-            Ok(locked) => locked,
-            Err(response) => return response,
-        };
+        // Dry-run manual checks queue into the shadow fork and
+        // run discovery there; the disk fork follows the mode.
+        let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
+        let mut locked =
+            match operator_queue(queue, queue_path, config.ui_base_url.clone(), &dry_run) {
+                Ok(locked) => locked,
+                Err(response) => return response,
+            };
         let bound_instance = if locked.is_live() {
             locked.check_instance.as_deref()
         } else {
@@ -200,15 +204,25 @@ fn post(
         {
             return reply(409, "Conflict", None, "Blocked: refresh the Factory target");
         }
-        if config.kill_switch
-            || config.report_only
-            || effective_dry_run(dry_run_override, config.dry_run)
+        if config.kill_switch || config.report_only {
+            return reply(409, "Conflict", None, "Blocked: paused or report-only mode");
+        }
+        // A namespace mismatch (config flipped without restart)
+        // blocks instead of queueing on the other fork: the
+        // daemon store when the lock is free, the published
+        // snapshot's namespace while a cycle holds it.
+        if !locked.namespace_matches(&dry_run)
+            || published
+                .load()
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.shadow != dry_run.enabled())
         {
             return reply(
                 409,
                 "Conflict",
                 None,
-                "Blocked: paused, report-only or dry-run mode",
+                "Blocked: dry-run namespace mismatch; restart to change mode",
             );
         }
         if !config.watched(&body.package) {
@@ -220,7 +234,8 @@ fn post(
             );
         }
         let before_checks = locked.update_checks.clone();
-        let admission = locked.request_check(&body.instance, body.package.clone(), now_unix());
+        let admission =
+            locked.request_check(&body.instance, body.package.clone(), now_unix(), &dry_run);
         let changed = matches!(admission, Ok(Admission::Changed));
         response = match admission {
             Ok(Admission::Queued(id)) => {
@@ -939,8 +954,11 @@ mod tests {
         std::fs::write(&config, live).unwrap();
         let refused = send(BODY, local);
         assert_eq!(refused.status, 409, "flip back to live must be refused");
+        // Kill/report ratcheted on with dry-run, so the
+        // paused branch answers first; the dry-only refusal
+        // is the namespace mismatch below.
         assert!(
-            refused.body.contains("paused, report-only or dry-run"),
+            refused.body.contains("paused or report-only"),
             "{}",
             refused.body
         );
@@ -1034,8 +1052,11 @@ mod attestation_tests {
             None,
         );
         assert_eq!(response.status, 409, "{}", response.body);
+        // Dry-run over the live store is a namespace
+        // mismatch: a matching shadow store would queue the
+        // check in the preview instead of refusing it.
         assert!(
-            response.body.contains("paused, report-only or dry-run"),
+            response.body.contains("dry-run namespace mismatch"),
             "{}",
             response.body
         );

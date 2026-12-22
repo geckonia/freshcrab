@@ -862,6 +862,139 @@ fn no_testing_before_status_is_rejected() {
 }
 
 #[test]
+fn dry_run_before_worker_obs_is_rejected() {
+    // `worker-obs` is live-only: the daemon broker executes the
+    // operation live against the stamped assignment, so an
+    // explicit `--dry-run` must be refused, never silently
+    // ignored while the live OBS mutation runs. The refusal
+    // fires before the broker is contacted (no broker exists in
+    // this hermetic run, so reaching it would exit 1 instead).
+    for op in ["branch", "prjconf-show"] {
+        let out = freshcrab()
+            .args(["--dry-run", "worker-obs", op])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "op {op}");
+        assert!(out.stdout.is_empty(), "op {op}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("--dry-run has no effect on worker-obs"),
+            "op {op}: {stderr}"
+        );
+        assert!(stderr.contains("live-only"), "op {op}: {stderr}");
+    }
+}
+
+#[test]
+fn env_dry_run_before_worker_obs_is_rejected() {
+    // `FRESHCRAB_DRY_RUN=true` selects dry-run the same way the
+    // flag does, so it is refused the same way; an invalid value
+    // fails closed instead of being ignored. `--live` outranks
+    // the env var (flag > env), so it proceeds to the broker —
+    // which does not exist here, exiting 1, not the refusal 2.
+    for (env, needle) in [
+        ("true", "FRESHCRAB_DRY_RUN"),
+        ("not-a-bool", "invalid FRESHCRAB_DRY_RUN"),
+    ] {
+        let out = freshcrab()
+            .env("FRESHCRAB_DRY_RUN", env)
+            .args(["worker-obs", "branch"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "env {env}");
+        assert!(out.stdout.is_empty(), "env {env}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(needle), "env {env}: {stderr}");
+    }
+    let out = freshcrab()
+        .env("FRESHCRAB_DRY_RUN", "true")
+        .args(["--live", "worker-obs", "branch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("has no effect"), "{stderr}");
+}
+
+#[test]
+fn unused_top_level_flags_before_worker_obs_are_rejected() {
+    // Every top-level flag `worker-obs` does not consume is
+    // refused, like every other subcommand's row: it reads no
+    // config, queue store, or ruleset, records no decision, and
+    // takes no scope or testing mode — the broker token
+    // authorizes the one operation. `--live` is the one consumed
+    // mode flag (it states the live-only contract and outranks
+    // `FRESHCRAB_DRY_RUN`); a bare invocation proceeds as before.
+    let cases: &[(&[&str], &str)] = &[
+        (&["--config", "x.yaml"], "--config"),
+        (&["--queue", "q.json"], "--queue"),
+        (&["--review-ruleset", "r.json"], "--review-ruleset"),
+        (
+            &["--review-decide", "inst", "ref", "approved"],
+            "--review-decide",
+        ),
+        (&["--testing"], "--testing"),
+        (&["--no-testing"], "--no-testing"),
+        (&["--packages", "foo"], "--packages"),
+        (&["--packages-file", "pkgs.txt"], "--packages-file"),
+        (&["--maintainer", "login"], "--maintainer"),
+    ];
+    for (flags, name) in cases {
+        let mut args: Vec<&str> = flags.to_vec();
+        args.extend(["worker-obs", "branch"]);
+        let out = freshcrab()
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("{name} has no effect on worker-obs")),
+            "{name}: {stderr}"
+        );
+    }
+    // The scope flags are global, so one after the subcommand is
+    // refused too, not silently dropped.
+    let out = freshcrab()
+        .args(["worker-obs", "--packages", "foo", "branch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--packages has no effect on worker-obs"),
+        "{stderr}"
+    );
+    // Bare and `--live` invocations are not refused: they reach
+    // the broker (absent here) and exit 1.
+    for args in [
+        vec!["worker-obs", "branch"],
+        vec!["--live", "worker-obs", "branch"],
+    ] {
+        let out = freshcrab()
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("has no effect"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn status_ignores_kill_switch() {
     // Status runs before the kill switch: a paused pipeline must
     // not block the read-only view. The run is cwd-based: no
@@ -999,6 +1132,13 @@ fn status_queue_flag_reads_held_filings() {
         stdout.contains(&format!("== held filings (store-read from {path}): 1 held")),
         "stdout was: {stdout}"
     );
+    // No config in the cwd: status reads the live store, never
+    // the shadow preview, and seeds nothing.
+    assert!(
+        !stdout.contains("dry-run shadow preview"),
+        "stdout was: {stdout}"
+    );
+    assert!(!std::path::Path::new(&format!("{path}.dry-run")).exists());
     assert!(
         stdout.contains(&format!(
             "foo submit devel:languages:python tree {} gate GREEN/attested branch home:alice:branches:devel:languages:python fingerprint testing-review:{} — Update foo to 2.0",
@@ -1227,7 +1367,7 @@ fn heartbeat_unknown_target_exits_one() {
 }
 
 #[test]
-fn heartbeat_dry_run_on_locked_entry_exits_zero_and_writes_nothing() {
+fn heartbeat_dry_run_on_locked_entry_records_into_shadow_only() {
     let dir = heartbeat_fixture("dry-run", &format!("[{LOCKED_ENTRY}]"), "[]");
     let queue = dir.join("queue.json");
     let before = std::fs::read(&queue).unwrap();
@@ -1245,7 +1385,17 @@ fn heartbeat_dry_run_on_locked_entry_exits_zero_and_writes_nothing() {
     assert!(stdout.contains("\"store\":\"queue\""), "{stdout}");
     assert!(stdout.contains("\"step\":\"build\""), "{stdout}");
     assert!(stdout.contains("\"dry_run\":true"), "{stdout}");
-    assert_eq!(std::fs::read(&queue).unwrap(), before);
+    assert_eq!(
+        std::fs::read(&queue).unwrap(),
+        before,
+        "live queue untouched"
+    );
+    let shadow = dir.join("queue.json.dry-run");
+    assert!(shadow.exists(), "dry heartbeat records into the shadow");
+    assert!(
+        std::fs::read_to_string(&shadow).unwrap().contains("build"),
+        "shadow carries the step progress"
+    );
 }
 
 #[test]
@@ -1431,9 +1581,9 @@ fn heartbeat_live_on_locked_entry_writes_the_report() {
 }
 
 #[test]
-fn heartbeat_watcher_dry_run_writes_nothing() {
-    // A watcher liveness report in dry-run logs the would-do
-    // and touches nothing: no liveness file appears.
+fn heartbeat_watcher_dry_run_records_into_shadow_only() {
+    // A watcher liveness report in dry-run records into the
+    // shadow handover dir; the live liveness file never appears.
     let dir = heartbeat_fixture("watcher-dry-run", "[]", "[]");
     let out = freshcrab()
         .current_dir(&dir)
@@ -1447,9 +1597,10 @@ fn heartbeat_watcher_dry_run_writes_nothing() {
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("would record watcher liveness for muse"),
+        stderr.contains("recorded watcher liveness in dry-run shadow for muse"),
         "{stderr}"
     );
+    assert!(dir.join("handover.dry-run").join("muse.alive").exists());
     assert!(!dir.join("handover").join("muse.alive").exists());
 }
 

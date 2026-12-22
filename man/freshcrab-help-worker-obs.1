@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-help-worker-obs 1  "freshcrab-help-worker-obs 0.2.2" 
 .SH NAME
-freshcrab\-help\-worker\-obs \- run one daemon\-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON
+freshcrab\-help\-worker\-obs \- run one daemon\-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON. Live\-only: an explicit dry\-run selection (\-\-dry\-run before worker\-obs, or FRESHCRAB_DRY_RUN) is refused, never previewed, and every other top\-level flag except \-\-live is refused as unused
 .SH SYNOPSIS
 \fBfreshcrab help worker\-obs\fR [\fIsubcommands\fR]
 .SH DESCRIPTION
-run one daemon\-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON
+run one daemon\-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON. Live\-only: an explicit dry\-run selection (\-\-dry\-run before worker\-obs, or FRESHCRAB_DRY_RUN) is refused, never previewed, and every other top\-level flag except \-\-live is refused as unused
 .SH SUBCOMMANDS
 .TP
 freshcrab\-help\-worker\-obs\-branch(1)

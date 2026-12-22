@@ -112,8 +112,9 @@
 //! pacing bounds both acting stages. Stage-gated: the
 //! comment-only stage is off by default and starts only on an
 //! explicit go-ahead (`review_comment_stage` in the config); the
-//! kill switch pauses every stage; dry-run prints what it would
-//! do and writes nothing; `report_only` suppresses all reviewer
+//! kill switch pauses every stage; dry-run posts nothing and
+//! records planned actions in the shadow preview; `report_only`
+//! suppresses all reviewer
 //! writes — comments, review-state changes, and follow-up writes
 //! — as well as filing. A comment body never carries the ruleset
 //! version, and never carries a line starting with `merge ok` or
@@ -3646,6 +3647,39 @@ impl<'a> ReviewQueue<'a> {
         &self.notifier
     }
 
+    /// State-mutation gate delegating to the store's namespace:
+    /// dry-run mutates only the shadow fork.
+    pub(crate) fn state_allowed(&self, dry_run: &DryRun, action: &str) -> bool {
+        self.store.state_allowed(dry_run, action)
+    }
+
+    /// Whether the underlying store is the dry-run shadow fork.
+    pub(crate) fn is_shadow(&self) -> bool {
+        self.store.is_shadow()
+    }
+
+    /// Record a planned external action in the preview history:
+    /// dry-run on the shadow store only. The id carries the
+    /// `dry-run:` prefix so canary verification never treats a
+    /// planned action as landed, while caps and re-run skips
+    /// count it like a landed one. A dry call on a live store
+    /// (namespace mismatch) records nothing.
+    pub(crate) fn record_planned_action(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        action: &str,
+        id: &str,
+        fingerprint: &str,
+        dry_run: &DryRun,
+    ) -> bool {
+        if !dry_run.enabled() || !self.is_shadow() {
+            return false;
+        }
+        dry_run.allow_state(&format!("record planned {action} on {reference}"));
+        self.record_action(instance, reference, action, id, fingerprint)
+    }
+
     /// Rebuild the (instance, reference) index from `records`.
     fn rebuild_index(&mut self) {
         self.index.clear();
@@ -3685,8 +3719,8 @@ impl<'a> ReviewQueue<'a> {
     }
 
     /// Write the records back into the store and save the whole
-    /// store file atomically. In dry-run, prints what it WOULD
-    /// write and writes nothing. Terminal pruning (records older
+    /// store file atomically. In dry-run the write lands on the
+    /// shadow store. Terminal pruning (records older
     /// than `TERMINAL_RETENTION_DAYS`, except holds) happens in
     /// the store's save, on the written copy only.
     pub fn save(&mut self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
@@ -4695,7 +4729,7 @@ impl<'a> ReviewQueue<'a> {
     /// record still gets the cooldown recorded, but
     /// `cooldown_active` is false for it (hotfixes bypass the
     /// cooldown). Returns false when no such record exists. In
-    /// dry-run, logs the would-do and changes nothing.
+    /// dry-run, records the would-do and mutates the shadow preview.
     ///
     /// The filed path: the forward was filed, so the recorded
     /// forward verdict is spent — a DUE left standing would keep
@@ -4769,7 +4803,7 @@ impl<'a> ReviewQueue<'a> {
         dry_run: &DryRun,
         clear_verdict: bool,
     ) -> bool {
-        if !dry_run.allow(&format!("record {reference} as self-filed")) {
+        if !self.state_allowed(dry_run, &format!("record {reference} as self-filed")) {
             return false;
         }
         let Some(i) = self.position(instance, reference) else {
@@ -4824,9 +4858,8 @@ impl<'a> ReviewQueue<'a> {
     /// sticky — a later live run skips the held forward until a
     /// human approves the exact forward (see
     /// `ReviewRecord::testing_review_approved`) or the forward is
-    /// filed (see `record_self_filed`). Dry-run plans, never
-    /// holds: in dry-run nothing files, so the hold has nothing
-    /// to withhold. A record with no forward fingerprint (no
+    /// filed (see `record_self_filed`). Dry-run holds in the
+    /// shadow preview only. A record with no forward fingerprint (no
     /// snapshot, or one that does not parse) takes no hold: the
     /// hold would be unreleasable — `testing_review_fingerprint`
     /// is None, so no decision can approve it, and the sticky
@@ -4842,7 +4875,7 @@ impl<'a> ReviewQueue<'a> {
         reference: &str,
         dry_run: &DryRun,
     ) -> bool {
-        if !dry_run.allow(&format!("hold {reference} for testing review")) {
+        if !self.state_allowed(dry_run, &format!("hold {reference} for testing review")) {
             return false;
         }
         let Some(i) = self.position(instance, reference) else {
@@ -4867,15 +4900,14 @@ impl<'a> ReviewQueue<'a> {
     /// releases it; a fingerprint arriving later lets the real hold
     /// land and supersedes the refusal), and filing clears it like
     /// the hold. Only a fingerprint-less record takes the mark.
-    /// Dry-run plans, never marks: in dry-run nothing files, so
-    /// the mark has nothing to withhold.
+    /// Dry-run marks in the shadow preview only.
     pub fn record_testing_hold_refused(
         &mut self,
         instance: &str,
         reference: &str,
         dry_run: &DryRun,
     ) -> bool {
-        if !dry_run.allow(&format!("record {reference} testing hold refused")) {
+        if !self.state_allowed(dry_run, &format!("record {reference} testing hold refused")) {
             return false;
         }
         let Some(i) = self.position(instance, reference) else {
@@ -5038,8 +5070,7 @@ impl<'a> ReviewQueue<'a> {
     /// count). Locking a terminal record is refused: reclaim
     /// never looks at terminal records, so the lock would pin
     /// until the prune. Returns Ok(false) when no such record
-    /// exists. In dry-run, logs the would-do and changes nothing
-    /// (returns Ok(false): nothing was locked).
+    /// exists. In dry-run the lock lands in the shadow preview.
     pub fn lock_record(
         &mut self,
         instance: &str,
@@ -5048,7 +5079,7 @@ impl<'a> ReviewQueue<'a> {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<bool, ReviewQueueError> {
-        if !dry_run.allow(&format!("lock {reference} for {executor}")) {
+        if !self.state_allowed(dry_run, &format!("lock {reference} for {executor}")) {
             return Ok(false);
         }
         let Some(i) = self.position(instance, reference) else {
@@ -5088,8 +5119,8 @@ impl<'a> ReviewQueue<'a> {
     /// produced, refreshing both the progress timestamp and the
     /// content timestamp. A report that carries no new content
     /// refreshes the progress timestamp only. Returns false when
-    /// no such record exists or it holds no lock. In dry-run, logs
-    /// the would-do and changes nothing.
+    /// no such record exists or it holds no lock. In dry-run,
+    /// records the would-do and mutates the shadow preview.
     pub fn heartbeat_record(
         &mut self,
         instance: &str,
@@ -5099,7 +5130,7 @@ impl<'a> ReviewQueue<'a> {
         now: u64,
         dry_run: &DryRun,
     ) -> bool {
-        if !dry_run.allow(&format!("heartbeat {reference}")) {
+        if !self.state_allowed(dry_run, &format!("heartbeat {reference}")) {
             return false;
         }
         let Some(i) = self.position(instance, reference) else {
@@ -5124,7 +5155,7 @@ impl<'a> ReviewQueue<'a> {
     /// holds no lock is an error, not a silent skip: the live
     /// executor only heartbeats an item it holds the lock for, so
     /// an unlocked match means the lock was reclaimed or never
-    /// taken. In dry-run, logs the would-do and changes nothing.
+    /// taken. In dry-run, records the would-do and mutates the shadow preview.
     pub fn heartbeat_by_reference(
         &mut self,
         reference: &str,
@@ -5168,9 +5199,9 @@ impl<'a> ReviewQueue<'a> {
     /// durable guard against re-committing a possibly-landed
     /// write, cleared only by a reconciled action or an
     /// escalation. Returns false when no such record exists. In
-    /// dry-run, logs the would-do and changes nothing.
+    /// dry-run, records the would-do and mutates the shadow preview.
     pub fn unlock_record(&mut self, instance: &str, reference: &str, dry_run: &DryRun) -> bool {
-        if !dry_run.allow(&format!("unlock {reference}")) {
+        if !self.state_allowed(dry_run, &format!("unlock {reference}")) {
             return false;
         }
         let Some(i) = self.position(instance, reference) else {
@@ -5191,8 +5222,8 @@ impl<'a> ReviewQueue<'a> {
     /// previous run may already have acted, so overwriting it
     /// would lose the only record of a possibly-landed write.
     /// Callers check `action_intent` first and escalate instead
-    /// of re-acting. In dry-run, logs the would-do and changes
-    /// nothing.
+    /// of re-acting. In dry-run, records the would-do and
+    /// mutates the shadow preview.
     pub fn record_action_intent(
         &mut self,
         instance: &str,
@@ -5200,7 +5231,10 @@ impl<'a> ReviewQueue<'a> {
         intent: &str,
         dry_run: &DryRun,
     ) -> bool {
-        if !dry_run.allow(&format!("record action intent for {reference}: {intent}")) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record action intent for {reference}: {intent}"),
+        ) {
             return false;
         }
         let Some(i) = self.position(instance, reference) else {
@@ -5245,6 +5279,9 @@ impl<'a> ReviewQueue<'a> {
         if !dry_run.allow(&format!("record forward intent for {reference}: {intent}")) {
             return false;
         }
+        if !self.state_allowed(dry_run, &format!("record forward intent for {reference}")) {
+            return false;
+        }
         let Some(i) = self.position(instance, reference) else {
             return false;
         };
@@ -5264,7 +5301,10 @@ impl<'a> ReviewQueue<'a> {
     /// and erasing it here would let the forward file over it
     /// — the caller's `record_forward_intent` then refuses
     /// first-wins and the forward defers.
-    pub fn clear_forward_intent(&mut self, instance: &str, reference: &str) {
+    pub fn clear_forward_intent(&mut self, instance: &str, reference: &str, dry_run: &DryRun) {
+        if !self.state_allowed(dry_run, &format!("clear forward intent for {reference}")) {
+            return;
+        }
         if is_forward_intent(self.action_intent(instance, reference).as_deref()) {
             self.clear_action_intent(instance, reference);
         }
@@ -5276,7 +5316,18 @@ impl<'a> ReviewQueue<'a> {
     /// adoption must escalate instead of reconciling clean.
     /// View and store, like `clear_action_intent`, so a save
     /// through either carries the marker.
-    pub fn note_forward_foreign_duplicate(&mut self, instance: &str, reference: &str) {
+    pub fn note_forward_foreign_duplicate(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(
+            dry_run,
+            &format!("note forward foreign duplicate for {reference}"),
+        ) {
+            return;
+        }
         if let Some(i) = self.position(instance, reference)
             && let Some(intent) = &self.records[i].pending_action_intent
             && is_forward_intent(Some(intent))
@@ -5308,8 +5359,9 @@ impl<'a> ReviewQueue<'a> {
     /// next classify run sees it as unchanged and keeps it parked;
     /// a changed snapshot or ruleset re-opens it. Terminal records
     /// are never reclaimed. The records are mutated in memory; the
-    /// caller saves. Returns what happened (in dry-run the report
-    /// is all zeros: nothing was reclaimed, only planned).
+    /// caller saves. Returns what happened; in dry-run the
+    /// reclaim lands in the shadow preview and the report
+    /// counts it.
     pub fn reclaim_stale_records(&mut self, now: u64, dry_run: &DryRun) -> ReclaimReport {
         let reclaimable: Vec<(String, String, Option<String>, String)> = self
             .records
@@ -5333,9 +5385,10 @@ impl<'a> ReviewQueue<'a> {
         for (instance, reference, intent, fingerprint) in reclaimable {
             match intent {
                 Some(intent) => {
-                    if dry_run.allow(&format!(
-                        "reclaim {reference}: escalate with unreconciled action intent"
-                    )) {
+                    if self.state_allowed(
+                        dry_run,
+                        &format!("reclaim {reference}: escalate with unreconciled action intent"),
+                    ) {
                         self.escalate(
                             &instance,
                             &reference,
@@ -5347,7 +5400,7 @@ impl<'a> ReviewQueue<'a> {
                     }
                 }
                 None => {
-                    if dry_run.allow(&format!("reclaim {reference}: requeue")) {
+                    if self.state_allowed(dry_run, &format!("reclaim {reference}: requeue")) {
                         if let Some(i) = self.position(&instance, &reference) {
                             self.records[i].lock = None;
                             self.records[i].updated_at = now_iso();
@@ -5372,8 +5425,8 @@ impl<'a> ReviewQueue<'a> {
     /// exemption is updater-only (see
     /// `ItemLock::content_silent_updater`). Runs alongside
     /// `reclaim_stale_records` in the pipeline reclaim pass
-    /// (`reclaim_for_cycle`). In dry-run nothing moves and the
-    /// count is zero.
+    /// (`reclaim_for_cycle`). Dry-run escalates in the shadow
+    /// preview.
     pub fn escalate_content_silence_records(&mut self, now: u64, dry_run: &DryRun) -> usize {
         let silent: Vec<(String, String, String, String, Option<String>)> = self
             .records
@@ -5407,7 +5460,7 @@ impl<'a> ReviewQueue<'a> {
                 Some(intent) => format!("{reason}; unreconciled action intent: {intent}"),
                 None => reason,
             };
-            if dry_run.allow(&format!(
+            if self.state_allowed(dry_run, &format!(
                 "escalate {reference}: content unchanged for the reclaim window while heartbeating"
             )) {
                 self.escalate(&instance, &reference, &reason, None, &fingerprint);
@@ -6228,6 +6281,13 @@ impl<'a> ReviewQueue<'a> {
             }
             None => false,
         }
+    }
+
+    /// True when `id` names a planned dry-run action recorded in
+    /// the shadow preview: it never landed on the server, so
+    /// canary verification must not read it as a landed action.
+    pub(crate) fn is_planned_action_id(id: &str) -> bool {
+        id.starts_with("dry-run:")
     }
 
     /// True when the record for (`instance`, `reference`) already
@@ -11452,10 +11512,10 @@ fn reconcile_on(
                         report.inconclusive += 1;
                         continue;
                     };
-                    if dry_run.allow(&format!(
-                        "reconcile {}: record follow-up landed",
-                        record.reference
-                    )) {
+                    if queue.state_allowed(
+                        dry_run,
+                        &format!("reconcile {}: record follow-up landed", record.reference),
+                    ) {
                         // The pass never performed the write, so no
                         // commit revision exists to cite: the
                         // history entry identifies the landed work
@@ -11520,10 +11580,10 @@ fn reconcile_on(
                         report.inconclusive += 1;
                         continue;
                     }
-                    if dry_run.allow(&format!(
-                        "reconcile {}: clear intent and requeue",
-                        record.reference
-                    )) {
+                    if queue.state_allowed(
+                        dry_run,
+                        &format!("reconcile {}: clear intent and requeue", record.reference),
+                    ) {
                         queue.clear_escalation(instance_alias, &record.reference);
                         report.requeued += 1;
                     } else {
@@ -14530,6 +14590,11 @@ impl ActionBudget {
             if action.action != kind.name() {
                 continue;
             }
+            // A planned shadow action never landed: it counts
+            // toward caps, never toward the canary.
+            if ReviewQueue::is_planned_action_id(&action.id) {
+                continue;
+            }
             if filter_live {
                 let live = self.live_arms.borrow();
                 if !arm_is_live(live.as_ref(), &record.instance, &record.backend) {
@@ -16048,7 +16113,7 @@ pub struct CommentReport {
     /// Items whose snapshot this run did not refresh: skipped,
     /// never acted on a stale snapshot.
     pub skipped_not_refreshed: usize,
-    /// Items that would post in dry-run: planned, nothing written.
+    /// Items planned in dry-run; the preview history records them in shadow.
     pub planned: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a failed server read):
@@ -16132,7 +16197,7 @@ pub struct AcceptReport {
     /// Items whose snapshot this run did not refresh: skipped,
     /// never acted on a stale snapshot.
     pub skipped_not_refreshed: usize,
-    /// Items that would post in dry-run: planned, nothing written.
+    /// Items planned in dry-run; the preview history records them in shadow.
     pub planned: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a failed server read,
@@ -16222,8 +16287,7 @@ pub struct FollowUpReport {
     /// Items whose snapshot this run did not refresh: skipped,
     /// never acted on a stale snapshot.
     pub skipped_not_refreshed: usize,
-    /// Items whose write would land in dry-run: planned, nothing
-    /// written.
+    /// Items planned in dry-run; the preview history records them in shadow.
     pub planned: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a fresh diff that is no longer trivial-only, a
@@ -16407,8 +16471,8 @@ where
 /// No review-state changes. The stage must be ready
 /// (`review_stage_ready`): off runs nothing, a misordered stage
 /// refuses the run. A ruleset that fails to load refuses the run.
-/// In dry-run the run prints what it would do and writes nothing
-/// (no posts, no state file). A failure on one arm is recorded on
+/// In dry-run the run posts nothing; planned actions record in
+/// the shadow preview. A failure on one arm is recorded on
 /// that arm and the run continues with the rest; a failure to
 /// enumerate instances or to open/save the queue is returned to
 /// the caller.
@@ -16510,10 +16574,9 @@ enum LockFlow {
 /// `take` is false only for the accept arm's already-done or
 /// adopted records, where no lock is taken and the grace phase
 /// runs without one: the helper then runs the body with nothing
-/// to release. In dry-run no lock is ever taken (the lock call
-/// itself is a would-do), so the planned path runs unlocked and
-/// the helper releases nothing — the dry-run plan records the
-/// lock and the act, with no `would: unlock` line; no test
+/// to release. In dry-run the lock lands in the shadow preview,
+/// so the planned path records the lock and the act there, with
+/// no `would: unlock` line; no test
 /// asserts on one. `unlock_record` is idempotent, so the single
 /// release is safe on paths where the body already released the
 /// lock through `escalate`.
@@ -16533,8 +16596,7 @@ fn with_record_lock<R>(
             Ok(false) => {
                 // No lock taken: in live mode the record is gone
                 // from the queue, so the body must not run without
-                // it; in dry-run the planned path records nothing
-                // either way.
+                // it; a dry call on a live store records nothing.
                 if dry_run.live() {
                     return LockOutcome::Gone;
                 }
@@ -16758,6 +16820,14 @@ pub fn comment_on(
                 )) {
                     budget.spend(ReviewActionKind::Comment);
                     report.planned += 1;
+                    queue.record_planned_action(
+                        instance_alias,
+                        &record.reference,
+                        "comment",
+                        &format!("dry-run:{}", record.reference),
+                        &fingerprint,
+                        dry_run,
+                    );
                     return LockFlow::Next;
                 }
                 budget.pace();
@@ -16918,8 +16988,7 @@ pub struct RequestChangesReport {
     /// Items whose snapshot this run did not refresh: skipped,
     /// never acted on a stale snapshot.
     pub skipped_not_refreshed: usize,
-    /// Items that would request changes in dry-run: planned,
-    /// nothing written.
+    /// Items planned in dry-run; the preview history records them in shadow.
     pub planned: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a binding mismatch, a
@@ -16990,8 +17059,8 @@ review_stage_reports!(
 /// review-level act only: it never declines the request itself.
 /// The stage must be ready (`review_stage_ready`): off runs
 /// nothing, a misordered stage refuses the run. A ruleset that
-/// fails to load refuses the run. In dry-run the run prints what
-/// it would do and writes nothing (no requests, no state file).
+/// fails to load refuses the run. In dry-run the run requests
+/// nothing; planned actions record in the shadow preview.
 /// A failure on one arm is recorded on that arm and the run
 /// continues with the rest; a failure to enumerate instances or
 /// to open/save the queue is returned to the caller.
@@ -17356,6 +17425,14 @@ pub fn request_changes_on(
                 )) {
                     budget.spend(ReviewActionKind::RequestChanges);
                     report.planned += 1;
+                    queue.record_planned_action(
+                        instance_alias,
+                        &record.reference,
+                        "request-changes",
+                        &format!("dry-run:{}", record.reference),
+                        &fingerprint,
+                        dry_run,
+                    );
                     return LockFlow::Next;
                 }
                 // On Gitea the review is pinned to the fresh head commit
@@ -18381,6 +18458,30 @@ pub fn accept_trivial_on(
                     )) {
                         budget.spend(ReviewActionKind::Accept);
                         report.planned += 1;
+                        // On the shadow store the planned accept
+                        // records its history and starts the
+                        // preview grace, so caps, status, and
+                        // the next cycle see the preview state
+                        // instead of re-planning it.
+                        if queue.record_planned_action(
+                            instance_alias,
+                            &record.reference,
+                            "accept",
+                            &format!("dry-run:accept@{grace_fingerprint}"),
+                            &fingerprint,
+                            dry_run,
+                        ) && !grace_running
+                        {
+                            queue.set_grace(
+                                instance_alias,
+                                &record.reference,
+                                deadline,
+                                tier,
+                                &grace_fingerprint,
+                                now,
+                            );
+                            report.graces_started += 1;
+                        }
                         return LockFlow::Next;
                     }
                     budget.pace();
@@ -18433,25 +18534,35 @@ pub fn accept_trivial_on(
                 // Start the grace — unless one already runs for this
                 // content (see `grace_running` above): the comment may
                 // have reposted on a review-only change, but the seed
-                // stands. In dry-run the grace is planned, never started.
+                // stands. In dry-run on the shadow store the preview
+                // grace starts; on a live store (namespace mismatch)
+                // it is planned only.
                 if grace_running {
                     // The comment is up (posted this run, adopted from
                     // the server, or recorded earlier); the deadline
                     // keeps running from its original seed.
                     return LockFlow::Next;
                 }
-                if !dry_run.allow(&format!(
+                let grace_action = format!(
                     "accept-trivial grace on {} on {instance_alias}",
                     record.reference
-                )) {
-                    // No budget spend here: starting a grace is a local
-                    // write, so the live path spends nothing — unlike the
-                    // comment plan above, which mirrors a live post.
-                    // Spending on the plan would let dry-run exhaust the
-                    // shared budget live never spends and under-report
-                    // what live will post.
-                    report.planned += 1;
-                    return LockFlow::Next;
+                );
+                match dry_run.gate_state(queue.is_shadow(), &grace_action, &grace_action) {
+                    crate::dry_run::StateGate::Allowed => {}
+                    crate::dry_run::StateGate::DryOnLive => {
+                        // No budget spend here: starting a grace is a local
+                        // write, so the live path spends nothing — unlike the
+                        // comment plan above, which mirrors a live post.
+                        // Spending on the plan would let dry-run exhaust the
+                        // shared budget live never spends and under-report
+                        // what live will post.
+                        report.planned += 1;
+                        return LockFlow::Next;
+                    }
+                    crate::dry_run::StateGate::LiveOnShadow => {
+                        eprintln!("refusing live grace on dry-run shadow: {grace_action}");
+                        return LockFlow::Next;
+                    }
                 }
                 queue.set_grace(
                     instance_alias,
@@ -18494,8 +18605,8 @@ pub fn accept_trivial_on(
 /// arm, through geectl's working-copy `commit`. The stage must be
 /// ready (`review_stage_ready`): off runs nothing, a misordered
 /// stage refuses the run. A ruleset that fails to load refuses the
-/// run. In dry-run the run prints what it would do and writes
-/// nothing (no commits, no state file). A failure on one arm is
+/// run. In dry-run the run commits nothing; planned actions
+/// record in the shadow preview. A failure on one arm is
 /// recorded on that arm and the run continues with the rest; a
 /// failure to enumerate instances or to open/save the queue is
 /// returned to the caller.
@@ -18979,6 +19090,14 @@ pub fn follow_up_trivial_on(
                 )) {
                     budget.spend(ReviewActionKind::FollowUp);
                     report.planned += 1;
+                    queue.record_planned_action(
+                        instance_alias,
+                        &record.reference,
+                        "follow-up",
+                        &format!("dry-run:{}", record.reference),
+                        &fingerprint,
+                        dry_run,
+                    );
                     return LockFlow::Next;
                 }
                 budget.pace();
@@ -19618,6 +19737,17 @@ mod tests {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn planned_action_id_is_only_the_dry_run_colon_form() {
+        // Every planned-action call site emits `dry-run:`
+        // (accept included: `dry-run:accept@...`); there is
+        // no `dry-run@` legacy form.
+        assert!(ReviewQueue::is_planned_action_id("dry-run:1400001"));
+        assert!(ReviewQueue::is_planned_action_id("dry-run:accept@abc"));
+        assert!(!ReviewQueue::is_planned_action_id("dry-run@abc"));
+        assert!(!ReviewQueue::is_planned_action_id("1400001"));
+    }
+
     fn test_config() -> Config {
         Config {
             packages: Vec::new(),
@@ -20112,7 +20242,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_save_in_dry_run_writes_nothing() {
+    fn queue_save_dry_run_on_live_store_writes_nothing() {
         let path = tmp_path("dryrun");
         let dry_run = dry();
         let mut store = Queue::open(&path).unwrap();
@@ -22329,7 +22459,7 @@ mod tests {
     }
 
     #[test]
-    fn route_hotfix_fix_work_dry_run_routes_nothing() {
+    fn route_hotfix_fix_work_dry_run_on_live_store_routes_nothing() {
         let path = tmp_path("fix-work-dry-run");
         let mut store = Queue::open(&path).unwrap();
         let live = live();
@@ -27585,7 +27715,7 @@ mod tests {
     }
 
     #[test]
-    fn notify_expired_cooldowns_dry_run_persists_nothing() {
+    fn notify_expired_cooldowns_dry_run_on_live_store_persists_nothing() {
         let path = tmp_path("cooldown-sweep-dry");
         let mut store = Queue::open(&path).unwrap();
         let (notifier, client) = test_notifier();
@@ -27596,9 +27726,10 @@ mod tests {
             queue.record_self_filed("default", "obs:123", "123", 1000, &live());
             queue.save(&live()).unwrap();
         }
-        // The sweep sees the expired cooldown, but dry-run sends
-        // nothing and saves nothing: the would-send is noted in
-        // the plan, and the marker must not persist.
+        // The sweep sees the expired cooldown, but dry on the
+        // live store sends nothing and saves nothing: the
+        // would-send is noted in the plan, and the marker must
+        // not persist on live.
         let dry_run = dry();
         let notified = notify_expired_cooldowns(&mut store, &dry_run, 1000 + 86_400).unwrap();
         assert_eq!(notified, 1);
@@ -27690,7 +27821,7 @@ mod tests {
     }
 
     #[test]
-    fn notify_hotfix_arrivals_dry_run_persists_nothing() {
+    fn notify_hotfix_arrivals_dry_run_on_live_store_persists_nothing() {
         let path = tmp_path("hotfix-sweep-dry");
         let mut store = Queue::open(&path).unwrap();
         let (notifier, client) = test_notifier();
@@ -27706,9 +27837,10 @@ mod tests {
             );
             queue.save(&live()).unwrap();
         }
-        // The sweep sees the pending arrival, but dry-run sends
-        // nothing and saves nothing: the would-send is noted in
-        // the plan, and the marker must not persist.
+        // The sweep sees the pending arrival, but dry on the
+        // live store sends nothing and saves nothing: the
+        // would-send is noted in the plan, and the marker must
+        // not persist on live.
         let dry_run = dry();
         let notified = notify_hotfix_arrivals(&mut store, &dry_run).unwrap();
         assert_eq!(notified, 1);
@@ -48711,8 +48843,9 @@ mod tests {
     #[test]
     fn follow_up_trivial_on_plans_the_write_in_dry_run() {
         // Expired grace + a human approval + a trivial fresh
-        // diff: the write is planned, nothing written, no
-        // approval evidence recorded — dry-run records nothing.
+        // diff, dry on the live store: the write is planned,
+        // nothing written, no approval evidence recorded. (Dry
+        // on the shadow records the planned action.)
         let path = tmp_path("follow-up-plan");
         let dry_run = dry();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
@@ -50780,6 +50913,78 @@ mod tests {
         queue.save(&live()).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_shadow_records_planned_action_and_grace() {
+        let live_path = tmp_path("accept-shadow");
+        let path = format!("{live_path}.dry-run");
+        accept_queue(&live_path);
+        fs::copy(&live_path, &path).unwrap();
+        let ruleset = shipped_ruleset();
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
+        let mut store = Queue::open(&path).unwrap();
+        assert!(store.is_shadow());
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &dry(),
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.graces_started, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.grace_until.is_some(), "shadow grace must start");
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].action, "accept");
+        assert!(
+            record.action_history[0].id.starts_with("dry-run"),
+            "{}",
+            record.action_history[0].id
+        );
+        assert_eq!(today_action_usage(queue.entries()).total, 1);
+        queue.save(&dry()).unwrap();
+        // A second preview cycle does not re-plan the same action.
+        let second = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            2000,
+            &dry(),
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(second.planned, 0);
+        assert_eq!(second.skipped_unchanged, 1);
+        // The live store never moved.
+        let live_store = Queue::open_read(&live_path).unwrap();
+        let live_record = live_store
+            .reviews()
+            .iter()
+            .find(|r| r.reference == "obs:123")
+            .unwrap()
+            .clone();
+        assert!(live_record.action_history.is_empty());
+        assert!(live_record.grace_until.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(&live_path);
+        let _ = fs::remove_file(format!("{live_path}.lock"));
     }
 
     #[test]
@@ -56086,7 +56291,7 @@ mod tests {
             .unwrap();
         assert_eq!(q.escalate_content_silence_records(4600, &live()), 0);
         assert!(q.find("default", "obs:123").unwrap().lock.is_some());
-        // Dry-run: a silent lock moves nothing.
+        // Dry on the live store: a silent lock moves nothing.
         assert!(q.heartbeat_record(
             "default",
             "obs:123",

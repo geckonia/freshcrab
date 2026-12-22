@@ -132,7 +132,18 @@ impl Queue {
         instance: &str,
         package: String,
         now: u64,
+        dry_run: &DryRun,
     ) -> Result<Admission, QueueError> {
+        // The caller's gate, not a temporary one: the guarded
+        // save records its queue-write plan entry on this
+        // gate, and a namespace mismatch refuses before
+        // admission instead of queueing on the other fork.
+        if !self.namespace_matches(dry_run) {
+            return Err(QueueError(format!(
+                "refusing manual update check for {package}: dry-run mode does not match the {} store namespace; restart to change mode",
+                if self.is_shadow() { "shadow" } else { "live" }
+            )));
+        }
         // Stage on a fresh copy: a failed CAS must leave even the daemon's dirty state intact.
         let mut disk = Self::open_read(self.path())?;
         let checks = &mut disk.update_checks;
@@ -178,7 +189,7 @@ impl Queue {
             completed_at: None,
             outcome: Outcome::Pending,
         });
-        match disk.save_if_unmodified(&DryRun::new(false))? {
+        match disk.save_if_unmodified(dry_run)? {
             GuardedSave::Changed => Ok(Admission::Changed),
             GuardedSave::Written => {
                 self.adopt_disk_checks(disk.update_checks);
@@ -194,6 +205,124 @@ mod tests {
     const INSTANCE: &str = "obs/https/api.opensuse.org";
 
     #[test]
+    fn request_check_queues_into_shadow_and_leaves_live_untouched() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live_path = dir.path().join("queue.json");
+        let live = live_path.to_str().unwrap();
+        let dry = DryRun::new(true);
+        let mut queue = Queue::open_for_mode(live, &dry).unwrap();
+        assert!(queue.is_shadow());
+        assert!(matches!(
+            queue
+                .request_check(INSTANCE, "foo".into(), 10, &dry)
+                .unwrap(),
+            Admission::Queued(_)
+        ));
+        assert!(!live_path.exists(), "live store must not be created");
+        // The caller's gate carries the shadow write in its plan.
+        assert!(
+            dry.plan().iter().any(
+                |line| line.contains("would (shadow): write queue state file")
+                    && line.contains("queue.json.dry-run")
+            ),
+            "plan was: {:?}",
+            dry.plan()
+        );
+        // A mismatched gate refuses before admission, both ways.
+        assert!(
+            queue
+                .request_check(INSTANCE, "bar".into(), 11, &DryRun::new(false))
+                .is_err()
+        );
+        let mut live_queue = Queue::open(live).unwrap();
+        assert!(
+            live_queue
+                .request_check(INSTANCE, "bar".into(), 11, &dry)
+                .is_err()
+        );
+        drop(live_queue);
+        assert!(
+            !live_path.exists(),
+            "mismatch must not create the live store"
+        );
+        let shadow = Queue::open_read(&format!("{live}.dry-run")).unwrap();
+        assert_eq!(shadow.update_checks.len(), 1);
+        assert_eq!(shadow.update_checks[0].outcome, Outcome::Pending);
+    }
+
+    #[test]
+    fn second_dry_writer_fails_without_clobbering_shadow_preview() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live_path = dir.path().join("queue.json");
+        let live = live_path.to_str().unwrap();
+        let dry = DryRun::new(true);
+        let mut daemon = Queue::open_for_mode(live, &dry).unwrap();
+        daemon
+            .request_check(INSTANCE, "foo".into(), 10, &dry)
+            .unwrap();
+        let shadow_path = format!("{live}.dry-run");
+        let before = std::fs::read_to_string(&shadow_path).unwrap();
+        assert!(before.contains("foo"));
+        let second = Queue::open_for_mode(live, &dry);
+        assert!(second.is_err(), "second dry writer must fail on the lock");
+        assert_eq!(
+            std::fs::read_to_string(&shadow_path).unwrap(),
+            before,
+            "failed second writer must not reseed the daemon preview"
+        );
+        assert!(!live_path.exists());
+    }
+
+    #[test]
+    fn live_path_ending_in_shadow_suffix_is_refused() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.dry-run");
+        let path = path.to_str().unwrap();
+        for dry in [DryRun::new(true), DryRun::new(false)] {
+            let err = match Queue::open_for_mode(path, &dry) {
+                Ok(_) => panic!("suffix path must be refused"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains(".dry-run"), "{err}");
+            assert!(Queue::open_read_for_mode(path, &dry).is_err());
+        }
+    }
+
+    #[test]
+    fn shadow_seed_carries_comparisons_sidecars() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live_path = dir.path().join("queue.json");
+        let live = live_path.to_str().unwrap();
+        std::fs::write(&live_path, "{\"entries\":[],\"reviews\":[]}").unwrap();
+        std::fs::write(format!("{live}.comparisons"), "live-comparisons").unwrap();
+        std::fs::write(format!("{live}.comparisons.pending"), "live-pending").unwrap();
+        let dry = DryRun::new(true);
+        let queue = Queue::open_for_mode(live, &dry).unwrap();
+        assert!(queue.is_shadow());
+        assert_eq!(
+            std::fs::read_to_string(format!("{live}.dry-run.comparisons")).unwrap(),
+            "live-comparisons"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{live}.dry-run.comparisons.pending")).unwrap(),
+            "live-pending"
+        );
+        drop(queue);
+        // Seed-if-missing keeps an existing shadow sidecar.
+        std::fs::write(format!("{live}.dry-run.comparisons"), "preview").unwrap();
+        let _read = Queue::open_read_for_mode(live, &dry).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(format!("{live}.dry-run.comparisons")).unwrap(),
+            "preview"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{live}.comparisons")).unwrap(),
+            "live-comparisons",
+            "live sidecar untouched"
+        );
+    }
+
+    #[test]
     fn update_check_merge_cannot_lose_or_resurrect_a_request() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
@@ -203,13 +332,17 @@ mod tests {
         let mut daemon = Queue::open(path).unwrap();
         let mut writer = Queue::open_read(path).unwrap();
         assert!(matches!(
-            writer.request_check(INSTANCE, "foo".into(), 10).unwrap(),
+            writer
+                .request_check(INSTANCE, "foo".into(), 10, &live)
+                .unwrap(),
             Admission::Queued(1)
         ));
         assert!(daemon.merge_disk_changes().unwrap());
         let mut stale = Queue::open_read(path).unwrap();
         assert!(matches!(
-            writer.request_check(INSTANCE, "bar".into(), 20).unwrap(),
+            writer
+                .request_check(INSTANCE, "bar".into(), 20, &live)
+                .unwrap(),
             Admission::Queued(2)
         ));
         daemon
@@ -223,11 +356,15 @@ mod tests {
         assert_eq!(stale.update_checks[0].outcome, Outcome::Current);
         assert_eq!(stale.update_checks[1].outcome, Outcome::Pending);
         assert!(matches!(
-            stale.request_check(INSTANCE, "foo".into(), 30).unwrap(),
+            stale
+                .request_check(INSTANCE, "foo".into(), 30, &live)
+                .unwrap(),
             Admission::Limited(Some(1))
         ));
         assert!(matches!(
-            stale.request_check(INSTANCE, "foo".into(), 320).unwrap(),
+            stale
+                .request_check(INSTANCE, "foo".into(), 320, &live)
+                .unwrap(),
             Admission::Queued(3)
         ));
         daemon
@@ -261,7 +398,7 @@ mod tests {
         let mut writer = Queue::open_read(path).unwrap();
         assert!(matches!(
             writer
-                .request_check(INSTANCE, "newpkg".into(), 1_000)
+                .request_check(INSTANCE, "newpkg".into(), 1_000, &live)
                 .unwrap(),
             Admission::Queued(33)
         ));
@@ -308,14 +445,14 @@ mod tests {
         let mut writer = Queue::open_read(path).unwrap();
         assert!(matches!(
             writer
-                .request_check(INSTANCE, "newpkg".into(), 1_000)
+                .request_check(INSTANCE, "newpkg".into(), 1_000, &live)
                 .unwrap(),
             Admission::Queued(33)
         ));
         // Pending arm: the daemon adopts the disk list whole.
         assert!(matches!(
             daemon
-                .request_check(INSTANCE, "newpkg".into(), 1_001)
+                .request_check(INSTANCE, "newpkg".into(), 1_001, &live)
                 .unwrap(),
             Admission::Pending(33)
         ));
@@ -352,7 +489,7 @@ mod tests {
         let mut writer = Queue::open_read(path).unwrap();
         assert!(matches!(
             writer
-                .request_check(INSTANCE, "newpkg".into(), 1_000)
+                .request_check(INSTANCE, "newpkg".into(), 1_000, &live)
                 .unwrap(),
             Admission::Queued(33)
         ));
@@ -394,7 +531,7 @@ mod tests {
         let mut writer = Queue::open_read(path).unwrap();
         assert!(matches!(
             writer
-                .request_check(INSTANCE, "newpkg".into(), 1_000)
+                .request_check(INSTANCE, "newpkg".into(), 1_000, &live)
                 .unwrap(),
             Admission::Queued(6)
         ));
@@ -406,14 +543,19 @@ mod tests {
         let path = dir.path().join("queue.json");
         let path = path.to_str().unwrap();
         let mut daemon = Queue::open(path).unwrap();
-        daemon.request_check(INSTANCE, "foo".into(), 1).unwrap();
-        let start = std::sync::Barrier::new(2);
         let live = DryRun::new(false);
+        daemon
+            .request_check(INSTANCE, "foo".into(), 1, &live)
+            .unwrap();
+        let start = std::sync::Barrier::new(2);
         let (saved, admitted) = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 let mut writer = Queue::open_read(path).unwrap();
                 start.wait();
-                writer.request_check(INSTANCE, "bar".into(), 2)
+                // The gate is not Sync (its plan is a RefCell):
+                // the racing writer carries its own live gate,
+                // like the API attempt that owns one per request.
+                writer.request_check(INSTANCE, "bar".into(), 2, &DryRun::new(false))
             });
             start.wait();
             let saved = daemon.save_checks(&live, &[(1, Outcome::Current)]);
@@ -428,7 +570,9 @@ mod tests {
         if !matches!(admitted, Ok(Admission::Queued(2))) {
             assert_eq!(Queue::open_read(path).unwrap().update_checks.len(), 1);
             assert!(matches!(
-                daemon.request_check(INSTANCE, "bar".into(), 2).unwrap(),
+                daemon
+                    .request_check(INSTANCE, "bar".into(), 2, &live)
+                    .unwrap(),
                 Admission::Queued(2)
             ));
         }
@@ -459,7 +603,8 @@ mod tests {
         let path = dir.path().join("queue.json");
         let path = path.to_str().unwrap();
         let mut q = Queue::open(path).unwrap();
-        q.request_check(INSTANCE, "foo".into(), 1).unwrap();
+        q.request_check(INSTANCE, "foo".into(), 1, &DryRun::new(false))
+            .unwrap();
         drop(q);
         let mut q = Queue::open(path).unwrap();
         q.save_checks_at(&DryRun::new(false), &[(1, Outcome::Current)], 500)
@@ -469,11 +614,13 @@ mod tests {
         assert_eq!(q.update_checks[0].completed_at, Some(500));
         assert_eq!(q.update_checks[0].requested_at, 1);
         assert!(matches!(
-            q.request_check(INSTANCE, "foo".into(), 799).unwrap(),
+            q.request_check(INSTANCE, "foo".into(), 799, &DryRun::new(false))
+                .unwrap(),
             Admission::Limited(Some(1))
         ));
         assert!(matches!(
-            q.request_check(INSTANCE, "foo".into(), 800).unwrap(),
+            q.request_check(INSTANCE, "foo".into(), 800, &DryRun::new(false))
+                .unwrap(),
             Admission::Queued(2)
         ));
     }
@@ -485,10 +632,12 @@ mod tests {
         let path = path.to_str().unwrap();
         let mut q = Queue::open(path).unwrap();
         for i in 0..LIMIT {
-            q.request_check(INSTANCE, format!("pkg{i}"), 1).unwrap();
+            q.request_check(INSTANCE, format!("pkg{i}"), 1, &DryRun::new(false))
+                .unwrap();
         }
         assert!(matches!(
-            q.request_check(INSTANCE, "new".into(), 500).unwrap(),
+            q.request_check(INSTANCE, "new".into(), 500, &DryRun::new(false))
+                .unwrap(),
             Admission::Limited(None)
         ));
         q.save_checks_at(&DryRun::new(false), &[(2, Outcome::Current)], 500)
@@ -496,11 +645,13 @@ mod tests {
         drop(q);
         let mut q = Queue::open(path).unwrap();
         assert!(matches!(
-            q.request_check(INSTANCE, "new".into(), 799).unwrap(),
+            q.request_check(INSTANCE, "new".into(), 799, &DryRun::new(false))
+                .unwrap(),
             Admission::Limited(None)
         ));
         assert!(matches!(
-            q.request_check(INSTANCE, "new".into(), 800).unwrap(),
+            q.request_check(INSTANCE, "new".into(), 800, &DryRun::new(false))
+                .unwrap(),
             Admission::Queued(33)
         ));
         assert_eq!(q.update_checks.len(), LIMIT);

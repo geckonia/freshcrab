@@ -1215,7 +1215,7 @@ fn record_filing_intent(
             "warning: cannot persist the filing intent for {}; skipping (no write without a durable intent)",
             entry.package
         );
-        queue.clear_action_intent_for(&entry.package, &entry.instance);
+        queue.clear_action_intent_for(&entry.package, &entry.instance, dry_run);
         return Err(format!(
             "cannot persist the filing intent for {}: {err}",
             entry.package
@@ -1526,7 +1526,7 @@ fn file_pending_filing(
         // stands, and the end-of-phase save retries the same
         // write (and fails the run loudly if it fails too).
         _ => {
-            queue.clear_action_intent_for(&entry.package, &entry.instance);
+            queue.clear_action_intent_for(&entry.package, &entry.instance, dry_run);
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             if let Err(err) = queue.save(dry_run) {
                 eprintln!(
@@ -2118,6 +2118,7 @@ fn filed_foreign_outcome(
     package: &str,
     what: &str,
     err: &GeectlError,
+    dry_run: &DryRun,
 ) -> FileOutcome {
     match exact {
         Ok(ExactOpenSr::Adopted(id)) => FileOutcome::FiledForeign {
@@ -2143,7 +2144,7 @@ fn filed_foreign_outcome(
         Ok(ExactOpenSr::None) => {
             // The duplicate condition rides the retained intent
             // until adoption records the id and escalates.
-            queue.note_foreign_duplicate_intent_for(&entry.package, &entry.instance);
+            queue.note_foreign_duplicate_intent_for(&entry.package, &entry.instance, dry_run);
             FileOutcome::Retryable {
                 reason: format!(
                     "{what} filed for {package} but a foreign duplicate stands next to it and no exact open request could be reconciled yet: {err}"
@@ -2154,7 +2155,7 @@ fn filed_foreign_outcome(
             }
         }
         Err(lookup_err) => {
-            queue.note_foreign_duplicate_intent_for(&entry.package, &entry.instance);
+            queue.note_foreign_duplicate_intent_for(&entry.package, &entry.instance, dry_run);
             if is_auth_error(&lookup_err) {
                 return FileOutcome::AuthFailed {
                     forge: "OBS",
@@ -2287,6 +2288,7 @@ fn file_submit(
                     &entry.package,
                     "submit request",
                     &err.error().error,
+                    dry_run,
                 );
             }
             // The race: the exact SR landed between the pre-check
@@ -2671,6 +2673,7 @@ fn file_maintenance_obs(
                     &entry.package,
                     "maintenance incident",
                     &err.error().error,
+                    dry_run,
                 );
             }
             map_filing_error(
@@ -2784,10 +2787,10 @@ fn file_maintenance_gitea(
     };
     // The pool route: the stamp the worker bound must still open
     // (or update) a PR on this base; a moved stamp drops the filing
-    // instead of opening a PR the gate no longer proves. Live only:
-    // in dry-run no pool stamp is recorded, so the gate input
-    // would read as no proof and the filing would report Stale
-    // instead of Planned.
+    // instead of opening a PR the gate no longer proves. Live
+    // only: the filing itself is external, so dry-run never
+    // reaches this bind (a shadow pool stamp would not prove a
+    // live filing) and the filing reports Planned, not Stale.
     if dry_run.live() {
         if !record_pool_stamp_from_gate(queue, entry, base, dry_run) {
             return FileOutcome::Stale(format!(
@@ -4678,12 +4681,20 @@ fn evaluate_forward_for_record(
                         now_unix(),
                         dry_run,
                     );
-                    reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                    reviews.clear_forward_intent(
+                        &candidate.instance,
+                        &candidate.reference,
+                        dry_run,
+                    );
                 } else if decision.verdict == ForwardVerdict::InFactory {
                     // In Factory: nothing left to forward,
                     // whoever landed it. The intent clears
                     // without claiming the filing as ours.
-                    reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                    reviews.clear_forward_intent(
+                        &candidate.instance,
+                        &candidate.reference,
+                        dry_run,
+                    );
                 }
                 save_reviews(&mut reviews, dry_run)?;
             }
@@ -5938,7 +5949,7 @@ fn file_forward(
     // without a durable intent. Dry-run plans, records nothing.
     if dry_run.live() {
         let mut reviews = ReviewQueue::new(queue);
-        reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+        reviews.clear_forward_intent(&candidate.instance, &candidate.reference, dry_run);
         let recorded = reviews.record_forward_intent(
             &candidate.instance,
             &candidate.reference,
@@ -6011,7 +6022,7 @@ fn file_forward(
                 // before stopping. An auth failure during the
                 // post-filing lookup below retains it marked.
                 let mut reviews = ReviewQueue::new(queue);
-                reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                reviews.clear_forward_intent(&candidate.instance, &candidate.reference, dry_run);
                 save_reviews(&mut reviews, dry_run)?;
                 return Err(auth_error("OBS"));
             }
@@ -6069,6 +6080,7 @@ fn file_forward(
                                 ReviewQueue::new(queue).note_forward_foreign_duplicate(
                                     &candidate.instance,
                                     &candidate.reference,
+                                    dry_run,
                                 );
                                 set_submitter_retry(queue, candidate, &reason, dry_run)?;
                                 return Ok(ForwardOutcome::Skipped(reason));
@@ -6106,6 +6118,7 @@ fn file_forward(
                         reviews.note_forward_foreign_duplicate(
                             &candidate.instance,
                             &candidate.reference,
+                            dry_run,
                         );
                         if is_auth_error(&lookup_err) {
                             save_reviews(&mut reviews, dry_run)?;
@@ -6126,7 +6139,7 @@ fn file_forward(
                 // forward intent clears before the escalation
                 // instead of standing as unresolved evidence.
                 let mut reviews = ReviewQueue::new(queue);
-                reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                reviews.clear_forward_intent(&candidate.instance, &candidate.reference, dry_run);
                 save_reviews(&mut reviews, dry_run)?;
             }
             if is_foreign_open_forward(geectl_err) {
@@ -6165,7 +6178,7 @@ fn file_forward(
             // cycle's live reconciliation.
             if !post_failure_ambiguous(&err) {
                 let mut reviews = ReviewQueue::new(queue);
-                reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                reviews.clear_forward_intent(&candidate.instance, &candidate.reference, dry_run);
                 save_reviews(&mut reviews, dry_run)?;
             }
             // A deterministic validator refusal escalates after the

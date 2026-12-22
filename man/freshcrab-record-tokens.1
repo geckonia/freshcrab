@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-record-tokens 1  "freshcrab-record-tokens 0.2.2" 
 .SH NAME
-freshcrab\-record\-tokens \- record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry\-run by default, pass \-\-live before record\-tokens to write (\-\-live is a top\-level flag, not a record\-tokens flag)
+freshcrab\-record\-tokens \- record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry\-run by default writes the shadow ledger preview, pass \-\-live before record\-tokens to write the live ledger (\-\-live is a top\-level flag, not a record\-tokens flag)
 .SH SYNOPSIS
 \fBfreshcrab record\-tokens\fR [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-\-cache\-read\fR] [\fB\-\-cache\-write\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-package\fR> <\fB\-\-step\fR> <\fB\-\-model\fR> <\fB\-\-backend\fR> <\fB\-\-input\fR> <\fB\-\-output\fR> 
 .SH DESCRIPTION
-record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry\-run by default, pass \-\-live before record\-tokens to write (\-\-live is a top\-level flag, not a record\-tokens flag)
+record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry\-run by default writes the shadow ledger preview, pass \-\-live before record\-tokens to write the live ledger (\-\-live is a top\-level flag, not a record\-tokens flag)
 .SH OPTIONS
 .TP
 \fB\-\-package\fR \fI<pkg>\fR

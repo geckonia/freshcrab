@@ -731,7 +731,18 @@ fn change(
     // through the rename, and the running cycle finishes on
     // the config it started with: the new scope applies from
     // the next cycle.
-    let queue = operator_queue(queue, queue_path, configured_ui_base(path))?;
+    // The disk fork follows the daemon store's namespace
+    // (the published snapshot names it): the impact preview
+    // reads the same fork the daemon writes, while the config
+    // replacement itself stays an explicit live edit.
+    let daemon_dry = DryRun::new(
+        published
+            .load()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.shadow),
+    );
+    let queue = operator_queue(queue, queue_path, configured_ui_base(path), &daemon_dry)?;
     let _queue_guard = applying
         .then(|| crate::atomic::guard_lock(Path::new(queue.path())))
         .transpose()

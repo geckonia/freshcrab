@@ -1783,8 +1783,8 @@ fn check_no_unfilled_markers(
 }
 
 /// Remove an orphaned handover file after a failure, live
-/// only: a dry run writes nothing, so the file stays for
-/// inspection. Best-effort: a missing file is already gone, any
+/// only: deletion is an external action, so a dry run removes
+/// nothing and the file stays for inspection. Best-effort: a missing file is already gone, any
 /// other failure is logged and the original error still
 /// propagates. `context` names the failure in the log line — the
 /// call sites differ only in what failed before the removal
@@ -2439,12 +2439,20 @@ pub fn watcher_liveness_path(handover_dir: &Path, backend: AgentBackend) -> Path
 /// cannot hang the heartbeat, and a marker another writer is
 /// using as its own signal is never erased.
 pub fn touch_watcher_liveness(handover_dir: &Path, backend: AgentBackend) -> Result<(), String> {
-    std::fs::create_dir_all(handover_dir).map_err(|e| {
-        format!(
-            "cannot create handover dir {} for watcher liveness: {e}",
-            handover_dir.display()
-        )
-    })?;
+    // The shadow handover dir is validated as a real
+    // directory: a planted `handover.dry-run` symlink onto
+    // the live dir must not let a dry heartbeat touch live
+    // watcher liveness.
+    if crate::dry_run::is_shadow_path(handover_dir) {
+        crate::dry_run::ensure_shadow_dir(handover_dir)?;
+    } else {
+        std::fs::create_dir_all(handover_dir).map_err(|e| {
+            format!(
+                "cannot create handover dir {} for watcher liveness: {e}",
+                handover_dir.display()
+            )
+        })?;
+    }
     let path = watcher_liveness_path(handover_dir, backend);
     touch_liveness_marker(&path)
 }
@@ -2565,6 +2573,13 @@ pub fn watcher_liveness_fresh(
     now: u64,
     window_secs: u64,
 ) -> bool {
+    // A shadow dir aliased onto live by a planted symlink
+    // reads no signal: the live marker is not shadow evidence.
+    if crate::dry_run::is_shadow_path(handover_dir)
+        && crate::dry_run::validate_shadow_dir(handover_dir).is_err()
+    {
+        return false;
+    }
     let Ok(metadata) = std::fs::symlink_metadata(watcher_liveness_path(handover_dir, backend))
     else {
         return false;
@@ -2933,6 +2948,56 @@ pub fn inspect_handover_for_revoke(
     })?;
     check_revoke_run_id(&file, expected_run_id, &live)?;
     Ok(terminal_revoke_outcome(&file))
+}
+
+/// The outcome a live revoke would report, computed read-only:
+/// the preview twin of `revoke_handover_file` for a shadow
+/// namespace, which must reach the same park/clear/escalate
+/// decision without touching the retained live handover. A
+/// terminal or gone file reports as the revoke does; a still
+/// `requested` file at its recorded path would be removed; any
+/// other revocable file would be revoked, with the completion
+/// sidecar state naming the variant exactly as the post-revoke
+/// recheck does. Nothing is written, removed, or swept.
+pub fn preview_revoke_outcome(
+    path: &Path,
+    expected_run_id: &str,
+) -> Result<RevokeOutcome, RevokeError> {
+    if let Some(outcome) = inspect_handover_for_revoke(path, expected_run_id)? {
+        return Ok(outcome);
+    }
+    let (live, text) = match read_live_handover(path) {
+        Ok(found) => found,
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RevokeOutcome::Gone);
+        }
+        Err((_, e)) => {
+            let message = e.to_string();
+            return Err(if permanent_read_failure(&message) {
+                RevokeError::Permanent(message)
+            } else {
+                RevokeError::Transient(message)
+            });
+        }
+    };
+    let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
+        RevokeError::Permanent(format!(
+            "cannot parse handover file {}: {e}",
+            live.display()
+        ))
+    })?;
+    check_revoke_run_id(&file, expected_run_id, &live)?;
+    if let Some(outcome) = terminal_revoke_outcome(&file) {
+        return Ok(outcome);
+    }
+    if live.as_path() == path && file.state == HANDOVER_STATE_REQUESTED {
+        return Ok(RevokeOutcome::Removed);
+    }
+    Ok(match completion_sidecar_state(&live, &file) {
+        CompletionSidecar::Present => RevokeOutcome::RevokedWithCompletion,
+        CompletionSidecar::Unusable => RevokeOutcome::RevokedWithUnusableCompletion,
+        CompletionSidecar::Absent => RevokeOutcome::Revoked,
+    })
 }
 
 /// Whether the run behind a handover file is confirmed terminal
@@ -4360,6 +4425,26 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shadow_handover_dir_symlink_is_refused() {
+        // A planted symlink aliasing handover.dry-run onto the
+        // live handover dir must not let a dry heartbeat touch
+        // live watcher liveness, nor read it as shadow signal.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("handover");
+        touch_watcher_liveness(&live, AgentBackend::Muse).unwrap();
+        let shadow = dir.path().join("handover.dry-run");
+        std::os::unix::fs::symlink(&live, &shadow).unwrap();
+        assert!(touch_watcher_liveness(&shadow, AgentBackend::Muse).is_err());
+        assert!(!watcher_liveness_fresh(
+            &shadow,
+            AgentBackend::Muse,
+            crate::queue::now_unix(),
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+    }
+
     #[test]
     fn watcher_liveness_fresh_rejects_a_far_future_marker() {
         // A far-future mtime is a bad clock, not a live watcher:
@@ -4428,9 +4513,9 @@ mod tests {
 
     #[test]
     fn orphan_handover_removal_is_live_only() {
-        // The dry-run contract (see `DryRun`): a dry run writes
-        // nothing — the orphan cleanup removes the handover file
-        // live and leaves it for inspection in dry-run mode. A
+        // Deletion is external: a dry run removes nothing — the
+        // orphan cleanup removes the handover file live and
+        // leaves it for inspection in dry-run mode. A
         // missing file is already gone, never an error: the
         // removal swallows NotFound.
         let dry_path = format!(
@@ -7568,6 +7653,37 @@ always `null`
         file.log_path = workdir.join("agent-log.txt").to_string_lossy().into_owned();
         std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn preview_revoke_outcome_mirrors_live_without_mutating() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        // Requested at its recorded path would be removed.
+        let requested = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let before = std::fs::read(&requested).unwrap();
+        assert_eq!(
+            preview_revoke_outcome(&requested, "run-1").unwrap(),
+            RevokeOutcome::Removed
+        );
+        assert_eq!(std::fs::read(&requested).unwrap(), before);
+        // Claimed/working with a sidecar would revoke with it.
+        let working = write_handover_file(dir.path(), "run-1.json", "working");
+        std::fs::write(dir.path().join("work/run-1/completion.json"), "{}").unwrap();
+        assert_eq!(
+            preview_revoke_outcome(&working, "run-1").unwrap(),
+            RevokeOutcome::RevokedWithCompletion
+        );
+        assert_eq!(read_handover_file(&working).state, "working");
+        // Terminal parks; gone is gone.
+        let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        assert_eq!(
+            preview_revoke_outcome(&completed, "run-1").unwrap(),
+            RevokeOutcome::Completed
+        );
+        assert_eq!(
+            preview_revoke_outcome(&dir.path().join("gone.json"), "run-1").unwrap(),
+            RevokeOutcome::Gone
+        );
     }
 
     #[test]

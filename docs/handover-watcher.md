@@ -134,8 +134,8 @@ heartbeat — every watcher cycle:
 
 (or `--watcher external` for the external backend; the Muse
 watcher runs it through the worktree's cargo run, like the
-progress heartbeat). Dry-run logs the would-do; `--live`
-writes. A watcher without the binary touches the file
+progress heartbeat). Dry-run records into the shadow preview;
+`--live` writes live. A watcher without the binary touches the file
 directly — the file and its mtime are the contract, the CLI
 is one way to write it. One file per backend: a Muse signal
 never clears the external backend, and the reverse.
@@ -227,8 +227,8 @@ protocol version.
 ## Heartbeat
 
 Report progress through the CLI — it is the contract surface,
-no library link needed. Run it live (dry-run only logs the
-would-do): `freshcrab --config <config_path> --queue
+no library link needed. Run it live (dry-run records into the
+shadow preview): `freshcrab --config <config_path> --queue
 <queue_path> --live heartbeat <package> --step <step>
 [--branch-project …] [--gate-stamp-tree …]
 [--pending-filing]`. The Muse backend has no `freshcrab`
