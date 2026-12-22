@@ -317,7 +317,9 @@ pub fn repology_state_dir(queue_path: &str) -> Option<std::path::PathBuf> {
 /// checker-build time so a rotated token lands next cycle;
 /// `Explicit` pins tokens in tests; `None` reads
 /// unauthenticated.
-#[derive(Debug, Clone, Default)]
+// No `Debug`: the explicit form holds token values, and a
+// derived debug print would carry them into a log.
+#[derive(Clone, Default)]
 enum ForgeTokens {
     #[default]
     None,
