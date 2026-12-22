@@ -4321,6 +4321,36 @@ pub(crate) fn repository(
     }
 }
 
+/// One settled build-results matrix: `package` at `code` in
+/// `project`'s `repository`, published and non-dirty. The
+/// shape the daemon gate's build leg credits; forged-claim
+/// probes pin a failed matrix through `build_results_by_key`.
+#[cfg(test)]
+pub(crate) fn build_matrix(
+    project: &str,
+    repository: &str,
+    package: &str,
+    code: &str,
+) -> geectl::obs::BuildResults {
+    geectl::obs::BuildResults {
+        state: None,
+        results: vec![geectl::obs::BuildResult {
+            project: project.to_string(),
+            repository: repository.to_string(),
+            arch: "x86_64".to_string(),
+            code: "published".to_string(),
+            state: "published".to_string(),
+            dirty: false,
+            details: None,
+            statuses: vec![geectl::obs::PackageBuildStatus {
+                package: package.to_string(),
+                code: code.to_string(),
+                details: None,
+            }],
+        }],
+    }
+}
+
 /// A canned gateway for a Leap 16.0 `foo`: the pool resolution
 /// and Gitea login the Gitea arm reads, and no OBS instances
 /// (a git-maintained release has none).
@@ -4345,6 +4375,21 @@ pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
             &["x86_64", "aarch64", "ppc64le"],
             &[("openSUSE:Leap:16.0", "standard")],
         )]),
+    );
+    // The candidate build the daemon gate reads: settled
+    // succeeded in the specified repository, the only
+    // maintenance build evidence the gate credits.
+    gateway.build_results_by_key.insert(
+        (
+            "home:scarabeus_iv:branches:foo-2.0".to_string(),
+            "foo".to_string(),
+        ),
+        Ok(build_matrix(
+            "home:scarabeus_iv:branches:foo-2.0",
+            "openSUSE_Leap_16.0",
+            "foo",
+            "succeeded",
+        )),
     );
     gateway.maintenance_pool = Ok(PoolResolution {
         owner: "pool".to_string(),
@@ -4380,6 +4425,21 @@ pub(crate) fn gateway_for_leap_foo() -> FakeObsGateway {
             &["x86_64", "aarch64", "ppc64le", "s390x"],
             &[("openSUSE:Leap:15.6:Update", "standard")],
         )]),
+    );
+    // The candidate build the daemon gate reads: settled
+    // succeeded in the specified repository, the only
+    // maintenance build evidence the gate credits.
+    gateway.build_results_by_key.insert(
+        (
+            "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+            "foo.openSUSE_Leap_15.6_Update".to_string(),
+        ),
+        Ok(build_matrix(
+            "home:scarabeus_iv:branches:OBS_Maintained:foo",
+            "openSUSE_Leap_15.6_Update",
+            "foo.openSUSE_Leap_15.6_Update",
+            "succeeded",
+        )),
     );
     gateway.maintained_instances = Ok(vec![leap_15_6_instance(), leap_15_5_instance()]);
     // The server-side target for the fixture: the branch
