@@ -2272,8 +2272,8 @@ mod tests {
     /// mount path. Every fixed env secret is provisioned
     /// in the placeholder form: unset, it holds a single space,
     /// which the daemon reads as unconfigured (the geectl
-    /// credentials then fail closed at use, or the API-key
-    /// alternative applies).
+    /// credentials then fail closed at use; OBS authentication
+    /// is SSH-only, so no password/API-key alternative applies).
     fn expected_secrets() -> Vec<(&'static str, String, bool)> {
         vec![
             (

@@ -21137,8 +21137,8 @@ mod gate_tests {
     /// An OBS client over canned reads for Factory package `foo`
     /// whose devel package is renamed: devel `devel:foo/foo-renamed`
     /// with a failed build cell for the renamed name. The client
-    /// carries Basic credentials: the build-results read refuses
-    /// unauthenticated calls before any request.
+    /// carries a Signature credential: the build-results read
+    /// refuses unauthenticated calls before any request.
     fn renamed_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
         let http = FakeHttpClient::new()
             .with(
