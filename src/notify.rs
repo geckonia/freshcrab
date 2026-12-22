@@ -3176,6 +3176,8 @@ pub(crate) mod tests {
             kind: crate::queue::UpdateKind::Routine,
             lock: None,
             action_intent: None,
+            dispatch_intent: None,
+            dispatch_orphans: Vec::new(),
             attempts: 0,
             source_states: BTreeMap::new(),
             wait: None,

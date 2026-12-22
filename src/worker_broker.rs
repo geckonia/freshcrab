@@ -733,6 +733,51 @@ pub fn abandon(run_id: &str) {
     }
 }
 
+/// Serve and register a test broker for `run_id` in `dir`:
+/// the shared fixture for pins that a clear path stops the
+/// run's broker (the token call fails) or keeps it (the call
+/// still answers). Returns the handle, the socket path, and
+/// the token.
+#[cfg(test)]
+pub(crate) fn serve_test_broker(dir: &Path, run_id: &str) -> (BrokerHandle, PathBuf, &'static str) {
+    struct TestOps;
+    impl BrokerOps for TestOps {
+        fn execute(
+            &mut self,
+            _scope: &BrokerScope,
+            op: &BrokerOp,
+        ) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"op": op.name()}))
+        }
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    let scope = BrokerScope {
+        run_id: run_id.to_string(),
+        package: "foo".to_string(),
+        arm: BrokerArm::Factory,
+        devel_project: Some("devel:languages:python".to_string()),
+        devel_package: Some("foo".to_string()),
+        branch_project: "home:me:branches:foo-2.0".to_string(),
+        branch_package: "foo".to_string(),
+        gitea_fork: None,
+        release_project: None,
+        instance_alias: "default".to_string(),
+        instance_alias_configured: false,
+        instance_is_default: true,
+        obs_url: "https://api.opensuse.org".to_string(),
+    };
+    let handle = serve(
+        dir,
+        scope,
+        "token-1".to_string(),
+        Duration::from_secs(30),
+        Box::new(TestOps),
+    )
+    .unwrap();
+    register(run_id, &handle);
+    (handle, dir.join(BROKER_SOCKET_FILE), "token-1")
+}
+
 /// Bind and serve one run's broker in the workdir. Binding
 /// fails the spawn closed: a worker without its broker has no
 /// OBS path at all, and spawning it would only strand the run.

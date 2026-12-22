@@ -381,31 +381,57 @@ fn identity(entry: &QueueEntry) -> Option<Identity> {
 // have a queue record, and a provisional clear may still roll back. A
 // run is parked when its log receiver is tracked or its worker broker
 // is registered: the two register independently, and either one left
-// behind by a merged-away spawn must retire with it.
+// behind by a merged-away record must retire with it. Every record
+// naming a run is a candidate — the spawn record and each
+// dispatch-intent/orphan run beside it: a wrong-run outcome registers
+// the broker under the actual run while only an intent names it, so
+// a spawn-only candidate set would never retire it.
 pub(crate) fn parked(entries: &[QueueEntry]) -> Parked {
     let tracked = samples();
     entries
         .iter()
-        .filter_map(|entry| {
-            let id = &entry.spawn_record.as_ref()?.run_id;
-            (tracked
+        .flat_map(|entry| {
+            entry
+                .spawn_record
                 .iter()
-                .any(|(key, s)| key == id && s.finished_for.is_none())
-                || crate::worker_broker::registered(id))
-            .then(|| (id.clone(), identity(entry)))
+                .map(|spawn| spawn.run_id.clone())
+                .chain(
+                    entry
+                        .dispatch_intents()
+                        .into_iter()
+                        .map(|intent| intent.run_id),
+                )
+                .filter(|id| {
+                    tracked
+                        .iter()
+                        .any(|(key, s)| key == id && s.finished_for.is_none())
+                        || crate::worker_broker::registered(id)
+                })
+                .map(|id| (id, identity(entry)))
+                .collect::<Vec<_>>()
         })
         .collect()
 }
 
 pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
-    for spawn in entries.iter().filter_map(|e| e.spawn_record.as_ref()) {
-        before.remove(&spawn.run_id);
+    // A run still standing in any record — spawn or
+    // dispatch-intent/orphan — keeps its broker and receiver:
+    // clearing only the duplicate half of a same-run pair, or
+    // merging the run from one record kind to the other,
+    // retires nothing while the run itself stands.
+    for entry in entries {
+        if let Some(spawn) = &entry.spawn_record {
+            before.remove(&spawn.run_id);
+        }
+        for intent in entry.dispatch_intents() {
+            before.remove(&intent.run_id);
+        }
     }
     // The removal is confirmed (a successful save or a reload):
-    // a spawn absent now was cleared or replaced in another
-    // process and never passed through this process's
-    // spawn-clearing funnel, so its broker stops here — a
-    // cleared run authorizes no further OBS operation.
+    // a run absent now was cleared or replaced in another
+    // process and never passed through this process's clear
+    // funnels, so its broker stops here — a cleared run
+    // authorizes no further OBS operation.
     for id in before.keys() {
         crate::worker_broker::abandon(id);
     }

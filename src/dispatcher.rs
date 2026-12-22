@@ -66,11 +66,18 @@
 //! `in_progress`), so resetting first would strip the locks reclaim
 //! needs to see, and intent-carrying locks would never park. The dispatcher takes the
 //! assignment lock on each entry before the worker runs
-//! (`Queue::lock_entry`, executor `dispatcher`) and releases it once the
-//! outcome is recorded; the status still stays `pending` while the worker
-//! runs, so a crash leaves the entry pending with a stale lock for the
-//! next run's reclaim, and the worker's dedup re-check (open SR, Factory)
-//! is the backstop against filing twice. For maintenance entries there is
+//! (`Queue::lock_entry`, executor `dispatcher`), records the
+//! dispatch intent naming the pre-assigned run id, and persists
+//! both before the worker spawns anything — no spawn without a
+//! durable intent. It releases the lock once the outcome is
+//! recorded, clearing the intent in the outcome save; the status
+//! still stays `pending` while the worker runs, so a crash after
+//! the spawn leaves the entry pending with a stale lock and the
+//! dispatch intent for the next run's reclaim, which revokes the
+//! derived handover file, kills the derived container, and
+//! escalates instead of re-dispatching beside the orphan. The
+//! worker's dedup re-check (open SR, Factory) is the backstop
+//! against filing twice. For maintenance entries there is
 //! no worker-side re-check: a duplicate is found at filing time and
 //! escalates with the blocking id for human triage (the dedup identity
 //! carries no fix/CVE identity). A filed SR is saved to the queue file
@@ -93,7 +100,6 @@
 use crate::config::Config;
 use crate::discovery::{GateError, GateInput, GateKind, dispatch_gate};
 use crate::dry_run::DryRun;
-use crate::handover::remove_orphan_handover_file;
 use crate::notify::{NotifyEvent, strip_newlines};
 use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::obs_gateway::ObsGateway;
@@ -151,10 +157,20 @@ pub trait GateSource {
 /// stub returning a canned outcome.
 pub trait WorkerRunner {
     fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome;
-    /// Stop the worker container for a spawn that never landed.
-    /// Best-effort, never propagates; the default
-    /// is a no-op for runners that spawn nothing.
-    fn stop_spawn(&self, _spawn: &SpawnRecord) {}
+    /// Stop the possible worker container for a spawn or
+    /// intent that never landed. Returns whether it is
+    /// confirmed stopped (see `UpdateExecutor::stop_spawn`:
+    /// the production worker delegates to its executor, whose
+    /// stop is the backend-agnostic authority). A false
+    /// return keeps the caller's record standing.
+    ///
+    /// Required, never defaulted: every runner states how it
+    /// confirms, so no runner reports an orphan stopped
+    /// without touching it. A test runner that spawns no
+    /// container confirms directly: there is no orphan, and
+    /// dispatch logic must never shell the host's podman to
+    /// learn that.
+    fn stop_spawn(&self, spawn: &SpawnRecord) -> bool;
 }
 
 impl WorkerRunner for Worker<'_> {
@@ -162,8 +178,8 @@ impl WorkerRunner for Worker<'_> {
         Worker::run(self, entry, queue)
     }
 
-    fn stop_spawn(&self, spawn: &SpawnRecord) {
-        Worker::stop_spawn(self, spawn);
+    fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+        Worker::stop_spawn(self, spawn)
     }
 }
 
@@ -551,6 +567,7 @@ fn route_handoff(
     reason: &str,
     handoff: HandoffRecord,
     report: &mut DispatchReport,
+    restore_dispatch_intent: &mut bool,
 ) -> Result<(), QueueError> {
     let respawn = handoff.can_respawn(config.handoff_max_respawns);
     if respawn {
@@ -578,6 +595,10 @@ fn route_handoff(
             forward: false,
         });
     }
+    // The stuck/escalated mutation is recorded: a failed
+    // outcome save from here must not restore the dispatch
+    // intent beside it (see the dispatcher's shared cleanup).
+    *restore_dispatch_intent = false;
     record_dispatch_outcome(
         queue,
         dry_run,
@@ -613,6 +634,7 @@ fn stamp_and_route_handoff(
     outage_evidence: bool,
     outage_packages: &mut std::collections::HashSet<String>,
     report: &mut DispatchReport,
+    restore_dispatch_intent: &mut bool,
 ) -> Result<(), QueueError> {
     let tokens = observer
         .as_ref()
@@ -634,7 +656,15 @@ fn stamp_and_route_handoff(
         queue.note_llm_outage_package(package);
     }
     route_handoff(
-        queue, config, dry_run, package, instance, reason, handoff, report,
+        queue,
+        config,
+        dry_run,
+        package,
+        instance,
+        reason,
+        handoff,
+        report,
+        restore_dispatch_intent,
     )
 }
 
@@ -658,7 +688,12 @@ pub(crate) enum ReadyToFileRoute {
 /// router both run — the verdict must grade the filing's tree,
 /// the filing records as pending for the submitter, and the
 /// handoff reserves its daily-SR-cap slot unless the testing
-/// hold withholds it.
+/// hold withholds it. `restore_dispatch_intent` flips false once
+/// the outcome mutation (the tree-mismatch escalation, or the
+/// pending filing) is recorded, so a failed outcome save after
+/// that point never restores the dispatch intent beside it; an
+/// error before either leaves it standing for the caller's
+/// cleanup.
 #[allow(clippy::too_many_arguments)]
 fn route_ready_to_file(
     queue: &mut Queue,
@@ -672,6 +707,7 @@ fn route_ready_to_file(
     ocr_verdict: OcrVerdict,
     report: &mut DispatchReport,
     slot_reserved: &mut bool,
+    restore_dispatch_intent: &mut bool,
 ) -> Result<ReadyToFileRoute, QueueError> {
     // The worker planned and gated the filing; the submitter
     // queue files it. Record the pending filing
@@ -688,6 +724,7 @@ fn route_ready_to_file(
             filing.tree
         );
         queue.escalate_for(&entry.package, &entry.instance, &reason, dry_run)?;
+        *restore_dispatch_intent = false;
         report.escalated += 1;
         report.outcomes.push(DispatchEntryOutcome {
             package: entry.package.clone(),
@@ -755,6 +792,7 @@ fn route_ready_to_file(
     // so it is reported at once, not only on the success path.
     *slot_reserved = reserved;
     queue.record_pending_filing_for(&entry.package, &entry.instance, filing, dry_run)?;
+    *restore_dispatch_intent = false;
     queue.finish_run(entry, crate::outcomes::Run::Ready, dry_run);
     if drain {
         queue.mark_drain_held_for(&entry.package, &entry.instance, dry_run)?;
@@ -818,6 +856,14 @@ impl<'a> CollectRouter<'a> {
     ) -> Result<(), QueueError> {
         let mut outage_packages: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // The collected spawn's matching intent cleared at
+        // the Started outcome; a distinct orphan intent may
+        // still stand beside it (duplicate-only clears
+        // preserve it for the guard/reclaim), and the routing
+        // helpers' duplicate-only clears keep it standing.
+        // The restore flag they flip is a dummy here: no
+        // intent resolution runs on the collect path.
+        let mut restore_dispatch_intent = true;
         match &outcome {
             WorkerOutcome::Skipped { .. } => {
                 queue.finish_run(entry, crate::outcomes::Run::Cancelled, self.dry_run);
@@ -922,6 +968,7 @@ impl<'a> CollectRouter<'a> {
                     true,
                     &mut outage_packages,
                     report,
+                    &mut restore_dispatch_intent,
                 )?;
             }
             WorkerOutcome::Escalated { reason, handoff } => match handoff {
@@ -938,6 +985,7 @@ impl<'a> CollectRouter<'a> {
                         true,
                         &mut outage_packages,
                         report,
+                        &mut restore_dispatch_intent,
                     )?;
                 }
                 None => {
@@ -1005,6 +1053,7 @@ impl<'a> CollectRouter<'a> {
                     *ocr_verdict,
                     report,
                     &mut slot_reserved,
+                    &mut restore_dispatch_intent,
                 ) {
                     Ok(_) => {}
                     Err(e) => {
@@ -1022,6 +1071,20 @@ impl<'a> CollectRouter<'a> {
         }
         Ok(())
     }
+}
+
+/// One orphan run's identity for the resolution authority:
+/// the entry it stands on, its run id, and the recorded
+/// container/handover identity when known.
+struct OrphanRun<'a> {
+    package: &'a str,
+    instance: &'a str,
+    run_id: &'a str,
+    container_id: Option<&'a str>,
+    container_name: Option<&'a str>,
+    handover_path: Option<&'a str>,
+    extra_container_targets: &'a [String],
+    extra_handover_paths: &'a [String],
 }
 
 impl<'a> Dispatcher<'a> {
@@ -1145,6 +1208,7 @@ impl<'a> Dispatcher<'a> {
         outage_evidence: bool,
         outage_packages: &mut std::collections::HashSet<String>,
         report: &mut DispatchReport,
+        restore_dispatch_intent: &mut bool,
     ) -> Result<(), QueueError> {
         stamp_and_route_handoff(
             queue,
@@ -1158,6 +1222,7 @@ impl<'a> Dispatcher<'a> {
             outage_evidence,
             outage_packages,
             report,
+            restore_dispatch_intent,
         )
     }
 
@@ -1225,6 +1290,153 @@ impl<'a> Dispatcher<'a> {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    /// The one orphan-resolution authority for the dispatcher:
+    /// resolve exactly `run_id` — stop its derived container
+    /// (plus the recorded container id and name) through the worker's
+    /// backend-agnostic stop, and revoke its handover file
+    /// (recorded path and derived path, whichever stand) for
+    /// that run. Confirmed only when both legs confirm: a
+    /// failed kill, a failed revoke, an invalid run id, or a
+    /// handover path that cannot be derived (unresolvable
+    /// data dir, no recorded path) is unresolved and the
+    /// caller keeps that run's record. Both legs are always
+    /// attempted, so a failed kill still signals the watcher.
+    fn resolve_orphan_run(&self, queue: &Queue, orphan: OrphanRun<'_>, reason: &str) -> bool {
+        let OrphanRun {
+            package,
+            instance,
+            run_id,
+            container_id,
+            container_name,
+            handover_path: recorded_handover_path,
+            extra_container_targets,
+            extra_handover_paths,
+        } = orphan;
+        let Some(container) = crate::handover::derived_container_name(run_id) else {
+            eprintln!(
+                "dispatch: orphan run id {run_id:?} for {package} is not a valid path/container component; keeping its record"
+            );
+            return false;
+        };
+        // The recorded identity stands exactly beside the
+        // derived name: a name-only or renamed recorded
+        // container stops by its recorded name, never replaced
+        // by the derived name in the stop record. The stop set
+        // is the union for this run: the caller's identity
+        // plus every identity the entry's same-run records
+        // carry (spawn and matching intent), so a recorded
+        // name/id only the matching intent holds stops beside
+        // the spawn's own, never beside a cleared record.
+        let mut stop_record = SpawnRecord::new(run_id, &container, &container, "");
+        stop_record.container_id = container_id.map(str::to_string);
+        stop_record.container_name = container_name.map(str::to_string);
+        stop_record.extra_container_targets = extra_container_targets.to_vec();
+        stop_record.extra_handover_paths = extra_handover_paths.to_vec();
+        if let Some(entry) = queue.find_for(package, instance) {
+            if let Some(spawn) = &entry.spawn_record
+                && spawn.run_id == run_id
+            {
+                stop_record.union_spawn_identity(spawn);
+            }
+            if let Some(intent) = entry
+                .dispatch_intents()
+                .into_iter()
+                .find(|intent| intent.run_id == run_id)
+            {
+                stop_record.union_intent_identity(&intent);
+            }
+        }
+        let stopped = self.worker.stop_spawn(&stop_record);
+        // Every path the run may hold its request at:
+        // recorded (entry records plus the caller's refused
+        // spawn/intent identity) and derived — the same path
+        // set reclaim, takeover, and refresh resolve. A
+        // recorded path standing alone resolves on it even
+        // when the derived path is underivable.
+        let mut paths =
+            queue.orphan_handover_paths_for(package, instance, run_id, recorded_handover_path);
+        for path in extra_handover_paths {
+            if !path.is_empty() && !paths.iter().any(|value| value == path) {
+                paths.push(path.clone());
+            }
+        }
+        if paths.is_empty() {
+            eprintln!(
+                "dispatch: cannot derive orphan handover path for {package} run {run_id} (data dir unresolvable); keeping its record"
+            );
+            return false;
+        }
+        let mut revoked = true;
+        for path in &paths {
+            if let Err(e) =
+                crate::handover::revoke_handover_file(std::path::Path::new(path), run_id, reason)
+            {
+                revoked = false;
+                eprintln!(
+                    "dispatch: cannot revoke orphan handover file {path}: {}",
+                    e.message()
+                );
+            }
+        }
+        stopped && revoked
+    }
+
+    /// Roll back a recorded Started spawn after a post-record
+    /// failure (status move or outcome save): resolve the
+    /// spawn run through the authority; confirmed clears the
+    /// spawn and its matching intent, unconfirmed keeps spawn,
+    /// lock, and intent standing for collect/reclaim. Returns
+    /// whether the rollback cleared the spawn.
+    fn rollback_started_spawn(
+        &self,
+        queue: &mut Queue,
+        entry: &QueueEntry,
+        spawn: &SpawnRecord,
+        dispatch_intent: Option<&crate::queue::DispatchIntent>,
+        context: &str,
+    ) -> bool {
+        let reason = format!(
+            "started spawn (run {}) rolled back after {context}; stopping the orphan",
+            spawn.run_id
+        );
+        if !self.resolve_orphan_run(
+            queue,
+            OrphanRun {
+                package: &entry.package,
+                instance: &entry.instance,
+                run_id: &spawn.run_id,
+                container_id: spawn.container_id.as_deref(),
+                container_name: spawn.container_name.as_deref(),
+                handover_path: spawn.handover_path.as_deref(),
+                extra_container_targets: &spawn.extra_container_targets,
+                extra_handover_paths: &spawn.extra_handover_paths,
+            },
+            &reason,
+        ) {
+            eprintln!(
+                "keeping spawn record for {} after {context}: orphan run {} not confirmed resolved",
+                entry.package, spawn.run_id
+            );
+            if let Some(intent) = dispatch_intent {
+                queue.restore_dispatch_intent_for(&entry.package, &entry.instance, intent.clone());
+            }
+            return false;
+        }
+        match queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run) {
+            Ok(_) => {
+                queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, &spawn.run_id);
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "failed to roll back spawn record for {} after {context}: {e}",
+                    entry.package
+                );
+                false
+            }
         }
     }
 
@@ -1383,10 +1595,15 @@ impl<'a> Dispatcher<'a> {
         // review records — they hold no dispatched item, so the
         // doubling budgets the stage work in the run, it does not
         // reserve a slot for a held item. Concurrency bounds live
-        // workers, not one cycle's batch: an entry parked with a
-        // spawn record (pending or in_progress, the collect scope)
-        // still holds its weighted slots, so the batch is what
-        // remains of `concurrency` after the live parked workers.
+        // workers, not one cycle's batch: an entry parked
+        // in_progress with a spawn record still holds its
+        // weighted slots, so the batch is what remains of
+        // `concurrency` after the live parked workers. A pending
+        // entry's unfinished spawn is dispatch-guard residue,
+        // not a parked worker: the guard resolves and escalates
+        // it before any spawn, and counting it would starve
+        // the guard itself at the bound — the residue would
+        // hold the only slot forever, never evaluated.
         // A terminal entry keeps its spawn for triage but holds no
         // slot, and neither does a proven-finished park
         // (cap-stopped awaiting filing, settlement deferred):
@@ -1411,7 +1628,7 @@ impl<'a> Dispatcher<'a> {
                     .spawn_record
                     .as_ref()
                     .is_some_and(|spawn| !spawn.finished)
-                    && (entry.status == "pending" || entry.status == "in_progress")
+                    && entry.status == "in_progress"
             })
             .count() as u32;
         let live_slots = live_parked.saturating_mul(slots_per_entry);
@@ -1621,6 +1838,9 @@ impl<'a> Dispatcher<'a> {
                             record.progress.branch_project.as_deref(),
                         );
                         record.worker = "daemon".to_string();
+                        // No dispatch intent stands on a Hotfix
+                        // entry (it never reaches the worker):
+                        // the restore flag is a dummy.
                         self.stamp_and_route_handoff(
                             queue,
                             &observer,
@@ -1631,6 +1851,7 @@ impl<'a> Dispatcher<'a> {
                             false,
                             &mut outage_packages,
                             &mut report,
+                            &mut true,
                         )?;
                     }
                     None => {
@@ -2366,6 +2587,214 @@ impl<'a> Dispatcher<'a> {
                 )?;
                 continue;
             }
+            // Record the dispatch intent and persist it, with the
+            // lock, before the worker runs: the intent names the
+            // pre-assigned run id the spawn will carry, so a
+            // crash after the spawn (container started, handover
+            // file written) but before the outcome save leaves a
+            // durable record reclaim can revoke/kill/escalate —
+            // never a pending entry with no trace of the orphan
+            // for the next cycle to re-dispatch beside. No spawn
+            // without a durable intent: a failed persist aborts
+            // the batch before the worker runs. A standing intent
+            // is crash residue from an earlier run: escalate
+            // instead of overwriting it or spawning a second
+            // worker beside the possible orphan. Dry-run records
+            // nothing (it spawns nothing), and a live gate on
+            // the shadow store resolves nothing live beside
+            // preview state.
+            let mut dispatch_intent: Option<crate::queue::DispatchIntent> = None;
+            if self.dry_run.live() && !queue.is_shadow() {
+                // Classify before recording: standing orphan
+                // residue (any dispatch intent, or a spawn
+                // record) goes through the guard below; a
+                // cancelling/cancelled entry is cancellation's,
+                // never stopped/revoked here; anything else
+                // records a fresh intent, and a record failure
+                // there is a real error that aborts with the
+                // lock released, never residue handling.
+                let standing = queue.find_for(&entry.package, &entry.instance).cloned();
+                let cancelling = standing
+                    .as_ref()
+                    .is_some_and(|e| e.cancelling() || e.cancelled());
+                let residue = standing
+                    .as_ref()
+                    .is_some_and(|e| e.has_dispatch_intent() || e.spawn_record.is_some());
+                if cancelling {
+                    release_reservation(&mut observer, reservation);
+                    let _ = queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run);
+                    self.skip_entry(
+                        queue,
+                        &mut report,
+                        entry,
+                        Skip {
+                            forge: ForgeKind::Obs.as_str(),
+                            instance: &entry.instance,
+                            outcome: "skipped",
+                            reason: "cancellation pending".to_string(),
+                            persist: true,
+                        },
+                    )?;
+                    continue;
+                }
+                if residue {
+                    release_reservation(&mut observer, reservation);
+                    let standing = standing.expect("residue checked above");
+                    // Resolve every standing run through the one
+                    // authority: each intent run and the spawn
+                    // run are distinct possible orphans, cleared
+                    // only on confirmed resolution of that exact
+                    // run. A matching intent+spawn pair resolves
+                    // once and clears both.
+                    // Each run's full recorded identity rides a
+                    // DispatchIntent: the standing intents, plus
+                    // the spawn run as an intent when distinct.
+                    let mut runs = standing.dispatch_intents();
+                    if let Some(spawn) = &standing.spawn_record
+                        && !runs.iter().any(|intent| intent.run_id == spawn.run_id)
+                    {
+                        runs.push(crate::queue::DispatchIntent::from_spawn(spawn));
+                    }
+                    let run_names = standing
+                        .dispatch_intents()
+                        .iter()
+                        .map(|intent| format!("{} recorded {}", intent.run_id, intent.recorded_at))
+                        .chain(
+                            standing
+                                .spawn_record
+                                .iter()
+                                .filter(|spawn| {
+                                    !standing
+                                        .dispatch_intents()
+                                        .iter()
+                                        .any(|intent| intent.run_id == spawn.run_id)
+                                })
+                                .map(|spawn| spawn.run_id.clone()),
+                        )
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let reason = format!(
+                        "dispatch intent/spawn residue (run {run_names}) stood at dispatch; escalating the possible orphan instead of spawning beside it"
+                    );
+                    let mut resolved: Vec<String> = Vec::new();
+                    for run in &runs {
+                        // The spawn record's identity enriches a
+                        // matching intent run.
+                        let mut run = run.clone();
+                        if let Some(spawn) = &standing.spawn_record
+                            && spawn.run_id == run.run_id
+                        {
+                            run.merge_identity(&crate::queue::DispatchIntent::from_spawn(spawn));
+                        }
+                        if self.resolve_orphan_run(
+                            queue,
+                            OrphanRun {
+                                package: &entry.package,
+                                instance: &entry.instance,
+                                run_id: &run.run_id,
+                                container_id: run.container_id.as_deref(),
+                                container_name: run.container_name.as_deref(),
+                                handover_path: run.handover_path.as_deref(),
+                                extra_container_targets: &run.extra_container_targets,
+                                extra_handover_paths: &run.extra_handover_paths,
+                            },
+                            &reason,
+                        ) {
+                            resolved.push(run.run_id.clone());
+                        }
+                    }
+                    // Escalate without aborting the batch or
+                    // leaking the lock: a done entry cannot
+                    // escalate (its unresolved records stand for
+                    // the refresh park), and any escalate failure
+                    // unlocks and skips instead of propagating.
+                    let escalated = match queue.escalate_for(
+                        &entry.package,
+                        &entry.instance,
+                        &reason,
+                        self.dry_run,
+                    ) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!(
+                                "dispatch: cannot escalate residue entry {} ({e}); skipping it with its records standing",
+                                entry.package
+                            );
+                            let _ = queue.unlock_entry_for(
+                                &entry.package,
+                                &entry.instance,
+                                self.dry_run,
+                            );
+                            false
+                        }
+                    };
+                    for run_id in &resolved {
+                        queue.clear_dispatch_intent_run_for(
+                            &entry.package,
+                            &entry.instance,
+                            run_id,
+                        );
+                    }
+                    if let Some(spawn) = &standing.spawn_record
+                        && resolved.contains(&spawn.run_id)
+                    {
+                        let _ =
+                            queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run);
+                    }
+                    if escalated {
+                        report.escalated += 1;
+                    }
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
+                        outcome: if escalated {
+                            "escalated".to_string()
+                        } else {
+                            "skipped".to_string()
+                        },
+                        reason,
+                        sr_id: None,
+                        forward: false,
+                    });
+                    self.record_outcome(
+                        queue,
+                        report.outcomes.last().expect("outcome just pushed"),
+                    )?;
+                    continue;
+                }
+                let run_id = crate::handover::new_run_id();
+                if let Err(e) = queue.record_dispatch_intent_for(
+                    &entry.package,
+                    &entry.instance,
+                    &run_id,
+                    dispatched_at,
+                    self.dry_run,
+                ) {
+                    release_reservation(&mut observer, reservation);
+                    let _ = queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run);
+                    queue.set_scan_cursor(prev_cursor.clone());
+                    self.flush_on_abort(queue);
+                    return Err(QueueError(format!(
+                        "cannot record the dispatch intent for {} ({e}); stopping dispatch — no spawn without a durable intent",
+                        entry.package
+                    )));
+                }
+                if let Err(e) = queue.save(self.dry_run) {
+                    queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, &run_id);
+                    let _ = queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run);
+                    release_reservation(&mut observer, reservation);
+                    queue.set_scan_cursor(prev_cursor.clone());
+                    self.flush_on_abort(queue);
+                    return Err(QueueError(format!(
+                        "cannot persist the dispatch intent for {} ({e}); stopping dispatch — no spawn without a durable intent",
+                        entry.package
+                    )));
+                }
+                dispatch_intent = queue
+                    .find_for(&entry.package, &entry.instance)
+                    .and_then(|e| e.dispatch_intent.clone());
+            }
             // The batch clone predates the lock: refresh the entry
             // from the store, so the worker's handoff record reads
             // the lock just taken (worker identity, time remainder)
@@ -2418,9 +2847,68 @@ impl<'a> Dispatcher<'a> {
             // container, and with no parked entry tracking it, it
             // would run to completion uncollected.
             let mut refused_spawn: Option<SpawnRecord> = None;
+            // Whether the shared cleanup must resolve/restore
+            // the dispatch intent: only the Started arm's
+            // pre-record failures (wrong-run refusal, refused
+            // spawn, charge failure) leave it standing for the
+            // cleanup authority. Every non-Started live outcome
+            // resolves the intent run before its arm records —
+            // confirmed clears it, unconfirmed keeps it beside
+            // the recorded outcome — and a recorded spawn
+            // replaces a matching intent, so those paths flip
+            // this false and a failed save never resurrects a
+            // resolved intent beside the outcome.
+            let mut restore_dispatch_intent = true;
             let outcome_result: Result<(), QueueError> = (|| {
                 queue.report_progress();
                 let outcome = self.worker.run(&entry, queue);
+                // Non-Started live outcomes may still have
+                // spawned partially (executor error after the
+                // container started, a live Planned after
+                // spawning, an auth failure mid-spawn): resolve
+                // the intent run through the authority before
+                // the arm records, so the outcome save persists
+                // outcome-without-intent only when the orphan
+                // is confirmed stopped/revoked. Unconfirmed
+                // keeps the intent beside the outcome for the
+                // guard/refresh/submitter parks.
+                if self.dry_run.live()
+                    && !queue.is_shadow()
+                    && !matches!(outcome, WorkerOutcome::Started { .. })
+                    && let Some(intent) = &dispatch_intent
+                {
+                    let reason = format!(
+                        "dispatch intent (run {}) outcome recorded without a spawn record; stopping the possible partial spawn",
+                        intent.run_id
+                    );
+                    if self.resolve_orphan_run(
+                        queue,
+                        OrphanRun {
+                            package: &entry.package,
+                            instance: &entry.instance,
+                            run_id: &intent.run_id,
+                            container_id: intent.container_id.as_deref(),
+                            container_name: intent.container_name.as_deref(),
+                            handover_path: intent.handover_path.as_deref(),
+                            extra_container_targets: &intent.extra_container_targets,
+                            extra_handover_paths: &intent.extra_handover_paths,
+                        },
+                        &reason,
+                    ) {
+                        queue.clear_dispatch_intent_run_for(
+                            &entry.package,
+                            &entry.instance,
+                            &intent.run_id,
+                        );
+                    } else {
+                        queue.restore_dispatch_intent_for(
+                            &entry.package,
+                            &entry.instance,
+                            intent.clone(),
+                        );
+                    }
+                    restore_dispatch_intent = false;
+                }
                 // Only now do we know whether the backend supplied its own run ID.
                 if self.dry_run.live() {
                     use crate::outcomes::Run;
@@ -2452,6 +2940,7 @@ impl<'a> Dispatcher<'a> {
                             "done",
                             self.dry_run,
                         )?;
+                        restore_dispatch_intent = false;
                         report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -2474,6 +2963,7 @@ impl<'a> Dispatcher<'a> {
                             "no devel project for this package",
                             self.dry_run,
                         )?;
+                        restore_dispatch_intent = false;
                         report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -2496,6 +2986,7 @@ impl<'a> Dispatcher<'a> {
                             &reason,
                             self.dry_run,
                         )?;
+                        restore_dispatch_intent = false;
                         report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -2553,6 +3044,23 @@ impl<'a> Dispatcher<'a> {
                         spawn.mode = Some(gate);
                         handover_path = spawn.handover_path.clone();
                         refused_spawn = Some(spawn.clone());
+                        // The spawn must carry the dispatch
+                        // intent's pre-assigned run id: a
+                        // different id means the durable intent
+                        // names a run that never spawned and
+                        // this spawn is tracked by nothing a
+                        // crash could recover. Refuse it — the
+                        // shared cleanup stops the container /
+                        // removes the handover file and restores
+                        // the intent.
+                        if let Some(intent) = &dispatch_intent
+                            && spawn.run_id != intent.run_id
+                        {
+                            return Err(QueueError(format!(
+                                "spawn run {} does not match the dispatch intent run {} for {}; refusing the untracked spawn",
+                                spawn.run_id, intent.run_id, entry.package
+                            )));
+                        }
                         if self.dry_run.live() {
                             spawn.dispatch_charge = observer
                                 .as_deref()
@@ -2578,6 +3086,7 @@ impl<'a> Dispatcher<'a> {
                                 self.dry_run,
                             )?;
                         }
+                        restore_dispatch_intent = false;
                         keep_lock = true;
                         // Park the entry in_progress: pending-only
                         // batch selection excludes it, so later
@@ -2589,12 +3098,30 @@ impl<'a> Dispatcher<'a> {
                         // reset skips entries with a live spawn
                         // record, so the parked entry is not
                         // reset back to pending.
-                        queue.set_status_for(
+                        if let Err(e) = queue.set_status_for(
                             &entry.package,
                             &entry.instance,
                             "in_progress",
                             self.dry_run,
-                        )?;
+                        ) {
+                            // Post-record failure: the spawn and
+                            // lock stand with status pending and
+                            // no pending dispatch — roll back
+                            // through the authority instead of
+                            // leaving a live container the next
+                            // guard escalates without stopping.
+                            if self.rollback_started_spawn(
+                                queue,
+                                &entry,
+                                &spawn,
+                                dispatch_intent.as_ref(),
+                                "status move failure",
+                            ) {
+                                refused_spawn = None;
+                                keep_lock = false;
+                            }
+                            return Err(e);
+                        }
                         report.parked += 1;
                         if let Some(charge) = &spawn.dispatch_charge {
                             queue.pending_dispatch =
@@ -2622,45 +3149,21 @@ impl<'a> Dispatcher<'a> {
                                 queue.pending_dispatch = None;
                             }
                             // The spawn landed but the outcome save
-                            // failed: the spawn record lives only in
-                            // memory, so the next queue load has no
-                            // parked entry behind the handover file
-                            // the executor already wrote — remove it,
-                            // or the watcher spawns a worker for a
-                            // file with no parked entry.
-                            // The in-memory spawn record goes with
-                            // it: the cycle-end rescue
-                            // save would otherwise persist a parked
-                            // entry pointing at a deleted file, and
-                            // the next dispatch would hit a
-                            // record_spawn_for refusal while the new
-                            // spawn leaks. The opencode container
-                            // goes too: with the record rolled back,
-                            // no parked entry tracks the detached
-                            // container, so it would run to
-                            // completion uncollected. Best-effort
-                            // throughout: a missing file or container
-                            // is already gone, any other failure is
-                            // logged and the original error still
-                            // propagates.
-                            // Stop the worker before clearing the
-                            // spawn: the clear drops the run
-                            // worktree's build cache for a
-                            // confirmed-terminal run, and the stop
-                            // must land first so the cache is never
-                            // deleted under a live worker — the
-                            // funnel's terminality guard is the
-                            // backstop, this order is the belt.
-                            self.worker.stop_spawn(&spawn);
-                            refused_spawn = None;
-                            if let Err(clear_err) =
-                                queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run)
-                            {
-                                eprintln!(
-                                    "failed to roll back spawn record for {} after outcome save failure ({e}): {clear_err}",
-                                    entry.package
-                                );
-                            } else {
+                            // failed: resolve the spawn run before
+                            // clearing anything, or the watcher /
+                            // container runs with no parked entry
+                            // behind it. Confirmed clears spawn and
+                            // matching intent; unconfirmed keeps
+                            // spawn, lock, and intent for
+                            // collect/reclaim.
+                            if self.rollback_started_spawn(
+                                queue,
+                                &entry,
+                                &spawn,
+                                dispatch_intent.as_ref(),
+                                "outcome save failure",
+                            ) {
+                                refused_spawn = None;
                                 rollback(queue, &entry);
                                 keep_lock = false;
                             }
@@ -2686,6 +3189,7 @@ impl<'a> Dispatcher<'a> {
                             true,
                             &mut outage_packages,
                             &mut report,
+                            &mut restore_dispatch_intent,
                         )?;
                     }
                     WorkerOutcome::Escalated { reason, handoff } => {
@@ -2705,6 +3209,7 @@ impl<'a> Dispatcher<'a> {
                                     true,
                                     &mut outage_packages,
                                     &mut report,
+                                    &mut restore_dispatch_intent,
                                 )?;
                             }
                             None => {
@@ -2718,6 +3223,7 @@ impl<'a> Dispatcher<'a> {
                                     &reason,
                                     self.dry_run,
                                 )?;
+                                restore_dispatch_intent = false;
                                 report.escalated += 1;
                                 report.outcomes.push(DispatchEntryOutcome {
                                     package: entry.package.clone(),
@@ -2752,6 +3258,7 @@ impl<'a> Dispatcher<'a> {
                         // recorded, so its spend is not claimed either:
                         // the shared cleanup below releases the
                         // reservation and the lock.
+                        restore_dispatch_intent = false;
                         queue.set_scan_cursor(prev_cursor.clone());
                         self.flush_on_abort(queue);
                         return Err(QueueError(match forge {
@@ -2782,6 +3289,7 @@ impl<'a> Dispatcher<'a> {
                             *ocr_verdict,
                             &mut report,
                             &mut sr_slot_reserved,
+                            &mut restore_dispatch_intent,
                         )? {
                             ReadyToFileRoute::Filed => {}
                             ReadyToFileRoute::TreeMismatchEscalated => {
@@ -2812,41 +3320,110 @@ impl<'a> Dispatcher<'a> {
                 if sr_slot_reserved {
                     queue.release_sr_slot(&entry);
                 }
-                // Never unlock a spawn whose rollback failed.
-                if !keep_lock {
-                    if let Err(unlock_err) =
-                        queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)
-                    {
-                        eprintln!(
-                            "failed to unlock {} after dispatch error ({e}): {unlock_err}",
-                            entry.package
-                        );
-                    }
-                    // `record_spawn_for` refused the spawn:
-                    // the handover file the executor already wrote
-                    // would sit `requested` with no parked entry
-                    // behind it and the watcher would spawn a
-                    // worker for nothing — remove it, live only: a
-                    // dry run deletes nothing live, so the file
-                    // stays for inspection. The opencode container goes
-                    // too: with no parked entry
-                    // tracking the detached container, it would
-                    // run to completion uncollected. `stop_spawn`
-                    // is a no-op for a Muse spawn, which carries
-                    // no container id.
+                // Started pre-record failures: resolve the
+                // actual refused spawn and the intent run as
+                // distinct orphans through the authority. A
+                // confirmed run clears; an unconfirmed run is
+                // recorded by its actual identity (the wrong-run
+                // spawn's run/container/handover, never only the
+                // pre-assigned intent that never spawned).
+                if restore_dispatch_intent && !keep_lock {
+                    let mut resolved_runs: Vec<String> = Vec::new();
                     if let Some(spawn) = &refused_spawn {
-                        self.worker.stop_spawn(spawn);
-                    }
-                    if let Some(path) = &handover_path {
-                        remove_orphan_handover_file(
-                            path,
-                            self.dry_run,
-                            &format!("after dispatch error ({e})"),
+                        let reason = format!(
+                            "refused spawn (run {}) after dispatch error ({e}); stopping the orphan",
+                            spawn.run_id
                         );
+                        if self.resolve_orphan_run(
+                            queue,
+                            OrphanRun {
+                                package: &entry.package,
+                                instance: &entry.instance,
+                                run_id: &spawn.run_id,
+                                container_id: spawn.container_id.as_deref(),
+                                container_name: spawn.container_name.as_deref(),
+                                handover_path: spawn.handover_path.as_deref(),
+                                extra_container_targets: &spawn.extra_container_targets,
+                                extra_handover_paths: &spawn.extra_handover_paths,
+                            },
+                            &reason,
+                        ) {
+                            resolved_runs.push(spawn.run_id.clone());
+                            queue.clear_dispatch_intent_run_for(
+                                &entry.package,
+                                &entry.instance,
+                                &spawn.run_id,
+                            );
+                        } else {
+                            queue.add_dispatch_intent_for(
+                                &entry.package,
+                                &entry.instance,
+                                crate::queue::DispatchIntent::from_spawn(spawn),
+                            );
+                        }
+                    }
+                    if let Some(intent) = &dispatch_intent
+                        && !resolved_runs.contains(&intent.run_id)
+                        && refused_spawn
+                            .as_ref()
+                            .is_none_or(|spawn| spawn.run_id != intent.run_id)
+                    {
+                        let reason = format!(
+                            "dispatch intent (run {}) after dispatch error ({e}); stopping the possible orphan",
+                            intent.run_id
+                        );
+                        if self.resolve_orphan_run(
+                            queue,
+                            OrphanRun {
+                                package: &entry.package,
+                                instance: &entry.instance,
+                                run_id: &intent.run_id,
+                                container_id: intent.container_id.as_deref(),
+                                container_name: intent.container_name.as_deref(),
+                                handover_path: intent.handover_path.as_deref(),
+                                extra_container_targets: &intent.extra_container_targets,
+                                extra_handover_paths: &intent.extra_handover_paths,
+                            },
+                            &reason,
+                        ) {
+                            queue.clear_dispatch_intent_run_for(
+                                &entry.package,
+                                &entry.instance,
+                                &intent.run_id,
+                            );
+                        } else {
+                            queue.restore_dispatch_intent_for(
+                                &entry.package,
+                                &entry.instance,
+                                intent.clone(),
+                            );
+                        }
                     }
                 }
-                // Both the unlock and a retained-lock spawn rollback bypass the final save.
+                // Never unlock a spawn whose rollback failed.
+                if !keep_lock
+                    && let Err(unlock_err) =
+                        queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)
+                {
+                    eprintln!(
+                        "failed to unlock {} after dispatch error ({e}): {unlock_err}",
+                        entry.package
+                    );
+                }
+                // Persist before the error returns, every arm:
+                // the cleanup may have recorded an orphan
+                // identity that exists nowhere on disk yet (a
+                // wrong-run spawn's actual run/container/
+                // handover, an unconfirmed rollback's spawn),
+                // and a crash before a rescue save — or the
+                // one-shot path, which has no rescue — must not
+                // lose it beside the durable never-spawned
+                // intent. The flush is the abort authority
+                // (`flush_on_abort`): a failed save discards
+                // pending notifications for state that never
+                // landed, like the final save.
                 queue.report_progress();
+                self.flush_on_abort(queue);
                 return Err(e);
             }
             // Commit the reservation: the unit finished and its
@@ -3351,6 +3928,12 @@ pub(crate) mod tests {
                 go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
             ))
         }
+
+        fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+            // Fake confirmer: this stub spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
+        }
     }
 
     fn config(concurrency: u32, daily_sr_cap: Option<u32>) -> Config {
@@ -3469,6 +4052,12 @@ pub(crate) mod tests {
                     CompletedSteps::all(),
                     go_verdict(&self.0),
                 ))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
 
@@ -3744,7 +4333,8 @@ pub(crate) mod tests {
             .unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:alice", &dry);
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+        let worker = Worker::new(&gateway, &executor, "home:alice", &dry);
         let gate = allow_gate();
         let mut cfg = config(4, Some(20));
         cfg.exclusions.push("foo".into());
@@ -3784,7 +4374,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -3835,7 +4425,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -3926,7 +4516,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -3973,7 +4563,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -4026,7 +4616,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -4148,7 +4738,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -4194,7 +4784,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -4249,7 +4839,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -4286,7 +4876,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -4342,7 +4932,7 @@ pub(crate) mod tests {
             "api.opensuse.org".to_string(),
             gateway_for_foo("1.9", false),
         );
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -4388,7 +4978,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -4441,7 +5031,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -4489,7 +5079,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate_calls = Arc::new(Mutex::new(0usize));
@@ -4544,7 +5134,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(1, Some(20));
         let gate = allow_gate();
@@ -4594,7 +5184,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = AuthGateSource {
@@ -4632,7 +5222,8 @@ pub(crate) mod tests {
         }
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:alice", &dry);
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+        let worker = Worker::new(&gateway, &executor, "home:alice", &dry);
         let mut cfg = config(1, Some(20));
         cfg.exclusions.push("excluded".into());
         let report = Dispatcher::new(&worker, &cfg, &dry, false, &allow_gate())
@@ -4665,7 +5256,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -4693,6 +5284,11 @@ pub(crate) mod tests {
             WorkerOutcome::Skipped {
                 reason: "test stub: no work".to_string(),
             }
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
         }
     }
 
@@ -5023,7 +5619,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(2, Some(20));
         let gate = allow_gate();
@@ -5052,7 +5648,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // Concurrency 4 with a reviewer stage on: each entry counts
         // 2 slots, so the batch is 2, not 4.
@@ -5280,7 +5876,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = FakeGateSource {
@@ -5362,7 +5958,7 @@ pub(crate) mod tests {
         // dry-run the guard keeps it (see
         // `clear_pending_filing_respects_dry_run`).
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = FakeGateSource {
@@ -5414,7 +6010,7 @@ pub(crate) mod tests {
         // dry-run the guard keeps it (see
         // `clear_pending_filing_respects_dry_run`).
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = FakeGateSource {
@@ -5463,7 +6059,7 @@ pub(crate) mod tests {
         // dry-run the guard keeps it (see
         // `clear_pending_filing_respects_dry_run`).
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = FakeGateSource {
@@ -5512,7 +6108,7 @@ pub(crate) mod tests {
         // dry-run the guard keeps it (see
         // `clear_pending_filing_respects_dry_run`).
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = FailingBuildResultsGateSource {
@@ -5602,7 +6198,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = FakeGateSource {
@@ -5643,7 +6239,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = FakeGateSource {
@@ -5914,7 +6510,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let gate = FakeGateSource {
             input: GateInput {
@@ -6274,7 +6870,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, None);
         let gate = allow_gate();
@@ -6328,7 +6924,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(1));
         let gate = allow_gate();
@@ -6388,7 +6984,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -6458,7 +7054,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -6521,7 +7117,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(1));
         let gate = allow_gate();
@@ -6799,7 +7395,7 @@ pub(crate) mod tests {
         // bar's gate then skips bar, and the run completes.
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(2, Some(20));
         let gate = FakeGateSource {
@@ -6864,7 +7460,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(2, Some(20));
         let gate = StopAllGateSource {
@@ -6907,7 +7503,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(2, Some(20));
         let gate = allow_gate();
@@ -6962,7 +7558,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(2, Some(20));
         let gate = StopAllGateSource {
@@ -7018,7 +7614,7 @@ pub(crate) mod tests {
         queue.escalate("foo", "no devel project", &live).unwrap();
         assert!(client.posted().is_empty());
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -7074,7 +7670,7 @@ pub(crate) mod tests {
         fs::create_dir(&path).unwrap();
         queue.escalate("foo", "no devel project", &live).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -7532,7 +8128,7 @@ pub(crate) mod tests {
         // Devel already at 2.0: the worker skips, the dispatcher marks
         // the entry done, and the cap is not consumed.
         let gateway = gateway_for_foo("2.0", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -7581,7 +8177,7 @@ pub(crate) mod tests {
         // run.
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -7636,7 +8232,7 @@ pub(crate) mod tests {
             ErrorKind::AuthFailed,
             "Gitea authentication failed: check GEECTL_GITEA_TOKEN",
         ));
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -7680,7 +8276,7 @@ pub(crate) mod tests {
         let client = seed_retry(&mut queue);
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -7754,7 +8350,7 @@ pub(crate) mod tests {
         fs::create_dir(&path).unwrap();
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_project = Ok(None);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -7879,7 +8475,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8104,7 +8700,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8143,7 +8739,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8204,7 +8800,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8251,7 +8847,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, None);
         let gate = allow_gate();
@@ -8299,7 +8895,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(1));
         let gate = allow_gate();
@@ -8390,7 +8986,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = FakeObsGateway::new();
         gateway.devel_project = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8438,7 +9034,7 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8549,7 +9145,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let gateway = FakeObsGateway::new();
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8648,7 +9244,7 @@ pub(crate) mod tests {
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8690,7 +9286,7 @@ pub(crate) mod tests {
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8722,14 +9318,63 @@ pub(crate) mod tests {
 
     impl WorkerRunner for StartedWorker {
         fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
-            let _ = entry;
+            let run_id = entry
+                .dispatch_intent
+                .as_ref()
+                .map(|intent| intent.run_id.clone())
+                .unwrap_or_else(|| "run-1".to_string());
+            // The executor's handover file, valid and naming
+            // this run, when its directory exists.
+            if std::path::Path::new(&self.handover_path)
+                .parent()
+                .is_some_and(|parent| parent.exists())
+            {
+                let file = crate::handover::HandoverFile {
+                    run_id: run_id.clone(),
+                    backend: crate::config::AgentBackend::Muse,
+                    package: entry.package.clone(),
+                    instance: entry.instance.clone(),
+                    factory_version: "1.9".to_string(),
+                    upstream_version: "2.0".to_string(),
+                    target: Target::Factory,
+                    kind: UpdateKind::Routine,
+                    brief_text: "brief".to_string(),
+                    plan: collect_plan(),
+                    handoff: None,
+                    handoff_decision: None,
+                    workdir: format!("/srv/work/{run_id}"),
+                    worktree: None,
+                    completion_path: format!("/srv/work/{run_id}/completion.json"),
+                    verdict_path: format!("/srv/work/{run_id}/verdict.json"),
+                    log_path: format!("/srv/work/{run_id}/agent-log.txt"),
+                    heartbeat: crate::handover::HandoverHeartbeat {
+                        package: entry.package.clone(),
+                        instance: entry.instance.clone(),
+                    },
+                    max_run_secs: 21_600,
+                    observer_reservation: None,
+                    expected_grader: format!("muse-ocr-delegate:{run_id}"),
+                    config_path: String::new(),
+                    queue_path: String::new(),
+                    state: crate::handover::HANDOVER_STATE_REQUESTED.to_string(),
+                    created_at: "2026-12-12T09:58:29Z".to_string(),
+                    revoked: None,
+                };
+                let _ = fs::write(&self.handover_path, serde_json::to_string(&file).unwrap());
+            }
             WorkerOutcome::Started {
                 spawn: crate::queue::SpawnRecord::new_muse(
-                    "run-1",
+                    &run_id,
                     &self.handover_path,
-                    "/srv/work/run-1",
+                    &format!("/srv/work/{run_id}"),
                 ),
             }
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner simulates a Started
+            // outcome but spawns no container, so no orphan
+            // stands — never shell host podman.
+            true
         }
     }
 
@@ -8739,13 +9384,39 @@ pub(crate) mod tests {
     /// double only names it, like the executor would.
     struct OpencodeStartedWorker;
 
-    pub(crate) fn dispatch_spawn(queue: &mut Queue, observer: &mut Observer, spawn: SpawnRecord) {
+    /// Dispatch a fixture spawn through the real dispatcher:
+    /// the spawn adopts the dispatch intent's pre-assigned run
+    /// id (handover file renamed and re-identified to match),
+    /// like a real executor. Returns the run id.
+    pub(crate) fn dispatch_spawn(
+        queue: &mut Queue,
+        observer: &mut Observer,
+        spawn: SpawnRecord,
+    ) -> String {
         struct Started(SpawnRecord);
         impl WorkerRunner for Started {
-            fn run(&self, _: &QueueEntry, _: &mut Queue) -> WorkerOutcome {
-                WorkerOutcome::Started {
-                    spawn: self.0.clone(),
+            fn run(&self, entry: &QueueEntry, _: &mut Queue) -> WorkerOutcome {
+                let mut spawn = self.0.clone();
+                if let Some(intent) = &entry.dispatch_intent {
+                    let old = spawn.run_id.clone();
+                    spawn.run_id = intent.run_id.clone();
+                    if let Some(path) = &spawn.handover_path {
+                        let new_path = std::path::Path::new(path)
+                            .with_file_name(format!("{}.json", intent.run_id));
+                        if let Ok(text) = fs::read_to_string(path) {
+                            fs::write(&new_path, text.replace(&old, &intent.run_id)).unwrap();
+                            let _ = fs::remove_file(path);
+                        }
+                        spawn.handover_path = Some(new_path.to_string_lossy().into_owned());
+                    }
                 }
+                WorkerOutcome::Started { spawn }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                // Fake confirmer: this runner simulates a Started
+                // outcome but spawns no container, so no orphan
+                // stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -8759,19 +9430,34 @@ pub(crate) mod tests {
         .dispatch(queue, Some(observer))
         .unwrap();
         assert_eq!(report.parked, 1);
+        queue
+            .entries()
+            .iter()
+            .find_map(|e| e.spawn_record.as_ref().map(|spawn| spawn.run_id.clone()))
+            .expect("parked spawn")
     }
 
     impl WorkerRunner for OpencodeStartedWorker {
         fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
-            let _ = entry;
+            let run_id = entry
+                .dispatch_intent
+                .as_ref()
+                .map(|intent| intent.run_id.clone())
+                .unwrap_or_else(|| "run-1".to_string());
             WorkerOutcome::Started {
                 spawn: SpawnRecord::new(
-                    "run-1",
+                    &run_id,
                     "container-1",
-                    "freshcrab-worker-run-1",
-                    "/srv/work/run-1",
+                    &format!("freshcrab-worker-{run_id}"),
+                    &format!("/srv/work/{run_id}"),
                 ),
             }
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner simulates a Started
+            // outcome but spawns no container, so no orphan
+            // stands — never shell host podman.
+            true
         }
     }
 
@@ -8795,25 +9481,1120 @@ pub(crate) mod tests {
                 .unwrap();
                 fs::create_dir(queue.path()).unwrap();
             }
+            let run_id = _entry
+                .dispatch_intent
+                .as_ref()
+                .map(|intent| intent.run_id.clone())
+                .unwrap_or_else(|| "run-1".to_string());
             WorkerOutcome::Started {
                 spawn: crate::queue::SpawnRecord::new(
-                    "run-1",
+                    &run_id,
                     "cid-1",
-                    "freshcrab-worker-run-1",
-                    "/srv/work/run-1",
+                    &format!("freshcrab-worker-{run_id}"),
+                    &format!("/srv/work/{run_id}"),
                 ),
             }
         }
 
-        fn stop_spawn(&self, spawn: &crate::queue::SpawnRecord) {
-            if let Some(id) = &spawn.container_id {
-                self.killed.borrow_mut().push(id.clone());
-            }
+        fn stop_spawn(&self, spawn: &crate::queue::SpawnRecord) -> bool {
+            // Record the full identity set the authority stops:
+            // derived name + recorded id + recorded name.
+            self.killed
+                .borrow_mut()
+                .extend(spawn.container_targets().unwrap_or_default());
+            true
         }
     }
 
     #[test]
-    fn dispatch_outcome_save_failure_removes_the_orphan_handover_file() {
+    fn dispatch_intent_is_durable_before_the_worker_runs() {
+        // Crash-orphan probe: the worker reads the queue file
+        // from disk mid-run. The assignment lock (and, with the
+        // fix, the dispatch intent naming the pre-assigned run)
+        // must already be durable there — a crash after the
+        // spawn must leave a record reclaim can act on, never a
+        // pending entry with no trace of the orphan.
+        struct DiskReadingWorker {
+            seen: std::rc::Rc<std::cell::RefCell<String>>,
+        }
+        impl WorkerRunner for DiskReadingWorker {
+            fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+                let run_id = entry
+                    .dispatch_intent
+                    .as_ref()
+                    .expect("worker entry carries the dispatch intent")
+                    .run_id
+                    .clone();
+                *self.seen.borrow_mut() =
+                    format!("{run_id}\n{}", fs::read_to_string(queue.path()).unwrap());
+                WorkerOutcome::Skipped {
+                    reason: "already handled".to_string(),
+                }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                // Fake confirmer: this runner spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
+        }
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let worker = DiskReadingWorker { seen: seen.clone() };
+        Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        let seen = seen.borrow();
+        let (run_id, disk) = seen.split_once('\n').unwrap();
+        assert!(
+            disk.contains("\"locked_by\": \"dispatcher\""),
+            "lock not durable before worker ran: {disk}"
+        );
+        assert!(
+            disk.contains(&format!("\"run_id\": \"{run_id}\"")),
+            "dispatch intent naming the worker's run not durable before worker ran: {disk}"
+        );
+        // The outcome save clears the intent: no residue parks
+        // the next dispatch.
+        assert!(queue.find("foo").unwrap().dispatch_intent.is_none());
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            !disk.contains("\"dispatch_intent\""),
+            "dispatch intent survived the outcome save: {disk}"
+        );
+    }
+
+    /// A worker that breaks the queue store mid-run, then
+    /// delegates: the dispatch intent persist (before the
+    /// worker) lands, the outcome save (after it) fails.
+    struct ObstructingWorker<W> {
+        inner: W,
+        obstruct: Box<dyn Fn(&Queue)>,
+    }
+
+    impl<W: WorkerRunner> WorkerRunner for ObstructingWorker<W> {
+        fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+            (self.obstruct)(queue);
+            self.inner.run(entry, queue)
+        }
+
+        fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+            self.inner.stop_spawn(spawn)
+        }
+    }
+
+    #[test]
+    fn dispatch_with_standing_dispatch_intent_escalates_without_spawning() {
+        // Crash residue: an intent with no spawn record stands
+        // on a pending entry. Dispatch must not overwrite it or
+        // spawn a second worker beside the possible orphan.
+        struct PanicWorker {
+            stopped: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl WorkerRunner for PanicWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("worker must not run over a standing dispatch intent");
+            }
+            fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+                self.stopped
+                    .borrow_mut()
+                    .extend(spawn.container_targets().unwrap_or_default());
+                true
+            }
+        }
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .lock_entry_for("foo", "", "crashed-daemon", 1000, &live)
+            .unwrap();
+        queue
+            .record_dispatch_intent_for("foo", "", "orphan-run", 1000, &live)
+            .unwrap();
+        queue.unlock_entry_for("foo", "", &live).unwrap();
+        queue.save(&live).unwrap();
+        let stopped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = PanicWorker {
+            stopped: stopped.clone(),
+        };
+        let report = Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.dispatched, 0);
+        assert!(
+            report.outcomes[0].reason.contains("orphan-run"),
+            "unexpected reason: {}",
+            report.outcomes[0].reason
+        );
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        // The possible orphan container is stopped by its
+        // derived name before the intent clears.
+        assert_eq!(
+            *stopped.borrow(),
+            vec!["freshcrab-worker-orphan-run".to_string()]
+        );
+        assert!(
+            queue.find("foo").unwrap().dispatch_intent.is_none(),
+            "orphan stopped: the intent record clears"
+        );
+    }
+
+    #[test]
+    fn dispatch_guard_failed_stop_keeps_the_dispatch_intent() {
+        // The guard's kill is unconfirmed: clearing the intent
+        // would orphan a possibly-live worker with no record.
+        // The entry escalates, the intent stands for the retry.
+        struct FailingStopWorker;
+        impl WorkerRunner for FailingStopWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("worker must not run over a standing dispatch intent");
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                false
+            }
+        }
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .lock_entry_for("foo", "", "crashed-daemon", 1000, &live)
+            .unwrap();
+        queue
+            .record_dispatch_intent_for("foo", "", "orphan-run", 1000, &live)
+            .unwrap();
+        queue.unlock_entry_for("foo", "", &live).unwrap();
+        queue.save(&live).unwrap();
+        let report = Dispatcher::new(
+            &FailingStopWorker,
+            &config(1, None),
+            &live,
+            false,
+            &allow_gate(),
+        )
+        .dispatch(&mut queue, None)
+        .unwrap();
+        assert_eq!(report.escalated, 1);
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "escalated");
+        assert_eq!(
+            found.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("orphan-run"),
+            "unconfirmed kill: the intent record stands"
+        );
+    }
+
+    #[test]
+    fn dispatch_guard_mismatched_intent_and_spawn_resolves_both_runs() {
+        // Intent A beside spawn B: distinct orphans. The guard
+        // stops and revokes both runs and clears both records
+        // only on confirmation of each.
+        struct RecordingWorker {
+            stopped: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl WorkerRunner for RecordingWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("worker must not run over standing residue");
+            }
+            fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+                self.stopped
+                    .borrow_mut()
+                    .extend(spawn.container_targets().unwrap_or_default());
+                true
+            }
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .lock_entry_for("foo", "", "crashed-daemon", 1000, &live)
+            .unwrap();
+        queue
+            .record_dispatch_intent_for("foo", "", "run-a", 1000, &live)
+            .unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new(
+                    "run-b",
+                    "cid-b",
+                    "freshcrab-worker-run-b",
+                    "/srv/work/run-b",
+                ),
+                &live,
+            )
+            .unwrap();
+        queue.unlock_entry_for("foo", "", &live).unwrap();
+        queue.save(&live).unwrap();
+        let stopped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = RecordingWorker {
+            stopped: stopped.clone(),
+        };
+        let report = Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        let mut stopped = stopped.borrow().clone();
+        stopped.sort();
+        assert_eq!(
+            stopped,
+            vec![
+                "cid-b".to_string(),
+                "freshcrab-worker-run-a".to_string(),
+                "freshcrab-worker-run-b".to_string()
+            ]
+        );
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "escalated");
+        assert!(!found.has_dispatch_intent(), "both intents resolved");
+        assert!(found.spawn_record.is_none(), "spawn resolved");
+    }
+
+    #[test]
+    fn dispatch_guard_revoke_failure_keeps_the_intent() {
+        // Stop confirms but the handover revoke fails
+        // (permanently unreadable file): the intent stands.
+        struct OkStopWorker;
+        impl WorkerRunner for OkStopWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("worker must not run over standing residue");
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                true
+            }
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .lock_entry_for("foo", "", "crashed-daemon", 1000, &live)
+            .unwrap();
+        let handover = dir.path().join("run-a.json");
+        fs::write(&handover, "{}").unwrap();
+        let mut intent = crate::queue::DispatchIntent::new("run-a", "1000");
+        intent.handover_path = Some(handover.to_string_lossy().to_string());
+        queue.add_dispatch_intent_for("foo", "", intent);
+        queue.unlock_entry_for("foo", "", &live).unwrap();
+        queue.save(&live).unwrap();
+        let report = Dispatcher::new(&OkStopWorker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(
+            queue
+                .find("foo")
+                .unwrap()
+                .dispatch_intent
+                .as_ref()
+                .map(|i| i.run_id.as_str()),
+            Some("run-a"),
+            "failed revoke: the intent record stands"
+        );
+    }
+
+    #[test]
+    fn dispatch_outcome_escalated_and_planned_resolve_the_intent() {
+        // Executor-error Escalated and live Planned may follow a
+        // partial spawn: the intent run resolves before the arm
+        // records, and an unconfirmed resolution keeps it.
+        struct OutcomeWorker {
+            planned: bool,
+            stop_ok: bool,
+            stopped: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl WorkerRunner for OutcomeWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                if self.planned {
+                    WorkerOutcome::Planned {
+                        plan: collect_plan(),
+                        payload: None,
+                    }
+                } else {
+                    WorkerOutcome::Escalated {
+                        reason: "execute failed".to_string(),
+                        handoff: None,
+                    }
+                }
+            }
+            fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+                self.stopped
+                    .borrow_mut()
+                    .extend(spawn.container_targets().unwrap_or_default());
+                self.stop_ok
+            }
+        }
+        for (planned, stop_ok) in [(false, true), (true, true), (false, false)] {
+            let path = tmp_path();
+            let mut queue = Queue::open(&path).unwrap();
+            let live = DryRun::new(false);
+            queue
+                .add(
+                    entry("foo", UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+            queue.save(&live).unwrap();
+            let stopped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let worker = OutcomeWorker {
+                planned,
+                stop_ok,
+                stopped: stopped.clone(),
+            };
+            Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+                .dispatch(&mut queue, None)
+                .unwrap();
+            assert_eq!(stopped.borrow().len(), 1, "intent run stop attempted");
+            assert!(
+                stopped.borrow()[0].starts_with("freshcrab-worker-"),
+                "derived container stopped: {:?}",
+                stopped.borrow()
+            );
+            assert_eq!(
+                queue.find("foo").unwrap().has_dispatch_intent(),
+                !stop_ok,
+                "planned={planned} stop_ok={stop_ok}"
+            );
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
+    }
+
+    #[test]
+    fn dispatch_started_failed_stop_keeps_the_spawn_record() {
+        // Outcome save fails after a landed spawn and the
+        // rollback kill is unconfirmed: clearing the spawn
+        // would drop its record (and worktree cache) under a
+        // possibly-live worker. Spawn and lock stand.
+        struct FailingStopStartedWorker;
+        impl WorkerRunner for FailingStopStartedWorker {
+            fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+                fs::rename(
+                    queue.path(),
+                    std::path::Path::new(queue.path()).with_extension("backup"),
+                )
+                .unwrap();
+                fs::create_dir(queue.path()).unwrap();
+                let run_id = entry
+                    .dispatch_intent
+                    .as_ref()
+                    .map(|intent| intent.run_id.clone())
+                    .unwrap_or_else(|| "run-1".to_string());
+                WorkerOutcome::Started {
+                    spawn: SpawnRecord::new(
+                        &run_id,
+                        "cid-1",
+                        &format!("freshcrab-worker-{run_id}"),
+                        &format!("/srv/work/{run_id}"),
+                    ),
+                }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                false
+            }
+        }
+        let path = tmp_path();
+        let backup = std::path::Path::new(&path).with_extension("backup");
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let err = Dispatcher::new(
+            &FailingStopStartedWorker,
+            &config(1, None),
+            &live,
+            false,
+            &allow_gate(),
+        )
+        .dispatch(&mut queue, None)
+        .unwrap_err();
+        assert!(!format!("{err}").is_empty());
+        let found = queue.find("foo").unwrap();
+        assert!(
+            found.spawn_record.is_some(),
+            "unconfirmed kill: the spawn record stands"
+        );
+        assert!(found.lock.is_some(), "unconfirmed kill: the lock stands");
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+    }
+
+    #[test]
+    fn dispatch_refused_spawn_failed_stop_keeps_the_handover_file() {
+        // A wrong-run spawn is refused and its kill is
+        // unconfirmed: the handover file and the restored
+        // intent both stand for the next guard stop/revoke.
+        struct FailingStopWrongRunWorker {
+            handover_path: String,
+        }
+        impl WorkerRunner for FailingStopWrongRunWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                let mut spawn = SpawnRecord::new(
+                    "someone-else",
+                    "cid-9",
+                    "freshcrab-worker-someone-else",
+                    "/srv/work/someone-else",
+                );
+                spawn.handover_path = Some(self.handover_path.clone());
+                WorkerOutcome::Started { spawn }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                false
+            }
+        }
+        let path = tmp_path();
+        let handover_path = format!(
+            "{}/freshcrab-handover-failed-stop-{}",
+            crate::test_support::test_tmp_root().display(),
+            std::process::id()
+        );
+        fs::write(&handover_path, "{}").unwrap();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let worker = FailingStopWrongRunWorker {
+            handover_path: handover_path.clone(),
+        };
+        Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap_err();
+        assert!(
+            std::path::Path::new(&handover_path).exists(),
+            "unconfirmed kill: the handover file stands"
+        );
+        let found = queue.find("foo").unwrap();
+        let mut runs: Vec<String> = found
+            .dispatch_intents()
+            .iter()
+            .map(|i| i.run_id.clone())
+            .collect();
+        runs.sort();
+        assert_eq!(runs.len(), 2, "both orphan runs recorded: {runs:?}");
+        assert!(
+            runs.iter().any(|r| r == "someone-else"),
+            "actual spawn run recorded"
+        );
+        let actual = found
+            .dispatch_intents()
+            .into_iter()
+            .find(|i| i.run_id == "someone-else")
+            .unwrap();
+        assert_eq!(actual.container_id.as_deref(), Some("cid-9"));
+        assert_eq!(
+            actual.handover_path.as_deref(),
+            Some(handover_path.as_str())
+        );
+        // The actual orphan identity is durable before the
+        // error returns — a crash before any rescue save (or
+        // the one-shot path) must not lose it beside the
+        // never-spawned intent run.
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            disk.contains("\"run_id\": \"someone-else\""),
+            "wrong-run orphan identity not persisted: {disk}"
+        );
+        assert!(
+            disk.contains("\"container_id\": \"cid-9\""),
+            "wrong-run container identity not persisted: {disk}"
+        );
+        let _ = fs::remove_file(&handover_path);
+    }
+
+    #[test]
+    fn dispatch_guard_leaves_cancellation_residue_untouched() {
+        // A cancelling/cancelled entry is
+        // cancellation's — the guard skips it without stopping
+        // or revoking its residue and without spawning.
+        struct PanicWorker {
+            stopped: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl WorkerRunner for PanicWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("worker must not run over cancellation residue");
+            }
+            fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+                self.stopped
+                    .borrow_mut()
+                    .extend(spawn.container_targets().unwrap_or_default());
+                true
+            }
+        }
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let mut queued = entry("foo", UpdateKind::Routine);
+        queued.cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-a".to_string(),
+            generation: 999,
+            phase: crate::queue::CancelPhase::Cancelled,
+            requested_at: 1,
+            reconciled_at: Some(2),
+            updated_at: 2,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        queued.spawn_record = Some(SpawnRecord::new(
+            "run-a",
+            "cid-a",
+            "freshcrab-worker-run-a",
+            "/srv/work/run-a",
+        ));
+        queued.dispatch_intent = Some(crate::queue::DispatchIntent::new("run-b", "1000"));
+        queue.add(queued, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        let stopped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = PanicWorker {
+            stopped: stopped.clone(),
+        };
+        let report = Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(report.outcomes[0].reason, "cancellation pending");
+        assert!(
+            stopped.borrow().is_empty(),
+            "guard stopped a cancelling run"
+        );
+        let found = queue.find("foo").unwrap();
+        assert!(found.spawn_record.is_some(), "spawn record stands");
+        assert!(found.has_dispatch_intent(), "intent record stands");
+        assert!(found.lock.is_none(), "guard lock released");
+    }
+
+    #[test]
+    fn started_spawn_rollback_confirmed_clears_unconfirmed_keeps() {
+        // The Started post-record rollback (status
+        // move / outcome save failure) resolves through the
+        // authority — confirmed clears spawn + matching
+        // intent, unconfirmed keeps both standing.
+        struct StopWorker(bool);
+        impl WorkerRunner for StopWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("rollback pin runs no worker");
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                self.0
+            }
+        }
+        for stop_ok in [true, false] {
+            let path = tmp_path();
+            let mut queue = Queue::open(&path).unwrap();
+            let live = DryRun::new(false);
+            queue
+                .add(
+                    entry("foo", UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+            queue
+                .lock_entry_for("foo", "", "dispatcher", 1000, &live)
+                .unwrap();
+            queue
+                .record_dispatch_intent_for("foo", "", "run-a", 1000, &live)
+                .unwrap();
+            let spawn = SpawnRecord::new(
+                "run-a",
+                "cid-a",
+                "freshcrab-worker-run-a",
+                "/srv/work/run-a",
+            );
+            queue
+                .record_spawn_for("foo", "", spawn.clone(), &live)
+                .unwrap();
+            // record_spawn cleared the matching intent; restore
+            // it so the rollback sees the pair the status-move
+            // arm holds.
+            queue.add_dispatch_intent_for(
+                "foo",
+                "",
+                crate::queue::DispatchIntent::new("run-a", "1000"),
+            );
+            let intent = crate::queue::DispatchIntent::new("run-a", "1000");
+            let queued = queue.find("foo").unwrap().clone();
+            let worker = StopWorker(stop_ok);
+            let cfg = config(1, None);
+            let gate = allow_gate();
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+            let cleared = dispatcher.rollback_started_spawn(
+                &mut queue,
+                &queued,
+                &spawn,
+                Some(&intent),
+                "status move failure",
+            );
+            assert_eq!(cleared, stop_ok, "stop_ok={stop_ok}");
+            let found = queue.find("foo").unwrap();
+            assert_eq!(found.spawn_record.is_none(), stop_ok, "stop_ok={stop_ok}");
+            assert_eq!(
+                found.has_dispatch_intent(),
+                !stop_ok,
+                "stop_ok={stop_ok}: matching intent follows the spawn"
+            );
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
+    }
+
+    #[test]
+    fn matching_pair_union_identity_stops_in_guard_and_rollback() {
+        // Same-run spawn+intent pair with complementary and
+        // differing recorded identity: the guard and the
+        // Started rollback stop the union target set, never
+        // one record's half alone.
+        struct RecordingWorker {
+            stopped: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl WorkerRunner for RecordingWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("worker must not run over standing residue");
+            }
+            fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+                self.stopped
+                    .borrow_mut()
+                    .extend(spawn.container_targets().unwrap_or_default());
+                true
+            }
+        }
+        let pair = |queue: &mut Queue, live: &DryRun| {
+            queue
+                .add(entry("foo", UpdateKind::Routine), DedupChecks::none(), live)
+                .unwrap();
+            queue
+                .record_spawn_for(
+                    "foo",
+                    "",
+                    SpawnRecord::new_muse("run-a", "/srv/handover/spawn-a.json", "/srv/work/run-a"),
+                    live,
+                )
+                .unwrap();
+            let mut intent = crate::queue::DispatchIntent::new("run-a", "1000");
+            intent.container_id = Some("cid-a".to_string());
+            intent.container_name = Some("renamed-a".to_string());
+            queue.add_dispatch_intent_for("foo", "", intent);
+        };
+        // Guard.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let live = DryRun::new(false);
+        pair(&mut queue, &live);
+        queue.save(&live).unwrap();
+        let stopped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = RecordingWorker {
+            stopped: stopped.clone(),
+        };
+        let report = Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        let mut stopped = stopped.borrow().clone();
+        stopped.sort();
+        assert_eq!(
+            stopped,
+            vec![
+                "cid-a".to_string(),
+                "freshcrab-worker-run-a".to_string(),
+                "renamed-a".to_string()
+            ],
+            "guard stopped only one half of the matching pair"
+        );
+        // Rollback: spawn carries its own id/name, the matching
+        // intent carries differing recorded identity beside it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .lock_entry_for("foo", "", "dispatcher", 1000, &live)
+            .unwrap();
+        let spawn = SpawnRecord::new("run-a", "cid-spawn", "name-spawn", "/srv/work/run-a");
+        queue
+            .record_spawn_for("foo", "", spawn.clone(), &live)
+            .unwrap();
+        let mut intent = crate::queue::DispatchIntent::new("run-a", "1000");
+        intent.container_id = Some("cid-intent".to_string());
+        intent.container_name = Some("renamed-intent".to_string());
+        queue.add_dispatch_intent_for("foo", "", intent.clone());
+        let queued = queue.find("foo").unwrap().clone();
+        let stopped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = RecordingWorker {
+            stopped: stopped.clone(),
+        };
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        assert!(dispatcher.rollback_started_spawn(
+            &mut queue,
+            &queued,
+            &spawn,
+            Some(&intent),
+            "status move failure",
+        ));
+        let mut stopped = stopped.borrow().clone();
+        stopped.sort();
+        assert_eq!(
+            stopped,
+            vec![
+                "cid-intent".to_string(),
+                "cid-spawn".to_string(),
+                "freshcrab-worker-run-a".to_string(),
+                "name-spawn".to_string(),
+                "renamed-intent".to_string()
+            ],
+            "rollback stopped only the spawn half of the matching pair"
+        );
+        let found = queue.find("foo").unwrap();
+        assert!(found.spawn_record.is_none());
+        assert!(!found.has_dispatch_intent());
+    }
+
+    #[test]
+    fn dispatch_intent_persist_failure_spawns_nothing() {
+        // No spawn without a durable intent: when the intent
+        // persist fails, the worker never runs and the batch
+        // aborts loudly.
+        struct PanicWorker;
+        impl WorkerRunner for PanicWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("worker must not run without a durable dispatch intent");
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                // Fake confirmer: this runner spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
+        }
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let err = Dispatcher::new(&PanicWorker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("cannot persist the dispatch intent"),
+            "unexpected error: {err}"
+        );
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_none());
+        assert!(found.dispatch_intent.is_none());
+        assert_eq!(found.status, "pending");
+    }
+
+    #[test]
+    fn dispatch_refuses_a_spawn_that_ignores_the_dispatch_intent_run_id() {
+        // A spawn carrying a different run id than the durable
+        // intent is untracked by any crash recovery: refuse it
+        // and resolve both distinct runs; confirmed resolution
+        // clears both records, no phantom intent stands.
+        struct WrongRunWorker {
+            killed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl WorkerRunner for WrongRunWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                WorkerOutcome::Started {
+                    spawn: SpawnRecord::new(
+                        "someone-else",
+                        "cid-9",
+                        "freshcrab-worker-someone-else",
+                        "/srv/work/someone-else",
+                    ),
+                }
+            }
+            fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+                self.killed
+                    .borrow_mut()
+                    .extend(spawn.container_targets().unwrap_or_default());
+                true
+            }
+        }
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = WrongRunWorker {
+            killed: killed.clone(),
+        };
+        let err = Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("does not match the dispatch intent"),
+            "unexpected error: {err}"
+        );
+        let killed = killed.borrow();
+        assert_eq!(killed.len(), 3, "both runs stopped: {killed:?}");
+        assert!(killed.contains(&"cid-9".to_string()), "{killed:?}");
+        assert!(
+            killed.contains(&"freshcrab-worker-someone-else".to_string()),
+            "{killed:?}"
+        );
+        drop(killed);
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_none());
+        assert!(found.spawn_record.is_none());
+        assert!(
+            !found.has_dispatch_intent(),
+            "both runs confirmed resolved: no orphan record stands"
+        );
+    }
+
+    #[test]
+    fn dispatch_auth_rejection_clears_the_dispatch_intent() {
+        // No spawn happened on an auth rejection: the intent
+        // clear stands (durable), so the entry retries once
+        // credentials are fixed instead of escalating as an
+        // orphan.
+        struct AuthWorker;
+        impl WorkerRunner for AuthWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                WorkerOutcome::AuthRejected {
+                    reason: "unauthorized".to_string(),
+                    forge: AuthForge::Obs,
+                }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                // Fake confirmer: this runner spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
+        }
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let err = Dispatcher::new(&AuthWorker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("unauthorized"),
+            "unexpected: {err}"
+        );
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_none());
+        assert!(found.dispatch_intent.is_none());
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            !disk.contains("\"dispatch_intent\""),
+            "intent survived the auth abort save: {disk}"
+        );
+    }
+
+    #[test]
+    fn dispatch_outcome_save_failure_after_recorded_outcome_keeps_intent_cleared() {
+        // The outcome arms clear the intent in memory so the
+        // outcome save persists outcome-without-intent atomically.
+        // When an arm already recorded its outcome mutation and
+        // only the save failed, the shared cleanup must not
+        // restore the intent beside that outcome: the cycle-end
+        // rescue save would persist both, and the submitter /
+        // dispatch guard would then refuse the recorded outcome
+        // beside a phantom orphan. Every arm that records an
+        // outcome mutation is pinned: skipped (done), no-devel /
+        // not-maintained / escalated (escalated), stuck (parked
+        // handoff), escalated-with-handoff, ready-to-file
+        // (pending filing), and the verdict-tree-mismatch
+        // escalation.
+        struct OutcomeWorker {
+            kind: &'static str,
+        }
+        impl WorkerRunner for OutcomeWorker {
+            fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+                match self.kind {
+                    "skipped" => WorkerOutcome::Skipped {
+                        reason: "already handled".to_string(),
+                    },
+                    "no-devel" => WorkerOutcome::NoDevelProject,
+                    "not-maintained" => WorkerOutcome::NotMaintained {
+                        reason: "not maintained".to_string(),
+                    },
+                    "escalated" => WorkerOutcome::Escalated {
+                        reason: "needs a human".to_string(),
+                        handoff: None,
+                    },
+                    "stuck" => StuckWorker.run(entry, queue),
+                    "escalated-handoff" => WorkerOutcome::Escalated {
+                        reason: "needs a human".to_string(),
+                        handoff: Some(HandoffRecord::from_entry(
+                            entry,
+                            HandoffKind::Human,
+                            "execute",
+                            Vec::new(),
+                            "is this failure mechanical?",
+                            "",
+                            None,
+                        )),
+                    },
+                    "ready" => ReadyWorker {
+                        verdict: go_verdict("tree"),
+                    }
+                    .run(entry, queue),
+                    "ready-mismatch" => ReadyWorker {
+                        verdict: go_verdict("other-tree"),
+                    }
+                    .run(entry, queue),
+                    other => panic!("unknown outcome kind {other}"),
+                }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                // Fake confirmer: this runner spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
+        }
+        for (kind, status, filing) in [
+            ("skipped", "done", false),
+            ("no-devel", "escalated", false),
+            ("not-maintained", "escalated", false),
+            ("escalated", "escalated", false),
+            ("stuck", "pending", false),
+            ("escalated-handoff", "escalated", false),
+            ("ready", "pending", true),
+            ("ready-mismatch", "escalated", false),
+        ] {
+            let path = tmp_path();
+            let mut queue = Queue::open(&path).unwrap();
+            let live = DryRun::new(false);
+            queue
+                .add(
+                    entry("foo", UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+            queue.save(&live).unwrap();
+            // Break the queue store mid-run: the dispatch intent
+            // persist lands, the outcome save cannot.
+            let queue_path = path.clone();
+            let worker = ObstructingWorker {
+                inner: OutcomeWorker { kind },
+                obstruct: Box::new(move |_queue| {
+                    fs::rename(
+                        &queue_path,
+                        std::path::Path::new(&queue_path).with_extension("backup"),
+                    )
+                    .unwrap();
+                    fs::create_dir(&queue_path).unwrap();
+                }),
+            };
+            let err = Dispatcher::new(&worker, &config(1, Some(20)), &live, false, &allow_gate())
+                .dispatch(&mut queue, None)
+                .unwrap_err();
+            let found = queue.find("foo").unwrap();
+            assert_eq!(found.status, status, "{kind}: {err}");
+            assert_eq!(found.pending_filing.is_some(), filing, "{kind}: {err}");
+            assert!(
+                found.dispatch_intent.is_none(),
+                "{kind}: intent restored beside the recorded outcome: {err}"
+            );
+            // The rescue save persists the recorded outcome
+            // without the intent.
+            fs::remove_dir(&path).unwrap();
+            queue.save(&live).unwrap();
+            let disk = fs::read_to_string(&path).unwrap();
+            assert!(
+                !disk.contains("\"dispatch_intent\""),
+                "{kind}: rescue save persisted intent beside outcome: {disk}"
+            );
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+            let _ = fs::remove_file(
+                std::path::Path::new(&path)
+                    .with_extension("backup")
+                    .to_str()
+                    .unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_outcome_save_failure_revokes_the_orphan_handover_file() {
         // A failed outcome save after a landed spawn removes the
         // handover file: the spawn record lives only
         // in memory, so the next queue load has no parked entry
@@ -8828,17 +10609,21 @@ pub(crate) mod tests {
         let queue = Queue::open(path.to_str().unwrap()).unwrap();
         let state = crate::api::watch_test_cycle(queue, &path);
         let mut queue = state.queue.lock().unwrap();
-        // Break the queue file after the queue is open: the
-        // outcome save cannot land. The file becomes a
-        // directory, so the atomic write fails.
-        let queue_path = path.clone();
-        fs::remove_file(&queue_path).unwrap();
-        fs::create_dir(&queue_path).unwrap();
         // The handover file the Started arm's executor wrote.
         let handover = dir.path().join("run-1.json");
         fs::write(&handover, "{\"run_id\": \"run-1\"}").unwrap();
-        let worker = StartedWorker {
-            handover_path: handover.to_str().unwrap().to_string(),
+        // Break the queue file mid-run: the dispatch intent
+        // persist lands, the outcome save cannot. The file
+        // becomes a directory, so the atomic write fails.
+        let queue_path = path.clone();
+        let worker = ObstructingWorker {
+            inner: StartedWorker {
+                handover_path: handover.to_str().unwrap().to_string(),
+            },
+            obstruct: Box::new(move |_queue| {
+                fs::remove_file(&queue_path).unwrap();
+                fs::create_dir(&queue_path).unwrap();
+            }),
         };
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -8848,7 +10633,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(
             !handover.exists(),
-            "orphan handover file was not removed: {err}"
+            "orphan handover file was not revoked/removed: {err}"
         );
         let published = state.read_published().unwrap();
         let rolled_back = published
@@ -8868,6 +10653,13 @@ pub(crate) mod tests {
             queue.find("foo").unwrap().spawn_record.is_none(),
             "a failed outcome save rolls back the in-memory spawn record"
         );
+        // The rollback confirmed the orphan resolved, so the
+        // dispatch intent clears with the spawn: no phantom
+        // orphan record stands for the guard to escalate.
+        assert!(
+            !queue.find("foo").unwrap().has_dispatch_intent(),
+            "a confirmed rollback clears the dispatch intent"
+        );
     }
 
     #[test]
@@ -8877,6 +10669,12 @@ pub(crate) mod tests {
             fn run(&self, item: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
                 crate::atomic::FAIL_RENAME.set(Some(queue.path().into()));
                 OpencodeStartedWorker.run(item, queue)
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                // Fake confirmer: this runner simulates a Started
+                // outcome but spawns no container, so no orphan
+                // stands — never shell host podman.
+                true
             }
         }
         let dir = observer_dir();
@@ -9206,7 +11004,7 @@ pub(crate) mod tests {
         assert_eq!(report.parked, 1);
         let foo = queue.find("foo").unwrap();
         assert!(foo.lock.is_some());
-        assert_eq!(foo.spawn_record.as_ref().unwrap().run_id, "run-1");
+        assert!(!foo.spawn_record.as_ref().unwrap().run_id.is_empty());
         assert_eq!(queue.find("bar").unwrap().status, "pending");
         let key = queue.pending_dispatch.as_ref().unwrap().key.clone();
         let parked = foo.clone();
@@ -9226,6 +11024,11 @@ pub(crate) mod tests {
                     plan: collect_plan(),
                     payload: None,
                 }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                // Fake confirmer: this runner spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
 
@@ -9286,6 +11089,12 @@ pub(crate) mod tests {
                 assert!(running.spawn_record.is_none());
                 OpencodeStartedWorker.run(entry, queue)
             }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                // Fake confirmer: this runner simulates a Started
+                // outcome but spawns no container, so no orphan
+                // stands — never shell host podman.
+                true
+            }
         }
         // A Started outcome parks the entry in_progress with its
         // lock held and its spawn recorded: the agent runs the
@@ -9318,12 +11127,24 @@ pub(crate) mod tests {
                 .count(),
             1
         );
-        assert_eq!(queue.outcomes.runs[0].id, "run-1");
+        assert_eq!(
+            queue.outcomes.runs[0].id,
+            queue
+                .find("foo")
+                .unwrap()
+                .spawn_record
+                .as_ref()
+                .unwrap()
+                .run_id
+        );
         let foo = queue.find("foo").unwrap();
         assert_eq!(foo.status, "in_progress");
         assert!(foo.lock.is_some());
         let spawn = foo.spawn_record.as_ref().unwrap();
-        assert_eq!(spawn.run_id, "run-1");
+        assert_eq!(
+            spawn.container_name.as_deref(),
+            Some(format!("freshcrab-worker-{}", spawn.run_id).as_str())
+        );
         assert_eq!(spawn.container_id.as_deref(), Some("container-1"));
         assert!(spawn.handover_path.is_none());
         assert!(
@@ -9366,7 +11187,7 @@ pub(crate) mod tests {
         let foo = queue.find("foo").unwrap();
         assert_eq!(foo.status, "in_progress");
         assert!(foo.lock.is_some());
-        assert_eq!(foo.spawn_record.as_ref().unwrap().run_id, "run-1");
+        assert!(!foo.spawn_record.as_ref().unwrap().run_id.is_empty());
     }
 
     #[test]
@@ -9385,7 +11206,7 @@ pub(crate) mod tests {
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -9410,7 +11231,7 @@ pub(crate) mod tests {
         let path_str = path.to_str().unwrap().to_string();
         let mut queue = Queue::open(&path_str).unwrap();
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -9478,15 +11299,21 @@ pub(crate) mod tests {
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
+        let inner = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
+        // Disk-full mid-run: the queue dir is removed while the
+        // worker runs, so the dispatch intent persist lands and
+        // the immediate save after the escalation recording
+        // fails. A read-only dir does not fail the save for a
+        // root runner, so the dir goes away instead.
+        let worker = ObstructingWorker {
+            inner,
+            obstruct: Box::new(move |_queue| {
+                fs::remove_dir_all(&qdir).unwrap();
+            }),
+        };
         let cfg = config(4, Some(20));
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
-        // Disk-full: the queue dir is removed after open, so the
-        // immediate save after the escalation recording fails. A
-        // read-only dir does not fail the save for a root runner,
-        // so the dir goes away instead.
-        fs::remove_dir_all(&qdir).unwrap();
         let err = dispatcher
             .dispatch(&mut queue, Some(&mut observer))
             .unwrap_err();
@@ -9536,6 +11363,12 @@ pub(crate) mod tests {
             } else {
                 panic!("simulated crash mid-batch for {}", plan.package);
             }
+        }
+
+        fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+            // Fake confirmer: this stub spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
         }
     }
 
@@ -9731,6 +11564,7 @@ pub(crate) mod tests {
             "is this build failure mechanical?",
             record(HandoffKind::Llm, 1, Some(3000)),
             &mut report,
+            &mut true,
         )
         .unwrap();
         route_handoff(
@@ -9742,6 +11576,7 @@ pub(crate) mod tests {
             "is this build failure mechanical?",
             record(HandoffKind::Llm, 2, Some(3000)),
             &mut report,
+            &mut true,
         )
         .unwrap();
         route_handoff(
@@ -9753,6 +11588,7 @@ pub(crate) mod tests {
             "is this build failure mechanical?",
             record(HandoffKind::Llm, 1, Some(0)),
             &mut report,
+            &mut true,
         )
         .unwrap();
         route_handoff(
@@ -9764,6 +11600,7 @@ pub(crate) mod tests {
             "is this build failure mechanical?",
             record(HandoffKind::Llm, 1, Some(3000)).with_tokens_remaining(Some(0)),
             &mut report,
+            &mut true,
         )
         .unwrap();
         route_handoff(
@@ -9777,6 +11614,7 @@ pub(crate) mod tests {
                 .with_tokens_remaining(Some(3000))
                 .with_micros_remaining(Some(0)),
             &mut report,
+            &mut true,
         )
         .unwrap();
         route_handoff(
@@ -9788,6 +11626,7 @@ pub(crate) mod tests {
             "is this build failure mechanical?",
             record(HandoffKind::Human, 1, Some(3000)),
             &mut report,
+            &mut true,
         )
         .unwrap();
         assert_eq!(report.stuck, 1);
@@ -9831,6 +11670,11 @@ pub(crate) mod tests {
                     None,
                 ),
             }
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
         }
     }
 
@@ -9962,6 +11806,7 @@ pub(crate) mod tests {
                     description: "Update to 2.0.".to_string(),
                     cves: Vec::new(),
                     cve_regression_test: None,
+                    dispatch_run_id: None,
                 },
                 filing: Box::new(PendingFiling {
                     kind: "submit".to_string(),
@@ -9987,6 +11832,11 @@ pub(crate) mod tests {
                 ocr_verdict: Box::new(self.verdict.clone()),
             }
         }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
+        }
     }
 
     /// A worker that spends the cap slot while it runs: the
@@ -10004,6 +11854,11 @@ pub(crate) mod tests {
             // between the pre-check and the handoff.
             assert!(queue.reserve_sr_slot(self.cap, entry));
             self.inner.run(entry, queue)
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
         }
     }
 
@@ -10074,21 +11929,27 @@ pub(crate) mod tests {
         queue.save(&live).unwrap();
         drop(queue);
 
-        // The queue directory is gone: the outcome's save cannot
+        // The queue directory goes away mid-run: the dispatch
+        // intent persist lands, the outcome's save cannot
         // create its tmp file, so the dispatch errors after the
         // reserve. The lock file goes with the directory — the
         // open Queue holds its flock on the unlinked file.
         let mut queue = Queue::open(&path).unwrap();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-        let _ = fs::remove_file(format!("{path}.guard.lock"));
-        // The directory is marked at creation (see
-        // `test_tmp_fixture_dir`): drop the marker and the lock
-        // first, or remove_dir refuses a non-empty directory.
-        crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
-        fs::remove_dir(&dir).unwrap();
-        let worker = ReadyWorker {
-            verdict: go_verdict("tree"),
+        let worker = ObstructingWorker {
+            inner: ReadyWorker {
+                verdict: go_verdict("tree"),
+            },
+            obstruct: Box::new(move |_queue| {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(format!("{path}.lock"));
+                let _ = fs::remove_file(format!("{path}.guard.lock"));
+                // The directory is marked at creation (see
+                // `test_tmp_fixture_dir`): drop the marker and
+                // the lock first, or remove_dir refuses a
+                // non-empty directory.
+                crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
+                fs::remove_dir(&dir).unwrap();
+            }),
         };
         let cfg = config(4, Some(1));
         let gate = allow_gate();
@@ -10143,21 +12004,23 @@ pub(crate) mod tests {
         queue.save(&live).unwrap();
         drop(queue);
 
-        // The queue directory is gone: the outcome's save cannot
+        // The queue directory goes away mid-run: the dispatch
+        // intent persist lands, the outcome's save cannot
         // create its tmp file, so the dispatch errors after the
         // spawn landed. The lock file goes with the directory —
         // the open Queue holds its flock on the unlinked file.
         let mut queue = Queue::open(&path).unwrap();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-        let _ = fs::remove_file(format!("{path}.guard.lock"));
-        // The directory is marked at creation (see
-        // `test_tmp_fixture_dir`): drop the marker and the lock
-        // first, or remove_dir refuses a non-empty directory.
-        crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
-        fs::remove_dir(&dir).unwrap();
-        let worker = StartedWorker {
-            handover_path: handover_path.clone(),
+        let worker = ObstructingWorker {
+            inner: StartedWorker {
+                handover_path: handover_path.clone(),
+            },
+            obstruct: Box::new(move |_queue| {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(format!("{path}.lock"));
+                let _ = fs::remove_file(format!("{path}.guard.lock"));
+                crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
+                fs::remove_dir(&dir).unwrap();
+            }),
         };
         let cfg = config(4, None);
         let gate = allow_gate();
@@ -10175,7 +12038,7 @@ pub(crate) mod tests {
         );
         assert!(
             !std::path::Path::new(&handover_path).exists(),
-            "a failed outcome save removes the orphan handover file"
+            "a failed outcome save revokes/removes the orphan handover file"
         );
         drop(queue);
     }
@@ -10234,18 +12097,19 @@ pub(crate) mod tests {
             found.spawn_record.is_none(),
             "a failed outcome save rolls back the in-memory spawn record"
         );
-        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+        let killed = killed.borrow();
+        assert_eq!(killed.len(), 2, "derived name + recorded id: {killed:?}");
+        assert!(killed.contains(&"cid-1".to_string()), "{killed:?}");
+        drop(killed);
         drop(queue);
     }
 
     #[test]
-    fn dispatch_refused_spawn_removes_the_orphan_handover_file() {
-        // record_spawn_for refuses a second live spawn: the
-        // executor already wrote the handover file, so the shared
-        // cleanup removes it — otherwise it would sit `requested`
-        // with no parked entry and the watcher would spawn a
-        // worker for nothing. The earlier spawn
-        // record is untouched.
+    fn dispatch_spawn_only_residue_guard_resolves_the_spawn() {
+        // Spawn-only residue: the guard resolves the standing
+        // spawn run (stop + revoke) before any worker runs,
+        // escalates, and clears the spawn only on confirmed
+        // resolution.
         let path = tmp_path();
         let handover_path = format!(
             "{}/freshcrab-handover-run-2-{}",
@@ -10280,31 +12144,33 @@ pub(crate) mod tests {
         let cfg = config(4, None);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
-        let result = dispatcher.dispatch(&mut queue, None);
-        assert!(result.is_err(), "the refused spawn must fail: {result:?}");
-        // The lock released, the earlier spawn stands, and the
-        // orphaned handover file is gone.
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.dispatched, 0);
+        assert!(
+            report.outcomes[0].reason.contains("run-0"),
+            "unexpected reason: {}",
+            report.outcomes[0].reason
+        );
         let found = queue.find("foo").unwrap();
         assert!(found.lock.is_none());
-        assert_eq!(found.spawn_record.as_ref().unwrap().run_id, "run-0");
+        assert_eq!(found.status, "escalated");
         assert!(
-            !std::path::Path::new(&handover_path).exists(),
-            "orphan handover file must be removed"
+            found.spawn_record.is_none(),
+            "confirmed resolution clears the spawn record"
         );
+        let _ = fs::remove_file(&handover_path);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
-    fn dispatch_refused_spawn_stops_the_orphan_container() {
-        // record_spawn_for refuses a second live spawn: the
-        // opencode executor already spawned the detached
-        // container, so the shared cleanup stops it — otherwise
-        // it would run to completion with no parked entry
-        // tracking it. Mirrors
-        // dispatch_refused_spawn_removes_the_orphan_handover_file,
-        // with an opencode spawn (container id, no handover file)
-        // instead of a Muse one.
+    fn dispatch_spawn_only_residue_guard_stops_the_container() {
+        // Spawn-only residue under an opencode worker: the
+        // guard stops the standing spawn's full container
+        // identity set — derived name, recorded id, and the
+        // renamed recorded name — and clears the record on
+        // confirmation.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -10319,7 +12185,7 @@ pub(crate) mod tests {
             .record_spawn_for(
                 "foo",
                 "",
-                SpawnRecord::new_muse("run-0", "/srv/handover/run-0.json", "/srv/work/run-0"),
+                SpawnRecord::new("run-0", "cid-0", "renamed-0", "/srv/work/run-0"),
                 &live,
             )
             .unwrap();
@@ -10335,14 +12201,22 @@ pub(crate) mod tests {
         let cfg = config(4, None);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
-        let result = dispatcher.dispatch(&mut queue, None);
-        assert!(result.is_err(), "the refused spawn must fail: {result:?}");
-        // The lock released, the earlier spawn stands, and the
-        // refused container is stopped.
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.dispatched, 0);
         let found = queue.find("foo").unwrap();
         assert!(found.lock.is_none());
-        assert_eq!(found.spawn_record.as_ref().unwrap().run_id, "run-0");
-        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+        assert_eq!(found.status, "escalated");
+        assert!(found.spawn_record.is_none());
+        assert_eq!(
+            *killed.borrow(),
+            vec![
+                "freshcrab-worker-run-0".to_string(),
+                "cid-0".to_string(),
+                "renamed-0".to_string()
+            ],
+            "guard dropped a recorded container identity"
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -10437,11 +12311,17 @@ pub(crate) mod tests {
             "unexpected error: {err}"
         );
         // The entry stays pending with no lock and no filing: the
-        // next run retries it once the drift is fixed.
+        // next run retries it once the drift is fixed. The
+        // intent run was confirmed resolved before the arm, so
+        // no phantom orphan record is restored beside the error.
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "pending");
         assert!(found.lock.is_none());
         assert!(found.pending_filing.is_none());
+        assert!(
+            !found.has_dispatch_intent(),
+            "a confirmed-resolved intent must not be restored"
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -10846,6 +12726,11 @@ pub(crate) mod tests {
                 ),
             }
         }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
+        }
     }
 
     #[test]
@@ -11194,7 +13079,7 @@ pub(crate) mod tests {
             client.clone(),
         ));
         let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
@@ -11283,6 +13168,11 @@ pub(crate) mod tests {
                 reason: "devel version check failed for foo: transport error".to_string(),
                 handoff: None,
             }
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
         }
     }
 
@@ -11455,6 +13345,7 @@ pub(crate) mod tests {
             description: "- Update foo to version 2.0.".to_string(),
             cves: Vec::new(),
             cve_regression_test: None,
+            dispatch_run_id: None,
         }
     }
 

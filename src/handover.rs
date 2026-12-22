@@ -16,7 +16,8 @@
 //! completion file `completed` instead of dropping it.
 
 use crate::atomic::{
-    atomic_write_if_unchanged_private, atomic_write_private, hash_bytes, is_symlink_loop,
+    atomic_write_if_unchanged_private, atomic_write_private, atomic_write_private_exclusive,
+    hash_bytes, is_symlink_loop,
 };
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
@@ -847,6 +848,42 @@ pub fn new_run_id_with_prefix(prefix: &str) -> String {
         hex(&bytes[8..10]),
         hex(&bytes[10..16])
     )
+}
+
+/// Whether `run_id` is safe as one path component and as a
+/// container-name component: the one validation every derived
+/// orphan identity (container name, handover file, workdir)
+/// applies, including ids read back from the queue file. A
+/// separator, a dot segment, or a shell/podman metacharacter
+/// would let a stored id name another run's file or container,
+/// so anything outside `[A-Za-z0-9][A-Za-z0-9._-]*` (bounded
+/// length, no `..`) is refused and the record stands
+/// unresolved instead of deriving a wrong identity.
+pub fn valid_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= 128
+        && !run_id.contains("..")
+        && run_id
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The worker container name derived from a run id, or `None`
+/// when the id is not a valid component (see `valid_run_id`):
+/// the orphan identity the stop authority kills by, whatever
+/// backend is selected now.
+pub fn derived_container_name(run_id: &str) -> Option<String> {
+    valid_run_id(run_id).then(|| format!("freshcrab-worker-{run_id}"))
+}
+
+/// The handover file derived from a run id under `data_dir`,
+/// or `None` when the id is not a valid component.
+pub fn derived_handover_path(data_dir: &Path, run_id: &str) -> Option<PathBuf> {
+    valid_run_id(run_id).then(|| data_dir.join("handover").join(format!("{run_id}.json")))
 }
 
 /// The Muse variant appendix in `worker/brief.md`: the variant
@@ -1782,27 +1819,6 @@ fn check_no_unfilled_markers(
     Ok(())
 }
 
-/// Remove an orphaned handover file after a failure, live
-/// only: deletion is an external action, so a dry run removes
-/// nothing and the file stays for inspection. Best-effort: a missing file is already gone, any
-/// other failure is logged and the original error still
-/// propagates. `context` names the failure in the log line — the
-/// call sites differ only in what failed before the removal
-/// ("after dispatch error (...)", "after outcome save failure
-/// (...)"). The one orphan-removal discipline: the dispatcher
-/// and the outcome-save rollback both read it instead of spelling
-/// the remove + NotFound swallow + log per site.
-pub(crate) fn remove_orphan_handover_file(path: &str, dry_run: &DryRun, context: &str) {
-    if !dry_run.live() {
-        return;
-    }
-    if let Err(remove_err) = std::fs::remove_file(path)
-        && remove_err.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("failed to remove orphan handover file {path} {context}: {remove_err}");
-    }
-}
-
 /// The run worktree for a Muse run:
 /// `<data-dir>/worktrees/freshcrab-muse-<run_id>`. The one
 /// worktree-path formula: the brief renderer names it for the
@@ -2262,7 +2278,16 @@ impl UpdateExecutor for HandoverExecutor {
                 plan.package
             )
         })?;
-        let run_id = new_run_id();
+        // The dispatch intent's pre-assigned run id when the
+        // dispatcher recorded one: the durable intent must name
+        // the handover file this spawn writes, or a crash after
+        // the write orphans it unfindably.
+        let run_id = plan.dispatch_run_id.clone().unwrap_or_else(new_run_id);
+        if !valid_run_id(&run_id) {
+            return Err(format!(
+                "dispatch run id {run_id:?} is not a valid path/container component; refusing to hand over"
+            ));
+        }
         // The brief variant follows the backend: the Muse
         // worker gets the SSH brief, the external watcher the
         // container-local one. A backend that is not a handover
@@ -2310,8 +2335,31 @@ impl UpdateExecutor for HandoverExecutor {
         )?;
         let handover_dir = self.handover_dir();
         let workdir = handover_dir.join("work").join(&run_id);
-        std::fs::create_dir_all(&workdir)
-            .map_err(|e| format!("cannot create handover workdir {}: {e}", workdir.display()))?;
+        // Exclusive create, never overwrite: a standing
+        // handover (requested, claimed, or completed) or workdir
+        // at this run id belongs to a prior worker that may
+        // still run — replacing it would orphan that worker
+        // with no record. The claimed rename is checked too:
+        // the watcher claims by renaming to `<run>.claimed.json`.
+        std::fs::create_dir_all(handover_dir.join("work")).map_err(|e| {
+            format!(
+                "cannot create handover work root {}: {e}",
+                handover_dir.join("work").display()
+            )
+        })?;
+        let claimed_path = handover_dir.join(format!("{run_id}.claimed.json"));
+        if claimed_path.symlink_metadata().is_ok() {
+            return Err(format!(
+                "handover run {run_id} already claimed ({} stands); refusing to replace it",
+                claimed_path.display()
+            ));
+        }
+        std::fs::create_dir(&workdir).map_err(|e| {
+            format!(
+                "cannot create handover workdir {} exclusively: {e}; a prior run at this id may still be live",
+                workdir.display()
+            )
+        })?;
         let handover_path = handover_dir.join(format!("{run_id}.json"));
         let file = HandoverFile {
             run_id: run_id.clone(),
@@ -2355,7 +2403,16 @@ impl UpdateExecutor for HandoverExecutor {
         };
         let text = serde_json::to_string_pretty(&file)
             .map_err(|e| format!("cannot serialize handover file for {run_id}: {e}"))?;
-        atomic_write_private(&handover_path, &text)?;
+        if let Err(e) = atomic_write_private_exclusive(&handover_path, &text) {
+            // The workdir was created by this attempt alone
+            // (exclusive create above), so it goes with the
+            // refusal; a standing handover file is untouched.
+            let _ = std::fs::remove_dir_all(&workdir);
+            return Err(format!(
+                "handover run {run_id} already stands at {}; refusing to replace it: {e}",
+                handover_path.display()
+            ));
+        }
         // The spawn record names the backend that owns the run:
         // collect routes on it, and the down-check reads it.
         let spawn = match self.backend {
@@ -2379,6 +2436,15 @@ impl UpdateExecutor for HandoverExecutor {
         Ok(Execution::Started {
             spawn: spawn.with_build_target(plan, &resolved),
         })
+    }
+
+    /// Backend-agnostic orphan stop (see
+    /// `UpdateExecutor::stop_spawn`): selection can
+    /// fall back to this executor after a crash under
+    /// another backend, so the derived container is
+    /// stopped and confirmed here, never assumed gone.
+    fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+        crate::live_executor::stop_spawn_backend_agnostic(spawn)
     }
 }
 
@@ -4508,41 +4574,8 @@ mod tests {
             description: "Update foo to 2.0.".to_string(),
             cves: Vec::new(),
             cve_regression_test: None,
+            dispatch_run_id: None,
         }
-    }
-
-    #[test]
-    fn orphan_handover_removal_is_live_only() {
-        // Deletion is external: a dry run removes nothing — the
-        // orphan cleanup removes the handover file live and
-        // leaves it for inspection in dry-run mode. A
-        // missing file is already gone, never an error: the
-        // removal swallows NotFound.
-        let dry_path = format!(
-            "{}/freshcrab-handover-orphan-dry-{}",
-            crate::test_support::test_tmp_root().display(),
-            std::process::id()
-        );
-        let live_path = format!(
-            "{}/freshcrab-handover-orphan-live-{}",
-            crate::test_support::test_tmp_root().display(),
-            std::process::id()
-        );
-        std::fs::write(&dry_path, "{}").unwrap();
-        std::fs::write(&live_path, "{}").unwrap();
-        remove_orphan_handover_file(&dry_path, &DryRun::new(true), "after dispatch error");
-        assert!(
-            std::path::Path::new(&dry_path).exists(),
-            "a dry run keeps the orphan handover file"
-        );
-        remove_orphan_handover_file(&live_path, &DryRun::new(false), "after dispatch error");
-        assert!(
-            !std::path::Path::new(&live_path).exists(),
-            "a live run removes the orphan handover file"
-        );
-        // A missing file is already gone: no panic, no log.
-        remove_orphan_handover_file(&live_path, &DryRun::new(false), "after dispatch error");
-        let _ = std::fs::remove_file(&dry_path);
     }
 
     #[test]
@@ -5753,6 +5786,28 @@ always `null`
     }
 
     #[test]
+    fn handover_executor_stop_spawn_is_backend_agnostic() {
+        // The handover executor's explicit stop: an invalid run
+        // id is unconfirmed, never a silent true that clears an
+        // opencode orphan this backend never touched.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
+        let spawn = SpawnRecord::new(
+            "../escape",
+            "cid-1",
+            "freshcrab-worker-escape",
+            "/srv/work/escape",
+        );
+        assert!(!executor.stop_spawn(&spawn));
+    }
+
+    #[test]
     fn execute_writes_a_valid_handover_and_parks() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
@@ -5813,6 +5868,160 @@ always `null`
         );
         // The workdir exists for the worker's completion + verdict.
         assert!(Path::new(&back.workdir).is_dir());
+    }
+
+    #[test]
+    fn execute_uses_the_dispatch_intent_run_id() {
+        // The spawn carries the dispatcher's pre-assigned run
+        // id, so the durable intent names this handover file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
+        let mut plan = factory_plan();
+        plan.dispatch_run_id = Some("intent-run".to_string());
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let Execution::Started { spawn } = execution else {
+            panic!("expected Started");
+        };
+        assert_eq!(spawn.run_id, "intent-run");
+        assert_eq!(
+            spawn.handover_path.as_deref(),
+            Some(
+                dir.path()
+                    .join("handover")
+                    .join("intent-run.json")
+                    .to_str()
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn execute_refuses_to_replace_a_standing_handover_or_workdir() {
+        // Exclusive create: a claimed/completed handover or a
+        // standing workdir at the intent run id refuses the
+        // execute and stands untouched, for every backend.
+        for backend in [AgentBackend::Muse, AgentBackend::External] {
+            for standing in ["claimed", "completed", "workdir"] {
+                let dir = crate::test_support::test_tempdir().unwrap();
+                let agent = match backend {
+                    AgentBackend::External => external_agent(),
+                    _ => muse_agent(),
+                };
+                let executor = HandoverExecutor::new(
+                    dir.path().to_path_buf(),
+                    Some(agent),
+                    backend,
+                    "/srv/freshcrab/config.yaml".to_string(),
+                    "/srv/freshcrab/queue.json".to_string(),
+                );
+                let handover_dir = dir.path().join("handover");
+                std::fs::create_dir_all(&handover_dir).unwrap();
+                let claimed = handover_dir.join("intent-run.claimed.json");
+                let file = handover_dir.join("intent-run.json");
+                let workdir = handover_dir.join("work").join("intent-run");
+                match standing {
+                    "claimed" => std::fs::write(&claimed, "standing").unwrap(),
+                    "completed" => std::fs::write(&file, "standing").unwrap(),
+                    _ => std::fs::create_dir_all(&workdir).unwrap(),
+                }
+                let mut plan = factory_plan();
+                plan.dispatch_run_id = Some("intent-run".to_string());
+                let gateway = FakeObsGateway::new();
+                let dry = DryRun::new(false);
+                let result =
+                    executor.execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None);
+                assert!(
+                    result.is_err(),
+                    "backend {backend:?} standing {standing}: execute replaced it"
+                );
+                if standing == "claimed" {
+                    assert_eq!(std::fs::read_to_string(&claimed).unwrap(), "standing");
+                    assert!(!file.exists());
+                }
+                if standing == "completed" {
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "standing");
+                }
+            }
+        }
+        // Invalid dispatch run id refuses before any write.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
+        let mut plan = factory_plan();
+        plan.dispatch_run_id = Some("../escape".to_string());
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        assert!(
+            executor
+                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+                .is_err()
+        );
+        assert!(!dir.path().join("handover").exists());
+        // External backend carries the intent run id too.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(external_agent()),
+            AgentBackend::External,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
+        let mut plan = factory_plan();
+        plan.dispatch_run_id = Some("intent-run".to_string());
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let Execution::Started { spawn } = execution else {
+            panic!("expected Started");
+        };
+        assert_eq!(spawn.run_id, "intent-run");
+        assert_eq!(spawn.backend, AgentBackend::External);
+    }
+
+    #[test]
+    fn valid_run_id_is_a_path_and_container_component() {
+        for good in [
+            "run-1",
+            "a",
+            "A.b_c-9",
+            "923891ba-039f-4989-a63b-bd6776257971",
+        ] {
+            assert!(valid_run_id(good), "{good}");
+            assert_eq!(
+                derived_container_name(good).as_deref(),
+                Some(format!("freshcrab-worker-{good}").as_str())
+            );
+        }
+        for bad in [
+            "",
+            "../x",
+            "a/b",
+            "a\\b",
+            "-x",
+            ".x",
+            "a..b",
+            "has space",
+            "a:b",
+        ] {
+            assert!(!valid_run_id(bad), "{bad}");
+            assert!(derived_container_name(bad).is_none());
+            assert!(derived_handover_path(Path::new("/data"), bad).is_none());
+        }
     }
 
     #[test]

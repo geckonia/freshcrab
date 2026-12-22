@@ -1,6 +1,6 @@
 use super::*;
 use crate::handover::{RevokeOutcome, cancel_matching_handover};
-use crate::queue::{CancelPhase, KillProgress, RunAction};
+use crate::queue::{CancelPhase, IdentityResolution, KillProgress, RunAction};
 use std::path::Path;
 
 pub(super) fn inspect(
@@ -23,12 +23,23 @@ pub(super) fn inspect(
         return Ok(CancelPhase::Uncertain);
     }
     queue.confirm_run_sync()?;
+    // The shared resolution, re-read here beside the
+    // run-request gate: cancellation stops the one identity
+    // whole or nothing — a mixed union never inspects/kills
+    // one identity and clears beside the other.
     if spawn.backend.is_handover() {
-        return Ok(alias.map_or(CancelPhase::Uncertain, |alias| {
-            handover(entry, spawn, alias)
-        }));
+        return Ok(match (alias, spawn.identity_resolution()) {
+            (Some(alias), IdentityResolution::Handover(_)) => handover(entry, spawn, alias),
+            _ => CancelPhase::Uncertain,
+        });
     }
-    let Some(id) = spawn.container_id.as_deref() else {
+    if !matches!(
+        spawn.identity_resolution(),
+        IdentityResolution::Container(_)
+    ) {
+        return Ok(CancelPhase::Uncertain);
+    }
+    let Some(id) = spawn.container_id.as_deref().filter(|id| !id.is_empty()) else {
         return Ok(CancelPhase::Uncertain);
     };
     let mut kill = c.kill;

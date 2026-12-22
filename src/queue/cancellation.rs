@@ -114,13 +114,33 @@ impl QueueEntry {
                 }) {
                     return None;
                 }
-                if !(spawn.backend.is_handover() && spawn.handover_path.is_some()
-                    || spawn.backend == AgentBackend::Opencode
-                        && spawn
-                            .container_id
-                            .as_deref()
-                            .is_some_and(|id| !id.is_empty()))
-                {
+                // Cancellation stops exactly one identity: the
+                // handover file, or the recorded container id.
+                // The shared resolution of the union pair must
+                // be that one identity whole — a mixed pair
+                // (handover spawn with container identity in
+                // its matching intent, opencode spawn with a
+                // handover path, an extra recorded target, or
+                // a differing name/id the union could not prove
+                // is the standing container) would clear the
+                // record with the other identity possibly
+                // live, so it refuses and reclaim/the guard
+                // resolve the union.
+                let union = self.union_spawn_record()?;
+                let cancellable = match union.identity_resolution() {
+                    IdentityResolution::Handover(path) => {
+                        spawn.backend.is_handover() && union.handover_path.as_deref() == Some(path)
+                    }
+                    IdentityResolution::Container(_) => {
+                        spawn.backend == AgentBackend::Opencode
+                            && union
+                                .container_id
+                                .as_deref()
+                                .is_some_and(|id| !id.is_empty())
+                    }
+                    IdentityResolution::Mixed | IdentityResolution::None => false,
+                };
+                if !cancellable {
                     return None;
                 }
                 &spawn.run_id
@@ -331,7 +351,7 @@ impl Queue {
         let rollback = self.decision_rollback();
         let checks = self.update_checks.clone();
         let cleanups = self.pending_target_cleanups.len();
-        let parked = self.merged_away_spawns.clone();
+        let parked = self.merged_away_runs.clone();
         let dirty = self.comparisons_dirty;
         let mut published = false;
         let result = self.apply_run_action(&mut disk, action, body, dry, &mut published);
@@ -340,7 +360,7 @@ impl Queue {
             rollback(self);
             self.update_checks = checks;
             self.pending_target_cleanups.truncate(cleanups);
-            self.merged_away_spawns = parked;
+            self.merged_away_runs = parked;
             self.comparisons_dirty = dirty;
         }
         result

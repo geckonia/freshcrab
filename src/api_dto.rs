@@ -343,13 +343,14 @@ impl From<&crate::metrics::MetricsSnapshot> for EfficiencyMetricsDto {
 /// panel reads. Entries are as the daemon publishes them —
 /// redaction (`safe_record`) is applied daemon-side, with the
 /// data, before serving, and the daemon-side publication also
-/// scrubs the spawn record's filesystem paths and container
-/// identity (`workdir`, `handover_path`, `container_id`,
-/// `container_name`): the UI reads only spawn
-/// presence, `run_id`, and `backend`, so the agent workdir root
-/// never crosses the wire. The same scrub applies daemon-side
-/// to the proxied `/api/item` record. The UI never re-derives
-/// redaction.
+/// scrubs every identity record's filesystem paths and
+/// container identity — spawn (`workdir`, `handover_path`,
+/// `container_id`, `container_name`, extra sets), dispatch
+/// intent, and each orphan alike: the UI reads only record
+/// presence, `run_id`, and `backend`, so the agent workdir
+/// root never crosses the wire. The same scrub applies
+/// daemon-side to the proxied `/api/item` record. The UI
+/// never re-derives redaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotDto {
     #[serde(default)]
