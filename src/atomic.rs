@@ -297,6 +297,104 @@ pub(crate) fn is_symlink_loop(error: &std::io::Error) -> bool {
     }
 }
 
+/// Whether a state file is a regular file (a symlink to one
+/// counts: the state readers follow it) or verified absent.
+/// The only two answers an absence decision may act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilePresence {
+    Regular,
+    VerifiedAbsent,
+}
+
+/// Why a state file's presence refuses an absence decision:
+/// present but not a regular file, present but not resolving
+/// to one (a dangling symlink, a symlink loop), or presence
+/// itself unverifiable. None of these is missing state.
+#[derive(Debug)]
+pub(crate) enum FilePresenceRefusal {
+    NotRegular,
+    Unresolvable,
+    Unverifiable(std::io::Error),
+}
+
+/// The verified presence of the state file at `path`:
+/// `try_exists` answers `false` for a dangling symlink, so an
+/// existence check built on it reads present-but-unresolvable
+/// state as missing and a later save overwrites it. Here only
+/// a `NotFound` that also holds without following links is
+/// verified absence; everything else present or unverifiable
+/// refuses, and the caller names the file in its own error.
+pub(crate) fn verified_file_presence(path: &Path) -> Result<FilePresence, FilePresenceRefusal> {
+    match path.metadata() {
+        Ok(meta) if meta.is_file() => Ok(FilePresence::Regular),
+        Ok(_) => Err(FilePresenceRefusal::NotRegular),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FilePresence::VerifiedAbsent),
+            Ok(_) => Err(FilePresenceRefusal::Unresolvable),
+            Err(e) => Err(FilePresenceRefusal::Unverifiable(e)),
+        },
+        Err(e) if is_symlink_loop(&e) => Err(FilePresenceRefusal::Unresolvable),
+        Err(e) => Err(FilePresenceRefusal::Unverifiable(e)),
+    }
+}
+
+/// The verified presence of a shadow state file: like
+/// [`verified_file_presence`], but a symlink never counts as
+/// the file, even when it resolves to a regular one. A shadow
+/// symlink aliasing the live file would report live state as
+/// the preview (and a later shadow save would rename over the
+/// link, silently forking from live bytes the preview never
+/// owned), so the shadow readers refuse it the way the writer
+/// seeding does. A dangling link or loop keeps the
+/// `Unresolvable` refusal; a link to a regular file is
+/// `NotRegular` — present, but not the shadow file itself.
+pub(crate) fn verified_shadow_file_presence(
+    path: &Path,
+) -> Result<FilePresence, FilePresenceRefusal> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(FilePresence::Regular),
+        Ok(meta) if meta.file_type().is_symlink() => match path.metadata() {
+            Ok(_) => Err(FilePresenceRefusal::NotRegular),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || is_symlink_loop(&e) => {
+                Err(FilePresenceRefusal::Unresolvable)
+            }
+            Err(e) => Err(FilePresenceRefusal::Unverifiable(e)),
+        },
+        Ok(_) => Err(FilePresenceRefusal::NotRegular),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FilePresence::VerifiedAbsent),
+        Err(e) => Err(FilePresenceRefusal::Unverifiable(e)),
+    }
+}
+
+/// The presence check for a state file at `path`, shadow-aware:
+/// a shadow path gets the no-follow check, a live path the
+/// following one (an operator-symlinked live ledger or queue
+/// is legitimate configuration). One selector, so every
+/// reader of a possibly-shadow store refuses an aliased
+/// shadow the same way.
+pub(crate) fn verified_state_file_presence(
+    path: &Path,
+) -> Result<FilePresence, FilePresenceRefusal> {
+    if crate::dry_run::is_shadow_path(path) {
+        verified_shadow_file_presence(path)
+    } else {
+        verified_file_presence(path)
+    }
+}
+
+/// Whether `path` is present in any form, or its absence
+/// cannot be verified: `symlink_metadata` does not follow
+/// links, so a dangling symlink counts as present, and any
+/// error other than NotFound leaves absence unproven. For
+/// callers that fail safe on any presence at all, regular or
+/// not (the auth-breaker restore).
+pub(crate) fn present_or_unverifiable(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Write `bytes` to `path` in place, refusing a symlink or any
 /// other non-regular file at `path`: the open carries
 /// `O_NOFOLLOW` and `O_NONBLOCK`, and the opened fd is
@@ -546,14 +644,29 @@ const GUARD_LOCK_TOTAL_ATTEMPTS: usize =
 /// keeps its mode until it is removed and recreated. The open
 /// never truncates: the file is locked, not written.
 pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    // No-follow, nonblocking, regular-file only, like the
+    // guarded lock path: a FIFO planted at a lock path must
+    // refuse at once instead of hanging startup on a blocking
+    // write-only open, and a symlink must never lend its
+    // target as the lock another writer could swap or share.
+    // `O_NONBLOCK` is inert on the regular file the fstat
+    // check admits.
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("lock file {path:?} is not a regular file"),
+        ));
+    }
+    Ok(file)
 }
 
 /// The sidecar lock serializing compare-and-replace across writers of
@@ -586,17 +699,6 @@ pub(crate) fn guard_lock(path: &Path) -> Result<std::fs::File, String> {
     guard_lock_with_retry_hook(path, &mut || {}, &mut std::thread::sleep)
 }
 
-fn check_guard_file(
-    lock_path: &Path,
-    metadata: std::io::Result<std::fs::Metadata>,
-) -> Result<(), String> {
-    let metadata = metadata.map_err(|e| format!("cannot inspect guard lock {lock_path:?}: {e}"))?;
-    if !metadata.is_file() {
-        return Err(format!("not a regular guard lock: {lock_path:?}"));
-    }
-    Ok(())
-}
-
 /// Take the exclusive compare-and-replace lock for `path`, calling
 /// `on_would_block` on every `WouldBlock` before sleeping for the next
 /// attempt, and sleeping through `sleep`. Production callers pass a
@@ -610,21 +712,12 @@ fn guard_lock_with_retry_hook(
     sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<std::fs::File, String> {
     let lock_path = guard_lock_path(path);
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = OpenOptions::new()
-        .create(true)
-        .mode(0o600)
-        .truncate(false)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(&lock_path)
-        .map_err(|e| {
-            format!(
-                "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
-                path.display()
-            )
-        })?;
-    check_guard_file(&lock_path, file.metadata())?;
+    let file = open_lock_file(&lock_path).map_err(|e| {
+        format!(
+            "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
+            path.display()
+        )
+    })?;
     // A timeout is transient, not a failure: a scheduling delay
     // under load can hold the lock for a whole window, so the
     // acquisition retries across further windows on the same lock
@@ -770,21 +863,6 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
             .collect()
-    }
-
-    #[test]
-    fn guard_metadata_error_is_distinct_from_non_regular_lock() {
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let path = dir.path();
-        let error = std::io::Error::from_raw_os_error(libc::EIO);
-        let detail = error.to_string();
-        let message = check_guard_file(path, Err(error)).unwrap_err();
-        assert!(message.contains(&detail), "{message}");
-        assert!(message.contains(path.to_str().unwrap()));
-        assert_eq!(
-            check_guard_file(path, path.metadata()).unwrap_err(),
-            format!("not a regular guard lock: {path:?}")
-        );
     }
 
     #[test]
@@ -962,6 +1040,125 @@ mod tests {
             acquired.is_ok(),
             "waiter must acquire the lock once the holder releases on the first WouldBlock"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_file_presence_distinguishes_absent_from_dangling() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert_eq!(
+            verified_file_presence(&missing).unwrap(),
+            FilePresence::VerifiedAbsent
+        );
+        assert!(!present_or_unverifiable(&missing));
+        let regular = dir.path().join("state.json");
+        std::fs::write(&regular, "{}").unwrap();
+        assert_eq!(
+            verified_file_presence(&regular).unwrap(),
+            FilePresence::Regular
+        );
+        // A symlink to a regular file is the state file: the
+        // readers follow it.
+        let linked = dir.path().join("linked.json");
+        std::os::unix::fs::symlink(&regular, &linked).unwrap();
+        assert_eq!(
+            verified_file_presence(&linked).unwrap(),
+            FilePresence::Regular
+        );
+        // A dangling symlink and a symlink loop are present
+        // state that does not resolve, never verified absence.
+        let dangling = dir.path().join("dangling.json");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(matches!(
+            verified_file_presence(&dangling),
+            Err(FilePresenceRefusal::Unresolvable)
+        ));
+        assert!(present_or_unverifiable(&dangling));
+        let looped = dir.path().join("loop.json");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        assert!(matches!(
+            verified_file_presence(&looped),
+            Err(FilePresenceRefusal::Unresolvable)
+        ));
+        // A directory is present and not a regular file.
+        assert!(matches!(
+            verified_file_presence(dir.path()),
+            Err(FilePresenceRefusal::NotRegular)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_presence_refuses_a_symlink_to_a_regular_file() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("budget.json");
+        std::fs::write(&live, "{}").unwrap();
+        let shadow = dir.path().join("budget.json.dry-run");
+        // A shadow symlink to the live file: the following
+        // check reads it as regular, the shadow check refuses.
+        std::os::unix::fs::symlink(&live, &shadow).unwrap();
+        assert_eq!(
+            verified_file_presence(&shadow).unwrap(),
+            FilePresence::Regular
+        );
+        assert!(matches!(
+            verified_shadow_file_presence(&shadow),
+            Err(FilePresenceRefusal::NotRegular)
+        ));
+        assert!(matches!(
+            verified_state_file_presence(&shadow),
+            Err(FilePresenceRefusal::NotRegular)
+        ));
+        // The live path keeps the following check.
+        let linked_live = dir.path().join("linked.json");
+        std::os::unix::fs::symlink(&live, &linked_live).unwrap();
+        assert_eq!(
+            verified_state_file_presence(&linked_live).unwrap(),
+            FilePresence::Regular
+        );
+        // Dangling shadow keeps the unresolvable refusal, and
+        // a missing shadow is verified absence.
+        std::fs::remove_file(&shadow).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &shadow).unwrap();
+        assert!(matches!(
+            verified_shadow_file_presence(&shadow),
+            Err(FilePresenceRefusal::Unresolvable)
+        ));
+        std::fs::remove_file(&shadow).unwrap();
+        assert_eq!(
+            verified_shadow_file_presence(&shadow).unwrap(),
+            FilePresence::VerifiedAbsent
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_lock_file_refuses_fifo_and_symlink_without_hanging() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let fifo = dir.path().join("writer.lock");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            open_lock_file(&fifo).is_err(),
+            "a FIFO lock path refuses instead of blocking the open"
+        );
+        let target = dir.path().join("target");
+        std::fs::write(&target, "not a lock\n").unwrap();
+        let linked = dir.path().join("linked.lock");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        assert!(
+            open_lock_file(&linked).is_err(),
+            "a symlinked lock path is never followed"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "not a lock\n");
+        // A plain lock path still opens and locks.
+        let plain = dir.path().join("plain.lock");
+        let file = open_lock_file(&plain).unwrap();
+        assert!(file.metadata().unwrap().is_file());
     }
 
     #[test]

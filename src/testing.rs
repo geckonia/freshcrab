@@ -19,10 +19,11 @@
 //! with `--no-testing` / `FRESHCRAB_TESTING=false` or a config
 //! that already says `testing: false` at startup.
 //!
-//! Testing mode is orthogonal to dry-run: dry-run executes nothing,
-//! so a testing run is a live run with filing withheld. The hold
-//! itself is a live-mode check in the submitter — a dry-run plans,
-//! never holds.
+//! Testing mode is orthogonal to dry-run: dry-run executes no
+//! external action (state mutations land in the shadow
+//! preview), so a testing run is a live run with filing
+//! withheld. The hold itself is a live-mode check in the
+//! submitter — a dry-run plans the filing, never holds it.
 
 use crate::dry_run::{DryRun, parse_env_bool};
 use std::sync::atomic::{AtomicBool, Ordering};

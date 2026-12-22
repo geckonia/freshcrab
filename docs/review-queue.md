@@ -808,8 +808,8 @@ human decision.
 - Guards: `kill_switch` pauses the queue entirely; `report_only`
   suppresses all reviewer writes — comments, review-state changes,
   and follow-up writes, as well as filing; `dry_run` is the global
-  guard — in dry-run the queue prints what it would do and writes
-  nothing.
+  guard — in dry-run the queue posts nothing and records planned
+  actions in the shadow preview.
 
 ## Human handoff
 
@@ -1015,9 +1015,10 @@ the stage continues with the other kinds, and the skip counts
 in the stage report's `cap_stopped`. Nothing escalates on a
 cap-hit: a cap is the bound working, not a failure. The next
 run resumes, and the next UTC day resets the day caps. Only
-landed actions consume a cap: a held, declined, or dry-run
-planned action does not — a dry-run plan never writes
-`action_history`, so it never consumes the day cap.
+landed actions consume a cap in live mode. In dry-run, planned
+actions record in the shadow `action_history` and consume the
+preview caps the same way, so the preview shows the cap pressure
+a live run would hit; live caps are untouched.
 
 Disclosure: `freshcrab status` shows today's per-kind usage
 against the day cap — `comment 3/60, request-changes 1/40,

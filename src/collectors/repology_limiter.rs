@@ -99,6 +99,11 @@ struct LimiterState {
     min_interval: Duration,
     daily_cap: u32,
     state_dir: Option<PathBuf>,
+    /// The state dir is the dry-run shadow fork: it is
+    /// validated as a real directory before every write, so a
+    /// planted symlink aliasing it onto the live dir refuses
+    /// instead of redirecting the counter into live state.
+    shadow: bool,
     last_request: Option<Instant>,
     day: String,
     count: u32,
@@ -113,9 +118,32 @@ struct LimiterState {
 /// and never clobber a current-day 429 block with a zeroed disk
 /// value.
 fn read_counter(dir: &Path) -> Result<Option<CounterFile>, HttpError> {
-    let body = match std::fs::read_to_string(dir.join(COUNTER_FILE)) {
+    let path = dir.join(COUNTER_FILE);
+    // Verified absence only: a dangling symlink or a
+    // non-regular file at the counter path is unreadable
+    // state, not a fresh day, and a FIFO must refuse instead
+    // of blocking the reservation on read.
+    match crate::atomic::verified_file_presence(&path) {
+        Ok(crate::atomic::FilePresence::Regular) => {}
+        Ok(crate::atomic::FilePresence::VerifiedAbsent) => return Ok(None),
+        Err(crate::atomic::FilePresenceRefusal::NotRegular) => {
+            return Err(HttpError::RateLimited(
+                "repology daily count is not a regular file".to_string(),
+            ));
+        }
+        Err(crate::atomic::FilePresenceRefusal::Unresolvable) => {
+            return Err(HttpError::RateLimited(
+                "repology daily count does not resolve to a regular file".to_string(),
+            ));
+        }
+        Err(crate::atomic::FilePresenceRefusal::Unverifiable(e)) => {
+            return Err(HttpError::RateLimited(format!(
+                "repology daily count could not be read: {e}"
+            )));
+        }
+    }
+    let body = match std::fs::read_to_string(&path) {
         Ok(body) => body,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(HttpError::RateLimited(format!(
                 "repology daily count could not be read: {e}"
@@ -147,6 +175,7 @@ impl LimiterState {
             min_interval,
             daily_cap,
             state_dir,
+            shadow: false,
             last_request: None,
             day: today.clone(),
             count: 0,
@@ -159,10 +188,16 @@ impl LimiterState {
         // request instead of counting against a silently reset day.
         if let Some(dir) = &state.state_dir
             && let Ok(Some(counter)) = read_counter(dir)
-            && counter.day == today
         {
-            state.count = counter.count;
-            state.blocked_day = counter.blocked_day;
+            if counter.day == today {
+                state.count = counter.count;
+            }
+            // A block for today binds even beside a stale day
+            // field: the block, not the count's day, is what
+            // keeps traffic stopped.
+            if counter.blocked_day.as_deref() == Some(today.as_str()) {
+                state.blocked_day = counter.blocked_day;
+            }
         }
         state
     }
@@ -211,6 +246,11 @@ impl LimiterState {
             self.count += 1;
             return Ok(());
         };
+        if self.shadow {
+            crate::dry_run::validate_shadow_dir(&dir).map_err(|e| {
+                HttpError::RateLimited(format!("repology daily count could not be reserved: {e}"))
+            })?;
+        }
         // The lock file is never written, only locked, and is
         // created `0600`.
         let lock_file = crate::atomic::open_lock_file(&dir.join(LOCK_FILE)).map_err(|e| {
@@ -233,7 +273,9 @@ impl LimiterState {
         if counter.day != today {
             counter.day = today.clone();
             counter.count = 0;
-            counter.blocked_day = None;
+            if counter.blocked_day.as_deref() != Some(today.as_str()) {
+                counter.blocked_day = None;
+            }
         }
         // A current-day block recorded in memory survives a failed
         // disk write: the disk value must never clobber it, or a
@@ -279,6 +321,9 @@ impl LimiterState {
         let Some(dir) = self.state_dir.clone() else {
             return;
         };
+        if self.shadow && crate::dry_run::validate_shadow_dir(&dir).is_err() {
+            return;
+        }
         // Serialize with concurrent reservations: re-read under
         // the same lock and write the disk count back, so recording
         // the block never clobbers another process's reservations.
@@ -349,6 +394,125 @@ impl RepologyLimiter {
         Self::new(MIN_INTERVAL, DAILY_CAP, state_dir)
     }
 
+    /// Dry-run handle: counter/block persist only in `shadow_dir`,
+    /// seeded conservatively from the live counter (max count,
+    /// block preserved) so a preview cannot reset quota or forget
+    /// a 429 block. The live counter file is only read. Seeding
+    /// merges on every construction: a later dry start after live
+    /// traffic adopts the higher live count/block, never lower.
+    /// The read-merge-write runs under the shadow counter flock,
+    /// the same lock reservations and 429 recording take, and
+    /// re-reads both counters inside it: a seed racing a
+    /// reservation can neither overwrite the incremented count
+    /// nor erase a just-recorded block.
+    pub fn production_shadow(live_dir: PathBuf, shadow_dir: PathBuf) -> Self {
+        // Any seeding failure fails closed in memory: the
+        // handle carries today's block, which `reserve`
+        // preserves over the disk value, instead of granting
+        // a fresh quota if the filesystem recovers before the
+        // first reservation. The failure is logged, never
+        // silently skipped.
+        let seed = |live_dir: &Path, shadow_dir: &Path| -> Result<(), String> {
+            crate::dry_run::ensure_shadow_dir(shadow_dir)?;
+            let lock_file = crate::atomic::open_lock_file(&shadow_dir.join(LOCK_FILE))
+                .map_err(|e| format!("cannot open shadow counter lock: {e}"))?;
+            lock_file
+                .lock_exclusive()
+                .map_err(|e| format!("cannot lock shadow counter: {e}"))?;
+            let today = utc_today();
+            // A malformed counter on either side fails closed:
+            // seed the shadow blocked for today rather than
+            // granting a fresh quota the unreadable count may
+            // already have exhausted.
+            let merged = match (read_counter(live_dir), read_counter(shadow_dir)) {
+                (Ok(live), Ok(shadow)) => {
+                    let mut count: Option<u32> = None;
+                    let mut blocked_today = false;
+                    for counter in [live, shadow].into_iter().flatten() {
+                        if counter.day == today {
+                            count = Some(count.map_or(counter.count, |c| c.max(counter.count)));
+                        }
+                        if counter.blocked_day.as_deref() == Some(today.as_str()) {
+                            blocked_today = true;
+                        }
+                    }
+                    // A block for today seeds even when no
+                    // counter carries today's count: dropping
+                    // it would resume traffic the block stopped.
+                    (count.is_some() || blocked_today).then(|| CounterFile {
+                        day: today.clone(),
+                        count: count.unwrap_or(0),
+                        blocked_day: blocked_today.then(|| today.clone()),
+                    })
+                }
+                _ => Some(CounterFile {
+                    day: today.clone(),
+                    count: DAILY_CAP,
+                    blocked_day: Some(today),
+                }),
+            };
+            if let Some(counter) = merged {
+                write_counter(shadow_dir, &counter).map_err(|e| e.to_string())?;
+            }
+            // `lock_file` drops here, releasing the flock.
+            Ok(())
+        };
+        let limiter = Self::new(MIN_INTERVAL, DAILY_CAP, Some(shadow_dir.clone()));
+        limiter
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shadow = true;
+        if let Err(e) = seed(&live_dir, &shadow_dir) {
+            eprintln!(
+                "repology dry-run shadow limiter seeding failed ({e}): blocking Repology for today in this process instead of granting a fresh quota"
+            );
+            let mut state = limiter
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.day = utc_today();
+            state.count = DAILY_CAP;
+            state.blocked_day = Some(state.day.clone());
+        }
+        limiter
+    }
+
+    /// Read-only handle for a gate/namespace mismatch (a live
+    /// daemon flipped to dry-run by reload, before the restart
+    /// that opens the shadow namespace): the live counter is
+    /// read once into memory — today's count and block bind
+    /// exactly as live — and reservations and 429 blocks then
+    /// persist nowhere, so neither the live nor the shadow
+    /// counter is written. A malformed live counter fails
+    /// closed in memory, like a failed shadow seed.
+    pub fn production_read_only(live_dir: PathBuf) -> Self {
+        let limiter = Self::new(MIN_INTERVAL, DAILY_CAP, None);
+        let today = utc_today();
+        match read_counter(&live_dir) {
+            Ok(Some(counter)) => {
+                let mut state = limiter.lock_state();
+                if counter.day == today {
+                    state.count = counter.count;
+                }
+                if counter.blocked_day.as_deref() == Some(today.as_str()) {
+                    state.blocked_day = counter.blocked_day;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "repology live counter unreadable ({e}): blocking Repology for today in this process instead of granting a fresh quota"
+                );
+                let mut state = limiter.lock_state();
+                state.day = today.clone();
+                state.count = DAILY_CAP;
+                state.blocked_day = Some(today);
+            }
+        }
+        limiter
+    }
+
     /// Lock the flight mutex, tolerating poison: the permit is
     /// held across the request, so a collector panicking on a
     /// garbage answer poisons it while the collector boundary
@@ -394,6 +558,207 @@ impl RepologyLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_read_only_binds_live_count_and_writes_nothing() {
+        // Gate/namespace mismatch: today's live count binds in
+        // memory, reservations persist nowhere.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let today = utc_today();
+        write_counter(
+            dir.path(),
+            &CounterFile {
+                day: today.clone(),
+                count: DAILY_CAP - 1,
+                blocked_day: None,
+            },
+        )
+        .unwrap();
+        let before = std::fs::read(dir.path().join(COUNTER_FILE)).unwrap();
+        let limiter = RepologyLimiter::production_read_only(dir.path().to_path_buf());
+        // One reservation left today, then the cap binds.
+        drop(limiter.acquire().unwrap());
+        assert!(matches!(limiter.acquire(), Err(HttpError::RateLimited(_))));
+        limiter.record_rate_limited();
+        assert_eq!(
+            std::fs::read(dir.path().join(COUNTER_FILE)).unwrap(),
+            before,
+            "read-only reservations and blocks write no counter"
+        );
+        assert!(!dir.path().join(LOCK_FILE).exists());
+        // A live block for today binds read-only too, and a
+        // malformed counter fails closed.
+        write_counter(
+            dir.path(),
+            &CounterFile {
+                day: today,
+                count: 0,
+                blocked_day: Some(utc_today()),
+            },
+        )
+        .unwrap();
+        let limiter = RepologyLimiter::production_read_only(dir.path().to_path_buf());
+        assert!(matches!(limiter.acquire(), Err(HttpError::RateLimited(_))));
+        std::fs::write(dir.path().join(COUNTER_FILE), "{bad").unwrap();
+        let limiter = RepologyLimiter::production_read_only(dir.path().to_path_buf());
+        assert!(matches!(limiter.acquire(), Err(HttpError::RateLimited(_))));
+    }
+
+    #[test]
+    fn production_shadow_seed_serializes_on_counter_lock() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        let shadow = dir.path().join("shadow");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&shadow).unwrap();
+        let today = utc_today();
+        write_counter(
+            &live,
+            &CounterFile {
+                day: today.clone(),
+                count: 5,
+                blocked_day: None,
+            },
+        )
+        .unwrap();
+        write_counter(
+            &shadow,
+            &CounterFile {
+                day: today.clone(),
+                count: 7,
+                blocked_day: Some(today.clone()),
+            },
+        )
+        .unwrap();
+        // Hold the shadow counter flock like a reservation does:
+        // seeding must not read-merge-write past it.
+        let lock_file = crate::atomic::open_lock_file(&shadow.join(LOCK_FILE)).unwrap();
+        lock_file.lock_exclusive().unwrap();
+        let live2 = live.clone();
+        let shadow2 = shadow.clone();
+        let seeded = std::thread::spawn(move || {
+            RepologyLimiter::production_shadow(live2, shadow2);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!seeded.is_finished(), "seed must wait for the counter lock");
+        // A reservation under the lock lands count 8 + block;
+        // the seed merging after it must preserve both.
+        write_counter(
+            &shadow,
+            &CounterFile {
+                day: today.clone(),
+                count: 8,
+                blocked_day: Some(today.clone()),
+            },
+        )
+        .unwrap();
+        drop(lock_file);
+        seeded.join().unwrap();
+        let counter = read_counter(&shadow).unwrap().unwrap();
+        assert_eq!(counter.count, 8);
+        assert_eq!(counter.blocked_day.as_deref(), Some(today.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_shadow_symlinked_shadow_dir_fails_closed() {
+        // A planted symlink aliasing the shadow dir onto the
+        // live dir must not let seeding or reservations write
+        // the live counter or its lock.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        write_counter(
+            &live,
+            &CounterFile {
+                day: utc_today(),
+                count: 5,
+                blocked_day: None,
+            },
+        )
+        .unwrap();
+        let live_before = std::fs::read(live.join(COUNTER_FILE)).unwrap();
+        let shadow = dir.path().join("repology.dry-run");
+        std::os::unix::fs::symlink(&live, &shadow).unwrap();
+        let limiter = RepologyLimiter::production_shadow(live.clone(), shadow);
+        assert!(matches!(limiter.acquire(), Err(HttpError::RateLimited(_))));
+        limiter.record_rate_limited();
+        assert_eq!(std::fs::read(live.join(COUNTER_FILE)).unwrap(), live_before);
+        assert!(!live.join(LOCK_FILE).exists(), "no lock written into live");
+    }
+
+    #[test]
+    fn production_shadow_malformed_live_counter_fails_closed() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        let shadow = dir.path().join("shadow");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join(COUNTER_FILE), "{not json").unwrap();
+        let limiter = RepologyLimiter::production_shadow(live.clone(), shadow.clone());
+        assert!(matches!(limiter.acquire(), Err(HttpError::RateLimited(_))));
+        assert_eq!(
+            std::fs::read_to_string(live.join(COUNTER_FILE)).unwrap(),
+            "{not json",
+            "live counter is never rewritten"
+        );
+    }
+
+    #[test]
+    fn production_shadow_blocked_today_with_stale_day_stays_blocked() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        let shadow = dir.path().join("shadow");
+        std::fs::create_dir_all(&live).unwrap();
+        let today = utc_today();
+        write_counter(
+            &live,
+            &CounterFile {
+                day: "2000-01-01".to_string(),
+                count: 0,
+                blocked_day: Some(today),
+            },
+        )
+        .unwrap();
+        let limiter = RepologyLimiter::production_shadow(live, shadow);
+        assert!(matches!(limiter.acquire(), Err(HttpError::RateLimited(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_shadow_dangling_live_counter_fails_closed() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        let shadow = dir.path().join("shadow");
+        std::fs::create_dir_all(&live).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), live.join(COUNTER_FILE)).unwrap();
+        let limiter = RepologyLimiter::production_shadow(live, shadow);
+        assert!(matches!(limiter.acquire(), Err(HttpError::RateLimited(_))));
+    }
+
+    #[test]
+    fn production_shadow_seed_failure_blocks_in_memory() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        write_counter(
+            &live,
+            &CounterFile {
+                day: utc_today(),
+                count: DAILY_CAP,
+                blocked_day: Some(utc_today()),
+            },
+        )
+        .unwrap();
+        // The shadow dir path is a file: seeding cannot create
+        // or lock it, so the handle must carry the block in
+        // memory instead of granting a fresh quota if the
+        // filesystem recovers before the first reservation.
+        let shadow = dir.path().join("shadow-file");
+        std::fs::write(&shadow, "not a dir").unwrap();
+        let limiter = RepologyLimiter::production_shadow(live, shadow);
+        let state = limiter.state.lock().unwrap();
+        assert_eq!(state.blocked_day.as_deref(), Some(utc_today().as_str()));
+    }
 
     #[test]
     fn limiter_panic_while_holding_permit_recovers() {

@@ -620,8 +620,8 @@ pub fn maintenance_gitea_client<'a>(
 
 /// Kill the containers of reclaimable live-executor spawns before
 /// the reclaim clears their records: a live agent must never
-/// survive its lock. Only live mode kills:
-/// dry-run reclaims nothing, so it kills nothing. A Muse spawn
+/// survive its lock. Only live mode kills: a dry reclaim lands
+/// in the shadow preview, so it kills nothing. A Muse spawn
 /// runs no container, and a spawn with no container id or name
 /// has nothing to kill. A container already gone or exited needs
 /// no kill; a running container is killed, and a kill that fails
@@ -3149,7 +3149,11 @@ fn handover_backend_down(
     match queue.data_dir() {
         Ok(dir) => {
             if crate::handover::watcher_liveness_fresh(
-                &dir.join("handover"),
+                &dir.join(if queue.is_shadow() {
+                    "handover.dry-run"
+                } else {
+                    "handover"
+                }),
                 backend,
                 now,
                 claim_window_secs,
@@ -4938,9 +4942,10 @@ pub fn run_pipeline_once(
     // The dispatch gate reads the
     // store's review records plus live OBS reads. The reviewer
     // record is this run's fresh one when discovery produced
-    // one: a dry run never persists it, so the stored record
-    // would hand the gate the previous run's buckets. The fresh
-    // record does not change mid-run.
+    // one: the gate reads it directly, not the stored copy
+    // (dry-run persists only the shadow copy, and a save can
+    // fail), so it never hands the gate the previous run's
+    // buckets. The fresh record does not change mid-run.
     // The gate reads open OBS requests on the instance they live
     // on: the per-instance clients come from the delta watch's
     // enumeration, which covers the same instances discovery just
@@ -5091,7 +5096,10 @@ fn reconcile_outcomes(
     dry_run: &DryRun,
     save_failed: &mut bool,
 ) -> Result<(), String> {
-    if dry_run.live()
+    // Namespace match: live reconciles live outcomes, dry-run
+    // reconciles the shadow preview; a mismatched store is left
+    // alone rather than mutated into the wrong namespace.
+    if queue.namespace_matches(dry_run)
         && queue.outcomes.reconcile(gateway, now_unix())
         && let Err(e) = queue.save(dry_run)
     {
@@ -5304,8 +5312,8 @@ fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryIns
 /// delta watch, so the two stages never disagree; tests drive it
 /// through [`run_reviewer_discovery_with`] without the geectl
 /// config file. Also returns this run's fresh record, for the
-/// dispatch gate: a dry run never persists it, so the gate reads
-/// it from here, not the store.
+/// dispatch gate: the gate reads it from here, not the stored
+/// copy (dry-run persists only the shadow copy).
 /// `github` / `gitlab` are the direct sources the caller built
 /// from the config's forges entries — one per configured host
 /// (empty when the forge is not configured: the legs stay at
@@ -5370,9 +5378,10 @@ fn run_reviewer_discovery(
 }
 
 /// The reviewer-discovery record the dispatch gate reads: this
-/// run's fresh record, and nothing else. A dry run never persists
-/// the fresh record, so the gate reads it from here, not the store
-/// — and when discovery produced no fresh record (it failed this
+/// run's fresh record, and nothing else. The gate reads it from
+/// here, not the stored copy (dry-run persists only the shadow
+/// copy, and a save can fail) — and when discovery produced no
+/// fresh record (it failed this
 /// run), the stored record is stale, never current: presenting it
 /// as current would let the gate PROCEED on the previous run's
 /// buckets after a total discovery failure. The gate fails closed
@@ -6441,8 +6450,9 @@ fn run_reviewer_discovery_with(
         };
         instances.push(unknown_discovery_instance(&synthetic_filing_alias, &reason));
     }
-    // The fresh record, for the dispatch gate: a dry run never
-    // persists it, so the gate reads it from here, not the store.
+    // The fresh record, for the dispatch gate: the gate reads
+    // it from here, not the stored copy (dry-run persists only
+    // the shadow copy, below).
     let fresh = if instances.is_empty() {
         None
     } else {
@@ -8124,10 +8134,13 @@ pub(crate) fn discover_updates(
     gitea_error: Option<&str>,
     scope_git_failures: &[crate::hygiene::GitScopeFailure],
 ) -> Result<UpdateDiscovery, String> {
+    // Pending checks consume only in the namespace they were
+    // queued in: live checks on the live store, dry-run checks
+    // on the shadow store. A mismatch consumes nothing.
     let consume = sweep != Sweep::OneShot
         && queue.check_instance.is_some()
         && packages.is_none()
-        && dry_run.live()
+        && queue.namespace_matches(dry_run)
         && !config.report_only
         && !config.kill_switch;
     let (mut pending, stale): (Vec<_>, Vec<_>) = queue
@@ -8303,12 +8316,11 @@ pub(crate) fn discover_updates(
         .collect();
 
     // Feed the watcher entries into the queue. In dry-run the queue
-    // evaluates the dedup rules and prints the decision for each candidate
-    // (would-enqueue / would-skip + reason) and persists nothing; in live
-    // mode it enqueues and the state file is written (via the dry-run
-    // guard in `Queue::save`) — unless the loop below fails loudly on
-    // an auth rejection, which returns before `save`; the next run
-    // re-derives the entries that were dropped.
+    // evaluates the dedup rules and records the decision for each
+    // candidate in the shadow store; in live mode it enqueues and
+    // the live state file is written — unless the loop below fails
+    // loudly on an auth rejection, which returns before `save`;
+    // the next run re-derives the entries that were dropped.
     // Membership sets prepared once: the outcome map asks per
     // pending check, never re-scanning entries, notes, or the
     // candidate lists per check.
@@ -13577,7 +13589,9 @@ mod discovery_tests {
         let new_base = "https://new.example";
         let current = checks::instance_key(new_base).unwrap();
         let mut queue = Queue::open(path).unwrap();
-        queue.request_check(&original, "foo".into(), 1).unwrap();
+        queue
+            .request_check(&original, "foo".into(), 1, &DryRun::new(false))
+            .unwrap();
         drop(queue);
         let mut queue = Queue::open(path).unwrap();
         assert_eq!(queue.update_checks[0].instance, original);
@@ -13590,10 +13604,14 @@ mod discovery_tests {
         queue.check_instance =
             crate::daemon::verified_check_instance(true, new_base, || Some(current.clone()));
         assert!(matches!(
-            queue.request_check(&current, "foo".into(), 2).unwrap(),
+            queue
+                .request_check(&current, "foo".into(), 2, &DryRun::new(false))
+                .unwrap(),
             checks::Admission::Queued(2)
         ));
-        queue.request_check(&current, "bar".into(), 3).unwrap();
+        queue
+            .request_check(&current, "bar".into(), 3, &DryRun::new(false))
+            .unwrap();
         let fake = FakeHttpClient::new()
             .with(
                 "https://new.example/source/openSUSE:Factory/foo/foo.spec",
@@ -13635,12 +13653,95 @@ mod discovery_tests {
     }
 
     #[test]
+    fn dry_requested_check_consumes_into_shadow_and_leaves_live_untouched() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live_path = dir.path().join("queue.json");
+        let live = live_path.to_str().unwrap();
+        let dry = DryRun::new(true);
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        let mut queue = Queue::open_for_mode(live, &dry).unwrap();
+        assert!(queue.is_shadow());
+        queue
+            .request_check(&instance, "foo".into(), 1, &dry)
+            .unwrap();
+        queue.check_instance = Some(instance);
+        let fake = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Version: 2.0\n",
+            )
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo":"fedora_41","version":"2.0","status":"newest"}]"#,
+            );
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(&fake, factory, None, &dry);
+        let config = Config {
+            report_only: false,
+            packages: vec!["foo".into()],
+            ..Config::default()
+        };
+        discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &dry,
+            Sweep::Requested,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(!live_path.exists(), "live store must not be created");
+        let disk = Queue::open_read(&format!("{live}.dry-run")).unwrap();
+        assert_eq!(disk.update_checks[0].outcome, Outcome::Current);
+    }
+
+    #[test]
+    fn dry_outcomes_reconcile_persists_to_shadow_only() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live_path = dir.path().join("queue.json");
+        let live = live_path.to_str().unwrap();
+        let dry = DryRun::new(true);
+        let mut queue = Queue::open_for_mode(live, &dry).unwrap();
+        queue.outcomes.submitted(
+            "foo",
+            "default",
+            "1400001",
+            now_unix(),
+            geectl::obs::OBS_API_BASE,
+        );
+        queue.save(&dry).unwrap();
+        let gateway = crate::test_support::FakeObsGateway::new();
+        let mut save_failed = false;
+        reconcile_outcomes(&mut queue, &gateway, &dry, &mut save_failed).unwrap();
+        assert!(!save_failed);
+        assert_eq!(
+            queue.outcomes.obs_submits[0].state,
+            crate::outcomes::Filing::Unknown
+        );
+        assert!(!live_path.exists(), "live store must not be created");
+        let disk = Queue::open_read(&format!("{live}.dry-run")).unwrap();
+        assert_eq!(
+            disk.outcomes.obs_submits[0].state,
+            crate::outcomes::Filing::Unknown,
+            "reconciled outcome persisted to shadow"
+        );
+    }
+
+    #[test]
     fn empty_cli_membership_neither_broadens_dispatch_nor_consumes_immediate_checks() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
-        queue.request_check(&instance, "foo".into(), 1).unwrap();
+        queue
+            .request_check(&instance, "foo".into(), 1, &DryRun::new(false))
+            .unwrap();
         queue.check_instance = Some(instance);
         let config = Config {
             watch_all_packages: true,
@@ -13684,7 +13785,7 @@ mod discovery_tests {
         let url = geectl::obs::OBS_API_BASE;
         let resolve = || checks::instance_key(url);
         queue
-            .request_check(&resolve().unwrap(), "foo".into(), 1)
+            .request_check(&resolve().unwrap(), "foo".into(), 1, &DryRun::new(false))
             .unwrap();
         let config_path = dir.path().join("config.yaml");
         let config = Config {
@@ -13749,13 +13850,17 @@ mod discovery_tests {
             let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
             let mut queue = Queue::open(path).unwrap();
             for package in ["foo", "bar"] {
-                queue.request_check(&instance, package.into(), 5).unwrap();
+                queue
+                    .request_check(&instance, package.into(), 5, &DryRun::new(false))
+                    .unwrap();
             }
             drop(queue);
             let mut queue = Queue::open(path).unwrap();
             queue.check_instance = Some(instance.clone());
             assert!(matches!(
-                queue.request_check(&instance, "foo".into(), 6).unwrap(),
+                queue
+                    .request_check(&instance, "foo".into(), 6, &DryRun::new(false))
+                    .unwrap(),
                 checks::Admission::Pending(1)
             ));
             let error = if scheduled {
@@ -13840,7 +13945,9 @@ mod discovery_tests {
         let path = path.to_str().unwrap();
         let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
         let mut queue = Queue::open(path).unwrap();
-        queue.request_check(&instance, "foo".into(), 5).unwrap();
+        queue
+            .request_check(&instance, "foo".into(), 5, &DryRun::new(false))
+            .unwrap();
         queue.check_instance = Some(instance);
         let config = Config {
             watch_all_packages: true,
@@ -13936,7 +14043,7 @@ mod discovery_tests {
                 .unwrap();
             Queue::open_read(path)
                 .unwrap()
-                .request_check(&instance, "foo".into(), 5)
+                .request_check(&instance, "foo".into(), 5, &DryRun::new(false))
                 .unwrap();
             assert!(
                 queue
@@ -14034,7 +14141,9 @@ mod discovery_tests {
                 queue.mark_filed("foo", "42", &live).unwrap();
                 queue.save(&live).unwrap();
                 if pending {
-                    queue.request_check(&instance, "foo".into(), 5).unwrap();
+                    queue
+                        .request_check(&instance, "foo".into(), 5, &DryRun::new(false))
+                        .unwrap();
                 }
                 queue.check_instance = Some(instance.clone());
                 let fake = recovery_http(false);
@@ -14189,7 +14298,9 @@ mod discovery_tests {
         }
         let affected = usize::from(sweep == Sweep::Scheduled);
         for pkg in packages {
-            queue.request_check(&instance, pkg.into(), 5).unwrap();
+            queue
+                .request_check(&instance, pkg.into(), 5, &DryRun::new(false))
+                .unwrap();
         }
         let guard = fail_save.then(|| crate::atomic::guard_lock(path.as_ref()).unwrap());
         let error = discover_updates(
@@ -14245,12 +14356,12 @@ mod discovery_tests {
         } else {
             let at = disk.update_checks[affected].completed_at.unwrap();
             assert!(matches!(
-                disk.request_check(&instance, package.into(), at + 1)
+                disk.request_check(&instance, package.into(), at + 1, &DryRun::new(false))
                     .unwrap(),
                 checks::Admission::Limited(_)
             ));
             assert!(matches!(
-                disk.request_check(&instance, package.into(), at + 300)
+                disk.request_check(&instance, package.into(), at + 300, &DryRun::new(false))
                     .unwrap(),
                 checks::Admission::Queued(_)
             ));
@@ -14289,7 +14400,9 @@ mod discovery_tests {
             "bar", "excluded", "other", "missing", "current", "broken", "skipped",
         ];
         for pkg in packages {
-            queue.request_check(&instance, pkg.into(), 5).unwrap();
+            queue
+                .request_check(&instance, pkg.into(), 5, &DryRun::new(false))
+                .unwrap();
         }
         queue.check_instance = Some(instance.clone());
         for _ in 0..if sweep == Sweep::Requested {
@@ -14340,12 +14453,12 @@ mod discovery_tests {
         assert_eq!(disk.update_checks[6].outcome, Outcome::Overridden);
         let at = disk.update_checks[0].completed_at.unwrap();
         assert!(matches!(
-            disk.request_check(&instance, "bar".into(), at + 299)
+            disk.request_check(&instance, "bar".into(), at + 299, &DryRun::new(false))
                 .unwrap(),
             checks::Admission::Limited(Some(1))
         ));
         assert!(matches!(
-            disk.request_check(&instance, "bar".into(), at + 300)
+            disk.request_check(&instance, "bar".into(), at + 300, &DryRun::new(false))
                 .unwrap(),
             checks::Admission::Queued(8)
         ));
@@ -14455,7 +14568,9 @@ mod discovery_tests {
         let sibling = queue.find_for("foo", "obs:other").cloned();
         queue.save(&live).unwrap();
         let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
-        queue.request_check(&instance, "foo".into(), 5).unwrap();
+        queue
+            .request_check(&instance, "foo".into(), 5, &DryRun::new(false))
+            .unwrap();
         drop(queue);
 
         let client = std::sync::Arc::new(crate::notify::tests::FlakyHttpClient::new(0));
@@ -14509,7 +14624,9 @@ mod discovery_tests {
             if !late {
                 assert_eq!(checked, &old);
                 let later = queue.update_checks[0].completed_at.unwrap() + 301;
-                queue.request_check(&instance, "foo".into(), later).unwrap();
+                queue
+                    .request_check(&instance, "foo".into(), later, &DryRun::new(false))
+                    .unwrap();
             }
         } else {
             let guard = crate::atomic::guard_lock(path.as_ref()).unwrap();
@@ -14609,7 +14726,9 @@ mod discovery_tests {
             let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
             if sweep == Sweep::Requested {
                 queue.check_instance = Some(instance.clone());
-                queue.request_check(&instance, "foo".into(), 1).unwrap();
+                queue
+                    .request_check(&instance, "foo".into(), 1, &DryRun::new(false))
+                    .unwrap();
             }
             let fake = recovery_http(false)
                 .with(
@@ -14710,7 +14829,9 @@ mod discovery_tests {
         let mut queue = Queue::open(path).unwrap();
         let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
         queue.check_instance = Some(instance.clone());
-        queue.request_check(&instance, "bbb".into(), 5).unwrap();
+        queue
+            .request_check(&instance, "bbb".into(), 5, &DryRun::new(false))
+            .unwrap();
         let client = std::sync::Arc::new(crate::notify::tests::FlakyHttpClient::new(1));
         let notifier = crate::notify::Notifier::with_urls(
             Some("https://discord.example/hook".into()),
@@ -14851,7 +14972,9 @@ mod discovery_tests {
         queue.check_instance = Some(instance.clone());
         let fake = recovery_http(auth);
         for pkg in ["aaa", "bbb", "ccc", "current"] {
-            queue.request_check(&instance, pkg.into(), 5).unwrap();
+            queue
+                .request_check(&instance, pkg.into(), 5, &DryRun::new(false))
+                .unwrap();
         }
         queue
             .add(
@@ -14887,11 +15010,13 @@ mod discovery_tests {
             }
         }
         for pkg in ["excluded", "skipped"] {
-            queue.request_check(&instance, pkg.into(), 5).unwrap();
+            queue
+                .request_check(&instance, pkg.into(), 5, &DryRun::new(false))
+                .unwrap();
         }
         Queue::open_read(path)
             .unwrap()
-            .request_check(&instance, "other".into(), 6)
+            .request_check(&instance, "other".into(), 6, &DryRun::new(false))
             .unwrap();
         let obs = crate::test_support::test_obs_client(&fake);
         let factory = FactoryClient::new(&obs);
@@ -15012,7 +15137,9 @@ mod discovery_tests {
         let path = path.to_str().unwrap();
         let mut queue = Queue::open(path).unwrap();
         let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
-        queue.request_check(&instance, "foo".into(), 5).unwrap();
+        queue
+            .request_check(&instance, "foo".into(), 5, &DryRun::new(false))
+            .unwrap();
         queue.check_instance = Some(instance);
         let config = crate::config::load_config_text(
             "report_only: false\ndry_run: false\npackages:\n  - foo\n  - foo\n",
@@ -15073,7 +15200,12 @@ mod discovery_tests {
             let path = path.to_str().unwrap();
             let mut queue = Queue::open(path).unwrap();
             queue
-                .request_check("obs/https/api.opensuse.org", "foo".into(), 5)
+                .request_check(
+                    "obs/https/api.opensuse.org",
+                    "foo".into(),
+                    5,
+                    &DryRun::new(false),
+                )
                 .unwrap();
             drop(queue);
             let mut queue = Queue::open(path).unwrap();
@@ -15546,9 +15678,10 @@ mod discovery_tests {
         );
     }
 
-    /// A dry run never persists the fresh record, so the gate
-    /// cannot read it from the store: the run returns it, and the
-    /// store holds nothing.
+    /// A dry call on the live store persists no fresh record,
+    /// so the gate cannot read it from that store: the run
+    /// returns it, and the live store holds nothing. (Dry on
+    /// the shadow persists the shadow copy.)
     #[test]
     fn dry_run_returns_the_fresh_record_for_gate_use() {
         let path = tmp_path();
@@ -23434,6 +23567,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn muse_backend_down_shadow_queue_reads_shadow_liveness() {
+        // The dry heartbeat touches `handover.dry-run`; a shadow
+        // queue's backend check reads that signal, never the
+        // live watcher's.
+        let (dir, mut queue, now) =
+            stale_muse_setup("m7-down-shadow-liveness", MUSE_CLAIM_WINDOW_SECS);
+        queue.save(&DryRun::new(false)).unwrap();
+        std::fs::copy(dir.join("queue.json"), dir.join("queue.json.dry-run")).unwrap();
+        drop(queue);
+        let shadow = Queue::open(dir.join("queue.json.dry-run").to_str().unwrap()).unwrap();
+        assert!(shadow.is_shadow());
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::Muse)
+            .expect("touch live liveness");
+        assert!(
+            handover_backend_down(&shadow, now, AgentBackend::Muse, MUSE_CLAIM_WINDOW_SECS),
+            "live liveness must not clear a shadow preview"
+        );
+        crate::handover::touch_watcher_liveness(&dir.join("handover.dry-run"), AgentBackend::Muse)
+            .expect("touch shadow liveness");
+        assert!(!handover_backend_down(
+            &shadow,
+            now,
+            AgentBackend::Muse,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
+        drop(shadow);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn muse_backend_down_stale_liveness_is_down_as_before() {
         // A liveness file older than the window is no signal:
         // the watcher stopped reporting, so the age rule decides
@@ -25871,7 +26034,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .output_per_million_micros = 2_000_000;
             let mut observer = Observer::initialize(&settings, &store, &DryRun::new(true)).unwrap();
-            assert!(!observer.path().exists());
+            assert!(observer.path().exists(), "shadow ledger persisted");
             let gateway = leap_gateway();
             let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
             let result = collect_finished_runs(

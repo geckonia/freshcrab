@@ -19,10 +19,11 @@
 //! the watcher wires the matching upstream checker for the package,
 //! so the release-date veto runs in production, not just in tests.
 //!
-//! In dry-run mode the watcher still polls the collectors (reads run
-//! ungated) and prints exactly what it WOULD queue — package, Factory
-//! version, newest upstream version, collector source — and writes
-//! nothing to the queue.
+//! In dry-run mode the watcher still polls the collectors (reads
+//! run ungated) and prints exactly what it WOULD queue — package,
+//! Factory version, newest upstream version, collector source.
+//! The watcher itself writes no queue state; the caller records
+//! the decision in the shadow preview.
 
 use crate::collectors::anitya::AnityaCollector;
 use crate::collectors::crates::CratesCollector;
@@ -119,7 +120,7 @@ impl QueueEntry {
 /// The watcher. It holds the HTTP client (collectors are built per
 /// package, because PyPI needs the mapped PyPI name), the Factory client,
 /// an optional upstream checker for direct confirmation, and the dry-run
-/// mode (in dry-run it prints what it WOULD queue and writes nothing).
+/// mode (in dry-run it records what it WOULD queue in the shadow).
 ///
 /// The target and the update policy are extension points for Leap
 /// targets (see `docs/leap-and-cve.md`): the target defaults to
@@ -456,9 +457,26 @@ impl<'a> Watcher<'a> {
     /// (beside the queue file): the daily count and the dump cache
     /// live there, so both survive restarts. Without it the
     /// limiter counts in memory only and the dump fallback is
-    /// disabled.
-    pub fn with_repology_state_dir(mut self, dir: std::path::PathBuf) -> Self {
-        self.repology.with_state_dir(dir);
+    /// disabled. `namespace_shadow` is the store fork fixed at
+    /// startup: the daemon rebuilds the watcher each cycle
+    /// after a reload may have flipped the gate, and a gate
+    /// that no longer matches the namespace must write
+    /// neither fork — a live daemon flipped to dry reads
+    /// Repology state read-only until the restart that opens
+    /// the shadow namespace, never seeding shadow state from
+    /// the live process.
+    pub fn with_repology_state_dir(
+        mut self,
+        dir: std::path::PathBuf,
+        namespace_shadow: bool,
+    ) -> Self {
+        if !self.dry_run.matches_shadow(namespace_shadow) {
+            self.repology.with_read_only_state_dir(dir);
+        } else if namespace_shadow {
+            self.repology.with_shadow_state_dir(dir);
+        } else {
+            self.repology.with_state_dir(dir);
+        }
         self
     }
 
@@ -1772,6 +1790,33 @@ mod tests {
             Some(std::path::PathBuf::from("state"))
         );
         assert_eq!(repology_state_dir("/"), None);
+    }
+
+    #[test]
+    fn repology_state_dir_mismatch_writes_neither_namespace() {
+        // Live daemon flipped to dry by reload: the watcher is
+        // rebuilt each cycle with the dry gate over the live
+        // namespace. Repology state must stay read-only — no
+        // shadow dir seeded, no live counter written — until
+        // a restart opens the shadow namespace.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new()));
+        let watcher =
+            watcher_with_http(http, dry()).with_repology_state_dir(dir.path().to_path_buf(), false);
+        drop(watcher);
+        assert!(
+            !dir.path().join("repology.dry-run").exists(),
+            "mismatch must not seed shadow Repology state"
+        );
+        assert!(
+            !dir.path().join("repology-limiter.json").exists(),
+            "mismatch must not write the live counter"
+        );
+        // Matching shadow namespace seeds the shadow dir.
+        let watcher =
+            watcher_with_http(http, dry()).with_repology_state_dir(dir.path().to_path_buf(), true);
+        drop(watcher);
+        assert!(dir.path().join("repology.dry-run").is_dir());
     }
 
     #[test]

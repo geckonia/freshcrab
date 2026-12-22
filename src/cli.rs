@@ -15,13 +15,19 @@ use clap::{ArgGroup, CommandFactory, Parser};
     about = "Automatic updater and validator for openSUSE Tumbleweed/Factory",
     long_about = "Report-only by default: prints the versioned feed envelope (candidates plus coverage) \
         and files nothing. Dry-run mode (default true) is global: the watcher polls the \
-        collectors and prints what it WOULD queue, the queue evaluates the dedup rules \
-        and prints the decision for each candidate, and the dispatcher logs the would-do \
-        plan and the exact SR payload and files nothing. All plan output goes to stderr, \
+        collectors and records what it WOULD queue in the `.dry-run` shadow preview, \
+        the queue evaluates the dedup rules against the preview and records the decision \
+        for each candidate there, and the dispatcher logs the would-do plan and the exact \
+        SR payload and files nothing. Live state files are never written by dry-run and \
+        shadow state is never adopted into live. The one live-only exception is \
+        `worker-obs`, the daemon-broker client inside a worker run: it refuses \
+        an explicit dry-run selection (`--dry-run` or `FRESHCRAB_DRY_RUN`) \
+        instead of previewing, because the broker executes live against the \
+        stamped assignment. All plan output goes to stderr, \
         so stdout stays machine-readable JSON. Report-only mode gates \
-        only the dispatcher: the watcher still runs and produces its \
-        entries; in live mode it enqueues and the queue state file is \
-        still written."
+        only the dispatcher: the watcher still runs and enqueues its \
+        entries into the selected namespace (the live queue in live \
+        mode, the shadow preview in dry-run)."
 )]
 pub struct Cli {
     /// path to config.yaml
@@ -58,7 +64,7 @@ pub struct Cli {
     #[arg(long, value_name = "path", default_value = "review_ruleset.json")]
     pub review_ruleset: String,
 
-    /// record a human decision (approved | declined | dismissed) on a review item and exit
+    /// record a human decision (approved | declined | dismissed) on a review item and exit; dry-run by default records in the shadow preview, --live writes live
     #[arg(
         long,
         value_names = ["INSTANCE", "REF", "DECISION"],
@@ -67,11 +73,11 @@ pub struct Cli {
     )]
     pub review_decide: Option<Vec<String>>,
 
-    /// force dry-run mode (default)
+    /// force dry-run mode (default; state writes go to the .dry-run shadow preview, external actions are would-do)
     #[arg(long, conflicts_with = "live")]
     pub dry_run: bool,
 
-    /// force live mode (writes the queue; overrides config and env)
+    /// force live mode (writes the live queue; overrides config and env)
     #[arg(long, conflicts_with = "dry_run")]
     pub live: bool,
 
@@ -166,7 +172,7 @@ pub enum Commands {
         #[arg(long, value_name = "project")]
         project: Vec<String>,
 
-        /// run the enforcement sweep instead of the report-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default; pass --live before hygiene for live enforcement (--live is a top-level flag, not a hygiene flag).
+        /// run the enforcement sweep instead of the report-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default: first-seen and last-run state records in the shadow preview and deletions are would-do; pass --live before hygiene for live enforcement and deletions (--live is a top-level flag, not a hygiene flag).
         #[arg(long)]
         enforce: bool,
     },
@@ -196,16 +202,16 @@ pub enum Commands {
         #[arg(long, value_name = "n", default_value_t = 40)]
         limit: usize,
 
-        /// print the store-read JSON document instead of the live view: open items in the board's open shape, counts, the budget with its attribution breakdown, the in-flight answer, the paths read, and a verdict (ok, or degraded with reasons); no live forge scan; exit 1 when degraded
+        /// print the store-read JSON document instead of the live view: open items in the board's open shape, counts, the budget with its attribution breakdown, the in-flight answer, the paths read, a verdict (ok, or degraded with reasons), and the namespace read (`shadow` and `queue_path`: in dry-run the document previews the `.dry-run` shadow fork); no live forge scan; exit 1 when degraded
         #[arg(long)]
         json: bool,
 
-        /// answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live or when the queue store is missing or unreadable and idle cannot be proven; store-read only, so the answer survives a container restart
+        /// answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live or when the queue store is missing or unreadable and idle cannot be proven; store-read only, so the answer survives a container restart; in dry-run the answer reads the `.dry-run` shadow preview and labels it (JSON `shadow`/`queue_path`, text banner)
         #[arg(long)]
         in_flight: bool,
     },
 
-    /// clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)
+    /// clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default writes the shadow preview; pass --live before clear-backoff to write live (--live is a top-level flag, not a clear-backoff flag)
     #[command(args_override_self = true)]
     ClearBackoff {
         /// the package whose unreadable waits to clear
@@ -213,7 +219,7 @@ pub enum Commands {
         package: String,
     },
 
-    /// record a human decision on an escalated update-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step; dry-run by default, pass --live before decide to write (--live is a top-level flag, not a decide flag)
+    /// record a human decision on an escalated update-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step; dry-run by default records in the shadow preview, pass --live before decide to write live (--live is a top-level flag, not a decide flag)
     Decide {
         /// the package whose escalated entry the decision answers
         #[arg(value_name = "package")]
@@ -246,8 +252,9 @@ pub enum Commands {
 
     /// stage a verdict grade for a review record: the daemon
     /// reviewer stage records it on the next cycle; dry-run by
-    /// default, pass --live before record-verdict to write
-    /// (--live is a top-level flag, not a record-verdict flag)
+    /// default writes the shadow preview, pass --live before
+    /// record-verdict to write live (--live is a top-level flag,
+    /// not a record-verdict flag)
     RecordVerdict {
         /// the instance the record belongs to
         #[arg(value_name = "instance")]
@@ -297,7 +304,7 @@ pub enum Commands {
         stamp_key: String,
     },
 
-    /// report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag). With --watcher, report watcher liveness instead: touch the backend's liveness file, no queue item involved
+    /// report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default writes the shadow preview, pass --live before heartbeat to write live (--live is a top-level flag, not a heartbeat flag). With --watcher, report watcher liveness instead: touch the backend's liveness file (the shadow handover directory in dry-run), no queue item involved
     #[command(group(ArgGroup::new("heartbeat_subject").args(["target", "watcher"]).required(true)))]
     Heartbeat {
         /// the package (updater entry) or reference (review record) whose lock reports progress
@@ -337,7 +344,7 @@ pub enum Commands {
         instance: Option<String>,
     },
 
-    /// record one board event for a queue entry, from an external orchestrator: the phase transition lands in the per-entry event journal; dry-run by default, pass --live before event to write (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve
+    /// record one board event for a queue entry, from an external orchestrator: the phase transition lands in the per-entry event journal; dry-run by default writes the shadow preview, pass --live before event to write live (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve
     Event {
         /// the package whose entry the event records
         #[arg(value_name = "package")]
@@ -380,7 +387,7 @@ pub enum Commands {
         upstream_version: Option<String>,
     },
 
-    /// take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default, pass --live before claim to write (--live is a top-level flag, not a claim flag)
+    /// take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default writes the shadow preview, pass --live before claim to write live (--live is a top-level flag, not a claim flag)
     Claim {
         /// the package whose entry to claim
         #[arg(value_name = "package")]
@@ -446,7 +453,7 @@ pub enum Commands {
         instance: Option<String>,
     },
 
-    /// record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)
+    /// record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry-run by default writes the shadow ledger preview, pass --live before record-tokens to write the live ledger (--live is a top-level flag, not a record-tokens flag)
     RecordTokens {
         /// the package the tokens belong to
         #[arg(long, value_name = "pkg")]
@@ -481,7 +488,7 @@ pub enum Commands {
         cache_write: u64,
     },
 
-    /// run one daemon-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON
+    /// run one daemon-mediated OBS operation for this worker run: the daemon broker authorizes the operation against the assignment stamped at spawn, so the worker holds no OBS credential and names no project or package; prints the result as JSON. Live-only: an explicit dry-run selection (--dry-run before worker-obs, or FRESHCRAB_DRY_RUN) is refused, never previewed, and every other top-level flag except --live is refused as unused
     WorkerObs {
         /// the broker operation
         #[command(subcommand)]

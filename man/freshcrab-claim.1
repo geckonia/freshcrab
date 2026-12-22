@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-claim 1  "freshcrab-claim 0.2.2" 
 .SH NAME
-freshcrab\-claim \- take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content\-silence escalation work for it; dry\-run by default, pass \-\-live before claim to write (\-\-live is a top\-level flag, not a claim flag)
+freshcrab\-claim \- take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content\-silence escalation work for it; dry\-run by default writes the shadow preview, pass \-\-live before claim to write live (\-\-live is a top\-level flag, not a claim flag)
 .SH SYNOPSIS
 \fBfreshcrab claim\fR [\fB\-\-packages\fR] [\fB\-\-run\fR] [\fB\-\-instance\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-worker\fR> <\fIpackage\fR> 
 .SH DESCRIPTION
-take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content\-silence escalation work for it; dry\-run by default, pass \-\-live before claim to write (\-\-live is a top\-level flag, not a claim flag)
+take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content\-silence escalation work for it; dry\-run by default writes the shadow preview, pass \-\-live before claim to write live (\-\-live is a top\-level flag, not a claim flag)
 .SH OPTIONS
 .TP
 \fB\-\-worker\fR \fI<id>\fR

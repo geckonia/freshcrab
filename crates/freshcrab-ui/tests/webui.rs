@@ -266,6 +266,7 @@ fn canned_snapshot() -> QueueSnapshot {
     nine.updated_at = "900".to_string();
 
     QueueSnapshot {
+        shadow: false,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -738,6 +739,7 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
     e2.updated_at = (day1 + 100).to_string();
 
     QueueSnapshot {
+        shadow: false,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -1186,6 +1188,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
     let mut two = test_entry("two", UpdateKind::Routine);
     two.updated_at = "1699999941".to_string();
     let snapshot = QueueSnapshot {
+        shadow: false,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -3461,8 +3464,8 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     assert!(html.contains("X-CSRF-Token"), "{html}");
     assert!(!html.contains("Authorization"), "{html}");
     assert!(html.contains("data.recorded === false"), "{html}");
-    assert!(html.contains("Dry run"), "{html}");
-    assert!(html.contains("not recorded"), "{html}");
+    assert!(html.contains("namespace mismatch"), "{html}");
+    assert!(html.contains("Not recorded"), "{html}");
     assert!(
         !html.contains("if (response.ok) { window.location.reload(); return; }"),
         "{html}"

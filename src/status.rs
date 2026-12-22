@@ -221,6 +221,12 @@ pub(crate) struct StatusData {
     /// exception — without the configured hosts the orphan call
     /// cannot be made, so it renders no section at all.
     pub(crate) config_error: Option<String>,
+    /// An invalid `FRESHCRAB_DRY_RUN` value: the namespace
+    /// fell back to the config value. Tracked separately from
+    /// `config_error` — the config itself loaded, so the view
+    /// must not claim defaults are in use or suppress the
+    /// orphan section over a bad env value.
+    pub(crate) mode_warning: Option<String>,
     /// The budget ledger, read-only, or `None` when it could not
     /// be read: the budget section renders its unreadable warning
     /// from `observer_error` instead.
@@ -237,6 +243,13 @@ pub(crate) struct StatusData {
     /// has written it (or the path is wrong) — the empty view
     /// it renders is not evidence of an idle system.
     pub(crate) queue_missing: bool,
+    /// True when `FRESHCRAB_DRY_RUN` or config `dry_run` selects
+    /// the shadow fork: every section reads the `.dry-run`
+    /// preview. The env var selects even when the config cannot
+    /// be read; without a valid env value, an unreadable config
+    /// selects live: the defaults never silently switch the view
+    /// to the preview.
+    pub(crate) shadow: bool,
 }
 
 impl StatusData {
@@ -248,43 +261,82 @@ impl StatusData {
     /// read warns on stderr once, and the budget section warns
     /// in the view.
     pub(crate) fn load(queue_path: &str, config_path: &str) -> Self {
-        let (queue, queue_error, queue_missing) = match StatusQueue::open(queue_path) {
-            Ok(queue) => {
-                let missing = queue.missing();
-                (Some(queue), None, missing)
-            }
-            Err(e) => {
-                eprintln!("status: cannot read queue store {queue_path}: {e}");
-                (None, Some(e.to_string()), false)
-            }
-        };
+        Self::load_with_env(
+            queue_path,
+            config_path,
+            std::env::var("FRESHCRAB_DRY_RUN").ok(),
+        )
+    }
+
+    pub(crate) fn load_with_env(queue_path: &str, config_path: &str, env: Option<String>) -> Self {
+        // Namespace first: `FRESHCRAB_DRY_RUN` over config
+        // `dry_run`, the same precedence the daemon resolves, so
+        // status reads the preview an env-dry daemon persists.
+        // The env var resolves first, so it still selects the
+        // namespace when the config cannot be read; only the
+        // config fallback defaults to live then — the default
+        // config is dry, and falling back to it would silently
+        // switch the view on a broken config. An invalid env
+        // value warns and falls back to that config value,
+        // never silently ignored; it is tracked as a mode
+        // warning, not a config error, so a loaded config is
+        // never reported as defaults. Status is read-only: a
+        // missing shadow reads the live seed in memory and
+        // writes nothing.
         let (config, config_error) = match load_config(config_path) {
             Ok(config) => (config, None),
             Err(e) => (Config::default(), Some(e.to_string())),
         };
-        let ledger_path = Observer::ledger_path(&config.observer, queue_path);
-        let (observer, observer_error) = match Observer::load_readonly(&config.observer, queue_path)
-        {
-            Ok(observer) => (Some(observer), None),
-            Err(e) => {
-                eprintln!(
-                    "status: cannot read budget ledger {}: {e}",
-                    ledger_path.display()
-                );
-                (None, Some(e.to_string()))
-            }
+        let config_dry_run = if config_error.is_some() {
+            false
+        } else {
+            config.dry_run
         };
+        let (shadow, mode_warning) = match crate::dry_run::resolve(None, env, config_dry_run) {
+            Ok(resolved) => (resolved.enabled(), None),
+            Err(e) => (config_dry_run, Some(e)),
+        };
+        let display_queue_path = if shadow {
+            crate::dry_run::shadow_path_str(queue_path)
+        } else {
+            queue_path.to_string()
+        };
+        let (queue, queue_error, queue_missing) =
+            match StatusQueue::open_for_mode(queue_path, shadow) {
+                Ok(queue) => {
+                    let missing = queue.missing();
+                    (Some(queue), None, missing)
+                }
+                Err(e) => {
+                    eprintln!("status: cannot read queue store {display_queue_path}: {e}");
+                    (None, Some(e.to_string()), false)
+                }
+            };
+        let ledger_path = Observer::ledger_path_for_mode(&config.observer, queue_path, shadow);
+        let (observer, observer_error) =
+            match Observer::load_readonly_for_mode(&config.observer, queue_path, shadow) {
+                Ok(observer) => (Some(observer), None),
+                Err(e) => {
+                    eprintln!(
+                        "status: cannot read budget ledger {}: {e}",
+                        ledger_path.display()
+                    );
+                    (None, Some(e.to_string()))
+                }
+            };
         StatusData {
-            queue_path: queue_path.to_string(),
+            queue_path: display_queue_path,
             queue,
             queue_error,
             config,
             config_error,
+            mode_warning,
             observer,
             observer_error,
             ledger_path,
             config_path: config_path.to_string(),
             queue_missing,
+            shadow,
         }
     }
 
@@ -298,7 +350,11 @@ impl StatusData {
             reasons.push(DegradedReason {
                 source: "queue".to_string(),
                 path: Some(self.queue_path.clone()),
-                detail: "queue store missing: no daemon has written it, or the path is wrong; an empty view is not an idle system".to_string(),
+                detail: if self.shadow {
+                    "queue store missing: neither the dry-run shadow nor the live seed it previews exists; an empty preview is not an idle system".to_string()
+                } else {
+                    "queue store missing: no daemon has written it, or the path is wrong; an empty view is not an idle system".to_string()
+                },
             });
         } else if let Some(error) = &self.queue_error {
             reasons.push(DegradedReason {
@@ -314,6 +370,15 @@ impl StatusData {
                 detail: format!("config unreadable, showing defaults: {error}"),
             });
         }
+        if let Some(warning) = &self.mode_warning {
+            reasons.push(DegradedReason {
+                source: "mode".to_string(),
+                path: None,
+                detail: format!(
+                    "invalid dry-run mode selection, namespace fell back to the config value: {warning}"
+                ),
+            });
+        }
         if let Some(error) = &self.observer_error {
             reasons.push(DegradedReason {
                 source: "budget".to_string(),
@@ -327,6 +392,22 @@ impl StatusData {
     /// The store-read verdict (no live legs).
     pub(crate) fn verdict(&self) -> StatusVerdict {
         StatusVerdict::from_reasons(self.degraded_reasons())
+    }
+
+    /// The dry-run shadow banner one text status surface
+    /// prints ahead of its answer, naming what reads the
+    /// preview (`sections below read`, `the in-flight answer
+    /// reads`): one wording for every surface, so a preview
+    /// answer never reads as live and the label cannot drift
+    /// between surfaces. Empty in live mode.
+    pub(crate) fn shadow_banner(&self, reads: &str) -> String {
+        if self.shadow {
+            format!(
+                "== dry-run shadow preview: {reads} the .dry-run fork; live state is unchanged and never adopted from shadow\n"
+            )
+        } else {
+            String::new()
+        }
     }
 
     /// The store-unreadable warning for one section, in the view:
@@ -729,7 +810,7 @@ fn run_status_on_to(
     // Store sections first, flushed before any forge read: the
     // operator sees held/escalated/in-progress state instantly
     // even when a forge leg stalls to its deadline.
-    let mut store = String::new();
+    let mut store = data.shadow_banner("sections below read");
     store.push_str(&held_filings_section(&data, packages));
     store.push_str(&held_forwards_section(&data, packages));
     store.push_str(&escalated_section(&data, packages));
@@ -1426,7 +1507,14 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
 /// and ignore it. `queue_error` names the queue load failure, or
 /// is `null` when the store read — an unreadable store reads as
 /// empty open items, so the failure must be visible in the
-/// document, not silent.
+/// document, not silent. `queue_missing` marks a store that does
+/// not exist, distinct from present-empty; `config_error` and
+/// `budget_error` name those load failures the same way; `paths`
+/// names the queue, config, and ledger files read; `verdict` is
+/// the store-read verdict (the caller exits 1 when degraded);
+/// and `shadow` with `queue_path` labels the namespace read —
+/// in dry-run the document previews the `.dry-run` fork, and a
+/// script must be able to tell that from live.
 pub fn run_status_json(
     packages: Option<&[String]>,
     queue_path: &str,
@@ -1493,6 +1581,7 @@ pub fn run_status_json(
         "queue_error": data.queue_error,
         "queue_missing": data.queue_missing,
         "config_error": data.config_error,
+        "mode_warning": data.mode_warning,
         "budget_error": data.observer_error,
         "paths": {
             "queue": data.queue_path,
@@ -1500,6 +1589,8 @@ pub fn run_status_json(
             "ledger": data.ledger_path.display().to_string(),
         },
         "verdict": verdict,
+        "shadow": data.shadow,
+        "queue_path": data.queue_path,
     });
     // Move the items in directly: json! would copy every event journal again.
     doc["open"] = serde_json::Value::Array(
@@ -1512,15 +1603,49 @@ pub fn run_status_json(
     Ok((text, verdict))
 }
 
+/// The `--in-flight --json` document, built in one place so
+/// every branch — busy, idle, and the fail-closed error —
+/// carries the same namespace label: `shadow` and `queue_path`
+/// name the store read (the `.dry-run` fork in dry-run, like
+/// `status --json`), beside the answer and the verdict.
+fn in_flight_json(
+    data: &StatusData,
+    busy: bool,
+    entries: Vec<InFlightEntry>,
+    error: Option<&str>,
+) -> Result<String, String> {
+    let mut doc = serde_json::json!({
+        "in_flight": busy,
+        "entries": entries,
+        "verdict": data.verdict(),
+        "shadow": data.shadow,
+        "queue_path": data.queue_path,
+    });
+    if let Some(error) = error {
+        doc["error"] = serde_json::Value::String(error.to_string());
+    }
+    let text = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("cannot serialize in-flight JSON: {e}"))?;
+    Ok(format!("{text}\n"))
+}
+
 /// Render the `--in-flight` answer (#632): with `json`, the
-/// `{"in_flight": bool, "entries": [...]}` document; without it,
-/// a short human line. Returns the text and whether work is in
-/// flight — the caller exits 1 when busy, 0 when idle, so a
-/// restart timer waits while work is live. Store-read only. A
-/// queue that cannot be loaded fails closed, never idle: without
-/// JSON the load error is returned, so the caller exits 1; with
-/// JSON the document carries the error and reports busy, so a
-/// JSON consumer sees the failure and the restart timer waits.
+/// `{"in_flight": bool, "entries": [...], "verdict": {...},
+/// "shadow": bool, "queue_path": path}` document (the
+/// fail-closed form adds `error`); without it, a short human
+/// line. Returns the text and whether work is in flight — the
+/// caller exits 1 when busy, 0 when idle, so a restart timer
+/// waits while work is live. Store-read only. A queue that
+/// cannot be loaded fails closed, never idle: without JSON the
+/// load error is returned, so the caller exits 1; with JSON
+/// the document carries the error and reports busy, so a JSON
+/// consumer sees the failure and the restart timer waits. The
+/// answer labels its namespace like every status surface: in
+/// dry-run the JSON carries `shadow: true` and the shadow
+/// `queue_path`, the text answer carries the shadow banner,
+/// and the missing-store error names the shadow path — a
+/// preview lock must never read as a live one to the restart
+/// gate.
 pub fn run_status_in_flight(
     queue_path: &str,
     config_path: &str,
@@ -1528,51 +1653,31 @@ pub fn run_status_in_flight(
 ) -> Result<(String, bool), String> {
     let data = StatusData::load(queue_path, config_path);
     let queue_failure = if data.queue_missing {
+        // The display path: in dry-run that is the shadow fork,
+        // so the error and the verdict reason name the same
+        // store, never the live seed the preview reads.
         Some(format!(
-            "queue store missing at {queue_path}: cannot prove idle"
+            "queue store missing at {}: cannot prove idle",
+            data.queue_path
         ))
     } else {
         data.queue_error.clone()
     };
     if let Some(error) = &queue_failure {
         if json {
-            let doc = serde_json::json!({
-                "in_flight": true,
-                "entries": [],
-                "error": error,
-                "verdict": data.verdict(),
-            });
-            let text = serde_json::to_string_pretty(&doc)
-                .map_err(|e| format!("cannot serialize in-flight JSON: {e}"))?;
-            return Ok((
-                format!(
-                    "{text}
-"
-                ),
-                true,
-            ));
+            return Ok((in_flight_json(&data, true, Vec::new(), Some(error))?, true));
         }
-        return Err(error.clone());
+        return Err(format!(
+            "{}{error}",
+            data.shadow_banner("the in-flight answer reads")
+        ));
     }
     let entries = in_flight_entries(&data, crate::queue::now_unix());
     let busy = !entries.is_empty();
     if json {
-        let doc = serde_json::json!({
-            "in_flight": busy,
-            "entries": entries,
-            "verdict": data.verdict(),
-        });
-        let text = serde_json::to_string_pretty(&doc)
-            .map_err(|e| format!("cannot serialize in-flight JSON: {e}"))?;
-        Ok((
-            format!(
-                "{text}
-"
-            ),
-            busy,
-        ))
+        Ok((in_flight_json(&data, busy, entries, None)?, busy))
     } else if busy {
-        let mut out = String::new();
+        let mut out = data.shadow_banner("the in-flight answer reads");
         for entry in &entries {
             out.push_str(&format!(
                 "in flight: {} ({}), held by {} since {}\n",
@@ -1585,9 +1690,10 @@ pub fn run_status_in_flight(
         Ok((out, true))
     } else {
         Ok((
-            "idle: no work in flight
-"
-            .to_string(),
+            format!(
+                "{}idle: no work in flight\n",
+                data.shadow_banner("the in-flight answer reads")
+            ),
             false,
         ))
     }
@@ -5753,6 +5859,174 @@ mod tests {
     }
 
     #[test]
+    fn status_config_error_reads_live_and_dry_status_writes_nothing() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let queue_str = queue_path.to_str().unwrap();
+        {
+            let mut queue = Queue::open(queue_str).unwrap();
+            queue
+                .add(
+                    QueueEntry::new(
+                        "foo",
+                        "1.0",
+                        "1.1",
+                        "test",
+                        &crate::target::Target::Factory,
+                        crate::queue::UpdateKind::Routine,
+                    ),
+                    crate::queue::DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        let settings = crate::config::Config::default().observer;
+        drop(
+            Observer::initialize(&settings, queue_str, &crate::dry_run::DryRun::new(false))
+                .unwrap(),
+        );
+        // Broken config: defaults must not select the shadow.
+        let broken = dir.path().join("broken.yaml");
+        std::fs::write(&broken, "dry_run: [").unwrap();
+        let data = StatusData::load_with_env(queue_str, broken.to_str().unwrap(), None);
+        assert!(data.config_error.is_some());
+        assert!(!data.shadow, "config error must not select shadow");
+        assert_eq!(data.queue_path, queue_str);
+        assert_eq!(data.queue.as_ref().unwrap().entries().len(), 1);
+        assert!(!dir.path().join("queue.json.dry-run").exists());
+        // Dry config: shadow preview, read-only (seed in memory).
+        let dry_config = dir.path().join("dry.yaml");
+        std::fs::write(&dry_config, "dry_run: true\n").unwrap();
+        let data = StatusData::load_with_env(queue_str, dry_config.to_str().unwrap(), None);
+        assert!(data.shadow);
+        assert!(
+            !data.queue_missing,
+            "missing shadow over a present live seed is not a missing store"
+        );
+        assert_eq!(data.queue.as_ref().unwrap().entries().len(), 1);
+        assert!(data.observer.is_some(), "{:?}", data.observer_error);
+        assert!(
+            !dir.path().join("queue.json.dry-run").exists(),
+            "status must not seed the shadow queue"
+        );
+        assert!(
+            !dir.path().join("budget.json.dry-run").exists(),
+            "status must not seed the shadow ledger"
+        );
+        // Env selects the namespace over config, both ways.
+        let live_config = dir.path().join("live.yaml");
+        std::fs::write(&live_config, "dry_run: false\n").unwrap();
+        let data = StatusData::load_with_env(
+            queue_str,
+            live_config.to_str().unwrap(),
+            Some("true".to_string()),
+        );
+        assert!(data.shadow, "env dry selects shadow over live config");
+        let data = StatusData::load_with_env(
+            queue_str,
+            dry_config.to_str().unwrap(),
+            Some("false".to_string()),
+        );
+        assert!(!data.shadow, "env live selects live over dry config");
+        let data = StatusData::load_with_env(
+            queue_str,
+            live_config.to_str().unwrap(),
+            Some("maybe".to_string()),
+        );
+        assert!(!data.shadow);
+        // Valid config + invalid env: the config loaded, so
+        // no config error and no defaults claim — the bad env
+        // value is a separate mode warning, and the orphan
+        // section is not suppressed.
+        assert!(data.config_error.is_none(), "{:?}", data.config_error);
+        assert!(
+            data.mode_warning
+                .as_deref()
+                .is_some_and(|e| e.contains("FRESHCRAB_DRY_RUN")),
+            "{:?}",
+            data.mode_warning
+        );
+        assert!(data.config_warning().is_none());
+        assert!(
+            data.degraded_reasons()
+                .iter()
+                .any(|reason| reason.source == "mode"),
+            "{:?}",
+            data.degraded_reasons()
+        );
+        let orphaned = orphaned_section(&empty_scan(), &data);
+        assert!(
+            !orphaned.contains("showing no orphan section"),
+            "orphan section must not be suppressed by a bad env value: {orphaned}"
+        );
+        // Env still selects the namespace when the config is
+        // unreadable: only the config fallback defaults to live.
+        let data = StatusData::load_with_env(
+            queue_str,
+            broken.to_str().unwrap(),
+            Some("true".to_string()),
+        );
+        assert!(data.shadow, "env dry selects shadow over broken config");
+        assert_eq!(data.queue_path, format!("{queue_str}.dry-run"));
+        assert_eq!(data.queue.as_ref().unwrap().entries().len(), 1);
+        assert!(data.config_error.is_some());
+        assert!(
+            !dir.path().join("queue.json.dry-run").exists(),
+            "status must not seed the shadow queue"
+        );
+        let data = StatusData::load_with_env(
+            queue_str,
+            broken.to_str().unwrap(),
+            Some("false".to_string()),
+        );
+        assert!(!data.shadow, "env live selects live over broken config");
+        assert_eq!(data.queue_path, queue_str);
+        assert!(data.config_error.is_some());
+        // An invalid env value is not swallowed by the broken
+        // config either: both surface, separately, fallback
+        // is live.
+        let data = StatusData::load_with_env(
+            queue_str,
+            broken.to_str().unwrap(),
+            Some("maybe".to_string()),
+        );
+        assert!(!data.shadow);
+        assert!(
+            data.config_error
+                .as_deref()
+                .is_some_and(|e| e.contains("config error")),
+            "{:?}",
+            data.config_error
+        );
+        assert!(
+            data.mode_warning
+                .as_deref()
+                .is_some_and(|e| e.contains("FRESHCRAB_DRY_RUN")),
+            "{:?}",
+            data.mode_warning
+        );
+        // Neither shadow nor live seed: the preview store is
+        // missing and the verdict must say so, not render an
+        // empty preview as an idle system.
+        let absent = dir.path().join("absent.json");
+        let data =
+            StatusData::load_with_env(absent.to_str().unwrap(), dry_config.to_str().unwrap(), None);
+        assert!(data.shadow);
+        assert!(
+            data.queue_missing,
+            "missing shadow and live seed is missing"
+        );
+        assert!(
+            data.degraded_reasons()
+                .iter()
+                .any(|reason| reason.detail.contains("neither the dry-run shadow")),
+            "{:?}",
+            data.degraded_reasons()
+        );
+    }
+
+    #[test]
     fn held_forwards_section_lists_a_testing_held_forward() {
         // A testing-held forward renders in its own section
         // with the decide fingerprint; an unheld record never
@@ -6356,7 +6630,7 @@ mod tests {
         config_path
     }
 
-    const CAPS_CONFIG: &str = "max_review_actions_per_day: 100\nmax_comment_actions_per_day: 60\nmax_request_changes_actions_per_day: 40\nmax_follow_up_actions_per_day: 20\nmax_accept_actions_per_day: 60\n";
+    const CAPS_CONFIG: &str = "dry_run: false\nmax_review_actions_per_day: 100\nmax_comment_actions_per_day: 60\nmax_request_changes_actions_per_day: 40\nmax_follow_up_actions_per_day: 20\nmax_accept_actions_per_day: 60\n";
 
     #[test]
     fn review_action_caps_section_shows_today_usage_against_the_day_cap() {
@@ -6513,7 +6787,7 @@ mod tests {
         std::fs::write(
             path,
             format!(
-                "observer:\n  token_cap: {token_cap}\n  money_cap_micros: {money_cap_micros}\n  prices:\n    - cheap=1.00:2.00\n"
+                "dry_run: false\nobserver:\n  token_cap: {token_cap}\n  money_cap_micros: {money_cap_micros}\n  prices:\n    - cheap=1.00:2.00\n"
             ),
         )
         .unwrap();
@@ -6988,6 +7262,148 @@ mod tests {
         let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
         let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
         assert_eq!(status_doc["in_flight"]["in_flight"], true);
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn in_flight_labels_the_shadow_preview() {
+        // The in-flight answer is a status surface like the text
+        // view and `status --json`: a preview answer must never
+        // read as live. Both JSON branches carry `shadow` and
+        // the shadow `queue_path`, the text answer carries the
+        // banner, and the missing-store error names the shadow
+        // path, not the live seed it previews.
+        // Missing both shadow and live seed: fail closed, labelled.
+        let (queue_path, config_path) = budget_paths();
+        let shadow_path = format!("{queue_path}.dry-run");
+        std::fs::write(&config_path, "dry_run: true\n").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["shadow"], true, "doc was: {text}");
+        assert_eq!(doc["queue_path"], shadow_path, "doc was: {text}");
+        assert!(
+            doc["error"].as_str().is_some_and(
+                |error| error.contains(&format!("queue store missing at {shadow_path}"))
+            ),
+            "doc was: {text}"
+        );
+        let error = run_status_in_flight(&queue_path, &config_path, false).unwrap_err();
+        assert!(
+            error.contains("dry-run shadow preview"),
+            "error was: {error}"
+        );
+        assert!(error.contains(&shadow_path), "error was: {error}");
+        assert!(
+            !std::path::Path::new(&shadow_path).exists(),
+            "status must not seed the shadow queue"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+        // Live-seed preview: a missing shadow over a present
+        // live store reads the seed in memory, busy and labelled,
+        // and still seeds nothing on disk.
+        let (queue_path, config_path) = budget_paths();
+        let shadow_path = format!("{queue_path}.dry-run");
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue
+                .record_external_event(
+                    "alpha",
+                    "",
+                    &crate::queue::ExternalEvent {
+                        to: "updating".to_string(),
+                        agent: "worker-1".to_string(),
+                        event: "transition".to_string(),
+                        blocker: None,
+                        ask: None,
+                        options: Vec::new(),
+                        factory_version: None,
+                        upstream_version: None,
+                    },
+                    &live(),
+                )
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "dry_run: true\n").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["shadow"], true, "doc was: {text}");
+        assert_eq!(doc["queue_path"], shadow_path, "doc was: {text}");
+        assert_eq!(doc["entries"][0]["package"], "alpha", "doc was: {text}");
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        assert!(busy, "text was: {text}");
+        assert!(text.contains("dry-run shadow preview"), "text was: {text}");
+        assert!(text.contains("in flight: alpha"), "text was: {text}");
+        assert!(
+            !std::path::Path::new(&shadow_path).exists(),
+            "status must not seed the shadow queue"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+        // Idle answers label by namespace: banner and
+        // `shadow: true` in the preview, neither in live.
+        for (config, shadow) in [("dry_run: true\n", true), ("dry_run: false\n", false)] {
+            let (queue_path, config_path) = budget_paths();
+            std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
+            std::fs::write(&config_path, config).unwrap();
+            let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+            assert!(!busy, "text was: {text}");
+            let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(doc["shadow"], shadow, "doc was: {text}");
+            let expected_path = if shadow {
+                format!("{queue_path}.dry-run")
+            } else {
+                queue_path.clone()
+            };
+            assert_eq!(doc["queue_path"], expected_path, "doc was: {text}");
+            let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+            assert!(!busy, "text was: {text}");
+            assert!(text.contains("idle: no work in flight"), "text was: {text}");
+            assert_eq!(
+                text.contains("dry-run shadow preview"),
+                shadow,
+                "text was: {text}"
+            );
+            let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+            let _ = std::fs::remove_file(&config_path);
+        }
+        // An unreadable shadow fails closed through the same
+        // labelled error branch as a missing one.
+        let (queue_path, config_path) = budget_paths();
+        let shadow_path = format!("{queue_path}.dry-run");
+        std::fs::write(&shadow_path, "not json").unwrap();
+        std::fs::write(&config_path, "dry_run: true\n").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["shadow"], true, "doc was: {text}");
+        assert_eq!(doc["queue_path"], shadow_path, "doc was: {text}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(&shadow_path)),
+            "doc was: {text}"
+        );
+        let error = run_status_in_flight(&queue_path, &config_path, false).unwrap_err();
+        assert!(
+            error.contains("dry-run shadow preview"),
+            "error was: {error}"
+        );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }

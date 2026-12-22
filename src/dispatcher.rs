@@ -52,8 +52,9 @@
 //!
 //! The dispatcher itself files nothing: the worker records the gate
 //! run and hands the filing over, and the submitter files it after
-//! re-checking the exact-tree stamp. In dry-run the dispatcher logs
-//! the would-do plan for each entry and changes no queue state.
+//! re-checking the exact-tree stamp. In dry-run the dispatcher
+//! logs the would-do plan for each entry; preview state lands
+//! in the shadow queue, live queue state is unchanged.
 //!
 //! Crash recovery: the pipeline reclaims locks a crashed run left
 //! behind before dispatch (`reclaim_for_cycle` in `pipeline.rs`:
@@ -264,7 +265,7 @@ pub struct DispatchReport {
     /// Entries whose request was filed (submit request or
     /// maintenance incident).
     pub filed: usize,
-    /// Entries planned in dry-run (nothing filed, nothing changed).
+    /// Entries planned in dry-run (nothing filed; preview state in shadow).
     pub planned: usize,
     /// Entries skipped (already handled: devel already new, open SR).
     pub skipped: usize,
@@ -486,8 +487,7 @@ struct Skip<'a> {
 /// only at the end of the batch. A batch that aborts mid-way
 /// (auth rejection, budget failure, save failure) keeps the
 /// ledger records for the entries it already processed. In
-/// dry-run both steps are no-ops (`record_decision` is dry-run
-/// guarded, `save` is a no-op). A failed save drops the
+/// dry-run both steps land in the shadow preview. A failed save drops the
 /// notifications recorded so far, like the end-of-batch save
 /// below: the next stage's flush must not send them for state
 /// that never landed. A successful save flushes them: pending
@@ -1235,8 +1235,7 @@ impl<'a> Dispatcher<'a> {
     /// only at the end of the batch. A batch that aborts mid-way
     /// (auth rejection, budget failure, save failure) keeps the
     /// ledger records for the entries it already processed. In
-    /// dry-run both steps are no-ops (`record_decision` is dry-run
-    /// guarded, `save` is a no-op). A failed save drops the
+    /// dry-run both steps land in the shadow preview. A failed save drops the
     /// notifications recorded so far, like the end-of-batch save
     /// below: the next stage's flush must not send them for state
     /// that never landed. A successful save flushes them: pending
@@ -1478,7 +1477,8 @@ impl<'a> Dispatcher<'a> {
         // once the entry has passed the break checks, so the
         // per-outcome saves persist it as the scan proceeds; the
         // end-of-run save persists it finally. In dry-run the
-        // save is a no-op, so the cursor never moves.
+        // save lands on the shadow queue, so the preview cursor
+        // moves and the live cursor does not.
         // The cap counts the filings this run will hand over: each
         // ReadyToFile handoff below reserves one in the store gate
         // (the submitter files it in the same pipeline run, and
@@ -1992,8 +1992,9 @@ impl<'a> Dispatcher<'a> {
                     // Intent alone escalates with its text in the
                     // reason and the intent retained; the live
                     // lock re-gates next cycle with the filing
-                    // intact. Dry-run still calls the retire so
-                    // the plan previews the retirement.
+                    // intact. Dry-run mirrors live on the shadow
+                    // store: the retirement or escalation records
+                    // in the preview, never over the intent.
                     if kind == GateKind::LandedStop {
                         let (intent, live_lock) = queue
                             .find_for(&entry.package, &entry.instance)
@@ -2006,46 +2007,14 @@ impl<'a> Dispatcher<'a> {
                                 )
                             })
                             .unwrap_or_default();
-                        if !self.dry_run.live() && (live_lock || intent.is_some()) {
-                            // Dry-run mirrors the live refusal:
-                            // no retirement preview for an entry
-                            // the live run would hold or escalate.
-                            let (outcome, reason) = if live_lock {
-                                ("gated", format!("{reason}; entry held by a live lock"))
-                            } else {
-                                (
-                                    "escalated",
-                                    format!(
-                                        "{reason}; unreconciled action intent: {}",
-                                        intent.as_deref().unwrap_or_default()
-                                    ),
-                                )
-                            };
-                            self.dry_run.note(&format!(
-                                "would {outcome} landed entry for {}: {reason}",
-                                entry.package
-                            ));
-                            if outcome == "gated" {
-                                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
-                            } else {
-                                report.escalated += 1;
-                            }
-                            report.outcomes.push(DispatchEntryOutcome {
-                                package: entry.package.clone(),
-                                forge: ForgeKind::Obs.as_str().to_string(),
-                                instance: entry.instance.clone(),
-                                outcome: outcome.to_string(),
-                                reason,
-                                sr_id: None,
-                                forward: false,
-                            });
-                            self.record_outcome(
-                                queue,
-                                report.outcomes.last().expect("outcome just pushed"),
-                            )?;
-                            continue;
-                        }
-                        if queue.retire_landed_for(&entry.package, &entry.instance, self.dry_run) {
+                        if intent.is_none()
+                            && !live_lock
+                            && queue.retire_landed_for(
+                                &entry.package,
+                                &entry.instance,
+                                self.dry_run,
+                            )
+                        {
                             self.skip_entry(
                                 queue,
                                 &mut report,
@@ -2060,7 +2029,7 @@ impl<'a> Dispatcher<'a> {
                             )?;
                             continue;
                         }
-                        if self.dry_run.live() {
+                        {
                             if live_lock {
                                 let reason = format!("{reason}; entry held by a live lock");
                                 report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
@@ -2401,8 +2370,9 @@ impl<'a> Dispatcher<'a> {
             // from the store, so the worker's handoff record reads
             // the lock just taken (worker identity, time remainder)
             // instead of the pre-lock clone, which carries no lock.
-            // In dry-run the lock never lands, so the refresh reads
-            // back the same unlocked entry.
+            // In dry-run on a live store the lock never lands, so the
+            // refresh reads back the same unlocked entry; on the
+            // shadow store it lands in the preview.
             let entry = queue
                 .find_for(&entry.package, &entry.instance)
                 .cloned()
@@ -2543,8 +2513,9 @@ impl<'a> Dispatcher<'a> {
                     }
                     WorkerOutcome::Planned { .. } => {
                         // Dry-run: the plan (and the SR payload, when
-                        // built) was logged; the entry stays pending — a
-                        // dry-run changes no queue state.
+                        // built) was logged; the entry stays pending
+                        // in the shadow preview and live queue state
+                        // is unchanged.
                         report.planned += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -2856,8 +2827,8 @@ impl<'a> Dispatcher<'a> {
                     // would sit `requested` with no parked entry
                     // behind it and the watcher would spawn a
                     // worker for nothing — remove it, live only: a
-                    // dry run writes nothing, so the file stays
-                    // for inspection. The opencode container goes
+                    // dry run deletes nothing live, so the file
+                    // stays for inspection. The opencode container goes
                     // too: with no parked entry
                     // tracking the detached container, it would
                     // run to completion uncollected. `stop_spawn`
@@ -2932,9 +2903,9 @@ impl<'a> Dispatcher<'a> {
         // recorded (`record_outcome`, per entry with an immediate
         // save), never only here: a batch that aborts mid-way keeps
         // the records for the entries it already processed. In
-        // dry-run the records are not persisted (`record_decision`
-        // is dry-run guarded).
-        // Save the queue (a no-op in dry-run); a failed save is an
+        // dry-run the records persist in the shadow preview.
+        // Save the queue (the shadow store in dry-run); a failed
+        // save is an
         // error (see the doc comment above). The last save in the
         // run: a failed save flushes the retries before returning,
         // because no later flush exists to send them (see
@@ -3797,7 +3768,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dispatch_dry_run_plans_and_changes_nothing() {
+    fn dispatch_dry_run_on_live_store_plans_and_changes_nothing() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
@@ -5592,9 +5563,10 @@ pub(crate) mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        // Live, not dry-run: lock_entry in dry-run returns Ok
-        // without checking contention, so the lock arm never fires
-        // under DryRun::new(true) — the entry would dispatch.
+        // Live, not dry-run: lock_entry dry on the live store
+        // returns Ok without checking contention, so the lock
+        // arm never fires under DryRun::new(true) on this store
+        // — the entry would dispatch.
         let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
@@ -5993,6 +5965,62 @@ pub(crate) mod tests {
         assert_eq!(found.action_intent.as_deref(), Some("file SR for foo"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn landed_gate_dry_shadow_escalates_intent_in_preview() {
+        // On the shadow store the dry landed gate mirrors live:
+        // an unreconciled intent escalates in the preview
+        // (intent retained), and the live file is untouched.
+        let path = tmp_path();
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .lock_entry("foo", "submitter", now_unix(), &live)
+            .unwrap();
+        queue
+            .record_action_intent("foo", "file SR for foo", &live)
+            .unwrap();
+        queue.unlock_entry("foo", &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let live_before = fs::read(&path).unwrap();
+        let dry = DryRun::new(true);
+        let mut queue = Queue::open_for_mode(&path, &dry).unwrap();
+        assert!(queue.is_shadow());
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let gate = FakeGateSource {
+            input: GateInput {
+                landed: true,
+                ..proceed_input("foo")
+            },
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let report = Dispatcher::new(&worker, &config(4, Some(20)), &dry, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "escalated", "preview escalates like live");
+        assert_eq!(found.action_intent.as_deref(), Some("file SR for foo"));
+        assert_eq!(fs::read(&path).unwrap(), live_before, "live untouched");
+        let shadow = format!("{path}.dry-run");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&shadow);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(format!("{shadow}.lock"));
     }
 
     #[test]
@@ -8069,8 +8097,10 @@ pub(crate) mod tests {
         queue.save(&live).unwrap();
         drop(queue);
 
-        // Dry-run: the reset is a would-do only — the entry stays
-        // in_progress in the file and is not dispatched.
+        // Dry on the live store: the reset is a would-do only —
+        // the entry stays in_progress in the file and is not
+        // dispatched. (Dry on the shadow resets the preview;
+        // dispatch still plans, never executes.)
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
@@ -9032,7 +9062,7 @@ pub(crate) mod tests {
             },
         );
         let mut observer = Observer::initialize(&settings, path, &DryRun::new(true)).unwrap();
-        assert!(!observer.path().exists());
+        assert!(observer.path().exists(), "shadow ledger persisted");
         let live = DryRun::new(false);
         let cfg = config(1, None);
         let gate = allow_gate();
@@ -9062,7 +9092,10 @@ pub(crate) mod tests {
                 .dispatch(&mut queue, Some(&mut observer))
                 .is_err()
         );
-        assert!(!observer.path().exists());
+        assert!(
+            !observer.path().exists(),
+            "live dispatch does not recreate shadow"
+        );
     }
 
     #[test]

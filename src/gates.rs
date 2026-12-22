@@ -1683,8 +1683,8 @@ pub fn pool_route(input: &PoolGateInput) -> PoolRoute {
 /// review binds `false` for that half, so the route reads NotReady.
 /// Re-binding replaces the verdicts for the key; a red run drops
 /// the gate stamp, so a later tree binds under a new key and the
-/// old pool stamp is never read again. In dry-run the record is a
-/// would-do and nothing is written.
+/// old pool stamp is never read again. In dry-run the record
+/// lands in the shadow preview only.
 pub fn record_pool_stamp_from_gate(
     queue: &mut Queue,
     entry: &QueueEntry,

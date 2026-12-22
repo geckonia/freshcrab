@@ -123,9 +123,8 @@ use crate::queue::{
     parse_day, sr_filed_in_range, testing_graduation_fingerprint_for, ts_in_range,
 };
 use crate::review_queue::{
-    ActionCapRow, HUMAN_DECISIONS, InstanceScan, ReviewQueue, ReviewRecord,
-    TERMINAL_RETENTION_DAYS, action_cap_rows, cap_reached, enumerate_instances,
-    today_action_usage_at,
+    ActionCapRow, InstanceScan, ReviewQueue, ReviewRecord, TERMINAL_RETENTION_DAYS,
+    action_cap_rows, cap_reached, enumerate_instances, today_action_usage_at,
 };
 pub use crate::status::format_cycle_time;
 use crate::status::{StatusData, present_instance_names};
@@ -397,6 +396,10 @@ pub struct QueueSnapshot {
     pub reserved_sr_slots: usize,
     pub hygiene_watched: HashSet<String>,
     pub snapshot_at: u64,
+    /// True when the snapshot reads the dry-run shadow fork:
+    /// the namespace of the state shown, fixed at startup
+    /// whatever the config gate now says.
+    pub shadow: bool,
 }
 
 impl QueueSnapshot {
@@ -461,6 +464,7 @@ impl QueueSnapshot {
             reserved_sr_slots: queue.reserved_sr_slots(),
             hygiene_watched: queue.hygiene_watched_packages(),
             snapshot_at: now,
+            shadow: queue.is_shadow(),
         }
     }
 }
@@ -542,8 +546,9 @@ pub struct ApiState {
     /// The daemon's startup dry-run override (CLI flag > env
     /// var), fixed for the run: the decide endpoints resolve the
     /// effective dry-run per request as override-or-config (the
-    /// daemon loop's formula), so a decide in dry-run validates
-    /// and reports would-do like the CLI instead of writing.
+    /// daemon loop's formula), so a decide in dry-run records
+    /// into the shadow preview with a `-shadow` label, and a
+    /// mode/namespace mismatch answers 409.
     pub dry_run_override: Option<bool>,
     /// The daemon's startup testing override (CLI flag > env
     /// var), fixed for the run: the config view resolves the
@@ -1000,11 +1005,14 @@ pub(crate) fn operator_queue<'a>(
     queue: &'a Mutex<Queue>,
     queue_path: &str,
     ui_base_url: Option<String>,
+    dry_run: &DryRun,
 ) -> Result<OperatorQueue<'a>, Response> {
     if let Some(guard) = try_lock_queue(queue) {
         return Ok(OperatorQueue::Live(guard));
     }
-    match Queue::open_read(queue_path) {
+    // The disk fork follows the mode: dry-run acts on the
+    // shadow preview, never the live store.
+    match Queue::open_read_for_mode(queue_path, dry_run) {
         Ok(mut disk) => {
             // The disk queue's notifier carries the configured
             // UI base like every other handler's: the caller
@@ -1053,6 +1061,11 @@ where
     F: FnMut(&mut Queue) -> Result<(T, bool), Response>,
 {
     if let Some(mut locked) = try_lock_queue(queue) {
+        // A mode/namespace mismatch (config flipped without
+        // restart) records nothing in either direction.
+        if !locked.namespace_matches(dry_run) {
+            return Err(Response::namespace_mismatch(true));
+        }
         // Stage the act's notifications apart from the daemon's
         // pending set: a refused or unlanded act discards only
         // its own events, and a landed act flushes only its
@@ -1060,7 +1073,7 @@ where
         let daemon_notifier = locked.notifier().clone();
         let staged = daemon_notifier.staging();
         locked.set_notifier(staged.clone());
-        let rollback = (!dry_run.enabled()).then(|| locked.decision_rollback());
+        let rollback = Some(locked.decision_rollback());
         let (value, changed) = match act(&mut locked) {
             Ok(done) => done,
             Err(response) => {
@@ -1092,10 +1105,20 @@ where
         staged.flush_recorded(dry_run);
         locked.set_notifier(daemon_notifier);
         locked.save_promoted_markers(dry_run);
-        if !dry_run.enabled() {
-            refresh_published_snapshot(published, &locked);
-        }
+        refresh_published_snapshot(published, &locked);
         return Ok((value, None));
+    }
+    // The lock is held, so the daemon store's namespace is
+    // read from the published snapshot: a mismatch refuses
+    // instead of landing the act on the other fork beside a
+    // daemon that will never merge it.
+    if published
+        .load()
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.shadow != dry_run.enabled())
+    {
+        return Err(Response::namespace_mismatch(true));
     }
     let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
     match coordinated_disk_action(queue_path, dry_run, notifier, act) {
@@ -3571,6 +3594,20 @@ impl Response {
         )
     }
 
+    /// A 409 for a mutation whose effective mode does not match
+    /// the store namespace (config flipped without restart):
+    /// the decision is refused whole, never recorded into the
+    /// wrong namespace or failed as a 500 save error.
+    pub fn namespace_mismatch(json: bool) -> Self {
+        Self::error(
+            409,
+            "Conflict",
+            json,
+            &Self::json_error_body("dry-run namespace mismatch; restart to change mode"),
+            || "dry-run namespace mismatch; restart to change mode".into(),
+        )
+    }
+
     /// The themed 404 page both 404 constructors answer with
     /// for page requests: the token sheet, lang, viewport and
     /// color-scheme like every other page, never bare HTML.
@@ -4413,7 +4450,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// binding only) and handoff branch
 /// (`record_handoff_decision_outcome_for`), the same save after
 /// a successful act — no new decision kinds, no second path.
-/// The act runs on the live queue when no cycle holds it, else
+/// The act runs on the daemon queue when no cycle holds it, else
 /// through the coordinated disk path with the binding
 /// re-validated on every attempt, so a decide lands during a
 /// cycle instead of refusing for its whole length; the daemon's
@@ -4425,11 +4462,12 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// not `application/json` is refused with 415, before the body
 /// is parsed. The response names the outcome the CLI reports —
 /// `unparked`, `testing-review-approved`, `forward-approved`,
-/// `recorded`, `graduated`, `graduation-recorded` (or
-/// `would-record` / `would-graduate` /
-/// `would-record-graduation` in dry-run, where the decision
-/// validates but nothing is written) — plus whether it was
-/// recorded and the next-cycle bound. A direct fingerprint
+/// `recorded`, `graduated`, `graduation-recorded` (in dry-run on
+/// the shadow store: `recorded-shadow` / `graduated-shadow` /
+/// `graduation-recorded-shadow`, recorded in the preview fork
+/// only; a namespace mismatch — config flipped without restart —
+/// is 409 and records nothing) — plus whether it was recorded
+/// and the next-cycle bound. A direct fingerprint
 /// decide for a package with nothing to decide on is 404; a
 /// revision-bound decide whose viewed entry no longer resolves
 /// is 409 `stale decision` (the question changed since it was
@@ -4482,9 +4520,8 @@ fn handle_decide(
         return Response::bad_request(true);
     };
     // The effective dry-run is the daemon loop's formula
-    // (override-or-config): the recorders gate on it, so a
-    // dry-run decision validates and reports would-do like the
-    // CLI instead of writing.
+    // (override-or-config); the store namespace is authority:
+    // dry-run records into the shadow fork, never live.
     let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
     let revision_bound = matches!(binding, DecideBinding::DecisionRevision(_));
     // The published snapshot is the viewed state the revision
@@ -4599,9 +4636,9 @@ fn handle_decide(
                     Ok(graduated) => {
                         if dry_run.enabled() {
                             if act_decision.trim().eq_ignore_ascii_case("approve") {
-                                "would-graduate"
+                                "graduated-shadow"
                             } else {
-                                "would-record-graduation"
+                                "graduation-recorded-shadow"
                             }
                         } else if graduated {
                             "graduated"
@@ -4627,7 +4664,7 @@ fn handle_decide(
                 ) {
                     Ok(outcome) => {
                         if dry_run.enabled() {
-                            "would-record"
+                            "recorded-shadow"
                         } else {
                             outcome.label()
                         }
@@ -4642,23 +4679,18 @@ fn handle_decide(
                     }
                 }
             };
-            Ok((
-                (outcome.to_string(), fingerprint, decision_revision),
-                !dry_run.enabled(),
-            ))
+            Ok(((outcome.to_string(), fingerprint, decision_revision), true))
         },
     );
     let ((outcome, fingerprint, decision_revision), disk) = match result {
         Ok(done) => done,
         Err(response) => return response,
     };
-    // The save landed: refresh the published snapshot so the next
-    // GET reads the decision back instead of the pre-decision
-    // publication. In dry-run nothing was recorded, so the
-    // publication already matches.
-    if !dry_run.enabled()
-        && let Some((before, after)) = &disk
-    {
+    // The save landed (live, or the shadow fork in dry-run):
+    // overlay the touched rows onto the published snapshot so
+    // the next GET reads the decision back instead of the
+    // pre-decision publication.
+    if let Some((before, after)) = &disk {
         overlay_published_entry(published, before, after, &package, instance.as_deref());
         // A forward-approved decide lands on a review
         // record, not an entry: overlay that record too.
@@ -4675,17 +4707,12 @@ fn handle_decide(
             );
         }
     }
-    let recorded = !dry_run.enabled();
+    let recorded = true;
     audit_log_success(format!(
-        "freshcrab-api: decide {}: {} ({outcome}) from {remote_str} via {}{}",
+        "freshcrab-api: decide {}: {} ({outcome}) from {remote_str} via {}",
         sanitize_for_log(&package),
         sanitize_for_log(&decision),
-        auth.label(),
-        if recorded {
-            ""
-        } else {
-            " (dry-run: not recorded)"
-        }
+        auth.label()
     ));
     // Echo the binding the caller presented, never the raw
     // fingerprint a revision-bound decide resolved to.
@@ -4750,11 +4777,10 @@ fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String, Opti
 /// anything else is a 400, and a record that does not exist is
 /// a 404, like the CLI's "no review record" exit. Auth (§2.7),
 /// content type, and the audit line follow the decide endpoint.
-/// `record_human_decision` has no dry-run gate — it mutates
-/// unconditionally, and the CLI is safe only because the
-/// process exits — so in dry-run this handler validates without
-/// calling it: the daemon's in-memory queue lives on, and a
-/// would-do must not move it.
+/// `record_human_decision` mutates the store it is given, so
+/// dry-run calls it only on the shadow fork; a namespace
+/// mismatch (config flipped without restart) is 409 and
+/// records nothing.
 #[allow(clippy::too_many_arguments)]
 fn handle_review_decide(
     request: &HttpRequest,
@@ -4835,29 +4861,9 @@ fn handle_review_decide(
                     return Err(Response::stale_decision(true));
                 }
             }
-            if dry_run.enabled() {
-                // Validate without mutating (see the doc comment):
-                // the decision vocabulary is the recorder's, and
-                // the record must exist — a would-do for a missing
-                // record errors like the live path.
-                if !HUMAN_DECISIONS.contains(&act_decision.as_str()) {
-                    audit_detail(format!(
-                        "review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
-                        sanitize_for_log(&act_reference),
-                        sanitize_for_log(&act_instance),
-                        sanitize_for_log(&act_decision),
-                        HUMAN_DECISIONS.join(", ")
-                    ));
-                    return Err(Response::bad_request(true));
-                }
-                let exists = ReviewQueue::new(locked)
-                    .find(&act_instance, &act_reference)
-                    .is_some();
-                if !exists {
-                    return Err(Response::not_found(true));
-                }
-                return Ok((false, false));
-            }
+            // Dry-run records on the shadow fork like the CLI;
+            // the namespace gate in `coordinated_mutation`
+            // already refused a mismatched store.
             let mut records = ReviewQueue::new(locked);
             match records.record_human_decision(&act_instance, &act_reference, &act_decision) {
                 Ok(true) => {
@@ -4889,10 +4895,10 @@ fn handle_review_decide(
         sanitize_for_log(&reference),
         sanitize_for_log(&instance),
         sanitize_for_log(&decision),
-        if recorded {
-            "recorded"
+        if dry_run.enabled() {
+            "recorded-shadow"
         } else {
-            "would-record, dry-run: not recorded"
+            "recorded"
         },
         auth.label()
     ));
@@ -4900,10 +4906,10 @@ fn handle_review_decide(
         instance,
         reference,
         decision,
-        outcome: if recorded {
-            "recorded".to_string()
+        outcome: if dry_run.enabled() {
+            "recorded-shadow".to_string()
         } else {
-            "would-record".to_string()
+            "recorded".to_string()
         },
         recorded,
         dry_run: dry_run.enabled(),
@@ -6954,11 +6960,21 @@ pub fn state_dto(
             poll_interval_seconds: config.planner.poll_interval_seconds,
             testing_graduate_after: config.testing_graduate_after,
             priority_overrides: config.priority_overrides.clone(),
-            dry_run: effective_dry_run(dry_run_override, config.dry_run),
+            // The namespace of the state shown, not the config
+            // value: after a refused dry-off flip the snapshot
+            // is still the shadow preview, and after a dry-on
+            // reload over a live store it is still the live
+            // fork until a restart into the shadow namespace.
+            dry_run: snapshot.shadow,
             report_only: config.report_only,
             testing: effective_testing(testing_override, config.testing),
+            // The operating gate, not the namespace: a dry-on
+            // reload over a live store serves `dry-run` here
+            // while `dry_run` above still labels the live
+            // snapshot, and a shadow snapshot never serves a
+            // mode more live than dry-run.
             mode: config.operating_mode(
-                effective_dry_run(dry_run_override, config.dry_run),
+                effective_dry_run(dry_run_override, config.dry_run) || snapshot.shadow,
                 effective_testing(testing_override, config.testing),
             ),
         },
@@ -7103,7 +7119,13 @@ pub fn route_api(
             Response::json(&state)
         }
         "/api/metrics" => Response::json(&dashboard.efficiency_metrics),
-        "/api/entry-view" => handle_entry_view(snapshot, request, config, controls_enabled, queue),
+        "/api/entry-view" => handle_entry_view(
+            snapshot,
+            request,
+            config,
+            controls_enabled && !snapshot.shadow,
+            queue,
+        ),
         "/api/worker-log" => item_log::handle_initial(snapshot, request),
         "/api/queue" => {
             let query = ListQuery::from_query(&request.query);
@@ -7491,6 +7513,7 @@ mod tests {
         nine.updated_at = "900".to_string();
 
         QueueSnapshot {
+            shadow: false,
             entries: vec![alpha, beta, gamma, delta, epsilon, zeta, nine],
             reviews: vec![one, two, three, four, five, six, seven, eight],
             check_instance: None,
@@ -7869,43 +7892,50 @@ mod tests {
             ],
         );
 
-        // Review-decide, dry-run then live on the same record.
+        // Review-decide: a namespace mismatch is 409, then live
+        // records on the same record.
         let (queue, _dir, _path) = decide_test_queue();
-        for (dry_run_override, outcome, recorded) in [
-            (Some(true), "would-record", false),
-            (None, "recorded", true),
-        ] {
-            let response = route_decide_test(
-                &post_decide(
-                    "/api/review-decide",
-                    r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
-                ),
-                &queue,
-                &live_config(),
-                dry_run_override,
-                Some(loopback_addr()),
-            );
-            assert_eq!(response.status, 200, "{}", response.body);
-            let dto: ReviewDecideResponse = serde_json::from_str(&response.body).unwrap();
-            assert_eq!(dto.instance, "default");
-            assert_eq!(dto.reference, "obs:9");
-            assert_eq!(dto.decision, "approved");
-            assert_eq!(dto.outcome, outcome);
-            assert_eq!(dto.recorded, recorded);
-            assert_eq!(dto.dry_run, !recorded);
-            assert_exact_keys(
-                &serde_json::from_str(&response.body).unwrap(),
-                &[
-                    "instance",
-                    "reference",
-                    "decision",
-                    "outcome",
-                    "recorded",
-                    "dry_run",
-                    "next_cycle_within_secs",
-                ],
-            );
-        }
+        let response = route_decide_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+            &queue,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        let response = route_decide_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let dto: ReviewDecideResponse = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(dto.instance, "default");
+        assert_eq!(dto.reference, "obs:9");
+        assert_eq!(dto.decision, "approved");
+        assert_eq!(dto.outcome, "recorded");
+        assert!(dto.recorded);
+        assert!(!dto.dry_run);
+        assert_exact_keys(
+            &serde_json::from_str(&response.body).unwrap(),
+            &[
+                "instance",
+                "reference",
+                "decision",
+                "outcome",
+                "recorded",
+                "dry_run",
+                "next_cycle_within_secs",
+            ],
+        );
 
         // The error body every /api/* refusal serves.
         let response = route_decide_test(
@@ -9182,7 +9212,8 @@ mod tests {
         audit_request_end();
         // Decide save failure: the queue store path is a
         // directory. Review-decide failure: an invalid
-        // decision word the recorder refuses.
+        // decision word the recorder refuses (live mode: a dry
+        // call on this live store is a namespace mismatch).
         let (queue, _dir, queue_path) = decide_test_queue();
         std::fs::remove_file(&queue_path).unwrap();
         std::fs::create_dir(&queue_path).unwrap();
@@ -9196,7 +9227,7 @@ mod tests {
             (
                 "/api/review-decide",
                 r#"{"instance":"default","reference":"obs:9","decision":"bogus"}"#,
-                Some(true),
+                None,
                 400,
             ),
         ] {
@@ -9490,6 +9521,7 @@ mod tests {
             })
             .collect();
         let snapshot = QueueSnapshot {
+            shadow: false,
             entries,
             reviews: vec![],
             check_instance: None,
@@ -10372,10 +10404,32 @@ mod tests {
         crate::test_support::TestTempDir,
         std::path::PathBuf,
     ) {
+        decide_test_queue_in(false)
+    }
+
+    fn decide_test_queue_shadow() -> (
+        Mutex<Queue>,
+        crate::test_support::TestTempDir,
+        std::path::PathBuf,
+    ) {
+        decide_test_queue_in(true)
+    }
+
+    fn decide_test_queue_in(
+        shadow: bool,
+    ) -> (
+        Mutex<Queue>,
+        crate::test_support::TestTempDir,
+        std::path::PathBuf,
+    ) {
         let dir = crate::test_support::test_tempdir().unwrap();
-        let path = dir.path().join("queue.json");
+        let path = dir.path().join(if shadow {
+            "queue.json.dry-run"
+        } else {
+            "queue.json"
+        });
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
-        let dry_run = DryRun::new(false);
+        let dry_run = DryRun::new(shadow);
         let mut esc = test_entry("esc-pkg", UpdateKind::Routine);
         esc.status = "escalated".to_string();
         esc.escalation_reason = Some("content silence".to_string());
@@ -10405,9 +10459,10 @@ mod tests {
     }
 
     /// A config with dry-run off, for the live decide tests:
-    /// `Config::default()` is dry-run (mutations need `--live`),
-    /// so the canned config would turn every live test into a
-    /// would-do. The dry-run tests pass the override instead.
+    /// `Config::default()` is dry-run (live mutations need
+    /// `--live`), so the canned config would turn every live
+    /// test into a shadow record. The dry-run tests pass the
+    /// override instead.
     fn live_config() -> Config {
         let mut config = canned_config();
         config.dry_run = false;
@@ -11114,12 +11169,21 @@ mod tests {
         let (queue, _dir, path) = decide_test_queue();
         let config = live_config();
         assert!(matches!(
-            operator_queue(&queue, path.to_str().unwrap(), config.ui_base_url.clone()),
+            operator_queue(
+                &queue,
+                path.to_str().unwrap(),
+                config.ui_base_url.clone(),
+                &DryRun::new(false),
+            ),
             Ok(locked) if locked.is_live()
         ));
         let _held = queue.lock().unwrap();
-        let Ok(disk) = operator_queue(&queue, path.to_str().unwrap(), config.ui_base_url.clone())
-        else {
+        let Ok(disk) = operator_queue(
+            &queue,
+            path.to_str().unwrap(),
+            config.ui_base_url.clone(),
+            &DryRun::new(false),
+        ) else {
             panic!("disk queue opens while the lock is held");
         };
         assert!(!disk.is_live());
@@ -11208,7 +11272,8 @@ mod tests {
 
     #[test]
     fn review_decide_dry_run_does_not_overlay_snapshot() {
-        // A dry-run review decide during a cycle records nothing:
+        // A dry-run review decide against a live daemon during a
+        // cycle is a namespace mismatch: it records nothing and
         // the snapshot record keeps its cycle progress instead of
         // being replaced by the unmutated disk record.
         let (state, _dir, _path) = decide_test_state();
@@ -11235,7 +11300,12 @@ mod tests {
             Some(true),
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.status, 409, "{}", response.body);
+        assert!(
+            response.body.contains("namespace mismatch"),
+            "{}",
+            response.body
+        );
         let published = state.read_published().unwrap();
         let record = published
             .snapshot
@@ -11244,6 +11314,45 @@ mod tests {
             .find(|record| record.reference == "obs:9")
             .unwrap();
         assert_eq!(record.human_decision.as_deref(), Some("cycle-progress"));
+    }
+
+    #[test]
+    fn decide_dry_run_lands_on_shadow_disk_when_queue_locked() {
+        // A dry-run decide while a shadow cycle holds the lock
+        // records through the coordinated disk path into the
+        // shadow fork: outcome labelled `-shadow`, the live
+        // sibling never created, and the published snapshot
+        // overlays the decision for read-back.
+        let (queue, _dir, shadow_path) = decide_test_queue_shadow();
+        let live_path = shadow_path.with_file_name("queue.json");
+        let state = seed_state(queue, &live_path);
+        let _held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &state,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "recorded-shadow");
+        assert_eq!(body["recorded"], true);
+        assert!(!live_path.exists(), "live store must not be created");
+        let shadow = Queue::open_read(shadow_path.to_str().unwrap()).unwrap();
+        assert!(shadow.find("esc-pkg").unwrap().handoff_decision.is_some());
+        let published = state.read_published().unwrap();
+        assert!(published.snapshot.shadow);
+        let entry = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.package == "esc-pkg")
+            .unwrap();
+        assert!(entry.handoff_decision.is_some());
     }
 
     #[test]
@@ -12448,6 +12557,7 @@ mod tests {
             &queue,
             path.to_str().unwrap(),
             Some("https://freshcrab.lab.example".to_string()),
+            &DryRun::new(false),
         ) else {
             panic!("disk queue opens while the lock is held");
         };
@@ -12558,7 +12668,7 @@ mod tests {
     }
 
     #[test]
-    fn decide_dry_run_reports_would_do_and_writes_nothing() {
+    fn decide_namespace_mismatch_is_409_and_writes_nothing() {
         let (queue, _dir, path) = decide_test_queue();
         let response = route_decide_test(
             &post_decide(
@@ -12570,11 +12680,7 @@ mod tests {
             Some(true),
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 200);
-        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(body["outcome"], "would-record");
-        assert_eq!(body["recorded"], false);
-        assert_eq!(body["dry_run"], true);
+        assert_eq!(response.status, 409, "{}", response.body);
         // Unchanged in memory and on disk.
         let locked = lock_queue(&queue);
         let entry = locked.find("esc-pkg").unwrap();
@@ -12588,11 +12694,11 @@ mod tests {
     }
 
     #[test]
-    fn decide_config_dry_run_reports_would_do() {
+    fn decide_config_dry_run_records_into_shadow() {
         // The canned config is dry-run and no override is given,
-        // so the effective dry-run comes from the config: the
-        // decision validates but writes nothing.
-        let (queue, _dir, _path) = decide_test_queue();
+        // so the effective dry-run comes from the config: on the
+        // shadow store the decision records into the preview.
+        let (queue, _dir, path) = decide_test_queue_shadow();
         let response = route_decide_test(
             &post_decide(
                 "/api/decide",
@@ -12603,17 +12709,23 @@ mod tests {
             None,
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 200);
+        assert_eq!(response.status, 200, "{}", response.body);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(body["outcome"], "would-record");
-        assert_eq!(body["recorded"], false);
+        assert_eq!(body["outcome"], "recorded-shadow");
+        assert_eq!(body["recorded"], true);
+        assert_eq!(body["dry_run"], true);
         let locked = lock_queue(&queue);
-        assert_eq!(locked.find("esc-pkg").unwrap().status, "escalated");
+        assert!(locked.find("esc-pkg").unwrap().handoff_decision.is_some());
+        drop(locked);
+        // The live sibling was never created.
+        assert!(!path.with_file_name("queue.json").exists());
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(reread.find("esc-pkg").unwrap().handoff_decision.is_some());
     }
 
     #[test]
-    fn decide_dry_run_graduation_reports_would_graduate() {
-        let (queue, _dir, _path) = decide_test_queue();
+    fn decide_dry_run_graduation_records_into_shadow() {
+        let (queue, _dir, _path) = decide_test_queue_shadow();
         let response = route_decide_test(
             &post_decide(
                 "/api/decide",
@@ -12624,12 +12736,12 @@ mod tests {
             Some(true),
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 200);
+        assert_eq!(response.status, 200, "{}", response.body);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(body["outcome"], "would-graduate");
-        assert_eq!(body["recorded"], false);
+        assert_eq!(body["outcome"], "graduated-shadow");
+        assert_eq!(body["recorded"], true);
         let locked = lock_queue(&queue);
-        assert!(!locked.find("grad-pkg").unwrap().testing_graduated);
+        assert!(locked.find("grad-pkg").unwrap().testing_graduated);
     }
 
     #[test]
@@ -13971,10 +14083,9 @@ mod tests {
     }
 
     #[test]
-    fn decide_dry_run_does_not_refresh_the_published_queue() {
-        // A dry-run decision records nothing, so the publication
-        // must keep the pre-decision state: the refresh runs only
-        // after a live save.
+    fn decide_namespace_mismatch_does_not_refresh_the_published_queue() {
+        // A mismatched decision records nothing, so the
+        // publication must keep the pre-decision state.
         let (state, _dir, _path) = decide_test_state();
         let response = route_decide_published_test(
             &post_decide(
@@ -13986,9 +14097,7 @@ mod tests {
             Some(true),
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 200);
-        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(body["outcome"], "would-record");
+        assert_eq!(response.status, 409, "{}", response.body);
         let published = state.read_published().expect("published state");
         let entry = published
             .snapshot
@@ -14021,11 +14130,9 @@ mod tests {
     }
 
     #[test]
-    fn review_decide_dry_run_overlong_invalid_decision_is_400() {
-        // An overlong decision with an embedded newline must not
-        // forge a log line or bypass the 500-char cap: the dry-run
-        // invalid-decision log sanitizes the decision like every
-        // other request-fed log site.
+    fn review_decide_namespace_mismatch_is_409_before_validation() {
+        // The mismatch refusal precedes decision validation: an
+        // overlong decision is refused whole, never logged.
         let (queue, _dir, _path) = decide_test_queue();
         let decision = format!("x{}", "y\n".repeat(30000));
         let body = format!(
@@ -14039,7 +14146,7 @@ mod tests {
             Some(true),
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 400);
+        assert_eq!(response.status, 409, "{}", response.body);
         let locked = lock_queue(&queue);
         let record = locked.find_review("default", "obs:9").unwrap();
         assert_ne!(record.status, "terminal");
@@ -14063,7 +14170,7 @@ mod tests {
     }
 
     #[test]
-    fn review_decide_dry_run_writes_nothing() {
+    fn review_decide_namespace_mismatch_writes_nothing() {
         let (queue, _dir, path) = decide_test_queue();
         let response = route_decide_test(
             &post_decide(
@@ -14075,13 +14182,8 @@ mod tests {
             Some(true),
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 200);
-        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(body["outcome"], "would-record");
-        assert_eq!(body["recorded"], false);
-        // The recorder has no dry-run gate, so the handler must
-        // not call it: the record is untouched in memory and on
-        // disk.
+        assert_eq!(response.status, 409, "{}", response.body);
+        // The record is untouched in memory and on disk.
         let locked = lock_queue(&queue);
         let record = locked.find_review("default", "obs:9").unwrap();
         assert_ne!(record.status, "terminal");
@@ -14091,6 +14193,60 @@ mod tests {
         let record = reread.find_review("default", "obs:9").unwrap();
         assert_ne!(record.status, "terminal");
         assert!(record.human_decision.is_none());
+    }
+
+    #[test]
+    fn review_decide_dry_run_records_into_shadow() {
+        let (queue, _dir, path) = decide_test_queue_shadow();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+            &queue,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "recorded-shadow");
+        assert_eq!(body["recorded"], true);
+        assert_eq!(body["dry_run"], true);
+        assert!(!path.with_file_name("queue.json").exists());
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(
+            reread
+                .find_review("default", "obs:9")
+                .unwrap()
+                .human_decision
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn run_control_on_shadow_store_is_namespace_mismatch_409() {
+        // Effective live (live config, no override) against a
+        // shadow store: config flipped without restart.
+        let (queue, _dir, _path) = decide_test_queue_shadow();
+        let mut config = live_config();
+        config.report_only = false;
+        let response = route_decide_test(
+            &post_decide(
+                "/api/item/cancel",
+                r#"{"instance":"","package":"esc-pkg","expected_run_id":"run-1","expected_generation":1}"#,
+            ),
+            &queue,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        assert!(
+            response.body.contains("namespace mismatch"),
+            "{}",
+            response.body
+        );
     }
 
     #[test]
@@ -17276,6 +17432,55 @@ mod tests {
     }
 
     #[test]
+    fn api_state_labels_namespace_and_operating_mode_separately() {
+        // Dry-on reload over a live store: the snapshot is
+        // still the live fork (`dry_run: false`) while the
+        // operating gate already serves `dry-run`. The mirror
+        // (shadow snapshot, config flipped live) never serves
+        // a mode more live than dry-run either.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue =
+            Mutex::new(Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        for (shadow, config_dry_run, expected_namespace, expected_mode) in [
+            (false, true, false, "dry-run"),
+            (true, false, true, "dry-run"),
+            (false, false, false, "live"),
+        ] {
+            let mut snapshot = canned_snapshot();
+            snapshot.shadow = shadow;
+            let dashboard = dashboard_for(&snapshot, &canned_budget());
+            let config = Config {
+                dry_run: config_dry_run,
+                report_only: false,
+                testing: false,
+                ..canned_config()
+            };
+            let panel = BudgetPanel::from_snapshots(&dashboard, &config, None);
+            let response = route_api(
+                &get("/api/state"),
+                &dashboard,
+                &panel,
+                &config,
+                None,
+                &mut ScanCache::default(),
+                "config.yaml",
+                &queue,
+                dir.path().join("queue.json").to_str().unwrap(),
+                &published,
+                None,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(response.status, 200);
+            let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(state.config_view.dry_run, expected_namespace);
+            assert_eq!(state.config_view.mode.label(), expected_mode);
+        }
+    }
+
+    #[test]
     fn scan_cache_reuses_the_scan_when_the_config_file_is_missing() {
         let mut cache = ScanCache::default();
         let first = cache.current_with(None).unwrap();
@@ -17363,6 +17568,7 @@ mod tests {
         e2.updated_at = (day1 + 100).to_string();
 
         QueueSnapshot {
+            shadow: false,
             entries: vec![e1, e2],
             reviews: vec![a, b, c, old],
             check_instance: None,
@@ -17406,6 +17612,7 @@ mod tests {
             day_start(now)
         ));
         let snapshot = QueueSnapshot {
+            shadow: false,
             entries: vec![],
             reviews: vec![record],
             check_instance: None,
@@ -17629,6 +17836,7 @@ mod tests {
         filed.self_filed = true;
         filed.cooldown_until = Some((day0 + 50).to_string());
         let snapshot = QueueSnapshot {
+            shadow: false,
             entries: vec![],
             reviews: vec![never_filed, hotfix, filed],
             check_instance: None,
@@ -17677,6 +17885,7 @@ mod tests {
         // List vs totals: the reviewed list over the day matches
         // the stats over the same day exactly.
         let snapshot = QueueSnapshot {
+            shadow: false,
             entries: vec![],
             reviews: vec![bare, decided],
             check_instance: None,
@@ -17774,6 +17983,7 @@ mod tests {
         forward_only.self_filed_id = Some("1400002".to_string());
         forward_only.self_filed_at = Some((day0 + 7200).to_string());
         let snapshot = QueueSnapshot {
+            shadow: false,
             entries: vec![with_id, no_id, gitea],
             reviews: vec![forward, forward_only],
             check_instance: None,
@@ -17801,6 +18011,7 @@ mod tests {
         record.escalated_at = Some((day0 + 7200).to_string());
         record.escalation_reason = Some("needs a human".to_string());
         let snapshot = QueueSnapshot {
+            shadow: false,
             entries: vec![entry],
             reviews: vec![record],
             check_instance: None,
@@ -17884,6 +18095,7 @@ mod tests {
     #[test]
     fn activity_stats_empty_range_is_zero() {
         let snapshot = QueueSnapshot {
+            shadow: false,
             entries: vec![],
             reviews: vec![],
             check_instance: None,
@@ -18241,6 +18453,9 @@ mod tests {
     #[test]
     fn api_state_serves_the_published_dto_scrubbed_and_redacted() {
         let mut snapshot = canned_snapshot();
+        // Shadow snapshot: the DTO labels the namespace shown,
+        // even though the route override/config could flip.
+        snapshot.shadow = true;
         snapshot.entries[0].spawn_record = Some(crate::queue::SpawnRecord {
             build_target: None,
             dispatch_charge: None,

@@ -45,10 +45,11 @@
 //! live SR for an update that never happened would file a bogus request,
 //! so the pipeline stops and escalates instead.
 //!
-//! Dry-run / live boundary: every mutating step goes through the single
-//! dry-run guard (`DryRun::allow`). In dry-run the worker logs the full
-//! plan and the exact SR payload and files nothing; the queue entry
-//! stays `pending`. In live mode (only reachable with a live executor)
+//! Dry-run / live boundary: external steps go through
+//! `DryRun::allow`, state mutations through the shadow state
+//! gate. In dry-run the worker logs the full plan and the exact
+//! SR payload and files nothing; the shadow queue entry stays
+//! `pending`. In live mode (only reachable with a live executor)
 //! the worker records the gate run for the completed plan and hands
 //! the filing to the submitter queue (`ReadyToFile`): the worker
 //! never files inline. The submitter files it, after re-checking
@@ -1518,9 +1519,9 @@ pub trait UpdateExecutor {
     /// cannot report progress must not keep mutating — the lock may
     /// have been reclaimed mid-run, and the next step would run on
     /// an assignment the daemon no longer believes is held. In
-    /// dry-run the store call logs the would-do and writes nothing,
-    /// so the shipped executor's reports show up in the dry-run
-    /// plan. The live executor reports through the same surface,
+    /// dry-run the store call records into the shadow preview,
+    /// so the shipped executor's reports show up in the preview.
+    /// The live executor reports through the same surface,
     /// via the `freshcrab heartbeat` CLI (see `worker/brief.md`).
     ///
     /// `handoff` is the re-spawn context: the record the worker
@@ -12790,8 +12791,9 @@ mod tests {
     #[test]
     fn run_dry_run_reports_progress_per_step() {
         // The worker wires the executor's reports to the entry's
-        // lock: in dry-run the store calls log the would-do, one
-        // per step boundary reached.
+        // lock: dry on the live test store logs the would-do,
+        // one per step boundary reached. (Dry on the shadow
+        // heartbeats the preview lock.)
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;

@@ -1110,6 +1110,32 @@ pub struct Observer {
     /// Set when a ledger save fails: the observer can no longer
     /// prove the spend it records, so later checks fail closed.
     degraded: Option<BudgetError>,
+    /// Dry writer ownership: held for the observer's lifetime by
+    /// `initialize_for_writer` in dry-run, taken before the shadow
+    /// reseed so a second dry writer fails instead of clobbering
+    /// a running daemon's shadow spend. Live writers rely on the
+    /// guarded CAS save and hold no lock.
+    writer_lock: Option<std::fs::File>,
+}
+
+/// The budget error for a ledger whose presence refuses an
+/// absence decision (see `crate::atomic::verified_state_file_presence`).
+fn budget_ledger_refusal(path: &Path, refusal: crate::atomic::FilePresenceRefusal) -> BudgetError {
+    use crate::atomic::FilePresenceRefusal;
+    match refusal {
+        FilePresenceRefusal::NotRegular => BudgetError(format!(
+            "budget ledger {} is not a regular file (refusing to run unbounded)",
+            path.display()
+        )),
+        FilePresenceRefusal::Unresolvable => BudgetError(format!(
+            "budget ledger {} does not resolve to a regular file (refusing to run unbounded)",
+            path.display()
+        )),
+        FilePresenceRefusal::Unverifiable(e) => BudgetError(format!(
+            "cannot inspect budget ledger {}: {e}",
+            path.display()
+        )),
+    }
 }
 
 impl Observer {
@@ -1124,6 +1150,84 @@ impl Observer {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join(BUDGET_LEDGER_FILE),
             _ => PathBuf::from(BUDGET_LEDGER_FILE),
         }
+    }
+
+    /// Ledger path for the resolved mode: dry-run uses the shadow
+    /// sibling of the configured/default live ledger.
+    pub fn ledger_path_for_mode(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry: bool,
+    ) -> PathBuf {
+        let live = Self::ledger_path(settings, queue_path);
+        if dry {
+            crate::dry_run::shadow_path(&live)
+        } else {
+            live
+        }
+    }
+
+    /// Whether this observer persists to the dry-run shadow.
+    pub fn is_shadow(&self) -> bool {
+        crate::dry_run::is_shadow_path(&self.ledger_path)
+    }
+
+    fn validate_live_ledger(
+        settings: &ObserverSettings,
+        queue_path: &str,
+    ) -> Result<PathBuf, BudgetError> {
+        let live = Self::ledger_path(settings, queue_path);
+        crate::dry_run::validate_live_path(&live, "budget ledger").map_err(BudgetError)?;
+        Ok(live)
+    }
+
+    fn read_for_mode(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry: bool,
+    ) -> Result<(Self, bool), BudgetError> {
+        let live = Self::validate_live_ledger(settings, queue_path)?;
+        if dry {
+            crate::dry_run::seed_shadow(&live, false).map_err(BudgetError)?;
+        }
+        let path = Self::ledger_path_for_mode(settings, queue_path, dry);
+        Self::read_at(settings, &path)
+    }
+
+    /// Read-only namespace read (status): dry reads the shadow
+    /// ledger, or the live ledger in memory as the preview seed
+    /// when no shadow exists yet. Writes nothing.
+    fn read_for_mode_readonly(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry: bool,
+    ) -> Result<(Self, bool), BudgetError> {
+        let live = Self::validate_live_ledger(settings, queue_path)?;
+        if dry {
+            let shadow = crate::dry_run::shadow_path(&live);
+            // Only verified absence of the shadow previews the
+            // live seed: a shadow symlink refuses — dangling
+            // or aliasing the live ledger, it is not the
+            // preview — instead of previewing live spend as
+            // shadow, and a dangling live ledger refuses
+            // instead of reading as no seed.
+            match crate::atomic::verified_state_file_presence(&shadow) {
+                Ok(crate::atomic::FilePresence::Regular) => {
+                    return Self::read_at(settings, &shadow);
+                }
+                Ok(crate::atomic::FilePresence::VerifiedAbsent) => {}
+                Err(refusal) => return Err(budget_ledger_refusal(&shadow, refusal)),
+            }
+            match crate::atomic::verified_state_file_presence(&live) {
+                Ok(crate::atomic::FilePresence::Regular) => {
+                    return Self::read_at_as(settings, &shadow, &live);
+                }
+                Ok(crate::atomic::FilePresence::VerifiedAbsent) => {}
+                Err(refusal) => return Err(budget_ledger_refusal(&live, refusal)),
+            }
+            return Self::read_at(settings, &shadow);
+        }
+        Self::read_at(settings, &live)
     }
 
     /// Read the ledger at the resolved path and roll it over in
@@ -1141,26 +1245,55 @@ impl Observer {
     /// the parse succeeded, so they name the bytes just adopted —
     /// the guarded save compares the live file against them.
     fn read_at(settings: &ObserverSettings, path: &Path) -> Result<(Self, bool), BudgetError> {
-        let text = fs::read_to_string(path).map_err(|e| {
+        Self::read_at_as(settings, path, path)
+    }
+
+    /// Read the ledger bytes at `source` as the ledger at `path`:
+    /// the status preview fallback. Errors name the source read.
+    fn read_at_as(
+        settings: &ObserverSettings,
+        path: &Path,
+        source: &Path,
+    ) -> Result<(Self, bool), BudgetError> {
+        // A non-regular or dangling ledger (a FIFO would block
+        // the read) fails closed, like an unreadable one.
+        match crate::atomic::verified_state_file_presence(source) {
+            Ok(crate::atomic::FilePresence::Regular) => {}
+            Ok(crate::atomic::FilePresence::VerifiedAbsent) => {
+                return Err(BudgetError(format!(
+                    "cannot read budget ledger {}: {} (refusing to run unbounded)",
+                    source.display(),
+                    std::io::Error::from(std::io::ErrorKind::NotFound)
+                )));
+            }
+            Err(crate::atomic::FilePresenceRefusal::Unverifiable(e)) => {
+                return Err(BudgetError(format!(
+                    "cannot read budget ledger {}: {e} (refusing to run unbounded)",
+                    source.display()
+                )));
+            }
+            Err(refusal) => return Err(budget_ledger_refusal(source, refusal)),
+        }
+        let text = fs::read_to_string(source).map_err(|e| {
             BudgetError(format!(
                 "cannot read budget ledger {}: {e} (refusing to run unbounded)",
-                path.display()
+                source.display()
             ))
         })?;
         let ledger: BudgetLedger = serde_json::from_str(&text).map_err(|e| {
             BudgetError(format!(
                 "invalid budget ledger {}: {e} (refusing to run unbounded)",
-                path.display()
+                source.display()
             ))
         })?;
         if ledger.version != BUDGET_LEDGER_VERSION {
             return Err(BudgetError(format!(
                 "unsupported budget ledger version {} in {} (expected {BUDGET_LEDGER_VERSION})",
                 ledger.version,
-                path.display()
+                source.display()
             )));
         }
-        let loaded_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let loaded_mtime = std::fs::metadata(source).and_then(|m| m.modified()).ok();
         let loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
         let mut observer = Observer {
             settings: settings.clone(),
@@ -1172,14 +1305,10 @@ impl Observer {
             degraded: None,
             loaded_mtime,
             loaded_hash,
+            writer_lock: None,
         };
         let rolled_over = observer.maybe_rollover()?;
         Ok((observer, rolled_over))
-    }
-
-    fn read(settings: &ObserverSettings, queue_path: &str) -> Result<(Self, bool), BudgetError> {
-        let path = Self::ledger_path(settings, queue_path);
-        Self::read_at(settings, &path)
     }
 
     /// Reload the ledger from disk, keeping the settings,
@@ -1215,7 +1344,8 @@ impl Observer {
         dry_run: &DryRun,
     ) -> Result<Self, BudgetError> {
         for _attempt in 1..=2 {
-            let (mut observer, rolled_over) = Self::read(settings, queue_path)?;
+            let (mut observer, rolled_over) =
+                Self::read_for_mode(settings, queue_path, dry_run.enabled())?;
             if !rolled_over {
                 return Ok(observer);
             }
@@ -1231,7 +1361,7 @@ impl Observer {
         // Two races in a row: return a fresh read — the disk
         // ledger is current by now, and the next record persists
         // any rollover still only in memory.
-        Self::read(settings, queue_path).map(|(observer, _)| observer)
+        Self::read_for_mode(settings, queue_path, dry_run.enabled()).map(|(observer, _)| observer)
     }
 
     /// Load the ledger for a read-only view (status): the same read
@@ -1244,7 +1374,18 @@ impl Observer {
         settings: &ObserverSettings,
         queue_path: &str,
     ) -> Result<Self, BudgetError> {
-        Self::read(settings, queue_path).map(|(observer, _)| observer)
+        Self::load_readonly_for_mode(settings, queue_path, false)
+    }
+
+    /// Read-only load for the resolved namespace (status): dry
+    /// reads the shadow ledger, or the live seed in memory when
+    /// no shadow exists yet. Never writes.
+    pub fn load_readonly_for_mode(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry: bool,
+    ) -> Result<Self, BudgetError> {
+        Self::read_for_mode_readonly(settings, queue_path, dry).map(|(observer, _)| observer)
     }
 
     /// Roll the ledger to the current month when its month is
@@ -1315,17 +1456,88 @@ impl Observer {
     }
 
     /// First-run bootstrap: create an empty ledger for the current
-    /// month when none exists, through the dry-run guard (in
-    /// dry-run nothing is written and the observer runs in-memory
-    /// only). An existing ledger is loaded, never overwritten: a
+    /// month when none exists. Dry-run seeds/creates only the
+    /// shadow ledger; the live ledger is read for seeding, never
+    /// written. An existing ledger is loaded, never overwritten: a
     /// corrupt one still fails closed here.
     pub fn initialize(
         settings: &ObserverSettings,
         queue_path: &str,
         dry_run: &DryRun,
     ) -> Result<Self, BudgetError> {
-        let path = Self::ledger_path(settings, queue_path);
-        if !path.exists() {
+        Self::initialize_inner(settings, queue_path, dry_run, false, None)
+    }
+
+    /// Writer-open bootstrap: a dry daemon reseeds the shadow
+    /// ledger from current live spend, like the queue, under the
+    /// shadow writer lock taken first: a second dry writer fails
+    /// before touching the running daemon's shadow spend.
+    pub fn initialize_for_writer(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry_run: &DryRun,
+    ) -> Result<Self, BudgetError> {
+        let live = Self::validate_live_ledger(settings, queue_path)?;
+        let writer_lock = if dry_run.enabled() {
+            Some(Self::acquire_shadow_writer_lock(
+                &crate::dry_run::shadow_path(&live),
+            )?)
+        } else {
+            None
+        };
+        Self::initialize_inner(settings, queue_path, dry_run, true, writer_lock)
+    }
+
+    fn acquire_shadow_writer_lock(shadow: &Path) -> Result<std::fs::File, BudgetError> {
+        use fs2::FileExt as _;
+        let mut lock_path = shadow.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
+        let lock_file = crate::atomic::open_lock_file(&lock_path).map_err(|e| {
+            BudgetError(format!(
+                "cannot open dry-run shadow budget ledger lock {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+        let mut attempt = 0;
+        loop {
+            match lock_file.try_lock_exclusive() {
+                Ok(()) => return Ok(lock_file),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < 50 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(BudgetError(format!(
+                        "cannot lock dry-run shadow budget ledger {} (another dry writer holds it?): {e}",
+                        shadow.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    fn initialize_inner(
+        settings: &ObserverSettings,
+        queue_path: &str,
+        dry_run: &DryRun,
+        reseed: bool,
+        writer_lock: Option<std::fs::File>,
+    ) -> Result<Self, BudgetError> {
+        let live = Self::validate_live_ledger(settings, queue_path)?;
+        if dry_run.enabled() {
+            crate::dry_run::seed_shadow(&live, reseed).map_err(BudgetError)?;
+        }
+        let path = Self::ledger_path_for_mode(settings, queue_path, dry_run.enabled());
+        // Only verified absence creates a fresh ledger: a
+        // dangling symlink or an unverifiable path must not be
+        // replaced by a fresh zero-spend one.
+        let path_exists = match crate::atomic::verified_state_file_presence(&path) {
+            Ok(crate::atomic::FilePresence::Regular) => true,
+            Ok(crate::atomic::FilePresence::VerifiedAbsent) => false,
+            Err(refusal) => return Err(budget_ledger_refusal(&path, refusal)),
+        };
+        if !path_exists {
             let (year, month, _) = today_utc();
             let mut observer = Observer {
                 settings: settings.clone(),
@@ -1337,16 +1549,22 @@ impl Observer {
                 degraded: None,
                 loaded_mtime: None,
                 loaded_hash: None,
+                writer_lock: None,
             };
             match observer.save_if_unmodified(dry_run)? {
-                GuardedSave::Written => return Ok(observer),
+                GuardedSave::Written => {
+                    observer.writer_lock = writer_lock;
+                    return Ok(observer);
+                }
                 // The ledger appeared between the existence check
                 // and the save: load the writer's ledger instead
                 // of overwriting it.
                 GuardedSave::Changed => {}
             }
         }
-        Self::load(settings, queue_path, dry_run)
+        let mut observer = Self::load(settings, queue_path, dry_run)?;
+        observer.writer_lock = writer_lock;
+        Ok(observer)
     }
 
     /// The ledger path this observer reads and writes.
@@ -1634,7 +1852,44 @@ impl Observer {
         if !dry.live() {
             return Ok(());
         }
-        // A dry-run initialization may have simulated spend but never created a ledger.
+        if self.is_shadow() {
+            // Shadow spend is discarded, never adopted: rebind to
+            // the live ledger (its real spend, or a fresh ledger
+            // when none exists yet) before any live gate.
+            let live_path = crate::dry_run::live_path(&self.ledger_path).ok_or_else(|| {
+                BudgetError(format!(
+                    "cannot rebind shadow budget ledger {} to a live path",
+                    self.ledger_path.display()
+                ))
+            })?;
+            // Only verified absence rebinds to a fresh ledger:
+            // a dangling live symlink refuses before any shadow
+            // state is dropped.
+            let live_exists = match crate::atomic::verified_state_file_presence(&live_path) {
+                Ok(crate::atomic::FilePresence::Regular) => true,
+                Ok(crate::atomic::FilePresence::VerifiedAbsent) => false,
+                Err(refusal) => return Err(budget_ledger_refusal(&live_path, refusal)),
+            };
+            self.reservations.clear();
+            self.dispatch_holds.clear();
+            if live_exists {
+                let (live, _) = Self::read_at(&self.settings, &live_path)?;
+                self.ledger = live.ledger;
+                self.loaded_mtime = live.loaded_mtime;
+                self.loaded_hash = live.loaded_hash;
+            } else {
+                let (year, month, _) = today_utc();
+                self.ledger = BudgetLedger::new(&month_key(year, month));
+                self.loaded_mtime = None;
+                self.loaded_hash = None;
+            }
+            self.ledger_path = live_path;
+            // The rebind succeeded: this observer no longer
+            // owns the shadow preview, so the shadow writer
+            // lock goes back — holding it would exclude the
+            // next preview writer until this observer drops.
+            self.writer_lock = None;
+        }
         if self.loaded_hash.is_none() && self.loaded_mtime.is_none() {
             let (year, month, _) = today_utc();
             self.ledger = BudgetLedger::new(&month_key(year, month));
@@ -2203,8 +2458,8 @@ impl Observer {
     /// Record spend for `client` at `model`'s price, in today's
     /// ledger, and persist it. Zero-token records (the collectors'
     /// polls) need no price. Every mutation goes through the
-    /// dry-run guard: in dry-run the spend is recorded in memory
-    /// only and nothing is written.
+    /// state gate: in dry-run the spend persists in the shadow
+    /// ledger only, never the live one.
     /// Finish a reserved action unit without metered usage:
     /// record the configured action-unit estimate as the actual
     /// spend. The executor reports no real usage yet, so the
@@ -2603,9 +2858,8 @@ impl Observer {
     }
 
     /// Persist the ledger atomically (see
-    /// private guarded atomic write). In dry-run the guard records
-    /// the would-do and
-    /// nothing is written. A failed save degrades the observer:
+    /// private guarded atomic write). In dry-run the write lands
+    /// on the shadow ledger. A failed save degrades the observer:
     /// later checks fail closed until the process restarts with a
     /// readable ledger. A save refused because the file moved under
     /// the load is a failed save too: it never overwrites the other
@@ -2632,11 +2886,22 @@ impl Observer {
     /// written, trailing newline included, so a later load's hash
     /// of the file bytes matches.
     pub fn save_if_unmodified(&mut self, dry_run: &DryRun) -> Result<GuardedSave, BudgetError> {
-        if !dry_run.allow(&format!(
-            "write budget ledger {}",
-            self.ledger_path.display()
-        )) {
-            return Ok(GuardedSave::Written);
+        match dry_run.gate_state(
+            self.is_shadow(),
+            &format!(
+                "write budget ledger {}",
+                crate::dry_run::shadow_path(&self.ledger_path).display()
+            ),
+            &format!("write budget ledger {}", self.ledger_path.display()),
+        ) {
+            crate::dry_run::StateGate::Allowed => {}
+            crate::dry_run::StateGate::DryOnLive => return Ok(GuardedSave::Written),
+            crate::dry_run::StateGate::LiveOnShadow => {
+                return Err(BudgetError(format!(
+                    "refusing to save dry-run shadow budget ledger {} in live mode: shadow state is never adopted",
+                    self.ledger_path.display()
+                )));
+            }
         }
         let text = serde_json::to_string_pretty(&self.ledger)
             .map_err(|e| BudgetError(format!("cannot serialize budget ledger: {e}")))?;
@@ -3747,6 +4012,193 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(decision, BudgetDecision::BudgetExhausted { .. }));
+    }
+
+    #[test]
+    fn second_dry_writer_fails_without_clobbering_shadow_spend() {
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let dry = DryRun::new(true);
+        let mut daemon =
+            Observer::initialize_for_writer(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        assert!(daemon.is_shadow());
+        daemon
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let shadow = dir.path().join("budget.json.dry-run");
+        let before = fs::read_to_string(&shadow).unwrap();
+        assert!(before.contains("10"), "{before}");
+        let second = Observer::initialize_for_writer(&settings, queue.to_str().unwrap(), &dry);
+        assert!(second.is_err(), "second dry writer must fail on the lock");
+        assert_eq!(fs::read_to_string(&shadow).unwrap(), before);
+        assert!(!dir.path().join("budget.json").exists());
+    }
+
+    #[test]
+    fn ensure_live_ledger_discards_shadow_spend() {
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let dry = DryRun::new(true);
+        let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 10,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(observer.spent_today().0, 10);
+        let live = DryRun::new(false);
+        observer.ensure_live_ledger(&live).unwrap();
+        assert!(!observer.is_shadow());
+        assert_eq!(observer.spent_today().0, 0, "shadow spend is discarded");
+        assert!(dir.path().join("budget.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_shadow_ledger_refuses_status_preview() {
+        // A dangling shadow over a present live ledger must not
+        // preview live spend labelled as shadow.
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let live = DryRun::new(false);
+        Observer::initialize(&settings, queue.to_str().unwrap(), &live).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("gone.json"),
+            dir.path().join("budget.json.dry-run"),
+        )
+        .unwrap();
+        let err =
+            Observer::load_readonly_for_mode(&settings, queue.to_str().unwrap(), true).unwrap_err();
+        assert!(
+            err.0.contains("does not resolve to a regular file"),
+            "{}",
+            err.0
+        );
+        assert!(err.0.contains("budget.json.dry-run"), "{}", err.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_ledger_symlink_to_live_refuses_status_preview() {
+        // A shadow symlink with a valid target aliases the
+        // live ledger: status must refuse it like the writer
+        // seeding does, never report live spend as shadow.
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let live = DryRun::new(false);
+        Observer::initialize(&settings, queue.to_str().unwrap(), &live).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("budget.json"),
+            dir.path().join("budget.json.dry-run"),
+        )
+        .unwrap();
+        let err =
+            Observer::load_readonly_for_mode(&settings, queue.to_str().unwrap(), true).unwrap_err();
+        assert!(err.0.contains("budget.json.dry-run"), "{}", err.0);
+        assert!(err.0.contains("not a regular file"), "{}", err.0);
+    }
+
+    #[test]
+    fn rebind_to_live_releases_the_shadow_writer_lock() {
+        // A dry writer that rebinds to live no longer owns
+        // the preview: the next dry writer must acquire the
+        // shadow lock while this observer still lives.
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let dry = DryRun::new(true);
+        let mut observer =
+            Observer::initialize_for_writer(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        assert!(
+            Observer::initialize_for_writer(&settings, queue.to_str().unwrap(), &dry).is_err(),
+            "the running dry writer excludes a second one"
+        );
+        observer.ensure_live_ledger(&DryRun::new(false)).unwrap();
+        assert!(!observer.is_shadow());
+        let next =
+            Observer::initialize_for_writer(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        assert!(next.is_shadow());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_live_ledger_refuses_initialize() {
+        // A dangling live ledger is not a missing one: no fresh
+        // zero-spend ledger may replace it.
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let ledger = dir.path().join("budget.json");
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), &ledger).unwrap();
+        let settings = settings(300_000, 3_000_000_000);
+        let live = DryRun::new(false);
+        let err = Observer::initialize(&settings, queue.to_str().unwrap(), &live).unwrap_err();
+        assert!(
+            err.0.contains("does not resolve to a regular file"),
+            "{}",
+            err.0
+        );
+        assert!(
+            ledger.symlink_metadata().unwrap().file_type().is_symlink(),
+            "the dangling symlink must survive the refused initialize"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_live_ledger_refuses_ensure_live_rebind() {
+        // Shadow spend rebinds to the live ledger at the live
+        // gate; a dangling live ledger refuses the rebind
+        // instead of reading as no live spend yet.
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(300_000, 3_000_000_000);
+        let dry = DryRun::new(true);
+        let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone.json"), dir.path().join("budget.json"))
+            .unwrap();
+        let live = DryRun::new(false);
+        let err = observer.ensure_live_ledger(&live).unwrap_err();
+        assert!(
+            err.0.contains("does not resolve to a regular file"),
+            "{}",
+            err.0
+        );
+        assert!(observer.is_shadow(), "a refused rebind stays on shadow");
+    }
+
+    #[test]
+    fn budget_file_ending_in_shadow_suffix_is_refused() {
+        let dir = tmpdir();
+        let queue = dir.path().join("queue.json");
+        let mut settings = settings(300_000, 3_000_000_000);
+        settings.budget_file = dir
+            .path()
+            .join("budget.json.dry-run")
+            .to_str()
+            .unwrap()
+            .to_string();
+        for dry in [DryRun::new(true), DryRun::new(false)] {
+            let err = Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap_err();
+            assert!(err.0.contains(".dry-run"), "{}", err.0);
+        }
     }
 
     #[test]

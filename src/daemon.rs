@@ -316,6 +316,51 @@ impl AuthBreaker {
         }
     }
 
+    /// Parse persisted breaker state: the one validation the
+    /// live load and the read-only seed share, so they cannot
+    /// disagree on which states are valid. A state without a
+    /// salt is a legacy unsalted fingerprint: malformed here,
+    /// so the fail-safe re-trips under a fresh salt instead of
+    /// trusting the legacy value.
+    fn parse_state(text: &str) -> Result<(u64, String, [u8; 16]), String> {
+        serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|e| format!("malformed auth breaker state: {e}"))
+            .and_then(|value| {
+                let tripped_at = value
+                    .get("tripped_at")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| "malformed auth breaker state: no tripped_at".to_string())?;
+                let fingerprint = value
+                    .get("fingerprint")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|fingerprint| is_fingerprint(fingerprint))
+                    .ok_or_else(|| {
+                        "malformed auth breaker state: fingerprint is not a SHA-256 hex digest"
+                            .to_string()
+                    })?
+                    .to_string();
+                let salt = value
+                    .get("salt")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(salt_from_hex)
+                    .ok_or_else(|| "malformed auth breaker state: no salt".to_string())?;
+                Ok((tripped_at, fingerprint, salt))
+            })
+    }
+
+    /// A parsed state as a breaker: a future `tripped_at`
+    /// clamps to `now` (see `load`).
+    fn restored(tripped_at: u64, fingerprint: String, salt: [u8; 16], now: u64) -> Self {
+        AuthBreaker {
+            tripped: Some(TrippedAuth {
+                fingerprint,
+                tripped_at: tripped_at.min(now),
+                reason: "credentials rejected (restored after restart)".to_string(),
+            }),
+            salt,
+        }
+    }
+
     /// Restore a persisted tripped state. A verified-absent
     /// state file with no quarantine beside it is a closed
     /// breaker. Anything else — a dangling symlink at the state
@@ -335,6 +380,20 @@ impl AuthBreaker {
         now: u64,
         fingerprint_for_salt: &dyn Fn(&[u8; 16]) -> String,
     ) -> Self {
+        // A non-regular state file (a FIFO would block the
+        // read, and the quarantine copy) fails safe without
+        // opening it.
+        if let Ok(meta) = path.metadata()
+            && !meta.is_file()
+        {
+            return Self::fail_safe(
+                path,
+                now,
+                fingerprint_for_salt,
+                "auth breaker state is not a regular file",
+                false,
+            );
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -347,7 +406,7 @@ impl AuthBreaker {
                 // Quarantine first, as before: an existing
                 // quarantine is preserved, never replaced by a
                 // copy attempt of a dangling symlink.
-                if present_or_unverifiable(&quarantine_path(path)) {
+                if crate::atomic::present_or_unverifiable(&quarantine_path(path)) {
                     return Self::fail_safe(
                         path,
                         now,
@@ -356,7 +415,7 @@ impl AuthBreaker {
                         false,
                     );
                 }
-                if present_or_unverifiable(path) {
+                if crate::atomic::present_or_unverifiable(path) {
                     return Self::fail_safe(
                         path,
                         now,
@@ -377,43 +436,111 @@ impl AuthBreaker {
                 );
             }
         };
-        let parsed = serde_json::from_str::<serde_json::Value>(&text)
-            .map_err(|e| format!("malformed auth breaker state: {e}"))
-            .and_then(|value| {
-                let tripped_at = value
-                    .get("tripped_at")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or_else(|| "malformed auth breaker state: no tripped_at".to_string())?;
-                let fingerprint = value
-                    .get("fingerprint")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|fingerprint| is_fingerprint(fingerprint))
-                    .ok_or_else(|| {
-                        "malformed auth breaker state: fingerprint is not a SHA-256 hex digest"
-                            .to_string()
-                    })?
-                    .to_string();
-                // A state without a salt is a legacy unsalted
-                // fingerprint: malformed here, so the fail-safe
-                // re-trips under a fresh salt instead of trusting
-                // the legacy value.
-                let salt = value
-                    .get("salt")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(salt_from_hex)
-                    .ok_or_else(|| "malformed auth breaker state: no salt".to_string())?;
-                Ok((tripped_at, fingerprint, salt))
-            });
-        match parsed {
-            Ok((tripped_at, fingerprint, salt)) => AuthBreaker {
-                tripped: Some(TrippedAuth {
-                    fingerprint,
-                    tripped_at: tripped_at.min(now),
-                    reason: "credentials rejected (restored after restart)".to_string(),
-                }),
-                salt,
-            },
+        match Self::parse_state(&text) {
+            Ok((tripped_at, fingerprint, salt)) => {
+                Self::restored(tripped_at, fingerprint, salt, now)
+            }
             Err(e) => Self::fail_safe(path, now, fingerprint_for_salt, &e, true),
+        }
+    }
+
+    /// Load for the resolved namespace. Dry-run persists only to
+    /// the shadow breaker file, seeded conservatively from live:
+    /// a tripped live or shadow breaker stays tripped, so a dry
+    /// restart cannot re-present rejected credentials. A trip
+    /// for the current credential beats a later trip for a
+    /// different one — later-wins across fingerprints would
+    /// discard the current credential's trip and re-present
+    /// it; between trips for the same credential state, the
+    /// later trip wins. The live breaker file is read only —
+    /// a corrupt live file fails safe in memory, never
+    /// quarantined by dry.
+    pub fn load_for_mode(
+        queue_path: &str,
+        dry: bool,
+        now: u64,
+        fingerprint_for_salt: &dyn Fn(&[u8; 16]) -> String,
+    ) -> (Self, std::path::PathBuf) {
+        let live_path = auth_breaker_state_path(queue_path);
+        if !dry {
+            let breaker = Self::load(&live_path, now, fingerprint_for_salt);
+            return (breaker, live_path);
+        }
+        let shadow_path = crate::dry_run::shadow_path(&live_path);
+        let shadow = Self::load(&shadow_path, now, fingerprint_for_salt);
+        let live = Self::load_readonly(&live_path, now, fingerprint_for_salt);
+        let current = |breaker: &Self| {
+            breaker
+                .tripped
+                .as_ref()
+                .is_some_and(|trip| trip.fingerprint == fingerprint_for_salt(&breaker.salt))
+        };
+        let merged = match (shadow.tripped.as_ref(), live.tripped.as_ref()) {
+            (Some(shadow_trip), Some(live_trip)) => match (current(&shadow), current(&live)) {
+                (true, false) => shadow,
+                (false, true) => live,
+                _ if live_trip.tripped_at > shadow_trip.tripped_at => live,
+                _ => shadow,
+            },
+            (None, Some(_)) => live,
+            _ => shadow,
+        };
+        if merged.is_tripped()
+            && let Err(e) = merged.save(&shadow_path)
+        {
+            // The trip still blocks this process; a restart
+            // re-derives it from the live/shadow state that
+            // produced it. Logged, never silently dropped.
+            eprintln!(
+                "cannot persist the merged dry-run auth circuit breaker to {} ({e}): it blocks this process and a restart re-derives the trip",
+                shadow_path.display()
+            );
+        }
+        (merged, shadow_path)
+    }
+
+    /// Read-only load: malformed/missing-beside-quarantine state
+    /// fails safe in memory without writing or quarantining.
+    fn load_readonly(
+        path: &std::path::Path,
+        now: u64,
+        fingerprint_for_salt: &dyn Fn(&[u8; 16]) -> String,
+    ) -> Self {
+        // Fail safe in memory only: any fail-safe write would
+        // land beside `path`, in the live namespace.
+        let fail_safe = || {
+            let mut breaker = AuthBreaker::default();
+            breaker.trip(
+                now,
+                &fingerprint_for_salt(&breaker.salt),
+                "auth breaker state unreadable; failing safe".to_string(),
+            );
+            breaker
+        };
+        // A non-regular state file fails safe in memory
+        // without opening it (a FIFO would block the read).
+        if let Ok(meta) = path.metadata()
+            && !meta.is_file()
+        {
+            return fail_safe();
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if crate::atomic::present_or_unverifiable(&quarantine_path(path))
+                    || crate::atomic::present_or_unverifiable(path)
+                {
+                    return fail_safe();
+                }
+                return AuthBreaker::default();
+            }
+            Err(_) => return fail_safe(),
+        };
+        match Self::parse_state(&text) {
+            Ok((tripped_at, fingerprint, salt)) => {
+                Self::restored(tripped_at, fingerprint, salt, now)
+            }
+            Err(_) => fail_safe(),
         }
     }
 
@@ -492,18 +619,6 @@ fn quarantine_path(path: &std::path::Path) -> std::path::PathBuf {
     let mut quarantine = path.as_os_str().to_os_string();
     quarantine.push(".corrupt");
     std::path::PathBuf::from(quarantine)
-}
-
-/// Whether `path` is present, or its absence cannot be
-/// verified: `symlink_metadata` does not follow links, so a
-/// dangling symlink counts as present, and any error other
-/// than NotFound leaves absence unproven. The auth-breaker
-/// restore fails safe on either, never open.
-fn present_or_unverifiable(path: &std::path::Path) -> bool {
-    match path.symlink_metadata() {
-        Ok(_) => true,
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    }
 }
 
 /// Remove one auth-breaker state file; already-gone is success.
@@ -2683,9 +2798,9 @@ pub fn run_cleanup_manual(
 /// lock-bypassing edit (a hand edit, a restore) can, and without a
 /// reload the cycle's save would silently overwrite it. A failed
 /// previous save leaves unsaved in-memory changes, so the reload is
-/// skipped then (the next cycle retries the save instead); in
-/// dry-run nothing was persisted, so the in-memory queue is the
-/// simulation and is kept as-is.
+/// skipped then (the next cycle retries the save instead). Dry-run
+/// reloads the shadow fork the same way, adopting CLI/API shadow
+/// writes instead of overwriting them.
 fn maybe_reload_queue(queue: &mut Queue, queue_clean: bool, dry_run: &DryRun) -> bool {
     if !queue_clean {
         eprintln!(
@@ -2693,7 +2808,7 @@ fn maybe_reload_queue(queue: &mut Queue, queue_clean: bool, dry_run: &DryRun) ->
         );
         return false;
     }
-    if !dry_run.live() {
+    if !queue.namespace_matches(dry_run) {
         return false;
     }
     if let Err(e) = queue.load() {
@@ -2715,13 +2830,50 @@ pub(crate) fn verified_check_instance(
     resolve().filter(|current| *current == bound)
 }
 
-/// The effective dry-run mode for this cycle: the CLI/env override
-/// given at startup wins when one was given; otherwise the reloaded
-/// config's `dry_run`, clamped to the mode boundary — a reload
-/// may turn dry-run on, never off, so going live takes a restart
-/// (see `ModeBoundary`).
+/// The effective dry-run gate for this cycle: the CLI/env
+/// override given at startup wins when one was given; otherwise
+/// the reloaded config's `dry_run`, clamped to the mode
+/// boundary — a reload may turn dry-run on, never off, so
+/// going live takes a restart (see `ModeBoundary`). The gate
+/// is not the namespace: the store fork was fixed at startup
+/// (see `apply_dry_run_reload`).
 pub(crate) fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: bool) -> bool {
     dry_run_override.unwrap_or(config_dry_run)
+}
+
+/// Apply the boundary-clamped dry-run gate to the running
+/// daemon. The gate may turn on, never off: turning it on
+/// over the live namespace engages would-do for external
+/// actions and refuses state mutations against the live fork
+/// (see `Queue::state_allowed`), so nothing live is written
+/// and nothing files — but the store stays the live fork the
+/// process opened at startup, so the preview does not
+/// persist until a restart opens the shadow namespace and
+/// reseeds it. Turning it off is refused outright (the mode
+/// boundary already clamps it; this is the second lock), so
+/// a shadow daemon never goes live in-process. Returns true
+/// when the gate flipped on.
+pub(crate) fn apply_dry_run_reload(
+    dry_run: &DryRun,
+    effective: bool,
+    queue_is_shadow: bool,
+) -> bool {
+    if effective == dry_run.enabled() {
+        return false;
+    }
+    if !effective {
+        eprintln!("dry-run mode change from reloaded config refused: going live takes a restart");
+        return false;
+    }
+    dry_run.set_enabled(true);
+    if queue_is_shadow {
+        eprintln!("dry-run turned on from the reloaded config: shadow preview");
+    } else {
+        eprintln!(
+            "dry-run turned on from the reloaded config: external actions are would-do and live state is not written; restart to persist the preview in the .dry-run shadow namespace"
+        );
+    }
+    true
 }
 
 /// The effective testing mode for this cycle: the CLI/env override
@@ -2999,7 +3151,7 @@ fn cycle(
         );
     }
     if requested
-        && (!live
+        && (config.report_only
             || queue.check_instance.is_none()
             || !queue
                 .update_checks
@@ -3357,12 +3509,34 @@ fn cycle(
 /// Persist the auth breaker at a cycle end, logging a failure:
 /// the in-memory breaker still blocks this process, and the
 /// save retries at the next cycle end — including a cycle
-/// whose OBS client could not be rebuilt.
-fn persist_auth_breaker(auth_breaker: &AuthBreaker, breaker_path: &std::path::Path) {
-    if let Err(e) = auth_breaker.save(breaker_path) {
-        eprintln!(
-            "cannot persist the auth circuit breaker ({e}): the in-memory breaker still blocks this process and the save retries next cycle; a restart before a successful save may re-present rejected credentials once"
-        );
+/// whose OBS client could not be rebuilt. A mode/namespace
+/// mismatch persists nothing: dry-run turned on over the live
+/// namespace must not write or clear the live breaker file,
+/// and a live gate must never clear the shadow one. The
+/// in-memory trip still blocks this process; a restart
+/// re-derives the breaker from the namespace it opens.
+/// Returns true when the state was persisted.
+fn persist_auth_breaker(
+    auth_breaker: &AuthBreaker,
+    breaker_path: &std::path::Path,
+    dry_run: &DryRun,
+) -> bool {
+    if !dry_run.matches_shadow(crate::dry_run::is_shadow_path(breaker_path)) {
+        if auth_breaker.is_tripped() {
+            eprintln!(
+                "auth circuit breaker trip not persisted: dry-run gate and state namespace differ until a restart; the in-memory breaker still blocks this process"
+            );
+        }
+        return false;
+    }
+    match auth_breaker.save(breaker_path) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "cannot persist the auth circuit breaker ({e}): the in-memory breaker still blocks this process and the save retries next cycle; a restart before a successful save may re-present rejected credentials once"
+            );
+            false
+        }
     }
 }
 
@@ -3411,7 +3585,7 @@ fn finish_cycle_without_obs_client(
         );
     }
     drop(queue);
-    persist_auth_breaker(auth_breaker, breaker_path);
+    persist_auth_breaker(auth_breaker, breaker_path, dry_run);
 }
 
 /// Start the daemon's only HTTP listener: the JSON/mutation
@@ -3446,9 +3620,11 @@ fn start_api_listener(
 /// reload failure keeps the last good config loaded and pauses
 /// the live stages for that cycle (see `cycle`). The queue is
 /// reloaded each cycle too, when the previous cycle saved cleanly
-/// (see `maybe_reload_queue`), and the dry-run mode is re-resolved
+/// (see `maybe_reload_queue`), and the dry-run gate is re-resolved
 /// from the clamped config unless the CLI or env overrode it at
-/// startup (see `effective_dry_run`). The clients
+/// startup (see `effective_dry_run` and `apply_dry_run_reload`:
+/// the gate may turn on over the live namespace, the namespace
+/// itself never switches in-process). The clients
 /// (`geectl_http`, `http`, `obs`, `factory`, `watcher`) are built once by
 /// the caller and shared across cycles; the per-cycle registry
 /// clients are built fresh each cycle inside [`poll_and_ingest`].
@@ -3494,7 +3670,7 @@ pub fn run_daemon(
         "freshcrab daemon starting: poll interval {}s",
         config.planner.poll_interval_seconds
     );
-    let mut queue = match Queue::open(queue_path) {
+    let mut queue = match Queue::open_for_mode(queue_path, dry_run) {
         Ok(queue) => queue,
         Err(e) => {
             eprintln!("cannot open the queue ({e})");
@@ -3515,7 +3691,7 @@ pub fn run_daemon(
     // in main.rs.
     let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
     queue.set_notifier(notifier);
-    let observer = match Observer::initialize(&config.observer, queue_path, dry_run) {
+    let observer = match Observer::initialize_for_writer(&config.observer, queue_path, dry_run) {
         Ok(observer) => observer,
         Err(e) => {
             eprintln!("cannot initialize the budget observer ({e})");
@@ -3615,10 +3791,10 @@ pub fn run_daemon(
     // interval elapses (see `AuthBreaker`).
     // Restore the persisted breaker: a restart must not
     // re-present rejected credentials (see `AuthBreaker::save`).
-    let breaker_path = auth_breaker_state_path(queue_path);
-    let mut auth_breaker = AuthBreaker::load(&breaker_path, now_unix(), &|salt| {
-        credential_fingerprint(&current, salt)
-    });
+    let (mut auth_breaker, breaker_path) =
+        AuthBreaker::load_for_mode(queue_path, dry_run.enabled(), now_unix(), &|salt| {
+            credential_fingerprint(&current, salt)
+        });
     let mut requested = false;
     let mut last_poll = std::time::Instant::now();
     let mut interval = Duration::ZERO;
@@ -3649,27 +3825,18 @@ pub fn run_daemon(
                 );
             }
         }
-        // The dry-run mode follows the clamped config unless the
+        // The dry-run gate follows the clamped config unless the
         // CLI or env overrode it at startup: a reload may turn
-        // dry-run on from this cycle, never off. A flip is
-        // logged loudly, like the startup mode.
+        // dry-run on from this cycle, never off. The namespace
+        // stays the startup fork (see `apply_dry_run_reload`).
         let effective = effective_dry_run(dry_run_override, current.dry_run);
-        if effective != dry_run.enabled() {
-            dry_run.set_enabled(effective);
-            eprintln!(
-                "dry-run mode changed from the reloaded config: now {}",
-                if effective { "dry-run" } else { "live" }
-            );
-            dry_run.log_mode();
-            // A flip to dry-run while testing is on leaves the
-            // testing hold inert: warn, like at startup.
-            testing.warn_if_dry_run(dry_run);
-        }
+        let dry_flipped = apply_dry_run_reload(dry_run, effective, queue.is_shadow());
         // The testing mode follows the clamped config the same way:
         // a reload may turn testing on from this cycle, never
         // off. A flip is logged loudly, like the startup mode.
         let testing_effective = effective_testing(testing_override, current.testing);
-        if testing_effective != testing.enabled() {
+        let testing_flipped = testing_effective != testing.enabled();
+        if testing_flipped {
             testing.set_enabled(testing_effective);
             eprintln!(
                 "testing mode changed from the reloaded config: now {}",
@@ -3680,8 +3847,11 @@ pub fn run_daemon(
                 }
             );
             testing.log_mode();
-            // A flip to testing under dry-run leaves the hold inert:
-            // warn, like at startup.
+        }
+        // Either flip can leave the testing hold inert: testing
+        // turning on under dry-run, or dry-run turning on while
+        // testing stays enabled. Warn once, like at startup.
+        if dry_flipped || testing_flipped {
             testing.warn_if_dry_run(dry_run);
         }
         let cycle_started = now_unix();
@@ -3735,7 +3905,7 @@ pub fn run_daemon(
             let factory = FactoryClient::new(&obs);
             let mut watcher = Watcher::new(http, FactoryClient::new(&obs), None, dry_run);
             if let Some(dir) = crate::watcher::repology_state_dir(queue_path) {
-                watcher = watcher.with_repology_state_dir(dir);
+                watcher = watcher.with_repology_state_dir(dir, queue.is_shadow());
             }
             watcher = watcher.with_forge_tokens_from_env();
             let fingerprint = credential_fingerprint(&current, auth_breaker.salt());
@@ -3809,7 +3979,7 @@ pub fn run_daemon(
         };
         drop(queue);
         queue_clean = clean;
-        persist_auth_breaker(&auth_breaker, &breaker_path);
+        persist_auth_breaker(&auth_breaker, &breaker_path, dry_run);
         match outcome {
             CycleOutcome::Continue | CycleOutcome::Paused => {}
             CycleOutcome::Stop(reason) => {
@@ -4416,7 +4586,11 @@ mod tests {
             budget_headroom(&mut observer).unwrap(),
             BudgetDecision::BudgetExhausted { .. }
         ));
-        assert!(!observer.path().exists());
+        assert!(observer.path().exists(), "shadow ledger persisted");
+        assert!(
+            !dir.path().join("budget.json").exists(),
+            "live ledger untouched"
+        );
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
         let http = crate::http::UreqClient::new();
         let fake = FakeHttpClient::new();
@@ -4609,7 +4783,9 @@ mod tests {
         let instance = "obs/https/api.opensuse.org";
         queue.check_instance = Some(instance.into());
         for package in ["foo", "bar"] {
-            queue.request_check(instance, package.into(), 1).unwrap();
+            queue
+                .request_check(instance, package.into(), 1, &DryRun::new(false))
+                .unwrap();
         }
         let mut observer = observer_in(dir.path(), 1_000_000, 1_000_000_000);
         let config = Config {
@@ -4672,7 +4848,9 @@ mod tests {
         let mut queue = Queue::open(path).unwrap();
         let instance = "obs/https/api.opensuse.org";
         queue.check_instance = Some(instance.into());
-        queue.request_check(instance, "foo".into(), 1).unwrap();
+        queue
+            .request_check(instance, "foo".into(), 1, &DryRun::new(false))
+            .unwrap();
         let mut observer = observer_in(dir.path(), 1_000_000, 1_000_000_000);
         let config = Config {
             packages: vec!["bar".into()],
@@ -4738,7 +4916,12 @@ mod tests {
         let mut queue = Queue::open(path).unwrap();
         queue.check_instance = Some("obs/https/api.opensuse.org".into());
         queue
-            .request_check("obs/https/api.opensuse.org", "foo".into(), 1)
+            .request_check(
+                "obs/https/api.opensuse.org",
+                "foo".into(),
+                1,
+                &DryRun::new(false),
+            )
             .unwrap();
         let mut observer = observer_in(dir.path(), 100, 1_000_000_000);
         spend(&mut observer, 200);
@@ -4874,7 +5057,9 @@ mod tests {
         let factory = FactoryClient::new(&obs);
         let instance = "obs/https/api.opensuse.org";
         queue.check_instance = Some(instance.into());
-        queue.request_check(instance, "other".into(), 1).unwrap();
+        queue
+            .request_check(instance, "other".into(), 1, &DryRun::new(false))
+            .unwrap();
         for (dry, report, kill, requested) in [
             (true, false, false, false),
             (false, true, false, false),
@@ -9375,6 +9560,105 @@ mod tests {
     }
 
     #[test]
+    fn auth_breaker_dry_load_merges_live_trip_into_shadow_only() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue = dir.path().join("queue.json");
+        let queue = queue.to_str().unwrap();
+        let live_path = auth_breaker_state_path(queue);
+        let shadow_path = crate::dry_run::shadow_path(&live_path);
+        // Live tripped, no shadow yet: dry load adopts the trip
+        // into the shadow file, live bytes untouched.
+        let mut live = AuthBreaker::default();
+        live.trip(1000, FP, "rejected".to_string());
+        live.save(&live_path).unwrap();
+        let live_bytes = std::fs::read(&live_path).unwrap();
+        let (breaker, path) = AuthBreaker::load_for_mode(queue, true, 2000, &|_| FP.to_string());
+        assert_eq!(path, shadow_path);
+        assert!(breaker.blocks(2000, FP).is_some());
+        assert!(shadow_path.exists());
+        assert_eq!(std::fs::read(&live_path).unwrap(), live_bytes);
+        // A later shadow trip for a different credential does
+        // not discard the live trip for the current one.
+        let mut shadow = AuthBreaker::default();
+        shadow.trip(3000, FP_OTHER, "shadow rejected".to_string());
+        shadow.save(&shadow_path).unwrap();
+        let (breaker, _) = AuthBreaker::load_for_mode(queue, true, 4000, &|_| FP.to_string());
+        assert_eq!(breaker.tripped_fingerprint(), Some(FP));
+        // Later live trip for the current credential wins over
+        // the older shadow trip for it.
+        let mut shadow = AuthBreaker::default();
+        shadow.trip(3000, FP, "shadow rejected".to_string());
+        shadow.save(&shadow_path).unwrap();
+        let mut live = AuthBreaker::default();
+        live.trip(5000, FP, "rejected again".to_string());
+        live.save(&live_path).unwrap();
+        let (breaker, _) = AuthBreaker::load_for_mode(queue, true, 6000, &|_| FP.to_string());
+        assert_eq!(breaker.tripped_fingerprint(), Some(FP));
+        assert!(breaker.blocks(6000, FP).is_some());
+    }
+
+    #[test]
+    fn auth_breaker_dry_load_current_credential_trip_beats_later_other() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue = dir.path().join("queue.json");
+        let queue = queue.to_str().unwrap();
+        let live_path = auth_breaker_state_path(queue);
+        let shadow_path = crate::dry_run::shadow_path(&live_path);
+        // Shadow tripped for the current credential; live later
+        // tripped for a different one. Later-wins would discard
+        // the current credential's trip and re-present it.
+        let mut shadow = AuthBreaker::default();
+        shadow.trip(1000, FP, "shadow rejected".to_string());
+        shadow.save(&shadow_path).unwrap();
+        let mut live = AuthBreaker::default();
+        live.trip(2000, FP_OTHER, "live rejected".to_string());
+        live.save(&live_path).unwrap();
+        let (breaker, _) = AuthBreaker::load_for_mode(queue, true, 2500, &|_| FP.to_string());
+        assert_eq!(breaker.tripped_fingerprint(), Some(FP));
+        assert!(breaker.blocks(2500, FP).is_some());
+    }
+
+    #[test]
+    fn auth_breaker_dry_load_corrupt_live_fails_safe_without_quarantining_live() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue = dir.path().join("queue.json");
+        let queue = queue.to_str().unwrap();
+        let live_path = auth_breaker_state_path(queue);
+        std::fs::write(&live_path, "not json").unwrap();
+        let (breaker, shadow_path) =
+            AuthBreaker::load_for_mode(queue, true, 5000, &|_| FP.to_string());
+        assert!(breaker.blocks(5000, FP).is_some());
+        assert!(shadow_path.exists(), "fail-safe trip persists to shadow");
+        // Live corrupt file untouched, no live quarantine.
+        assert_eq!(std::fs::read_to_string(&live_path).unwrap(), "not json");
+        assert!(
+            !dir.path()
+                .join("queue.json.auth-breaker.json.corrupt")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn auth_breaker_dry_load_corrupt_shadow_quarantines_shadow_only() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue = dir.path().join("queue.json");
+        let queue = queue.to_str().unwrap();
+        let live_path = auth_breaker_state_path(queue);
+        let shadow_path = crate::dry_run::shadow_path(&live_path);
+        std::fs::write(&shadow_path, "not json").unwrap();
+        let (breaker, _) = AuthBreaker::load_for_mode(queue, true, 5000, &|_| FP.to_string());
+        assert!(breaker.blocks(5000, FP).is_some());
+        assert!(!live_path.exists(), "dry load never creates live state");
+        let shadow_quarantine = dir
+            .path()
+            .join("queue.json.auth-breaker.json.dry-run.corrupt");
+        assert_eq!(
+            std::fs::read_to_string(&shadow_quarantine).unwrap(),
+            "not json"
+        );
+    }
+
+    #[test]
     fn poll_ok_with_noted_rejection_does_not_clear_breaker() {
         let _ = crate::error::take_auth_rejection();
         let mut breaker = AuthBreaker::default();
@@ -10146,6 +10430,78 @@ mod tests {
         assert!(!effective_dry_run(None, false));
     }
 
+    #[test]
+    fn dry_run_reload_engages_the_gate_over_a_live_namespace() {
+        // Live startup, config reload turns dry-run on (the
+        // mode boundary allows toward-safe): the gate engages
+        // so nothing files and no live state is written, even
+        // though the store stays the live fork until restart.
+        let dry_run = DryRun::new(false);
+        assert!(apply_dry_run_reload(&dry_run, true, false));
+        assert!(dry_run.enabled());
+        // Ratchet: a later flip back is refused, gate holds.
+        assert!(!apply_dry_run_reload(&dry_run, false, false));
+        assert!(dry_run.enabled());
+        // No change is a no-op in both namespaces.
+        assert!(!apply_dry_run_reload(&dry_run, true, true));
+        let live = DryRun::new(false);
+        assert!(!apply_dry_run_reload(&live, false, false));
+        assert!(live.live());
+    }
+
+    #[test]
+    fn auth_breaker_persist_refuses_a_mode_namespace_mismatch() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let live_path = dir.path().join("queue.json.auth-breaker.json");
+        let shadow_path = crate::dry_run::shadow_path(&live_path);
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(100, "fp", "rejected".to_string());
+        // Dry gate over the live namespace (dry-on reload):
+        // the live breaker file is neither written nor cleared.
+        std::fs::write(&live_path, "live-bytes").unwrap();
+        assert!(!persist_auth_breaker(
+            &breaker,
+            &live_path,
+            &DryRun::new(true)
+        ));
+        assert_eq!(std::fs::read_to_string(&live_path).unwrap(), "live-bytes");
+        breaker.clear();
+        assert!(!persist_auth_breaker(
+            &breaker,
+            &live_path,
+            &DryRun::new(true)
+        ));
+        assert_eq!(std::fs::read_to_string(&live_path).unwrap(), "live-bytes");
+        // Live gate over the shadow namespace never clears it.
+        std::fs::write(&shadow_path, "shadow-bytes").unwrap();
+        assert!(!persist_auth_breaker(
+            &breaker,
+            &shadow_path,
+            &DryRun::new(false)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&shadow_path).unwrap(),
+            "shadow-bytes"
+        );
+        // Matching namespaces persist as before.
+        breaker.trip(200, "fp", "rejected".to_string());
+        assert!(persist_auth_breaker(
+            &breaker,
+            &shadow_path,
+            &DryRun::new(true)
+        ));
+        assert!(
+            std::fs::read_to_string(&shadow_path)
+                .unwrap()
+                .contains("\"tripped_at\":200")
+        );
+        assert!(persist_auth_breaker(
+            &breaker,
+            &live_path,
+            &DryRun::new(false)
+        ));
+    }
+
     /// Write a queue store file directly, bypassing the lock — the
     /// shape a hand edit or a restore leaves behind.
     fn write_store(dir: &Path, packages: &[&str]) {
@@ -10179,6 +10535,9 @@ mod tests {
     }
 
     fn queued_entry(queue: &mut Queue, package: &str) {
+        // The helper serves live and shadow queues; the mode
+        // must match the store namespace.
+        let mode = DryRun::new(queue.is_shadow());
         queue
             .add(
                 QueueEntry::new(
@@ -10190,7 +10549,7 @@ mod tests {
                     UpdateKind::Routine,
                 ),
                 DedupChecks::none(),
-                &live(),
+                &mode,
             )
             .unwrap();
     }
@@ -10280,17 +10639,22 @@ mod tests {
     }
 
     #[test]
-    fn maybe_reload_queue_skips_in_dry_run() {
+    fn maybe_reload_queue_adopts_shadow_writes_in_dry_run() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
-        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
-        // In dry-run nothing was persisted, so the in-memory queue
-        // is the simulation: an external edit must not wipe it.
+        let dry = DryRun::new(true);
+        let mut queue = Queue::open_for_mode(path.to_str().unwrap(), &dry).unwrap();
         queued_entry(&mut queue, "simulated");
-        write_store(dir.path(), &["external"]);
-        maybe_reload_queue(&mut queue, true, &DryRun::new(true));
-        assert!(queue.find("simulated").is_some());
-        assert!(queue.find("external").is_none());
+        queue.save(&dry).unwrap();
+        // A CLI shadow write lands in the shadow file; the daemon
+        // reload adopts it instead of overwriting it.
+        let shadow = dir.path().join("queue.json.dry-run");
+        let mut external = Queue::open_read(shadow.to_str().unwrap()).unwrap();
+        queued_entry(&mut external, "external");
+        external.save_if_unmodified(&dry).unwrap();
+        maybe_reload_queue(&mut queue, true, &dry);
+        assert!(queue.find("external").is_some());
+        assert!(!path.exists(), "live store never written");
     }
 
     #[test]

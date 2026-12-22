@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-record-verdict 1  "freshcrab-record-verdict 0.2.2" 
 .SH NAME
-freshcrab\-record\-verdict \- stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)
+freshcrab\-record\-verdict \- stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default writes the shadow preview, pass \-\-live before record\-verdict to write live (\-\-live is a top\-level flag, not a record\-verdict flag)
 .SH SYNOPSIS
 \fBfreshcrab record\-verdict\fR [\fB\-\-grade\fR] [\fB\-\-packages\fR] [\fB\-\-touches\-secrets\fR] [\fB\-\-packages\-file\fR] [\fB\-\-touches\-auth\fR] [\fB\-\-maintainer\fR] [\fB\-\-touches\-secrecy\fR] [\fB\-\-borderline\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-stamp\-key\fR> <\fIinstance\fR> <\fIref\fR> <\fIrole\fR> <\fIverdict\fR> <\fIgrader\fR> 
 .SH DESCRIPTION
-stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)
+stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default writes the shadow preview, pass \-\-live before record\-verdict to write live (\-\-live is a top\-level flag, not a record\-verdict flag)
 .SH OPTIONS
 .TP
 \fB\-\-grade\fR \fI<grade>\fR

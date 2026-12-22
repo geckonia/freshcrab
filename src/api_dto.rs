@@ -622,9 +622,13 @@ pub struct ConfigViewDto {
     pub testing_graduate_after: Option<u32>,
     /// Runtime priority overrides, in file order.
     pub priority_overrides: Vec<PriorityOverride>,
-    /// The effective dry-run (startup override or config,
-    /// resolved daemon-side): decide mutations report would-do
-    /// when this is on.
+    /// The namespace of the snapshot shown: true when it is
+    /// the dry-run shadow preview. This labels the store, not
+    /// the gate: after a dry-on reload over a live daemon it
+    /// stays false (live snapshot) while `mode` serves
+    /// `dry-run`, until a restart into the shadow namespace.
+    /// Decide mutations record into the matching namespace
+    /// with `-shadow` labels, or answer 409 on a mismatch.
     pub dry_run: bool,
     /// Report-only mode as effectively loaded (a reload may
     /// turn it on, never off): the dispatcher does not run
@@ -639,8 +643,10 @@ pub struct ConfigViewDto {
     /// The effective operating mode: the most restrictive
     /// mode holding, resolved daemon-side so the UI banner
     /// never derives a mode the daemon is not in. It
-    /// follows the effective dry-run and testing modes
-    /// above, startup overrides included. The wire form is
+    /// follows the effective dry-run gate and testing mode,
+    /// startup overrides included, and a shadow snapshot
+    /// never serves a mode more live than `dry-run`. The
+    /// wire form is
     /// one of the five [`OperatingMode`] labels
     /// (`kill-switch`, `dry-run`, `report-only`, `testing`,
     /// `live`); any other string does not decode.
@@ -943,7 +949,7 @@ pub struct DecideRequest {
 }
 
 /// `POST /api/decide` response: the outcome the CLI reports
-/// (`unparked`, `recorded`, `graduated`, the `would-*` dry-run
+/// (`unparked`, `recorded`, `graduated`, the `-shadow` dry-run
 /// forms, …) plus whether it was recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideResponse {
