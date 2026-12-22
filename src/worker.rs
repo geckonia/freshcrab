@@ -6319,16 +6319,11 @@ mod tests {
         gateway
     }
 
-    fn run_forged_claim(
-        gateway: &FakeObsGateway,
-        worker: &Worker<'_>,
-        dry: &DryRun,
-    ) -> WorkerOutcome {
+    fn run_forged_claim(worker: &Worker<'_>, dry: &DryRun) -> WorkerOutcome {
         let mut queue = test_queue();
         queue
             .add(entry("foo"), DedupChecks::none(), dry)
             .expect("queue add");
-        let _ = gateway;
         worker.run(&entry("foo"), &mut queue)
     }
 
@@ -6354,7 +6349,7 @@ mod tests {
         );
         let executor = AllStepsExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
-        match run_forged_claim(&gateway, &worker, &dry) {
+        match run_forged_claim(&worker, &dry) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("RED"), "{reason}");
                 assert!(reason.contains("build-summary"), "{reason}");
@@ -6392,7 +6387,7 @@ mod tests {
         let cleaner = RewritingCleaner;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
             .with_spec_cleaner_runner(&cleaner);
-        match run_forged_claim(&gateway, &worker, &dry) {
+        match run_forged_claim(&worker, &dry) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("RED"), "{reason}");
                 assert!(reason.contains("spec-cleaner"), "{reason}");
@@ -6415,7 +6410,7 @@ mod tests {
         gateway.source_files = Ok(listing);
         let executor = AllStepsExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
-        match run_forged_claim(&gateway, &worker, &dry) {
+        match run_forged_claim(&worker, &dry) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("RED"), "{reason}");
                 assert!(reason.contains("source_validator"), "{reason}");
