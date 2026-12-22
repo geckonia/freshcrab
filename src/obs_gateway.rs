@@ -42,21 +42,22 @@ use std::collections::BTreeMap;
 /// forge in the target (OBS incident or Gitea pull request) and the
 /// gateway files it through geectl's unified maintenance submission;
 /// there is no silent fallback between forges.
-/// The instance a label resolves to, for the worker URL and
-/// credentials together: the label the entry carries is not the
-/// key — an unlabeled entry resolves to the filing alias, and a
-/// label naming the default alias on another URL resolves to that
-/// alias without the default's plain credentials. `is_default` is
-/// true only when the resolved instance is the filing (default)
-/// instance: only then do the plain OBS credential names apply
-/// (geectl's own resolver reads the plain variables for the
-/// default URL only — see `resolve_obs_for_url` — so a worker
-/// for another URL must never receive them).
+/// The instance a label resolves to, stamped into the worker
+/// broker scope at spawn: the label the entry carries is not
+/// the key — an unlabeled entry resolves to the filing alias,
+/// and a label naming the default alias on another URL
+/// resolves to that alias without the default's plain
+/// credentials. `is_default` is true only when the resolved
+/// instance is the filing (default) instance: only then do
+/// the plain OBS credential names apply when the broker
+/// resolves the daemon credential (geectl's own resolver
+/// reads the plain variables for the default URL only, so
+/// another URL never resolves through them). Workers receive
+/// no OBS credential; the broker executes daemon-side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedInstance {
-    /// The alias the worker URL and credential variables select
-    /// by: the filing alias for an unlabeled entry, the label
-    /// itself for a tagged one.
+    /// The resolved alias: the filing alias for an unlabeled
+    /// entry, the label itself for a tagged one.
     pub alias: String,
     /// True when the alias is literally configured in geectl's
     /// `[instances]` table. The synthesized `default` for the
@@ -78,10 +79,11 @@ pub struct ResolvedInstance {
 
 /// The OBS credential sources, named in credential errors: the
 /// geectl config file's `[instances]` table and the environment —
-/// the plain pair, the per-instance alias variables, the `_FILE`
-/// variants, and the API key. A failure can come from any of them,
-/// so every credential error names all of them instead of only the
-/// plain pair. One wording, shared by the invalid-credentials
+/// the plain username/SSH-key variables and the per-instance
+/// alias forms; password and API-key credentials are refused
+/// (SSH-only policy). A failure can come from any of them, so
+/// every credential error names all of them instead of only the
+/// plain variables. One wording, shared by the invalid-credentials
 /// error and the auth-rejected hints, so the two paths can never
 /// drift on what the operator should check.
 pub const OBS_CREDENTIAL_SOURCES: &str = "geectl config file or GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY (or the GEECTL_OBS_USERNAME_<ALIAS>/GEECTL_OBS_SSH_KEY_<ALIAS> alias forms); OBS authentication is SSH-only, password and API-key credentials are refused";
@@ -240,14 +242,15 @@ pub trait ObsGateway {
     /// empty scan never silently routes tagged work through the
     /// default client.
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError>;
-    /// Resolve `instance` to the alias the worker URL and
-    /// credentials select by, with whether the plain default
-    /// credentials apply: the same routing as [`for_instance`],
-    /// answered as data. An empty label resolves to the filing
-    /// alias (or the default client when none is known); a label
-    /// naming the default alias on another URL resolves to that
-    /// alias with `is_default` false, so the worker receives the
-    /// alias's own variables and never the plain pair. A view
+    /// Resolve `instance` to its alias, URL, and whether the
+    /// plain default credentials apply at the broker: the same
+    /// routing as [`for_instance`], answered as data for the
+    /// broker scope stamp. An empty label resolves to the
+    /// filing alias (or the default client when none is
+    /// known); a label naming the default alias on another URL
+    /// resolves to that alias with `is_default` false, so the
+    /// broker resolves the alias's own variables and never the
+    /// plain pair. A view
     /// answers with the instance it was resolved for. A label
     /// with no client is an error, like [`for_instance`]: the
     /// caller fails closed instead of routing through another
@@ -676,12 +679,11 @@ impl<'a> GeectlObsGateway<'a> {
         for (alias, url, alias_configured, client) in clients {
             let mut view = GeectlObsGateway::new(client);
             // The view IS this alias: stamp the resolution it
-            // answers with, so the worker URL and credentials
-            // select together from the resolved client. Only
-            // the filing alias's view is the default instance —
-            // a view literally named `default` on another URL
-            // is not, so its worker never receives the plain
-            // default credentials.
+            // answers with, so the broker scope and the client
+            // select together. Only the filing alias's view is
+            // the default instance — a view literally named
+            // `default` on another URL is not, so its broker
+            // never resolves the plain default credentials.
             view.resolved = Some(ResolvedInstance {
                 alias: alias.clone(),
                 alias_configured,

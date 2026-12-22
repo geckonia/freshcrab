@@ -240,9 +240,9 @@
 //! the default. Instances come from geectl's config file
 //! (`[instances]` plus the effective `obs_url` / `gitea_url`); an
 //! instance is scannable on a backend when credentials resolve for
-//! it on that backend (OBS username/password, username/SSH key,
-//! or token; Gitea
-//! Bearer <redacted> — see `geectl::auth`). An instance with no usable
+//! it on that backend and pass the SSH-only policy (OBS
+//! username/SSH key; Gitea Bearer token — see `geectl::auth` and
+//! `crate::credential_policy`). An instance with no usable
 //! credentials on either backend is skipped and named in the report,
 //! never silently dropped. A failed search on one instance is
 //! recorded on that instance and the run continues with the rest.
