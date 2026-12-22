@@ -999,7 +999,10 @@ fn park_or_escalate(
 ///   container that is fresh and within its backstop: leave
 ///   parked.
 /// - running + stale (no progress for the worker limit) or over
-///   `max_run_secs`: kill, then the crash path; a kill failure
+///   `max_run_secs`: kill, then the crash path — except in the
+///   drain modes (kill switch / report-only), which never kill:
+///   the entry parks bounded like the inspect-error path
+///   (heartbeat inside the backstop, escalate past it); a kill failure
 ///   leaves the entry parked, heartbeating the lock like the
 ///   inspect error — bounded by the same backstop, past which
 ///   the park escalates instead.
@@ -1066,7 +1069,7 @@ fn collect_runs(
         outcomes: Vec::new(),
     };
     let router = CollectRouter::new(config, dry_run, testing);
-    if dry_run.live() && !config.kill_switch {
+    if dry_run.live() && !crate::live_gate::LiveGate::resolve(config, dry_run, testing).drains() {
         if observer.is_some()
             || (queue.retire_charge.is_none()
                 && queue
@@ -1109,7 +1112,7 @@ fn collect_runs(
             .expect("filtered on spawn_record");
         use crate::queue::CancelPhase;
         let cancellation_run = entry.needs_cancel_collection();
-        if cancellation_run && (!dry_run.live() || config.kill_switch) {
+        if cancellation_run && (!dry_run.live() || config.kill_switch || config.report_only) {
             continue;
         }
         let escalate_cancel = if entry.cancelling() {
@@ -1312,6 +1315,24 @@ fn collect_runs(
                 // not a fresh run.
                 let start = spawn_start(spawn, now, max_run_secs);
                 if !stale && start == SpawnStart::Fresh {
+                    continue;
+                }
+                if crate::live_gate::LiveGate::resolve(config, dry_run, testing).drains() {
+                    // Drain collect routes finished runs only:
+                    // it never kills a still-running worker. The
+                    // park is bounded like every other collect
+                    // park: heartbeat inside the backstop,
+                    // escalate past it with the spawn kept.
+                    cleared_any |= park_or_escalate(
+                        queue,
+                        entry,
+                        spawn,
+                        &mut report,
+                        now,
+                        dry_run,
+                        max_run_secs,
+                        "drain collect: worker still running",
+                    )?;
                     continue;
                 }
                 let why = still_running_why(stale, start);
@@ -2592,9 +2613,16 @@ fn route_collected_outcome(
     // route normally. A held testing filing never consumes a
     // slot, so it is never cap-stopped (see dispatch).
     if matches!(outcome, WorkerOutcome::ReadyToFile { .. })
+        && !crate::live_gate::LiveGate::resolve(config, dry_run, testing).drains()
         && queue.no_sr_slot_left(config.daily_sr_cap)
         && Queue::sr_bound(entry)
-        && !entry.testing_hold_applies(testing)
+        && !entry.testing_hold_applies(
+            crate::live_gate::LiveGate::effective(
+                entry.spawn_record.as_ref().and_then(|s| s.mode),
+                crate::live_gate::LiveGate::resolve(config, dry_run, testing),
+            )
+            .holds_filing(),
+        )
     {
         // The ReadyToFile outcome proves the worker finished:
         // stamp the spawn so the cap park keeps its filing
@@ -3383,6 +3411,32 @@ pub fn filing_obs_client<'a>(
     filing_obs_client_from_scan(http, &scan, &filing_url)
 }
 
+/// The filing instance's alias over a fresh enumeration, for
+/// the drain surfaces that hold no scan: the daemon cycle, the
+/// one-shot kill/report-only pre-hold, and `drain_in_flight`.
+/// The drain's legacy graduation fallback reads it, so an
+/// unlabeled entry answers a record on the filing instance
+/// whatever its alias. An enumeration or filing-URL failure is
+/// logged and reads as unknown, which the fallback reads as
+/// `default`.
+pub fn filing_alias() -> Option<String> {
+    let scan = match enumerate_instances() {
+        Ok(scan) => scan,
+        Err(e) => {
+            eprintln!("filing alias: cannot enumerate instances: {e}");
+            return None;
+        }
+    };
+    let filing_url = match effective_obs_url_and_instances() {
+        Ok((url, _)) => url,
+        Err(e) => {
+            eprintln!("filing alias: cannot read the effective OBS URL: {e}");
+            return None;
+        }
+    };
+    filing_alias_for(&scan.instances, &filing_url)
+}
+
 /// The stage-boundary auth check: a noted/local rejection
 /// stops the pipeline before the next credential-presenting
 /// stage, as the marker error the daemon trips on. Drains the
@@ -3412,6 +3466,108 @@ fn cancellation_work(queue: &Queue) -> bool {
             .any(QueueEntry::needs_cancel_collection)
 }
 
+/// Merge a collect report's save failure into the run's
+/// `save_failed` flag: the report-only feed return never
+/// reaches `fold_collect_report`, so without this merge an Ok
+/// collect report with a failed save (or the synthetic report
+/// a failed drain collect folds into) reads as persisted.
+fn merge_collect_save_failed(
+    save_failed: &mut bool,
+    collect: Option<&crate::dispatcher::DispatchReport>,
+) {
+    if let Some(collect) = collect {
+        *save_failed |= collect.save_failed;
+    }
+}
+
+/// The scoped report-only drain: hold recorded filings and
+/// collect finished runs into the hold, reporting whether any
+/// of it failed to persist — the drain save, a failed collect,
+/// or an Ok collect report carrying a failed save. Callers
+/// fold the answer into the feed's `save_failed`.
+#[allow(clippy::too_many_arguments)]
+fn scoped_report_only_drain(
+    queue: &mut Queue,
+    observer: &mut Option<&mut Observer>,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    worker: &Worker<'_>,
+    inspector: &dyn ContainerInspector,
+    filing_instance: Option<&str>,
+) -> bool {
+    if !dry_run.live() {
+        return false;
+    }
+    let mut save_failed = false;
+    let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+    if direct + forwards > 0
+        && let Err(e) = queue.save(dry_run)
+    {
+        eprintln!("scoped drain hold save failed: {e}");
+        save_failed = true;
+    }
+    if queue.entries().iter().any(|e| e.spawn_record.is_some()) {
+        match collect_finished_runs(
+            queue,
+            observer,
+            config,
+            dry_run,
+            testing,
+            worker,
+            inspector,
+            now_unix(),
+        ) {
+            Ok(collect) => merge_collect_save_failed(&mut save_failed, Some(&collect)),
+            Err(e) => {
+                eprintln!("scoped drain collect failed: {e}");
+                save_failed = true;
+            }
+        }
+    }
+    save_failed
+}
+
+/// Drain in-flight runs under kill switch / report-only:
+/// collect finished runs into the testing hold and hold
+/// already-recorded filings, without polling or dispatching.
+/// The daemon kill-switch cycle and the one-shot paused path
+/// call this so the brake actually drains.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_in_flight(
+    geectl_http: &geectl::http::UreqClient,
+    obs: &geectl::obs::ObsClient,
+    config: &Config,
+    queue: &mut Queue,
+    observer: &mut Observer,
+    dry: &DryRun,
+    testing: bool,
+    metrics: &Metrics,
+) -> Result<bool, String> {
+    if !dry.live() || !crate::live_gate::LiveGate::resolve(config, dry, testing).drains() {
+        return Ok(true);
+    }
+    let filing = filing_alias();
+    let (direct, forwards) = queue.drain_hold_pending(dry, filing.as_deref());
+    if direct + forwards > 0 {
+        queue.save(dry).map_err(|e| e.to_string())?;
+    }
+    if !queue.entries().iter().any(|e| e.spawn_record.is_some()) {
+        return Ok(true);
+    }
+    collect_only(
+        geectl_http,
+        obs,
+        config,
+        queue,
+        observer,
+        dry,
+        testing,
+        metrics,
+        false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_cancellations_only(
     geectl_http: &geectl::http::UreqClient,
@@ -3426,6 +3582,31 @@ pub(crate) fn reconcile_cancellations_only(
     if !dry.live() || config.report_only || config.kill_switch || !cancellation_work(queue) {
         return Ok(true);
     }
+    collect_only(
+        geectl_http,
+        obs,
+        config,
+        queue,
+        observer,
+        dry,
+        testing,
+        metrics,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_only(
+    geectl_http: &geectl::http::UreqClient,
+    obs: &geectl::obs::ObsClient,
+    config: &Config,
+    queue: &mut Queue,
+    observer: &mut Observer,
+    dry: &DryRun,
+    testing: bool,
+    metrics: &Metrics,
+    cancellations_only: bool,
+) -> Result<bool, String> {
     queue.confirm_run_sync().map_err(|e| e.to_string())?;
     let mut clients = Vec::new();
     let mut alias = None;
@@ -3477,7 +3658,7 @@ pub(crate) fn reconcile_cancellations_only(
         &worker,
         &PodmanInspector,
         now_unix(),
-        true,
+        cancellations_only,
     )?;
     Ok(!report.save_failed)
 }
@@ -3683,8 +3864,19 @@ pub fn run_pipeline_once(
     // scope never asked for. The unscoped pass (and the daemon)
     // still runs the full review pipeline before its feed return.
     if packages.is_some() && config.report_only {
-        let feed = crate::feed::FeedReport::report_only(entries, &coverage, false);
-        let mut save_failed = false;
+        // Even a scoped read drains in-flight runs into the
+        // hold; it just does no other pipeline work.
+        let mut save_failed = scoped_report_only_drain(
+            &mut *queue,
+            &mut observer,
+            config,
+            dry_run,
+            testing.enabled(),
+            &collect_worker,
+            &PodmanInspector,
+            filing_alias.as_deref(),
+        );
+        let feed = crate::feed::FeedReport::report_only(entries, &coverage, save_failed);
         return finish_feed_observation(queue, &gateway, dry_run, feed, &mut save_failed);
     }
     // The review queue discovers submissions across all configured
@@ -4171,12 +4363,13 @@ pub fn run_pipeline_once(
     queue.reset_sr_reservations();
     // Collect finished live-executor runs before reclaim: a
     // collected entry's lock clears with its routing, so reclaim
-    // must never see it first. Dry-run and report-only leave
-    // parked runs alone — collect files and escalates, so it acts
-    // only in live mode. The collect report folds into the
-    // dispatch report after dispatch, below.
-    let collect_report = if dry_run.live() && !config.report_only {
-        let collect = {
+    // must never see it first. Dry-run leaves parked runs alone;
+    // the drain modes (kill switch / report-only) collect into
+    // the testing hold (see `crate::live_gate`). The collect
+    // report folds into the dispatch report after dispatch,
+    // below.
+    let collect_report = if dry_run.live() {
+        let collect_result = {
             let _collect_timer = metrics.timer(STAGE_COLLECT);
             collect_finished_runs(
                 &mut *queue,
@@ -4188,16 +4381,44 @@ pub fn run_pipeline_once(
                 &PodmanInspector,
                 now,
             )
-            .map_err(|e| {
-                if let Some(reason) = crate::error::auth_rejection_reason(&e.to_string())
-                    .or_else(crate::error::take_auth_rejection)
-                    .or_else(|| auth_rejected.clone())
-                {
-                    crate::error::auth_rejected_error(&reason)
-                } else {
-                    format!("error: collect failed: {e}")
+        };
+        let collect = match collect_result {
+            Ok(collect) => collect,
+            Err(e)
+                if crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled())
+                    .drains() =>
+            {
+                // A drain collect failure must not take the
+                // report-only feed / paused cycle down.
+                eprintln!("collect drain failed: {e}");
+                crate::dispatcher::DispatchReport {
+                    dispatched: 0,
+                    filed: 0,
+                    planned: 0,
+                    skipped: 0,
+                    cap_stopped: 0,
+                    escalated: 0,
+                    save_failed: true,
+                    stuck: 0,
+                    parked: 0,
+                    held: 0,
+                    cap_remaining: None,
+                    dispatch_by_forge: std::collections::BTreeMap::new(),
+                    outcomes: Vec::new(),
                 }
-            })?
+            }
+            Err(e) => {
+                return Err(
+                    if let Some(reason) = crate::error::auth_rejection_reason(&e.to_string())
+                        .or_else(crate::error::take_auth_rejection)
+                        .or_else(|| auth_rejected.clone())
+                    {
+                        crate::error::auth_rejected_error(&reason)
+                    } else {
+                        format!("error: collect failed: {e}")
+                    },
+                );
+            }
         };
         let ready = collect
             .outcomes
@@ -4630,6 +4851,21 @@ pub fn run_pipeline_once(
     drop(reconcile_timer);
     auth_stop(&mut auth_rejected)?;
 
+    // The report-only return below never reaches
+    // `fold_collect_report`: merge the collect's save failure
+    // into the local flag before the feed is created from it.
+    merge_collect_save_failed(&mut save_failed, collect_report.as_ref());
+    if config.report_only && dry_run.live() {
+        // The unscoped report-only return never reaches the
+        // submitter gate: hold recorded filings/forwards here.
+        let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_alias.as_deref());
+        if direct + forwards > 0
+            && let Err(e) = queue.save(dry_run)
+        {
+            eprintln!("report-only drain hold save failed: {e}");
+            save_failed = true;
+        }
+    }
     let feed = config
         .report_only
         .then(|| crate::feed::FeedReport::report_only(entries, &coverage, save_failed));
@@ -11044,6 +11280,7 @@ mod delta_watch_tests {
             std::cell::RefCell::new(Some(std::rc::Rc::new(move || flag.set(true))));
         let config = Config {
             daily_sr_cap: Some(10),
+            report_only: false,
             ..Config::default()
         };
         let report =
@@ -11751,6 +11988,7 @@ mod delta_watch_tests {
         Config {
             concurrency: 4,
             daily_sr_cap: Some(20),
+            report_only: false,
             ..Config::default()
         }
     }
@@ -21501,6 +21739,7 @@ pub(crate) mod tests {
 
     fn test_config() -> Config {
         Config {
+            report_only: false,
             home_project: "home:scarabeus_iv".to_string(),
             agent: Some(AgentSettings {
                 command: "opencode".to_string(),
@@ -21691,6 +21930,137 @@ pub(crate) mod tests {
                 "{stage} ran on a scoped report-only pass"
             );
         }
+    }
+
+    #[test]
+    fn scoped_report_only_drain_propagates_each_failure() {
+        // Each scoped-drain failure must reach the feed's
+        // save_failed: the drain save, a failed collect, and an
+        // Ok collect report carrying a failed save. A healthy
+        // drain reports clean.
+        let config = Config {
+            report_only: true,
+            ..test_config()
+        };
+        // Drain save fails; the running spawn collects clean.
+        let (dir, mut queue, dry, _workdir) = crashed_setup("scoped-drain-save");
+        queue.save(&dry).unwrap();
+        let path = dir.join("queue.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        assert!(scoped_report_only_drain(
+            &mut queue, &mut None, &config, &dry, false, &worker, &inspector, None,
+        ));
+        assert!(
+            queue.find("foo").unwrap().testing,
+            "the drain held the spawn"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Collect fails: the finished run routes, its save does
+        // not land. The entry is already held, so the drain
+        // itself saves nothing.
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("scoped-drain-collect-err");
+        queue.mark_testing_for("foo", "", &dry).unwrap();
+        write_completion(&workdir, &completion);
+        queue.save(&dry).unwrap();
+        let path = dir.join("queue.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        assert!(scoped_report_only_drain(
+            &mut queue, &mut None, &config, &dry, false, &worker, &inspector, None,
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Collect succeeds with a failed save: the parked
+        // entry's heartbeat cannot persist.
+        let dir = test_dir("scoped-drain-collect-save");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let now = now_unix();
+        let mut entry = leap_entry();
+        entry.testing = true;
+        let mut lock = ItemLock::new("worker", now);
+        lock.locked_at = (now - 7200).to_string();
+        lock.last_progress_at = (now - 3600).to_string();
+        entry.lock = Some(lock);
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.save(&dry).unwrap();
+        let path = dir.join("queue.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.fail_inspect("podman inspect failed: boom");
+        assert!(scoped_report_only_drain(
+            &mut queue, &mut None, &config, &dry, false, &worker, &inspector, None,
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Healthy: the drain holds and persists, nothing fails.
+        let (dir, mut queue, dry, _workdir) = crashed_setup("scoped-drain-healthy");
+        queue.save(&dry).unwrap();
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        assert!(!scoped_report_only_drain(
+            &mut queue, &mut None, &config, &dry, false, &worker, &inspector, None,
+        ));
+        assert!(queue.find("foo").unwrap().testing);
+        let disk = Queue::open_read(queue.path()).unwrap();
+        assert!(disk.find("foo").unwrap().testing, "the hold persisted");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merge_collect_save_failed_carries_the_flag() {
+        // The unscoped report-only return merges the collect
+        // flag into the local one before the feed is created:
+        // an Ok report with a failed save must not read clean,
+        // and a clean or absent collect must not dirty it.
+        let report = |save_failed| crate::dispatcher::DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: None,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        let mut save_failed = false;
+        merge_collect_save_failed(&mut save_failed, Some(&report(true)));
+        assert!(save_failed);
+        let mut save_failed = false;
+        merge_collect_save_failed(&mut save_failed, Some(&report(false)));
+        assert!(!save_failed);
+        merge_collect_save_failed(&mut save_failed, None);
+        assert!(!save_failed);
     }
 
     #[test]
@@ -23158,6 +23528,223 @@ pub(crate) mod tests {
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Restamp the preset spawn with a dispatch mode, as the
+    /// dispatcher would have at spawn time.
+    fn restamp_spawn(queue: &mut Queue, dry: &DryRun, mode: crate::live_gate::LiveGate) {
+        let mut spawn = queue.find("foo").unwrap().spawn_record.clone().unwrap();
+        spawn.mode = Some(mode);
+        queue.clear_spawn_for("foo", "", dry).unwrap();
+        queue.record_spawn_for("foo", "", spawn, dry).unwrap();
+    }
+
+    #[test]
+    fn collect_testing_stamped_run_holds_after_flip_to_live() {
+        // Adversarial: dispatched under testing, operator flips
+        // testing off before collect. The stamp wins: the filing
+        // lands held for human review, never live.
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("stamp-testing");
+        restamp_spawn(&mut queue, &dry, crate::live_gate::LiveGate::Testing);
+        write_completion(&workdir, &completion);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let config = Config {
+            report_only: false,
+            ..test_config()
+        };
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &config,
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.pending_filing.is_some());
+        assert!(stored.testing, "testing stamp must hold after flip-off");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collect_live_stamped_run_drains_into_hold_under_report_only_and_kill() {
+        // Adversarial: dispatched live, operator pulls
+        // report-only / kill switch mid-flight. Collect drains
+        // the finished run into the hold instead of leaving it
+        // parked to file on the flip back.
+        for (tag, config) in [
+            (
+                "drain-report",
+                Config {
+                    report_only: true,
+                    ..test_config()
+                },
+            ),
+            (
+                "drain-kill",
+                Config {
+                    report_only: false,
+                    kill_switch: true,
+                    ..test_config()
+                },
+            ),
+        ] {
+            let (dir, mut queue, dry, workdir, completion) = valid_setup(tag);
+            restamp_spawn(&mut queue, &dry, crate::live_gate::LiveGate::Live);
+            write_completion(&workdir, &completion);
+            let gateway = leap_gateway();
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+            let inspector = FakeInspector::new();
+            inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+            collect_finished_runs(
+                &mut queue,
+                &mut None,
+                &config,
+                &dry,
+                false,
+                &worker,
+                &inspector,
+                now_unix(),
+            )
+            .unwrap();
+            let stored = queue.find("foo").unwrap();
+            assert!(stored.spawn_record.is_none(), "{tag}: drained, not parked");
+            assert!(stored.pending_filing.is_some(), "{tag}");
+            assert!(stored.testing, "{tag}: drained filing held for review");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn collect_report_only_sends_no_cancellation_signals_while_finished_work_drains() {
+        // Report-only collect drains finished work into the hold,
+        // but a requested cancellation is not acted on: the
+        // running worker gets no kill/kill_force signal, matching
+        // `reconcile_cancellations_only`, which skips report-only.
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("drain-cancel");
+        write_completion(&workdir, &completion);
+        let bar_workdir = dir.join("run-2");
+        std::fs::create_dir_all(&bar_workdir).unwrap();
+        let mut bar = QueueEntry::new(
+            "bar",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        bar.lock = Some(ItemLock::new("worker", now_unix()));
+        bar.spawn_record = Some(SpawnRecord::new(
+            "run-2",
+            "c2",
+            "c2",
+            bar_workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(bar, DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.set_status("bar", "in_progress", &dry).unwrap();
+        let body = queue
+            .find("bar")
+            .unwrap()
+            .run_request(crate::queue::RunAction::Cancel)
+            .unwrap();
+        queue.save(&dry).unwrap();
+        assert!(
+            queue
+                .request_run_action(crate::queue::RunAction::Cancel, &body, &dry)
+                .unwrap()
+        );
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        inspector.state("c2", ContainerState::Running);
+        let config = Config {
+            report_only: true,
+            ..test_config()
+        };
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &config,
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(
+            inspector.killed.borrow().is_empty(),
+            "no cancellation signal in report-only: {:?}",
+            inspector.killed.borrow()
+        );
+        assert!(inspector.forced.borrow().is_empty());
+        let foo = queue.find("foo").unwrap();
+        assert!(
+            foo.pending_filing.is_some() && foo.testing,
+            "finished work drained"
+        );
+        let bar = queue.find("bar").unwrap();
+        assert!(
+            bar.cancelling() && bar.spawn_record.is_some(),
+            "the cancellation request stands unacted"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collect_drain_running_worker_parks_inside_backstop_and_escalates_past_it() {
+        // Drain collect never kills a still-running worker, but
+        // the park is bounded like every other collect park:
+        // inside `max_run_secs` the stale lock heartbeats, past
+        // it the entry escalates for triage with the spawn kept
+        // instead of heartbeating forever.
+        for (tag, offset, escalated) in [
+            ("drain-running-park", 3600, false),
+            ("drain-running-escalate", 7 * 3600, true),
+        ] {
+            let (dir, mut queue, dry, _workdir) = crashed_setup(tag);
+            let gateway = leap_gateway();
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+            let inspector = FakeInspector::new();
+            inspector.state("c1", ContainerState::Running);
+            let config = Config {
+                report_only: true,
+                ..test_config()
+            };
+            let now = now_unix() + offset;
+            let report = collect_finished_runs(
+                &mut queue, &mut None, &config, &dry, false, &worker, &inspector, now,
+            )
+            .unwrap();
+            assert!(
+                inspector.killed.borrow().is_empty() && inspector.forced.borrow().is_empty(),
+                "{tag}: drain collect killed a running worker"
+            );
+            let stored = queue.find("foo").unwrap();
+            assert!(stored.spawn_record.is_some(), "{tag}: spawn kept");
+            if escalated {
+                assert_eq!(stored.status, "escalated", "{tag}");
+                assert_eq!(report.escalated, 1, "{tag}");
+            } else {
+                assert_ne!(stored.status, "escalated", "{tag}");
+                assert_eq!(report.escalated, 0, "{tag}");
+                assert_eq!(
+                    stored.lock.as_ref().unwrap().last_progress_at,
+                    now.to_string(),
+                    "{tag}: park heartbeated the stale lock"
+                );
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     fn write_muse_completion(workdir: &std::path::Path, completion: &MuseCompletion) {
@@ -30442,6 +31029,7 @@ pub(crate) mod tests {
         let mut observer =
             Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
         let mut config = test_config();
+        config.report_only = false;
         config.daily_sr_cap = Some(1);
         let mut gateway = leap_gateway();
         // The entries are tagged "first"/"second": the worker
@@ -30713,6 +31301,7 @@ pub(crate) mod tests {
             Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
         let inspector = FakeInspector::new();
         let mut config = test_config();
+        config.report_only = false;
         config.daily_sr_cap = Some(0);
         for _ in 0..2 {
             let report = collect_finished_runs(

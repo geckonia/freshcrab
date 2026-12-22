@@ -42,6 +42,7 @@ pub mod http;
 pub mod hygiene;
 pub(crate) mod ident;
 pub(crate) mod live_executor;
+pub mod live_gate;
 pub mod metrics;
 pub mod notify;
 mod obs_build;

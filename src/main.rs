@@ -1968,6 +1968,29 @@ fn main() -> ExitCode {
         // the pipeline is paused. The daemon does not exit here: its
         // cycle checks the kill switch each round and runs paused
         // (logging, sleeping, re-checking) until it is lifted.
+        // The brake drains recorded/in-flight work into the
+        // hold even on the one-shot surface, so lifting it
+        // cannot file them unreviewed.
+        let mut drain_failed = false;
+        if dry_run.live() {
+            match Queue::open(&queue_path) {
+                Ok(mut queue) => {
+                    let filing_alias = freshcrab::pipeline::filing_alias();
+                    let (direct, forwards) =
+                        queue.drain_hold_pending(&dry_run, filing_alias.as_deref());
+                    if direct + forwards > 0
+                        && let Err(e) = queue.save(&dry_run)
+                    {
+                        eprintln!("kill switch drain hold save failed: {e}");
+                        drain_failed = true;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("kill switch drain hold failed: {e}");
+                    drain_failed = true;
+                }
+            }
+        }
         eprintln!("kill switch is on: pipeline paused, nothing queued.");
         // The paused feed: the envelope with `paused` true, so the
         // paused run never reads as a checked-empty feed (see
@@ -1979,7 +2002,24 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         }
-        return ExitCode::from(0);
+        // A drain hold that could not be persisted is a failed
+        // pause, not a successful one: automation must be able
+        // to tell them apart.
+        return ExitCode::from(u8::from(drain_failed));
+    }
+
+    if config.report_only
+        && dry_run.live()
+        && daemon_config.is_none()
+        && let Ok(mut queue) = Queue::open(&queue_path)
+    {
+        let filing_alias = freshcrab::pipeline::filing_alias();
+        let (direct, forwards) = queue.drain_hold_pending(&dry_run, filing_alias.as_deref());
+        if direct + forwards > 0
+            && let Err(e) = queue.save(&dry_run)
+        {
+            eprintln!("report-only drain hold save failed: {e}");
+        }
     }
 
     // `--packages` is validated here, not at startup: it scopes

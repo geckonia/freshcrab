@@ -1074,7 +1074,18 @@ versioned feed envelope and stops (see
 `docs/report-only-feed.md`). Report-only gates the dispatcher and the acting review
 stages (no comments posted, no changes requested): the watcher still
 enqueues, and in live mode `queue.json` is written (use `dry_run` to
-prevent all writes). With `report_only: false` the dispatcher runs after the
+prevent all writes). The operating mode resolves once per cycle through one gate
+(kill switch, then dry-run, then report-only, then testing,
+then live) and is stamped on each spawn record at dispatch.
+Collect judges an in-flight run by the more restrictive of its
+stamp and the current mode: a testing run still holds after
+testing flips off, and flipping kill switch or report-only
+mid-flight drains finished runs into the testing hold for
+human review instead of leaving them parked to file on the
+flip back. The submitter files nothing under kill switch or
+report-only, whatever surface reached it.
+
+With `report_only: false` the dispatcher runs after the
 watcher: it picks pending queue entries — security (CVE-driven) first,
 then routine. `concurrency` bounds live workers, not one run's
 batch: entries parked with an unfinished spawn record from an

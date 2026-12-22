@@ -15686,6 +15686,7 @@ mod tests {
             started_at: "1700000100".to_string(),
             workdir: "/secret/workdir".to_string(),
             handover_path: Some("/secret/handover.json".to_string()),
+            mode: None,
         });
         let dashboard = dashboard_for(&snapshot, &canned_budget());
         let panel = BudgetPanel::from_snapshots(&dashboard, &canned_config(), None);

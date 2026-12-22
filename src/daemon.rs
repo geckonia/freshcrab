@@ -2811,9 +2811,57 @@ fn cycle(
     // it must not trip this cycle for a previous rejection.
     let _ = crate::error::take_auth_rejection();
     queue.retry_scope.clear();
+    // Drain hold first: throttled / breaker-open cycles never
+    // reach the pipeline, but the brake must still hold
+    // recorded and in-flight work against flip-back. A failed
+    // drain save dirties the queue for every early return
+    // below: a later drain in this cycle sees zero changes and
+    // would report clean, and the next reload would discard
+    // the unsaved holds.
+    let mut queue_clean = queue_clean;
+    let drains = dry_run.live()
+        && crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()).drains();
+    let filing_alias = drains.then(crate::pipeline::filing_alias).flatten();
+    if drains {
+        let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_alias.as_deref());
+        if direct + forwards > 0
+            && let Err(e) = queue.save(dry_run)
+        {
+            eprintln!("drain hold save failed: {e}");
+            queue_clean = false;
+        }
+    }
     let now = now_unix();
     if config.kill_switch {
+        // The brake drains: finished in-flight runs collect
+        // into the testing hold and recorded filings are held,
+        // so lifting the switch cannot file them unreviewed.
+        let clean = if breaker.blocks(now, fingerprint).is_some() {
+            // Rejected credentials are not re-presented to
+            // collect; the hold alone protects flip-back.
+            let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_alias.as_deref());
+            direct + forwards == 0 || queue.save(dry_run).is_ok()
+        } else {
+            crate::pipeline::drain_in_flight(
+                geectl_http,
+                obs,
+                config,
+                queue,
+                observer,
+                dry_run,
+                testing.enabled(),
+                metrics,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("kill switch drain failed: {e}");
+                false
+            })
+        };
+        if let Some(reason) = crate::error::take_auth_rejection() {
+            breaker.trip(now, fingerprint, reason);
+        }
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
+        let queue_clean = queue_clean && clean;
         return (
             CycleOutcome::Paused,
             queue_clean,
@@ -4349,6 +4397,94 @@ mod tests {
     }
 
     #[test]
+    fn cycle_drain_save_failure_stays_dirty_through_breaker_early_return() {
+        // The opening drain mutates the queue; when its save
+        // fails, the kill branch's second drain sees zero changes
+        // and the breaker return must still report dirty, or the
+        // next reload discards the unsaved hold. Same for the
+        // report-only breaker return.
+        for (kill, report) in [(true, false), (false, true)] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let queue_path = dir.path().join("queue.json");
+            let queue_path_str = queue_path.to_str().unwrap().to_string();
+            let mut queue = Queue::open(&queue_path_str).unwrap();
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.spawn_record = Some(crate::queue::SpawnRecord::new(
+                "run-1",
+                "c1",
+                "c1",
+                "/tmp/run-1",
+            ));
+            queue
+                .add(entry, DedupChecks::none(), &live())
+                .expect("queue add");
+            queue.save(&live()).unwrap();
+            let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000);
+            // Break the store: every save from here fails.
+            std::fs::remove_file(&queue_path).unwrap();
+            std::fs::create_dir(&queue_path).unwrap();
+            let mut config = load_config_text("report_only: false\n").unwrap();
+            config.kill_switch = kill;
+            config.report_only = report;
+            config.observer = settings(300_000, 3_000_000_000);
+            let geectl_http =
+                geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+            let http = crate::http::UreqClient::new();
+            let fake = FakeHttpClient::new();
+            let obs = obs_with_creds(&fake);
+            let factory = FactoryClient::new(&obs);
+            let dry_run = live();
+            let watcher = Watcher::new(&fake, factory, None, &dry_run);
+            let mut breaker = AuthBreaker::default();
+            breaker.trip(now_unix(), FP, "obs rejected".to_string());
+            let (outcome, clean, _poll) = cycle(
+                &geectl_http,
+                &http,
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                &mut observer,
+                &queue_path_str,
+                "review-ruleset.json",
+                &dry_run,
+                &Testing::new(false),
+                true,
+                &Metrics::new(),
+                &mut breaker,
+                FP,
+                false,
+                true,
+            );
+            assert!(
+                matches!(outcome, CycleOutcome::Continue | CycleOutcome::Paused),
+                "kill={kill} report={report}: {outcome:?}"
+            );
+            assert!(
+                queue.find("foo").unwrap().testing,
+                "kill={kill} report={report}: the drain held the spawn in memory"
+            );
+            assert!(
+                !clean,
+                "kill={kill} report={report}: a failed drain save stays dirty"
+            );
+            assert!(
+                !maybe_reload_queue(&mut queue, clean, &live()),
+                "kill={kill} report={report}: reload must not discard the unsaved hold"
+            );
+            assert!(queue.find("foo").unwrap().testing);
+        }
+    }
+
+    #[test]
     fn update_check_rejection_trips_breaker_and_leaves_probe_for_poll() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
@@ -4693,7 +4829,15 @@ mod tests {
                 dry || report || kill || requested
             );
             assert_eq!(disk.find("other").unwrap().status, "pending");
-            assert_eq!(disk.find("foo").unwrap(), &completed);
+            // Drain modes mark the in-flight entry testing-held;
+            // nothing else about it moves.
+            let mut expected = completed.clone();
+            if (kill || report) && !dry {
+                assert!(disk.find("foo").unwrap().testing);
+            }
+            expected.testing = disk.find("foo").unwrap().testing;
+            expected.updated_at = disk.find("foo").unwrap().updated_at.clone();
+            assert_eq!(disk.find("foo").unwrap(), &expected);
             assert!(fake.gets().is_empty());
         }
         drop(queue);
