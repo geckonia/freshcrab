@@ -4678,6 +4678,27 @@ impl<'a> ReviewQueue<'a> {
         self.record_self_filed_inner(instance, reference, None, now, dry_run, false)
     }
 
+    /// Mark the record as self-filed from an exact reconcile of
+    /// a retained forward intent: the ambiguous POST landed as
+    /// the exact forward `filed_id`, so the id and filed-at
+    /// time record beside `self_filed` (the durable cap record)
+    /// and the intent clears with them. Like a detection, the
+    /// recorded forward verdict is observed, not spent, and the
+    /// validator-refusal streak stands: the verdict the live
+    /// evaluation just recorded (MINE-OPEN, FORWARDED,
+    /// MINE-DECLINED, IN-FACTORY, an Ask verdict) is the state
+    /// the cooldown waits on, never a DUE the filing spent.
+    pub fn record_self_filed_reconciled(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        filed_id: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> bool {
+        self.record_self_filed_inner(instance, reference, Some(filed_id), now, dry_run, false)
+    }
+
     fn record_self_filed_inner(
         &mut self,
         instance: &str,
@@ -52102,6 +52123,20 @@ mod tests {
         assert!(record.self_filed);
         assert_eq!(record.self_filed_id, None);
         assert_eq!(record.self_filed_at, None);
+        // The reconciled path knows the exact id: it records
+        // the cap record and clears the intent it reconciled,
+        // and the observed verdict stands (not spent).
+        let mut reconciled = review_record("obs:125");
+        reconciled.forward_verdict = Some("MINE-OPEN".to_string());
+        reconciled.pending_action_intent = Some("file forward for foo".to_string());
+        q.upsert(reconciled);
+        assert!(q.record_self_filed_reconciled("default", "obs:125", "1005", 3000, &live()));
+        let record = q.find("default", "obs:125").unwrap();
+        assert!(record.self_filed);
+        assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
+        assert_eq!(record.self_filed_at.as_deref(), Some("3000"));
+        assert_eq!(record.forward_verdict.as_deref(), Some("MINE-OPEN"));
+        assert!(record.pending_action_intent.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
