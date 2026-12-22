@@ -849,8 +849,6 @@ impl RateLimiter {
     }
 }
 
-/// Live auth state: the configured credential, sessions,
-/// the login CSRF signing key, and the rate limiter.
 /// Why minting a session refused. The caller branches on
 /// the kind, never on message text: a session-limit
 /// refusal is not a successful sign-in, so the login CSRF
@@ -872,6 +870,8 @@ impl std::fmt::Display for CreateSessionError {
 
 impl std::error::Error for CreateSessionError {}
 
+/// Live auth state: the configured credential, sessions,
+/// the login CSRF signing key, and the rate limiter.
 pub struct AuthState {
     config: UiAuth,
     sessions: HashMap<String, Session>,
@@ -1152,8 +1152,8 @@ impl AuthState {
     }
 }
 
-/// The login CSRF HMAC, domain-separated from any other use
-/// of the key.
+/// The signed CSRF HMAC for one purpose, domain-separated
+/// from any other use of the key.
 fn signed_csrf_hmac(key: &[u8; 32], purpose: &str) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("a 32-byte HMAC key is valid");
     mac.update(b"freshcrab-csrf-v1\0");

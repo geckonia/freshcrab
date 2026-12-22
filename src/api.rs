@@ -1717,18 +1717,6 @@ fn same_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> 
     host.is_some_and(|host| origin_matches_host(origin, host, &["http", "https"]))
 }
 
-/// Browser reads: a loopback (or unknown) peer carrying browser
-/// headers must name this loopback UI, or a DNS-rebound site
-/// reads state through the victim's browser. A non-loopback
-/// peer keeps the unauthenticated LAN/bridge read behaviour,
-/// and a headerless client (CLI, the UI's daemon fetch) passes.
-/// Read routes an `Origin: null` browser shape may reach
-/// under browser auth: the dashboard pages and their JSON
-/// reads. One set for the origin gate and the ambient-
-/// credential gate, so the two cannot drift. Loopback-only
-/// reads (scope) and mutations are not here: those need a
-/// CSRF proof or the loopback caller, never a null origin
-/// alone.
 /// The one route classification table both routers and
 /// every origin/auth gate read, so a new route is classified
 /// once and every set derived from it (Origin-null reads,
@@ -1814,6 +1802,13 @@ pub fn route_class(path: &str) -> Option<RouteClass> {
     }
 }
 
+/// Read routes an `Origin: null` browser shape may reach
+/// under browser auth: the dashboard pages and their JSON
+/// reads. One set for the origin gate and the ambient-
+/// credential gate, so the two cannot drift. Loopback-only
+/// reads (scope) and mutations are not here: those need a
+/// CSRF proof or the loopback caller, never a null origin
+/// alone.
 fn origin_null_read_path(path: &str) -> bool {
     matches!(
         route_class(path),
@@ -1821,6 +1816,11 @@ fn origin_null_read_path(path: &str) -> bool {
     )
 }
 
+/// Browser reads: a loopback (or unknown) peer carrying browser
+/// headers must name this loopback UI, or a DNS-rebound site
+/// reads state through the victim's browser. A non-loopback
+/// peer keeps the unauthenticated LAN/bridge read behaviour,
+/// and a headerless client (CLI, the UI's daemon fetch) passes.
 fn read_origin_allowed(
     host: Option<&str>,
     origin: Option<&str>,
@@ -2998,14 +2998,14 @@ fn token_matches(presented: &str, configured: &str) -> bool {
 /// same refusal the same way.
 pub const LOOPBACK_ONLY_MESSAGE: &str = "loopback only: this endpoint requires a loopback connection to the UI (a host-loopback published container port counts); a signed-in remote or LAN connection does not open it; bridge deployments need the daemon token configured in both processes";
 
-/// Loopback caller attested at the UI edge, but no daemon
-/// token to attest it across the bridge hop.
 /// A generic mutation (priority/decide/review-decide) whose
 /// server-side token the daemon does not validate: a
 /// configuration mismatch, not a topology refusal, so it
 /// never borrows the loopback-only wording.
 pub const MUTATION_TOKEN_CONFIG_MESSAGE: &str = "server token mismatch: the daemon does not advertise token validation for the UI server token; set FRESHCRAB_API_TOKEN to the same value in both the daemon and UI processes or neither";
 
+/// Loopback caller attested at the UI edge, but no daemon
+/// token to attest it across the bridge hop.
 pub const LOOPBACK_TOKEN_CONFIG_MESSAGE: &str = "server token mismatch: this loopback-only endpoint needs the same FRESHCRAB_API_TOKEN value in both the daemon and UI processes to attest the loopback caller across the container bridge";
 
 /// The credential-presented loopback-only 403 body, shared
@@ -3031,11 +3031,11 @@ pub const WORKER_CONTROL_PROTOCOL_MESSAGE: &str =
 /// both hops instead of a bare "forbidden".
 pub const CROSS_ORIGIN_UPDATE_CHECK_MESSAGE: &str = "cross-origin update check refused: update-check requires a same-origin request to the loopback UI";
 
-/// Whether an IP is loopback, counting the IPv4-mapped form
-/// a dual-stack bind reports for IPv4 peers
-/// (`::ffff:127.0.0.1`): `IpAddr::is_loopback` is false for
-/// the mapped form, which would refuse a genuinely local
-/// browser as a remote peer.
+/// The canonical form of an IP for peer comparison: an
+/// IPv4-mapped IPv6 address (`::ffff:127.0.0.1`, as a
+/// dual-stack bind reports IPv4 peers) unwraps to its IPv4
+/// form and everything else is itself, so a listed peer and
+/// a presented peer compare equal across the mapped spelling.
 pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
@@ -3043,7 +3043,11 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Whether an IP is loopback, counting the IPv4-mapped form.
+/// Whether an IP is loopback, counting the IPv4-mapped form
+/// a dual-stack bind reports for IPv4 peers
+/// (`::ffff:127.0.0.1`): `IpAddr::is_loopback` is false for
+/// the mapped form, which would refuse a genuinely local
+/// browser as a remote peer.
 pub fn ip_is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(addr) => addr.is_loopback(),
@@ -3061,15 +3065,6 @@ pub fn is_loopback_peer(remote: Option<SocketAddr>) -> bool {
     remote.is_some_and(|addr| ip_is_loopback(addr.ip()))
 }
 
-/// Whether a mutation request is authorized at the daemon.
-/// A presented `Authorization` header must validate against
-/// the configured mutation token even on a loopback peer:
-/// the UI forwards its server-side token over its own
-/// loopback hop, so loopback must never launder a wrong
-/// token — or any token when none is configured. Without a
-/// presented header, a loopback peer authorizes and every
-/// other peer (unknown included) is refused. Fail-closed on
-/// every other shape.
 /// The peer daemon authorization may attest: forwarded
 /// headers void the raw-loopback shape at this hop too.
 pub fn attested_peer(request: &HttpRequest, remote: Option<SocketAddr>) -> Option<SocketAddr> {
@@ -3080,6 +3075,15 @@ pub fn attested_peer(request: &HttpRequest, remote: Option<SocketAddr>) -> Optio
     }
 }
 
+/// Whether a mutation request is authorized at the daemon.
+/// A presented `Authorization` header must validate against
+/// the configured mutation token even on a loopback peer:
+/// the UI forwards its server-side token over its own
+/// loopback hop, so loopback must never launder a wrong
+/// token — or any token when none is configured. Without a
+/// presented header, a loopback peer authorizes and every
+/// other peer (unknown included) is refused. Fail-closed on
+/// every other shape.
 pub fn mutation_authorized(
     remote: Option<SocketAddr>,
     authorization: Option<&str>,
