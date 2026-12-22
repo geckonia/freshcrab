@@ -24,7 +24,7 @@ pub(super) fn handle(
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
 ) -> Response {
-    let response = post(
+    handle_with(
         request,
         queue,
         published,
@@ -33,6 +33,29 @@ pub(super) fn handle(
         remote,
         mutation_token,
         checks::current_instance,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_with(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    published: &ArcSwap<PublishedState>,
+    config_path: &str,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
+    resolve: impl FnOnce() -> Option<String>,
+) -> Response {
+    let response = post(
+        request,
+        queue,
+        published,
+        config_path,
+        dry_run_override,
+        remote,
+        mutation_token,
+        resolve,
     );
     crate::api::audit_log_outcome(
         format!(
@@ -120,35 +143,48 @@ fn post(
         );
     }
     let package = sanitize_for_log(&body.package);
-    let response = match locked.request_check(&body.instance, body.package, now_unix()) {
+    let instance = sanitize_for_log(&body.instance);
+    // The admission outcome rides the outer peer/status
+    // line as deferred detail: one combined single-line
+    // entry, never a pretty-printed body and never a
+    // detail line suppressing the summary.
+    let (response, outcome) = match locked.request_check(&body.instance, body.package, now_unix()) {
         Ok(Admission::Queued(id)) => {
             refresh_published_snapshot(published, &locked);
             if let Some(wake) = &locked.check_wake {
                 let _ = wake.try_send(());
             }
-            reply(202, "Accepted", Some(id), "queued")
+            (
+                reply(202, "Accepted", Some(id), "queued"),
+                format!("instance={instance} package={package} outcome=queued id=Some({id})"),
+            )
         }
-        Ok(Admission::Pending(id)) => reply(200, "OK", Some(id), "already pending"),
-        Ok(Admission::Limited(id)) => reply(
-            429,
-            "Too Many Requests",
-            id,
-            "Blocked: retry in five minutes",
+        Ok(Admission::Pending(id)) => (
+            reply(200, "OK", Some(id), "already pending"),
+            format!("instance={instance} package={package} outcome=already pending id=Some({id})"),
         ),
-        Ok(Admission::Changed) => reply(409, "Conflict", None, "Queue changed: retry the check"),
-        Err(e) => {
-            audit_log(format!("freshcrab-api: update check save failed: {e}"));
-            Response::service_unavailable(true, "Could not save the check")
-        }
+        Ok(Admission::Limited(id)) => (
+            reply(
+                429,
+                "Too Many Requests",
+                id,
+                "Blocked: retry in five minutes",
+            ),
+            format!("instance={instance} package={package} outcome=limited id={id:?}"),
+        ),
+        Ok(Admission::Changed) => (
+            reply(409, "Conflict", None, "Queue changed: retry the check"),
+            format!("instance={instance} package={package} outcome=changed"),
+        ),
+        Err(e) => (
+            Response::service_unavailable(true, "Could not save the check"),
+            format!(
+                "instance={instance} package={package} outcome=save failed: {}",
+                sanitize_for_log(&e.to_string())
+            ),
+        ),
     };
-    crate::api::audit_log_outcome(
-        format!(
-            "freshcrab-api: {} factory {package}: {}",
-            sanitize_for_log(&body.instance),
-            response.body
-        ),
-        response.status,
-    );
+    crate::api::audit_detail(outcome);
     response
 }
 
@@ -158,6 +194,101 @@ mod tests {
     const INSTANCE: &str = "obs/https/api.opensuse.org";
     const BODY: &str =
         r#"{"instance":"obs/https/api.opensuse.org","target":"factory","package":"foo"}"#;
+
+    #[test]
+    fn update_check_outcomes_audit_once_with_peer_and_status() {
+        let output = crate::test_support::run_child_test(
+            "api::update_check::tests::update_check_audit_child",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let audit: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("freshcrab-api: update check"))
+            .collect();
+        // Queued, pending, save failure and blocked: one
+        // single-line entry each, peer and status included,
+        // operation detail on the same line, no pretty JSON.
+        assert_eq!(audit.len(), 4, "{stderr}");
+        for (line, status, detail) in [
+            (audit[0], ": 202;", "outcome=queued"),
+            (audit[1], ": 200;", "outcome=already pending"),
+            (audit[2], ": 503;", "outcome=save failed"),
+            (audit[3], ": 409", ""),
+        ] {
+            assert!(
+                line.contains("from Some(127.0.0.1:1234)") && line.contains(status),
+                "{line}"
+            );
+            assert!(line.contains(detail), "{line}");
+        }
+        assert!(audit[0].contains("package=foo") && audit[0].contains("id=Some("));
+        assert!(!stderr.contains("\"status\": \"queued\""), "{stderr}");
+        assert_eq!(stderr.matches("save failed").count(), 1, "{stderr}");
+    }
+
+    #[test]
+    fn update_check_audit_child() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        queue.lock().unwrap().check_instance = Some(INSTANCE.into());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, "dry_run: false\nreport_only: false\n").unwrap();
+        let request = HttpRequest {
+            update_check_v1: true,
+            worker_protocol: false,
+            authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
+            path: PATH.into(),
+            method: "POST".into(),
+            query: vec![],
+            content_type: Some("application/json".into()),
+            body: BODY.as_bytes().to_vec(),
+            loopback_trusted: false,
+            forwarded_present: false,
+            origin_null: false,
+        };
+        let send = |queue: &Mutex<Queue>| {
+            crate::api::audit_request_reset();
+            let response = handle_with(
+                &request,
+                queue,
+                &published,
+                config.to_str().unwrap(),
+                None,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+                || Some(INSTANCE.into()),
+            );
+            crate::api::audit_request_end();
+            response.status
+        };
+        assert_eq!(send(&queue), 202);
+        assert_eq!(send(&queue), 200);
+        // Save failure: the queue store path is a directory.
+        let bad = dir.path().join("bad.json");
+        let queue = Mutex::new(Queue::open(bad.to_str().unwrap()).unwrap());
+        std::fs::create_dir(&bad).unwrap();
+        queue.lock().unwrap().check_instance = Some(INSTANCE.into());
+        assert_eq!(send(&queue), 503);
+        // Blocked: instance no longer resolves.
+        crate::api::audit_request_reset();
+        let response = handle_with(
+            &request,
+            &queue,
+            &published,
+            config.to_str().unwrap(),
+            None,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            None,
+            || Some("obs/https/other.example".into()),
+        );
+        crate::api::audit_request_end();
+        assert_eq!(response.status, 409);
+    }
 
     #[test]
     fn parser_does_not_audit_ambiguous_update_checks() {

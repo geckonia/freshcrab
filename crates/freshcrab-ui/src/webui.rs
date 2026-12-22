@@ -1448,7 +1448,7 @@ pub fn render_item(
 /// passwordless whether or not a password is configured.
 fn mutation_auth_html(action: &str) -> String {
     format!(
-        "<p>{action} needs the loopback dashboard, or dashboard sign-in when a password is configured; a signed-in remote connection opens it, scope, update-check and worker controls stay loopback-only. The daemon token stays on the server and is never entered here.</p>\n"
+        "<p>{action} needs the loopback dashboard, or dashboard sign-in when a password is configured; a signed-in remote connection opens it. Scope, update-check and worker controls stay loopback-only. The daemon token stays on the server and is never entered here.</p>\n"
     )
 }
 

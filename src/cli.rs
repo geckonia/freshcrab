@@ -482,6 +482,15 @@ mod tests {
         assert!(args.hash_password);
         // Hashing is a standalone mode: serving flags conflict
         // with it instead of being silently ignored.
+        assert!(
+            UiArgs::try_parse_from([
+                "freshcrab-ui",
+                "--hash-password",
+                "--discover-loopback-peers"
+            ])
+            .is_err(),
+            "--hash-password with --discover-loopback-peers parsed"
+        );
         for flag in [
             ["--daemon-url", "http://127.0.0.1:9999"],
             ["--bind", "0.0.0.0"],

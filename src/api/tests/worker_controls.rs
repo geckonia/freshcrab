@@ -596,6 +596,7 @@ fn failed_worker_control_stays_out_of_later_publication() {
                 .unwrap()
                 .run_request(action)
                 .unwrap();
+            crate::api::audit_request_reset();
             let response = route_decide_published_test(
                 &post_decide(path, &serde_json::to_string(&body).unwrap()),
                 &state,
@@ -603,6 +604,7 @@ fn failed_worker_control_stays_out_of_later_publication() {
                 None,
                 Some(loopback_addr()),
             );
+            crate::api::audit_request_end();
             if response.status == 500 {
                 assert_eq!(response.body, Response::internal_error(true).body);
             }
@@ -662,7 +664,7 @@ fn worker_controls_audit_every_response_without_unvalidated_identity() {
     let statuses = [405, 503, 503, 403, 415, 409, 400, 400, 503, 200, 200, 409];
     assert_eq!(audit.len(), statuses.len(), "{stderr}");
     for (line, status) in audit.iter().zip(statuses) {
-        assert!(line.ends_with(&format!("status={status}")), "{line}");
+        assert!(line.contains(&format!("status={status}")), "{line}");
         assert_eq!(
             line.contains("package=active"),
             matches!(status, 503 | 409 | 200),
@@ -670,6 +672,19 @@ fn worker_controls_audit_every_response_without_unvalidated_identity() {
         );
     }
     assert!(audit.last().unwrap().contains("Retry("));
+    // The queue-locked 503 carries its reason on the same
+    // outcome line instead of a standalone detail line.
+    assert!(
+        audit[8].contains("status=503")
+            && audit[8].contains("worker control refused: queue locked by a cycle"),
+        "{}",
+        audit[8]
+    );
+    assert_eq!(
+        stderr.matches("queue locked by a cycle").count(),
+        1,
+        "{stderr}"
+    );
     assert!(!stderr.contains("forged"));
 }
 
@@ -680,9 +695,23 @@ fn failed_worker_controls_log_queue_errors() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     for action in ["Cancel", "Retry(1)"] {
+        // One combined entry: the queue error rides the
+        // outcome line with peer and status, never a
+        // standalone detail line consuming the audit slot.
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains(&format!("{action} failed: ")))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
         assert!(
-            stderr.contains(&format!("freshcrab-api: {action} failed: ")),
-            "{stderr}"
+            lines[0].contains("peer=") && lines[0].contains("status=500"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].starts_with(&format!("freshcrab-api: {action} failed:")),
+            "{}",
+            lines[0]
         );
     }
 }

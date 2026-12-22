@@ -253,15 +253,23 @@ fn refused_scope_posts_are_audited_once() {
     let expected: Vec<_> = stdout
         .lines()
         .filter_map(|line| line.split_once("expected: ").map(|(_, audit)| audit))
-        // Apply success audits its detail line only.
-        .filter(|audit| !audit.contains("/api/scope/apply") || !audit.ends_with(": 200"))
         .collect();
     let audits: Vec<_> = stderr
         .lines()
         .filter(|line| line.starts_with("freshcrab-api: /api/scope"))
         .collect();
-    assert_eq!(expected.len(), 35);
-    assert_eq!(audits, expected);
+    assert_eq!(expected.len(), 36);
+    assert_eq!(audits.len(), expected.len(), "{stderr}");
+    for (audit, expected) in audits.iter().zip(&expected) {
+        // One combined entry per request: peer and status,
+        // plus the verified-replacement detail on apply.
+        assert!(
+            audit == expected
+                || (audit.starts_with(&format!("{expected}; scope "))
+                    && audit.contains("replaced and verified")),
+            "{audit} != {expected}"
+        );
+    }
     assert!(!stderr.contains("secret"));
 }
 
@@ -408,21 +416,24 @@ fn readback_failure_audits_the_replacement_once() {
     assert!(!stderr.contains("secret"));
     let changes: Vec<_> = stderr
         .lines()
-        .filter(|line| line.starts_with("freshcrab-api: scope "))
+        .filter(|line| line.contains("scope ") && line.contains("replaced"))
         .collect();
     assert_eq!(changes.len(), 1, "{stderr}");
+    // The single entry is the final outcome: peer, 503 and
+    // replaced-but-not-verified, never a success claim.
+    assert!(
+        changes[0].starts_with("freshcrab-api: /api/scope/apply from ")
+            && changes[0].contains(": 503; scope ")
+            && changes[0].contains("replaced but not verified (readback failed)")
+            && !changes[0].contains("replaced and verified"),
+        "{}",
+        changes[0]
+    );
     let expected = String::from_utf8(output.stdout).unwrap();
     assert!(
-        expected.lines().any(|line| line.ends_with(changes[0])),
+        expected.lines().any(|line| changes[0].contains(line)),
         "{stderr}"
     );
-    let statuses: Vec<_> = stderr
-        .lines()
-        .filter(|line| line.starts_with("freshcrab-api: /api/scope/apply from "))
-        .collect();
-    // Audit once: the replacement detail line owns this
-    // request; no second status line follows it.
-    assert_eq!(statuses.len(), 0, "{stderr}");
 }
 
 #[test]
@@ -443,10 +454,39 @@ fn apply_cache_follows_rename_even_if_readback_fails() {
     assert_eq!(load_config(&state.config_path).unwrap().exclusions, ["foo"]);
     assert_eq!(config.exclusions, ["foo"]);
     println!(
-        "freshcrab-api: scope {} -> {}: {}",
+        "scope {} -> {}: {}",
         apply["proposal"]["revision"].as_str().unwrap(),
         preview["after"]["revision"],
         preview["edit"]
+    );
+}
+
+#[test]
+fn readback_mismatch_audits_the_unverified_replacement_once() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "api::scope::tests::readback_mismatch_reports_replacement_and_reloads_the_external_change",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("secret"));
+    let changes: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("scope ") && line.contains("replaced"))
+        .collect();
+    assert_eq!(changes.len(), 1, "{stderr}");
+    assert!(
+        changes[0].starts_with("freshcrab-api: /api/scope/apply from ")
+            && changes[0].contains(": 409; scope ")
+            && changes[0]
+                .contains("replaced but not verified (contents changed before verification)")
+            && !changes[0].contains("replaced and verified"),
+        "{}",
+        changes[0]
     );
 }
 
