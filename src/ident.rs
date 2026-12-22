@@ -179,6 +179,85 @@ pub fn gitea_search_repos<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec
     repos
 }
 
+/// The OBS targets a qualified entry list scopes a search to:
+/// its `project/package` entries as exact pairs — OBS names
+/// are exact, so a case-variant entry is a different target
+/// and both search. A bare or malformed entry names no
+/// target: a half geectl's search would refuse
+/// (`valid_obs_name`) is dropped here, so one malformed
+/// entry — a server-supplied devel record, say — cannot
+/// fail the search for every other target. The one
+/// derivation both OBS search sites read — review-queue
+/// discovery and the registry poll — so the exact-pair rule
+/// cannot drift between them.
+pub fn obs_search_targets<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for entry in entries {
+        let Some((project, package)) = split_repository(ForgeKind::Obs, entry) else {
+            continue;
+        };
+        if !geectl::obs_name::valid_obs_name(project) || !geectl::obs_name::valid_obs_name(package)
+        {
+            continue;
+        }
+        let pair = (project.to_string(), package.to_string());
+        if seen.insert(pair.clone()) {
+            targets.push(pair);
+        }
+    }
+    targets
+}
+
+/// The most target pairs one OBS search carries.
+pub const OBS_SEARCH_TARGETS_PER_QUERY: usize = 25;
+
+/// The encoded-byte budget for one search's target clause:
+/// geectl renders one predicate per pair into a GET
+/// `/search/request?match=...` URL, so the clause — not
+/// just the pair count — is what outgrows a front end's
+/// request-line limit. The budget leaves the state clause
+/// and the URL itself room under that limit.
+const OBS_SEARCH_TARGET_BYTES_PER_QUERY: usize = 4096;
+
+/// The target pairs of one OBS search, batched so no search
+/// carries an unbounded list: at most
+/// [`OBS_SEARCH_TARGETS_PER_QUERY`] pairs and at most the
+/// encoded-byte budget per batch, order preserved, every
+/// pair in exactly one batch. A pair too long for the
+/// budget on its own searches alone, so its failure is
+/// isolated to its batch. An empty list is no batches —
+/// no search. The one batching both OBS search sites read,
+/// so the bound cannot drift between them.
+pub fn obs_search_target_batches(targets: Vec<(String, String)>) -> Vec<Vec<(String, String)>> {
+    // One pair's encoded predicate, estimated from above:
+    // `target[@project='..' and @package='..']` or-joined,
+    // with the punctuation and any `:`/`+` in the names
+    // percent-encoded (three bytes each).
+    let cost = |(project, package): &(String, String)| {
+        80usize.saturating_add(3usize.saturating_mul(project.len().saturating_add(package.len())))
+    };
+    let mut batches: Vec<Vec<(String, String)>> = Vec::new();
+    let mut batch: Vec<(String, String)> = Vec::new();
+    let mut bytes = 0usize;
+    for target in targets {
+        let pair_bytes = cost(&target);
+        if !batch.is_empty()
+            && (batch.len() >= OBS_SEARCH_TARGETS_PER_QUERY
+                || bytes.saturating_add(pair_bytes) > OBS_SEARCH_TARGET_BYTES_PER_QUERY)
+        {
+            batches.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(pair_bytes);
+        batch.push(target);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
 /// The forge a stored backend string names: an unparsable backend
 /// reads as OBS — the strict one-slash rule, never a guessed
 /// nested split (the self-grade compare fails the same way: an
@@ -392,6 +471,81 @@ mod tests {
             ]
         );
         assert!(gitea_search_repos(["devel:foo/foo", "tmux"]).is_empty());
+    }
+
+    #[test]
+    fn obs_search_targets_scopes_exact_pairs_only() {
+        // Exact pairs, order preserved, exact repeats deduped:
+        // a case-variant entry is a different OBS target, and
+        // a bare or nested entry names none.
+        assert_eq!(
+            obs_search_targets([
+                "openSUSE:Factory/geectl",
+                "devel:tools/geectl",
+                "openSUSE:Factory/geectl",
+                "openSUSE:Factory/Geectl",
+                "tmux",
+                "a/b/c",
+                "openSUSE/foo",
+            ]),
+            vec![
+                ("openSUSE:Factory".to_string(), "geectl".to_string()),
+                ("devel:tools".to_string(), "geectl".to_string()),
+                ("openSUSE:Factory".to_string(), "Geectl".to_string()),
+                ("openSUSE".to_string(), "foo".to_string()),
+            ]
+        );
+        assert!(obs_search_targets(["tmux", "a/b/c"]).is_empty());
+        // A one-slash entry whose halves geectl would refuse
+        // names no target, so it cannot poison the search for
+        // every other target.
+        assert_eq!(
+            obs_search_targets([
+                "devel:tools/foo~bar",
+                "devel:tools/..",
+                "../foo",
+                "devel:tools/foo\u{1}bar",
+                "devel:tools/geectl",
+            ]),
+            vec![("devel:tools".to_string(), "geectl".to_string())]
+        );
+    }
+
+    #[test]
+    fn obs_search_target_batches_bound_count_and_bytes() {
+        // Count bound: 200 ordinary pairs batch at the pair
+        // cap, order and membership preserved.
+        let targets: Vec<(String, String)> = (0..200)
+            .map(|i| ("openSUSE:Factory".to_string(), format!("pkg{i}")))
+            .collect();
+        let batches = obs_search_target_batches(targets.clone());
+        assert_eq!(batches.len(), 8);
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.len() <= OBS_SEARCH_TARGETS_PER_QUERY)
+        );
+        assert_eq!(batches.concat(), targets);
+        // Byte bound: long names batch below the pair cap.
+        let long: Vec<(String, String)> = (0..10)
+            .map(|i| ("p".repeat(200), format!("{}-{i}", "k".repeat(200))))
+            .collect();
+        let batches = obs_search_target_batches(long.clone());
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![3, 3, 3, 1]
+        );
+        assert_eq!(batches.concat(), long);
+        // A pair over the budget alone still searches, alone:
+        // its failure cannot take a neighbour's batch with it.
+        let huge = ("p".repeat(2000), "k".repeat(2000));
+        let small = ("devel:tools".to_string(), "geectl".to_string());
+        let batches = obs_search_target_batches(vec![small.clone(), huge, small.clone()]);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1, 1, 1]
+        );
+        assert!(obs_search_target_batches(Vec::new()).is_empty());
     }
 
     #[test]

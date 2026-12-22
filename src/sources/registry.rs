@@ -42,9 +42,9 @@ use crate::sources::gitlab::GitLabSource;
 use crate::sources::jira::JiraSource;
 use crate::sources::redmine::RedmineSource;
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource, ItemKind, PartialPoll,
-    PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, gitea_handle,
-    obs_handle, summary_is_open_on_arm,
+    BatchedSummaries, ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource, ItemKind,
+    PartialPoll, PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem,
+    gitea_handle, obs_handle, summary_is_open_on_arm,
 };
 use crate::target::MaintenanceRoute;
 use geectl::error::ErrorKind;
@@ -223,9 +223,11 @@ fn summary_to_item(
 /// open rows on its own backend, so such a row is a malformed
 /// answer, checked before the scope filter so a named scope
 /// that cannot admit it still blocks a complete reading. The
-/// geectl search itself is unscoped (no per-project filter on
-/// the OBS arm, one repo at most on Gitea): the scope filter
-/// applies to the summaries here.
+/// geectl search is scoped server-side where the arm can
+/// (exact target pairs on OBS, one repo at most on Gitea);
+/// the scope filter here is the client-side backstop, so a
+/// summary outside the named scope never admits however the
+/// search listed it.
 fn summaries_to_page(
     summaries: &[PullRequestSummary],
     forge: ForgeKind,
@@ -274,36 +276,39 @@ fn summaries_to_page(
     PollPage { items, truncated }
 }
 
-/// Run the Gitea arm's scoped searches, one per repo scope,
-/// under the shared partial-failure rule (`PartialPoll`): a
-/// repo whose search fails does not discard the repos that
-/// answered — their summaries stand and the page truncates,
-/// the same isolation review discovery keeps between its
-/// repo searches. A credential refusal stops the sequence at
-/// once: it is never re-presented to the next repo. When no
-/// search answered, the first failure stands as the poll's
-/// error, so a down arm still reads down, never as an empty
-/// page.
-fn collect_gitea_searches(
-    repos: Vec<Option<(String, String)>>,
-    mut search: impl FnMut(Option<(String, String)>) -> Result<Vec<PullRequestSummary>, SourceError>,
+/// Run one arm's scoped searches — a Gitea search per repo,
+/// an OBS search per target batch — under the shared
+/// partial-failure rule (`PartialPoll`): a unit whose
+/// search fails does not discard the units that answered —
+/// their summaries stand and the page truncates, the same
+/// isolation review discovery keeps between its searches.
+/// The units collect through `BatchedSummaries`: a request
+/// targeting pairs in different batches is listed by each
+/// batch, and that cross-unit repeat is expected overlap,
+/// never the duplicate row `summaries_to_page` truncates on.
+/// A credential refusal stops the sequence at once: it is
+/// never re-presented to the next unit. When no search
+/// answered, the first failure stands as the poll's error,
+/// so a down arm still reads down, never as an empty page.
+fn collect_scoped_searches<T>(
+    arm: &str,
+    units: Vec<T>,
+    scope: impl Fn(&T) -> String,
+    mut search: impl FnMut(T) -> Result<Vec<PullRequestSummary>, SourceError>,
 ) -> Result<(Vec<PullRequestSummary>, bool), SourceError> {
-    let mut summaries: Vec<PullRequestSummary> = Vec::new();
+    let mut summaries = BatchedSummaries::new();
     let mut partial = PartialPoll::new();
-    for repo in repos {
-        match search(repo.clone()) {
+    for unit in units {
+        let label = scope(&unit);
+        match search(unit) {
             Ok(found) => {
                 partial.note_answered();
-                summaries.extend(found);
+                summaries.extend_unit(found);
             }
             Err(error) => {
-                let scope = repo
-                    .as_ref()
-                    .map(|(owner, name)| format!("{owner}/{name}"))
-                    .unwrap_or_else(|| "global".to_string());
                 eprintln!(
-                    "gitea poll: search for {} failed ({error})",
-                    strip_newlines(&scope)
+                    "{arm} poll: search for {} failed ({error})",
+                    strip_newlines(&label)
                 );
                 if !partial.note_failure(error)? {
                     break;
@@ -313,7 +318,15 @@ fn collect_gitea_searches(
     }
     let truncated = partial.truncated();
     partial.finish()?;
-    Ok((summaries, truncated))
+    Ok((summaries.into_summaries(), truncated))
+}
+
+/// The scope label one Gitea search logs under: its repo,
+/// or the global search.
+fn gitea_search_scope(repo: &Option<(String, String)>) -> String {
+    repo.as_ref()
+        .map(|(owner, name)| format!("{owner}/{name}"))
+        .unwrap_or_else(|| "global".to_string())
 }
 
 /// The OBS source: open submit requests via geectl's library.
@@ -352,23 +365,59 @@ impl ForgeSource for ObsSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
-        if scope.admit_none {
+        let queries = obs_poll_queries(scope);
+        if queries.is_empty() {
             return Ok(PollPage::empty());
         }
-        let query = PullRequestSearch {
-            backend: Some(PullRequestBackend::Obs),
-            states: vec![PullRequestStatus::Open],
-            ..Default::default()
-        };
-        let result = self.client.search(&query).map_err(map_search_error)?;
-        check_search_result(&result, PullRequestBackend::Obs, "OBS")?;
-        Ok(summaries_to_page(
-            &result.summaries,
-            ForgeKind::Obs,
-            &self.instance,
-            scope,
-        ))
+        let (summaries, search_truncated) = collect_scoped_searches(
+            "obs",
+            queries,
+            |query| {
+                if query.targets.is_empty() {
+                    "global".to_string()
+                } else {
+                    format!("{} target(s)", query.targets.len())
+                }
+            },
+            |query| {
+                let result = self.client.search(&query).map_err(map_search_error)?;
+                check_search_result(&result, PullRequestBackend::Obs, "OBS")?;
+                Ok(result.summaries)
+            },
+        )?;
+        let mut page = summaries_to_page(&summaries, ForgeKind::Obs, &self.instance, scope);
+        page.truncated = page.truncated || search_truncated;
+        Ok(page)
     }
+}
+
+/// The OBS poll's searches, empty when it searches
+/// nothing: an admit-nothing scope, or a named scope no
+/// entry of which names an OBS target. The broad default
+/// (no repositories named) keeps the one global search; a
+/// named scope scopes the searches to its exact
+/// `project/package` target pairs in bounded batches, so
+/// the server lists only what the scope can admit instead
+/// of every open request for the client filter to drop,
+/// and no one search carries the whole list.
+fn obs_poll_queries(scope: &PollScope) -> Vec<PullRequestSearch> {
+    if scope.admit_none {
+        return Vec::new();
+    }
+    let query = |targets| PullRequestSearch {
+        backend: Some(PullRequestBackend::Obs),
+        states: vec![PullRequestStatus::Open],
+        targets,
+        ..Default::default()
+    };
+    if scope.repositories.is_empty() {
+        return vec![query(Vec::new())];
+    }
+    let targets = crate::ident::obs_search_targets(scope.repositories.iter().map(String::as_str));
+    crate::ident::obs_search_target_batches(targets)
+        .into_iter()
+        .map(query)
+        .collect()
 }
 
 /// The Gitea source: open pull requests via geectl's library.
@@ -429,17 +478,18 @@ impl ForgeSource for GiteaSource<'_> {
         if repos.is_empty() {
             return Ok(PollPage::empty());
         }
-        let (summaries, search_truncated) = collect_gitea_searches(repos, |repo| {
-            let query = PullRequestSearch {
-                backend: Some(PullRequestBackend::Gitea),
-                states: vec![PullRequestStatus::Open],
-                repo,
-                ..Default::default()
-            };
-            let result = self.client.search(&query).map_err(map_search_error)?;
-            check_search_result(&result, PullRequestBackend::Gitea, "Gitea")?;
-            Ok(result.summaries)
-        })?;
+        let (summaries, search_truncated) =
+            collect_scoped_searches("gitea", repos, gitea_search_scope, |repo| {
+                let query = PullRequestSearch {
+                    backend: Some(PullRequestBackend::Gitea),
+                    states: vec![PullRequestStatus::Open],
+                    repo,
+                    ..Default::default()
+                };
+                let result = self.client.search(&query).map_err(map_search_error)?;
+                check_search_result(&result, PullRequestBackend::Gitea, "Gitea")?;
+                Ok(result.summaries)
+            })?;
         let mut page = summaries_to_page(&summaries, ForgeKind::Gitea, &self.instance, scope);
         page.truncated = page.truncated || search_truncated;
         Ok(page)
@@ -1857,33 +1907,34 @@ mod tests {
             Some(("openSUSE".to_string(), "gone".to_string())),
             Some(("openSUSE".to_string(), "bar".to_string())),
         ];
-        let (summaries, truncated) = collect_gitea_searches(repos.clone(), |repo| {
-            let (_, name) = repo.unwrap();
-            if name == "gone" {
-                return Err(SourceError::Down("search failed".to_string()));
-            }
-            Ok(vec![summary(
-                PullRequestRef::Gitea {
-                    owner: "openSUSE".to_string(),
-                    repo: name.clone(),
-                    number: 1,
-                },
-                PullRequestStatus::Open,
-                &format!("openSUSE/{name}"),
-            )])
-        })
-        .unwrap();
+        let (summaries, truncated) =
+            collect_scoped_searches("gitea", repos.clone(), gitea_search_scope, |repo| {
+                let (_, name) = repo.unwrap();
+                if name == "gone" {
+                    return Err(SourceError::Down("search failed".to_string()));
+                }
+                Ok(vec![summary(
+                    PullRequestRef::Gitea {
+                        owner: "openSUSE".to_string(),
+                        repo: name.clone(),
+                        number: 1,
+                    },
+                    PullRequestStatus::Open,
+                    &format!("openSUSE/{name}"),
+                )])
+            })
+            .unwrap();
         assert_eq!(summaries.len(), 2);
         assert!(truncated);
 
-        let err = collect_gitea_searches(repos.clone(), |_| {
+        let err = collect_scoped_searches("gitea", repos.clone(), gitea_search_scope, |_| {
             Err(SourceError::Down("search failed".to_string()))
         })
         .unwrap_err();
         assert!(matches!(err, SourceError::Down(_)));
 
         let mut presented = 0;
-        let err = collect_gitea_searches(repos, |_| {
+        let err = collect_scoped_searches("gitea", repos, gitea_search_scope, |_| {
             presented += 1;
             Err(SourceError::AuthRejected("bad token".to_string()))
         })
@@ -1905,7 +1956,7 @@ mod tests {
             Some(("openSUSE".to_string(), "bar".to_string())),
         ];
         let mut presented = 0;
-        let err = collect_gitea_searches(repos, |_| {
+        let err = collect_scoped_searches("gitea", repos, gitea_search_scope, |_| {
             presented += 1;
             Err(SourceError::Forbidden("no access".to_string()))
         })
@@ -1926,26 +1977,27 @@ mod tests {
             Some(("openSUSE".to_string(), "baz".to_string())),
         ];
         let mut presented = 0;
-        let (summaries, truncated) = collect_gitea_searches(repos, |repo| {
-            presented += 1;
-            let (_, name) = repo.unwrap();
-            if name == "bar" {
-                return Err(map_search_error(geectl::error::GeectlError::new(
-                    ErrorKind::RateLimited,
-                    "http status: 429",
-                )));
-            }
-            Ok(vec![summary(
-                PullRequestRef::Gitea {
-                    owner: "openSUSE".to_string(),
-                    repo: name.clone(),
-                    number: 1,
-                },
-                PullRequestStatus::Open,
-                &format!("openSUSE/{name}"),
-            )])
-        })
-        .unwrap();
+        let (summaries, truncated) =
+            collect_scoped_searches("gitea", repos, gitea_search_scope, |repo| {
+                presented += 1;
+                let (_, name) = repo.unwrap();
+                if name == "bar" {
+                    return Err(map_search_error(geectl::error::GeectlError::new(
+                        ErrorKind::RateLimited,
+                        "http status: 429",
+                    )));
+                }
+                Ok(vec![summary(
+                    PullRequestRef::Gitea {
+                        owner: "openSUSE".to_string(),
+                        repo: name.clone(),
+                        number: 1,
+                    },
+                    PullRequestStatus::Open,
+                    &format!("openSUSE/{name}"),
+                )])
+            })
+            .unwrap();
         assert_eq!(presented, 2, "rate-limited credential re-presented");
         assert_eq!(summaries.len(), 1);
         assert!(truncated);
@@ -1975,6 +2027,188 @@ mod tests {
         let admit_none = PollScope::listed(&[]);
         let page = source.poll(&admit_none).unwrap();
         assert!(page.items.is_empty());
+    }
+
+    #[test]
+    fn obs_poll_queries_scope_a_named_scope_to_exact_targets() {
+        // Broad default: the one global search, no targets.
+        let broad = obs_poll_queries(&PollScope::default());
+        assert_eq!(broad.len(), 1);
+        assert!(broad[0].targets.is_empty());
+        assert_eq!(broad[0].backend, Some(PullRequestBackend::Obs));
+        // A named scope: exact pairs only, repeats deduped,
+        // a bare entry names no target, and a malformed
+        // entry names none either — it cannot poison the
+        // search for the valid pairs.
+        let named = PollScope {
+            repositories: vec![
+                "openSUSE:Factory/geectl".to_string(),
+                "devel:tools/geectl".to_string(),
+                "openSUSE:Factory/geectl".to_string(),
+                "devel:tools/foo~bar".to_string(),
+                "tmux".to_string(),
+            ],
+            limit: None,
+            admit_none: false,
+        };
+        let named_queries = obs_poll_queries(&named);
+        assert_eq!(named_queries.len(), 1);
+        assert_eq!(
+            named_queries[0].targets,
+            vec![
+                ("openSUSE:Factory".to_string(), "geectl".to_string()),
+                ("devel:tools".to_string(), "geectl".to_string()),
+            ]
+        );
+        // A large named scope batches: no search carries
+        // more than the batch bound, and the batches keep
+        // every target once, in order.
+        let large = PollScope {
+            repositories: (0..200)
+                .map(|i| format!("openSUSE:Factory/pkg{i}"))
+                .collect(),
+            limit: None,
+            admit_none: false,
+        };
+        let queries = obs_poll_queries(&large);
+        assert!(queries.len() > 1, "queries: {}", queries.len());
+        assert!(queries.iter().all(|query| query.targets.len() <= 25));
+        let batched: Vec<(String, String)> = queries
+            .into_iter()
+            .flat_map(|query| query.targets)
+            .collect();
+        assert_eq!(batched.len(), 200);
+        assert_eq!(
+            batched[0],
+            ("openSUSE:Factory".to_string(), "pkg0".to_string())
+        );
+        assert_eq!(
+            batched[199],
+            ("openSUSE:Factory".to_string(), "pkg199".to_string())
+        );
+        // Admit-nothing and a scope naming no OBS target
+        // search nothing — never the global search.
+        assert!(obs_poll_queries(&PollScope::listed(&[])).is_empty());
+        let bare = PollScope {
+            repositories: vec!["tmux".to_string()],
+            limit: None,
+            admit_none: false,
+        };
+        assert!(obs_poll_queries(&bare).is_empty());
+        // The poll itself: no OBS client behind the source,
+        // so an Ok empty page proves no search ran.
+        let client = PullRequestClient::new(None, None);
+        let source = ObsSource::new(&client, "default");
+        let page = source.poll(&bare).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated, "searched nothing, never complete");
+        assert!(source.poll(&named).is_err());
+    }
+
+    #[test]
+    fn obs_scoped_search_failure_keeps_the_batches_that_answered() {
+        // A target batch whose search fails does not discard
+        // the batches that answered: their summaries stand
+        // and the page truncates. Only an arm where no batch
+        // answered reads as the failure, and an auth
+        // rejection stops the sequence — the credential is
+        // never re-presented to the next batch.
+        let scope = PollScope {
+            repositories: (0..60)
+                .map(|i| format!("openSUSE:Factory/pkg{i}"))
+                .collect(),
+            limit: None,
+            admit_none: false,
+        };
+        let queries = obs_poll_queries(&scope);
+        assert_eq!(queries.len(), 3);
+        let label = |query: &PullRequestSearch| format!("{} target(s)", query.targets.len());
+        let (summaries, truncated) =
+            collect_scoped_searches("obs", queries.clone(), label, |query| {
+                if query.targets.iter().any(|(_, package)| package == "pkg30") {
+                    return Err(SourceError::Down("search failed".to_string()));
+                }
+                Ok(vec![summary(
+                    PullRequestRef::Obs(1),
+                    PullRequestStatus::Open,
+                    "openSUSE:Factory/geectl",
+                )])
+            })
+            .unwrap();
+        // Both answered batches listed the same request: the
+        // cross-batch repeat collects once, as overlap.
+        assert_eq!(summaries.len(), 1);
+        assert!(truncated);
+
+        let err = collect_scoped_searches("obs", queries.clone(), label, |_| {
+            Err(SourceError::Down("search failed".to_string()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, SourceError::Down(_)));
+
+        let mut presented = 0;
+        let err = collect_scoped_searches("obs", queries, label, |_| {
+            presented += 1;
+            Err(SourceError::AuthRejected("bad token".to_string()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, SourceError::AuthRejected(_)));
+        assert_eq!(presented, 1, "rejected credential re-presented");
+    }
+
+    #[test]
+    fn obs_scoped_search_cross_batch_repeat_reads_complete() {
+        // A multi-action request targeting exact pairs in
+        // different batches is returned by each batch search:
+        // the repeat across units is expected overlap, not a
+        // duplicate row, so the poll reads complete instead of
+        // truncating every cycle while the request stays open.
+        // A repeat within one batch search still truncates:
+        // that list no longer proves complete enumeration.
+        let scope = PollScope {
+            repositories: (0..60)
+                .map(|i| format!("openSUSE:Factory/pkg{i}"))
+                .collect(),
+            limit: None,
+            admit_none: false,
+        };
+        let queries = obs_poll_queries(&scope);
+        assert_eq!(queries.len(), 3);
+        let label = |query: &PullRequestSearch| format!("{} target(s)", query.targets.len());
+        let multi_action = || {
+            let mut summary = summary(
+                PullRequestRef::Obs(1),
+                PullRequestStatus::Open,
+                "openSUSE:Factory/pkg0",
+            );
+            summary.action_count = 2;
+            summary
+        };
+        let (summaries, truncated) =
+            collect_scoped_searches("obs", queries.clone(), label, |_| Ok(vec![multi_action()]))
+                .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(!truncated);
+        let page = summaries_to_page(&summaries, ForgeKind::Obs, "default", &scope);
+        assert_eq!(page.items.len(), 1);
+        assert!(!page.truncated);
+        // The second batch listing the same request twice is a
+        // within-search duplicate even though the first batch
+        // already listed it: the page still truncates.
+        let mut call = 0;
+        let (summaries, truncated) = collect_scoped_searches("obs", queries, label, |_| {
+            call += 1;
+            if call == 2 {
+                Ok(vec![multi_action(), multi_action()])
+            } else {
+                Ok(vec![multi_action()])
+            }
+        })
+        .unwrap();
+        assert!(!truncated);
+        let page = summaries_to_page(&summaries, ForgeKind::Obs, "default", &scope);
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
     }
 
     #[test]

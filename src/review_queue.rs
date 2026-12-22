@@ -289,7 +289,7 @@ use crate::scope::{
     CellBuildState, CellParity, canonical_repository, cell_key, cell_parity, flavor_suffix,
     repository_in_scope,
 };
-use crate::sources::{ForgeKind, RowDedup, RowVerdict, summary_is_open_on_arm};
+use crate::sources::{BatchedSummaries, ForgeKind, RowDedup, RowVerdict, summary_is_open_on_arm};
 use crate::target::Target;
 use geectl::auth::{Credentials, EnvGiteaAuth, EnvObsAuth, ResolvedCredential, same_api_url};
 use geectl::config as geectl_config;
@@ -7608,29 +7608,46 @@ struct DiscoveredItem {
     target_commit: Option<String>,
 }
 
-/// The searches one discovery arm runs, as the repo scope of
-/// each: `None` is the unscoped (global) search, `Some` a
-/// Gitea repo-scoped search, and an empty plan runs no search
-/// at all (known records and own filings still re-check by
-/// id). The plan derives from what the arm can admit
-/// (`in_scope`): the broad default (an empty `packages` list)
-/// watches everything, so it searches globally; a qualified
-/// watch list scopes the Gitea arm to its `owner/repo`
-/// entries (an OBS-shaped `project/package` entry, colon and
-/// all, scopes no Gitea search) while the OBS arm keeps the
-/// global search — geectl's pull-request search carries no
-/// target filter to scope it with; a bare package list
-/// admits nothing by name, so the Gitea arm searches nothing
-/// and the OBS arm searches only while a queued repository
-/// can admit a contributor submission. Excluded packages
-/// scope no search: nothing they list could be admitted.
+/// The searches one discovery arm runs: the global search,
+/// OBS searches scoped to exact target pairs in bounded
+/// batches, or one Gitea search per repo. An empty target
+/// or repo list runs no search at all (known records and
+/// own filings still re-check by id). The Gitea arm stays
+/// per-repo, never one target-scoped search: a failing
+/// repo search keeps the repos that answered, and one
+/// combined search would lose that partial isolation —
+/// the OBS batches keep the same isolation between
+/// batches.
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoverySearchPlan {
+    Global,
+    Targets(Vec<(String, String)>),
+    PerRepo(Vec<(String, String)>),
+}
+
+/// The plan derives from what the arm can admit
+/// (`in_scope`): the broad default (an empty `packages`
+/// list) watches everything, so it searches globally; a
+/// qualified watch list scopes the OBS arm to the exact
+/// `project/package` pairs it and the queued repositories
+/// name (a contributor submission to a queued package's
+/// Factory target or devel repository admits, so those
+/// pairs scope the search too) and the Gitea arm to its
+/// `owner/repo` entries (an OBS-shaped `project/package`
+/// entry, colon and all, scopes no Gitea search); a bare
+/// package list admits nothing by name, so the Gitea arm
+/// searches nothing and the OBS arm searches only the
+/// queued repositories' pairs. An excluded package's
+/// qualified entries scope no search; a queued repository
+/// naming it still scopes its pair, and `in_scope` admits
+/// it through the queued check.
 fn discovery_search_plan(
     backend: PullRequestBackend,
     config: &Config,
     queued_repositories: &BTreeSet<String>,
-) -> Vec<Option<(String, String)>> {
+) -> DiscoverySearchPlan {
     if config.packages.is_empty() {
-        return vec![None];
+        return DiscoverySearchPlan::Global;
     }
     // Only entries that can admit on the arm scope a search
     // (`Config::qualified_entries_for`, the derivation the
@@ -7643,16 +7660,41 @@ fn discovery_search_plan(
     };
     let qualified: Vec<&str> = config.qualified_entries_for(forge);
     match backend {
-        PullRequestBackend::Obs => {
-            if qualified.is_empty() && queued_repositories.is_empty() {
-                Vec::new()
-            } else {
-                vec![None]
-            }
+        PullRequestBackend::Obs => DiscoverySearchPlan::Targets(crate::ident::obs_search_targets(
+            qualified
+                .into_iter()
+                .chain(queued_repositories.iter().map(String::as_str)),
+        )),
+        PullRequestBackend::Gitea => {
+            DiscoverySearchPlan::PerRepo(crate::ident::gitea_search_repos(qualified))
         }
-        PullRequestBackend::Gitea => crate::ident::gitea_search_repos(qualified)
+    }
+}
+
+/// The open-submission searches a plan runs on `backend`:
+/// the global search, one target-scoped search per bounded
+/// batch, or one search per repo; an empty target or repo
+/// list is no search.
+fn discovery_search_queries(
+    backend: PullRequestBackend,
+    plan: DiscoverySearchPlan,
+) -> Vec<PullRequestSearch> {
+    let query = |repo, targets| PullRequestSearch {
+        backend: Some(backend),
+        states: vec![PullRequestStatus::Open],
+        repo,
+        targets,
+        ..PullRequestSearch::default()
+    };
+    match plan {
+        DiscoverySearchPlan::Global => vec![query(None, Vec::new())],
+        DiscoverySearchPlan::Targets(targets) => crate::ident::obs_search_target_batches(targets)
             .into_iter()
-            .map(Some)
+            .map(|batch| query(None, batch))
+            .collect(),
+        DiscoverySearchPlan::PerRepo(repos) => repos
+            .into_iter()
+            .map(|repo| query(Some(repo), Vec::new()))
             .collect(),
     }
 }
@@ -7773,21 +7815,22 @@ fn discover_on_inner(
     // stops there, the credential is never re-presented for
     // the next search, the detail reads, or the re-check
     // reads, and the answered-but-unread summaries and known
-    // records count unresolved instead.
-    let mut summaries: Vec<PullRequestSummary> = Vec::new();
+    // records count unresolved instead. The units collect
+    // through `BatchedSummaries`: a request targeting pairs
+    // in different batches is listed by each batch, and that
+    // cross-unit repeat is expected overlap, never the
+    // duplicate row the dedup below counts unresolved.
+    let mut summaries = BatchedSummaries::new();
     let mut arm_refused = false;
-    for repo in discovery_search_plan(backend, config, queued_repositories) {
+    for query in discovery_search_queries(
+        backend,
+        discovery_search_plan(backend, config, queued_repositories),
+    ) {
         if crate::error::auth_rejection_noted() {
             break;
         }
-        let query = PullRequestSearch {
-            backend: Some(backend),
-            states: vec![PullRequestStatus::Open],
-            repo,
-            ..PullRequestSearch::default()
-        };
         match source.search(&query) {
-            Ok(found) => summaries.extend(found),
+            Ok(found) => summaries.extend_unit(found),
             Err(e) => {
                 if crate::error::geectl_refusal(&e).is_some() {
                     arm_refused = true;
@@ -7801,16 +7844,17 @@ fn discover_on_inner(
             }
         }
     }
+    let summaries = summaries.into_summaries();
     report.searched = summaries.len();
     // Seen is not in-scope. `seen` holds every resolved
     // identity the search listed (folded, like the dedup
     // key), in scope or not, so the re-check below can tell
     // listed records from omitted ones. The shared RowDedup
-    // rule decides repeats: a repeat counts unresolved and
-    // drops only when a copy was already retained in scope
-    // (marked kept at upsert), so a copy the arm/status,
-    // detail, or scope filters dropped never poisons a valid
-    // later copy.
+    // rule decides the repeats one search listed: a repeat
+    // counts unresolved and drops only when a copy was already
+    // retained in scope (marked kept at upsert), so a copy the
+    // arm/status, detail, or scope filters dropped never
+    // poisons a valid later copy.
     let mut seen: HashSet<String> = HashSet::new();
     let mut dedup: RowDedup<String> = RowDedup::new();
     // Refs the search returned but that are out of scope: they are
@@ -28169,12 +28213,21 @@ mod tests {
             ..Config::default()
         };
         let queued = BTreeSet::new();
-        assert!(discovery_search_plan(PullRequestBackend::Obs, &config, &queued).is_empty());
-        assert!(discovery_search_plan(PullRequestBackend::Gitea, &config, &queued).is_empty());
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Obs, &config, &queued),
+            DiscoverySearchPlan::Targets(Vec::new())
+        );
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Gitea, &config, &queued),
+            DiscoverySearchPlan::PerRepo(Vec::new())
+        );
         let queued: BTreeSet<String> = ["openSUSE:Factory/tmux".to_string()].into_iter().collect();
         assert_eq!(
             discovery_search_plan(PullRequestBackend::Obs, &config, &queued),
-            vec![None]
+            DiscoverySearchPlan::Targets(vec![(
+                "openSUSE:Factory".to_string(),
+                "tmux".to_string()
+            )])
         );
     }
 
@@ -28189,11 +28242,97 @@ mod tests {
             ..Config::default()
         };
         let queued = BTreeSet::new();
-        assert!(discovery_search_plan(PullRequestBackend::Gitea, &config, &queued).is_empty());
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Gitea, &config, &queued),
+            DiscoverySearchPlan::PerRepo(Vec::new())
+        );
         assert_eq!(
             discovery_search_plan(PullRequestBackend::Obs, &config, &queued),
-            vec![None]
+            DiscoverySearchPlan::Targets(vec![("openSUSE".to_string(), "foo".to_string())])
         );
+    }
+
+    #[test]
+    fn discovery_search_plan_obs_targets_union_qualified_and_queued() {
+        // Broad default searches globally on both arms.
+        let broad = Config::default();
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Obs, &broad, &BTreeSet::new()),
+            DiscoverySearchPlan::Global
+        );
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Gitea, &broad, &BTreeSet::new()),
+            DiscoverySearchPlan::Global
+        );
+        // The OBS arm targets the qualified entries union the
+        // queued repositories, exact pairs deduped; the Gitea
+        // arm stays per-repo on its qualified entries only.
+        let config = Config {
+            packages: vec![
+                "openSUSE:Factory/geectl".to_string(),
+                "openSUSE/foo".to_string(),
+            ],
+            ..Config::default()
+        };
+        let queued: BTreeSet<String> = [
+            "openSUSE:Factory/geectl".to_string(),
+            "devel:tools/geectl".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Obs, &config, &queued),
+            DiscoverySearchPlan::Targets(vec![
+                ("openSUSE:Factory".to_string(), "geectl".to_string()),
+                ("openSUSE".to_string(), "foo".to_string()),
+                ("devel:tools".to_string(), "geectl".to_string()),
+            ])
+        );
+        assert_eq!(
+            discovery_search_plan(PullRequestBackend::Gitea, &config, &queued),
+            DiscoverySearchPlan::PerRepo(vec![("openSUSE".to_string(), "foo".to_string())])
+        );
+        // Queries: the global plan is one search, a small
+        // target plan is one search, per-repo is one search
+        // per repo, empty is none.
+        let global = discovery_search_queries(PullRequestBackend::Obs, DiscoverySearchPlan::Global);
+        assert_eq!(global.len(), 1);
+        assert!(global[0].targets.is_empty() && global[0].repo.is_none());
+        assert!(
+            discovery_search_queries(
+                PullRequestBackend::Obs,
+                DiscoverySearchPlan::Targets(Vec::new())
+            )
+            .is_empty()
+        );
+        let per_repo = discovery_search_queries(
+            PullRequestBackend::Gitea,
+            DiscoverySearchPlan::PerRepo(vec![
+                ("openSUSE".to_string(), "foo".to_string()),
+                ("openSUSE".to_string(), "bar".to_string()),
+            ]),
+        );
+        assert_eq!(per_repo.len(), 2);
+        assert!(per_repo.iter().all(|query| query.targets.is_empty()));
+        // A large target list chunks into bounded searches:
+        // one GET search carrying every pair outgrows the
+        // request line, so no query carries more than the
+        // batch bound and the batches keep every target once,
+        // in order.
+        let targets: Vec<(String, String)> = (0..200)
+            .map(|i| ("openSUSE:Factory".to_string(), format!("pkg{i}")))
+            .collect();
+        let queries = discovery_search_queries(
+            PullRequestBackend::Obs,
+            DiscoverySearchPlan::Targets(targets.clone()),
+        );
+        assert!(queries.len() > 1, "queries: {}", queries.len());
+        assert!(queries.iter().all(|query| query.targets.len() <= 25));
+        let batched: Vec<(String, String)> = queries
+            .into_iter()
+            .flat_map(|query| query.targets)
+            .collect();
+        assert_eq!(batched, targets);
     }
 
     #[test]
@@ -31490,6 +31629,125 @@ mod tests {
         );
         assert_eq!(report.in_scope, 1);
         assert!(queue.find("default", "gitea:openSUSE/foo#7").is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_obs_qualified_and_queued_scope_the_search() {
+        let path = tmp_path("obs-target-scope");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["openSUSE:Factory/geectl".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Obs(7),
+            "bump geectl",
+            "openSUSE:Factory/geectl",
+        )]);
+        let queued: BTreeSet<String> = ["devel:tools/geectl".to_string()].into_iter().collect();
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &queued,
+        );
+        let searches = source.searches();
+        assert_eq!(searches.len(), 1, "searches: {searches:?}");
+        assert_eq!(
+            searches[0].0.targets,
+            vec![
+                ("openSUSE:Factory".to_string(), "geectl".to_string()),
+                ("devel:tools".to_string(), "geectl".to_string()),
+            ]
+        );
+        assert!(searches[0].0.repo.is_none());
+        assert_eq!(report.in_scope, 1);
+        assert!(queue.find("default", "obs:7").is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_obs_target_batch_failure_keeps_answered_batches() {
+        // The qualified entry plus thirty queued repositories
+        // outgrow one bounded search, so discovery runs
+        // batches: the first batch failing keeps the answered
+        // batch's rows, with the error standing in the report.
+        let path = tmp_path("obs-target-batches");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["openSUSE:Factory/geectl".to_string()];
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Obs(7),
+            "bump geectl",
+            "openSUSE:Factory/geectl",
+        )])
+        .with_search_error_on_call(1, err(ErrorKind::ServerError, "search failed"));
+        let queued: BTreeSet<String> = (0..30).map(|i| format!("devel:tools/pkg{i}")).collect();
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &queued,
+        );
+        let searches = source.searches();
+        assert!(searches.len() > 1, "searches: {searches:?}");
+        assert!(searches.iter().all(|(query, _)| query.targets.len() <= 25));
+        assert_eq!(report.in_scope, 1);
+        assert!(report.error.is_some());
+        assert!(queue.find("default", "obs:7").is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_obs_cross_batch_repeat_is_not_unresolved() {
+        // A multi-action request targeting exact pairs in
+        // different batches is returned by each batch search:
+        // the repeat across units is expected overlap, not a
+        // duplicate row, so it counts no unresolved every
+        // cycle while the request stays open.
+        let path = tmp_path("obs-cross-batch-repeat");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["openSUSE:Factory/geectl".to_string()];
+        let mut multi_action = summary(
+            PullRequestRef::Obs(7),
+            "bump geectl",
+            "openSUSE:Factory/geectl",
+        );
+        multi_action.action_count = 2;
+        let source = FakeSource::new(vec![multi_action]);
+        let queued: BTreeSet<String> = (0..30).map(|i| format!("devel:tools/pkg{i}")).collect();
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &queued,
+        );
+        let searches = source.searches();
+        assert!(searches.len() > 1, "searches: {searches:?}");
+        assert_eq!(report.searched, 1);
+        assert_eq!(report.in_scope, 1);
+        assert_eq!(report.new_records, 1);
+        assert_eq!(report.unresolved, 0);
+        assert!(report.error.is_none());
+        assert!(queue.find("default", "obs:7").is_some());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

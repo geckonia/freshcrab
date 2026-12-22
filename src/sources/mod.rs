@@ -1432,6 +1432,65 @@ impl<K: Eq + Hash> RowDedup<K> {
     }
 }
 
+/// The summaries one sequence of scoped searches collects —
+/// OBS target batches, Gitea per-repo searches — with the
+/// overlap between units removed. A multi-action OBS request
+/// targeting exact pairs in different batches is returned by
+/// each batch search (the target predicate is existential
+/// over the request's actions), so a repeat across units is
+/// expected overlap, not a duplicate row: the first unit's
+/// copy stands and one copy per later unit drops. A repeat
+/// within one search is untouched — every copy past the
+/// overlap drop stands, so the downstream `RowDedup` still
+/// truncates the poll page / counts the scan unresolved for
+/// exactly the within-search repeats, never for the overlap.
+/// The dedup key is the reference identity
+/// (`crate::ident::identity_reference`), the key both
+/// downstream dedups read: a case-variant Gitea reference is
+/// the same identity, an OBS id is exact. The one collect
+/// rule both scoped-search sites read — the registry poll
+/// and review-queue discovery — so the overlap reading
+/// cannot drift between them.
+pub(crate) struct BatchedSummaries {
+    summaries: Vec<PullRequestSummary>,
+    /// Identities an earlier unit already listed.
+    seen: HashSet<String>,
+}
+
+impl BatchedSummaries {
+    pub(crate) fn new() -> Self {
+        BatchedSummaries {
+            summaries: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Collect one unit's search answer: drop one copy of
+    /// each identity an earlier unit listed (the overlap),
+    /// keep every other copy — a fresh identity's copies all
+    /// stand, and a seen identity listed twice in this unit
+    /// keeps one copy, the within-search repeat the
+    /// downstream dedup judges.
+    pub(crate) fn extend_unit(&mut self, found: Vec<PullRequestSummary>) {
+        let mut in_unit: HashSet<String> = HashSet::new();
+        let mut overlap_dropped: HashSet<String> = HashSet::new();
+        for summary in found {
+            let identity = crate::ident::identity_reference(&summary.reference.to_string());
+            in_unit.insert(identity.clone());
+            if self.seen.contains(&identity) && overlap_dropped.insert(identity) {
+                continue;
+            }
+            self.summaries.push(summary);
+        }
+        self.seen.extend(in_unit);
+    }
+
+    /// The collected summaries, in unit order.
+    pub(crate) fn into_summaries(self) -> Vec<PullRequestSummary> {
+        self.summaries
+    }
+}
+
 /// The fair share of a shared page budget across the legs of
 /// one poll (GitHub's repos, Redmine's assignee legs): the
 /// first `budget % legs` legs get one page over the floor,
@@ -1986,6 +2045,52 @@ mod tests {
         );
         assert!(dedup.is_kept(&7));
         assert!(!dedup.is_kept(&8));
+    }
+
+    #[test]
+    fn batched_summaries_drop_cross_unit_overlap_keep_within_unit_repeats() {
+        // One copy per later unit drops as overlap (a
+        // case-variant Gitea reference is the same identity);
+        // repeats within one unit stand, so the downstream
+        // dedup still sees exactly the within-search repeats.
+        let summary = |reference: PullRequestRef| PullRequestSummary {
+            reference,
+            title: String::new(),
+            author: String::new(),
+            status: PullRequestStatus::Open,
+            source: geectl::pull_request::PullRequestEndpoint::default(),
+            target: geectl::pull_request::PullRequestEndpoint::default(),
+            action_count: 1,
+        };
+        let gitea = |owner: &str, repo: &str| PullRequestRef::Gitea {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            number: 1,
+        };
+        let mut collect = BatchedSummaries::new();
+        collect.extend_unit(vec![
+            summary(PullRequestRef::Obs(1)),
+            summary(gitea("Alice", "Foo")),
+        ]);
+        collect.extend_unit(vec![
+            summary(PullRequestRef::Obs(1)),
+            summary(gitea("alice", "foo")),
+            summary(PullRequestRef::Obs(2)),
+            summary(PullRequestRef::Obs(2)),
+        ]);
+        collect.extend_unit(vec![
+            summary(PullRequestRef::Obs(1)),
+            summary(PullRequestRef::Obs(1)),
+        ]);
+        let references: Vec<String> = collect
+            .into_summaries()
+            .iter()
+            .map(|summary| summary.reference.to_string())
+            .collect();
+        assert_eq!(
+            references,
+            vec!["obs:1", "gitea:Alice/Foo#1", "obs:2", "obs:2", "obs:1"]
+        );
     }
 
     #[test]
