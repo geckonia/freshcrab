@@ -2488,10 +2488,11 @@ impl geectl::http::HttpClient for FakeHttpClient {
     }
 
     // The remaining methods are unused by freshcrab's OBS flows (the
-    // public reads, the open-SR search, the filing POST, and the
-    // hygiene removals only need `get`, `get_with`, `get_bytes`,
-    // `post`, `put`, and `delete`): they fail with a clear message
-    // instead of silently succeeding.
+    // public reads, the open-SR search, the filing POST, the
+    // hygiene removals and the broker executor tests only need
+    // `get`, `get_with`, `get_bytes`, `get_to_file`, `post`,
+    // `put`, `put_file`, `put_bytes`, and `delete`): they fail
+    // with a clear message instead of silently succeeding.
     fn post_json(&self, url: &str, _body: &str) -> Result<String, geectl::error::GeectlError> {
         Err(geectl::error::GeectlError::new(
             geectl::error::ErrorKind::NetworkError,
@@ -2569,16 +2570,63 @@ impl geectl::http::HttpClient for FakeHttpClient {
         .map_err(|e| crate::error::http_to_geectl(&e))
     }
 
+    fn get_to_file(
+        &self,
+        url: &str,
+        credentials: &geectl::auth::Credentials,
+        path: &std::path::Path,
+    ) -> Result<u64, geectl::error::GeectlError> {
+        // The canned body streamed to disk, created
+        // exclusively like the real transport: the broker
+        // executor tests download checkouts and RPMs through
+        // this route, and a pre-existing destination refuses
+        // instead of being overwritten.
+        let body =
+            <Self as geectl::http::HttpClient>::get_with(self, url, credentials)?.into_bytes();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| {
+                geectl::error::GeectlError::new(
+                    geectl::error::ErrorKind::InternalError,
+                    format!("cannot create {}: {e}", path.display()),
+                )
+            })?;
+        use std::io::Write;
+        file.write_all(&body).map_err(|e| {
+            geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::InternalError,
+                format!("cannot write {}: {e}", path.display()),
+            )
+        })?;
+        Ok(body.len() as u64)
+    }
+
     fn put_file(
         &self,
         url: &str,
-        _body: &str,
-        _credentials: &geectl::auth::Credentials,
+        body: &str,
+        credentials: &geectl::auth::Credentials,
     ) -> Result<String, geectl::error::GeectlError> {
-        Err(geectl::error::GeectlError::new(
-            geectl::error::ErrorKind::NetworkError,
-            format!("no canned put_file response for {url}"),
-        ))
+        // A source-file PUT serves the canned PUT response and
+        // records like `put`: the broker commit test uploads
+        // through this route.
+        <Self as geectl::http::HttpClient>::put(self, url, body, credentials)
+    }
+
+    fn put_bytes(
+        &self,
+        url: &str,
+        body: &[u8],
+        credentials: &geectl::auth::Credentials,
+    ) -> Result<String, geectl::error::GeectlError> {
+        <Self as geectl::http::HttpClient>::put(
+            self,
+            url,
+            &String::from_utf8_lossy(body),
+            credentials,
+        )
     }
 
     fn delete(

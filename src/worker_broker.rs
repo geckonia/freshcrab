@@ -104,6 +104,13 @@ pub struct BrokerScope {
     /// alias variables, so its Gitea transport resolves from the
     /// plain scope instead.
     pub instance_alias_configured: bool,
+    /// True when the resolved instance is the filing (default)
+    /// instance: only then may the plain Gitea transport
+    /// credential scope supply the token or key when the alias
+    /// scope carries none. A configured `default` alias is the
+    /// default instance too; a non-default instance never
+    /// receives the plain scope.
+    pub instance_is_default: bool,
     /// The OBS API URL the daemon resolved for this run. Empty
     /// means the daemon's configured default URL.
     pub obs_url: String,
@@ -149,6 +156,17 @@ impl BrokerScope {
         }
         if self.instance_alias.trim().is_empty() {
             return Err("worker broker scope has no instance alias".to_string());
+        }
+        // The synthesized alias exists only for the default
+        // instance: a non-default scope without a configured
+        // alias has no strict transport scope to resolve, and
+        // falling back to the plain scope would forward the
+        // default instance's credential to another instance.
+        if !self.instance_alias_configured && !self.instance_is_default {
+            return Err(
+                "worker broker scope is a non-default instance with no configured alias"
+                    .to_string(),
+            );
         }
         if !self.obs_url.is_empty()
             && !self.obs_url.starts_with("https://")
@@ -526,28 +544,61 @@ fn verify_contained_dir(workdir: &Path, path: &Path) -> Result<(), String> {
 }
 
 /// Create one daemon-owned directory inside the workdir (the
-/// checkout root, the RPM download directory) before the
-/// container starts, or verify the one already there: a
-/// pre-planted symlink or file at the name refuses the spawn
-/// instead of receiving daemon-side writes.
-fn ensure_broker_dir(workdir: &Path, name: &str) -> Result<PathBuf, String> {
-    let path = workdir.join(name);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&path).map_err(|e| {
-                format!("cannot create the broker directory {}: {e}", path.display())
-            })?;
-        }
-        Err(e) => {
+/// checkout root, the encoded project directory under it, the
+/// RPM download directory) before the container starts, or
+/// verify the one already there: every component of the
+/// relative path is created daemon-side and verified in turn,
+/// so a pre-planted symlink or file at any component — the
+/// intermediate encoded project segment included — refuses
+/// instead of receiving daemon-side writes through it.
+fn ensure_broker_dir(workdir: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let mut current = workdir.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(part) = component else {
             return Err(format!(
-                "cannot stat the broker directory {}: {e}",
-                path.display()
+                "broker directory {} is not a plain relative path; refusing",
+                relative.display()
             ));
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current).map_err(|e| {
+                    format!(
+                        "cannot create the broker directory {}: {e}",
+                        current.display()
+                    )
+                })?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot stat the broker directory {}: {e}",
+                    current.display()
+                ));
+            }
         }
+        verify_contained_dir(workdir, &current)?;
     }
-    verify_contained_dir(workdir, &path)?;
-    Ok(path)
+    Ok(current)
+}
+
+/// The encoded project directory a scope's checkout lands
+/// under, relative to the workdir: `checkout/<encoded
+/// project>`, derived through geectl's `checkout_target` so
+/// the daemon creates and verifies the same intermediate
+/// directory the checkout writes under.
+fn checkout_parent_relative(scope: &BrokerScope) -> Result<PathBuf, String> {
+    let target = geectl::working_copy::checkout_target(
+        Path::new(CHECKOUT_DIR),
+        &scope.branch_project,
+        &scope.package,
+    )
+    .map_err(|e| e.to_string())?;
+    target
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "checkout target has no project directory".to_string())
 }
 
 /// A running broker: the stop flag and the socket path. The
@@ -623,13 +674,13 @@ pub fn serve(
     mut ops: Box<dyn BrokerOps>,
 ) -> Result<BrokerHandle, String> {
     scope.validate()?;
-    // The checkout and download directories are daemon-created
-    // before the container starts, so the worker never gets to
-    // plant the first entry at either name; every later
-    // daemon-side write re-verifies containment (see
-    // `verify_contained_dir`).
-    ensure_broker_dir(workdir, CHECKOUT_DIR)?;
-    ensure_broker_dir(workdir, RPMS_DIR)?;
+    // The checkout, encoded project and download directories
+    // are daemon-created before the container starts, so the
+    // worker never gets to plant the first entry at any of
+    // those names; every later daemon-side write re-verifies
+    // containment (see `verify_contained_dir`).
+    ensure_broker_dir(workdir, &checkout_parent_relative(&scope)?)?;
+    ensure_broker_dir(workdir, Path::new(RPMS_DIR))?;
     let socket_path = workdir.join(BROKER_SOCKET_FILE);
     let _ = std::fs::remove_file(&socket_path);
     // The host workdir can exceed sockaddr_un even though the
@@ -663,10 +714,20 @@ pub fn serve(
         .set_nonblocking(true)
         .map_err(|e| format!("cannot set the worker OBS broker socket nonblocking: {e}"))?;
     // Owner-only: the token is the authorization, and the socket
-    // needs no wider reach than the worker's own uid.
+    // needs no wider reach than the worker's own uid. A chmod
+    // failure fails the spawn closed instead of silently
+    // leaving the wider umask mode.
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(format!(
+                "cannot set the worker OBS broker socket {} owner-only: {e}",
+                socket_path.display()
+            ));
+        }
     }
     let bound_id = socket_id(&socket_path);
     let stop = Arc::new(AtomicBool::new(false));
@@ -884,6 +945,42 @@ impl GeectlBrokerOps {
         )
         .map_err(|e| e.to_string())
     }
+
+    /// Verify containment for a checkout before any
+    /// daemon-side write: the checkout root and the encoded
+    /// project directory under it are daemon-created or
+    /// verified component by component (a pre-planted symlink
+    /// at the intermediate segment refuses here, before
+    /// geectl writes through it), no planted `.git` sits at
+    /// the workdir, checkout root or project directory (its
+    /// config is what daemon git would discover), and the
+    /// checkout target itself does not already exist in any
+    /// form, dangling symlink included. Returns the derived
+    /// checkout path.
+    fn prepare_checkout(&self, scope: &BrokerScope) -> Result<PathBuf, String> {
+        let parent_relative = checkout_parent_relative(scope)?;
+        let parent = ensure_broker_dir(&self.workdir_host, &parent_relative)?;
+        for planted in [
+            self.workdir_host.join(".git"),
+            self.checkout_root().join(".git"),
+            parent.join(".git"),
+        ] {
+            if planted.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "{} exists in the run workdir; refusing a daemon-side checkout over a planted git directory",
+                    planted.display()
+                ));
+            }
+        }
+        let path = self.checkout_path(scope)?;
+        if path.symlink_metadata().is_ok() {
+            return Err(format!(
+                "checkout target {} already exists; refusing",
+                path.display()
+            ));
+        }
+        Ok(path)
+    }
 }
 
 /// Record an OBS authentication failure for the broker latch
@@ -901,6 +998,26 @@ fn note_obs_auth(auth_failed: &std::cell::Cell<bool>, error: geectl::error::Geec
     error.to_string()
 }
 
+/// One scoped execution's resolved inputs: the daemon OBS
+/// client, the effective instance URL, and the daemon config
+/// (file form for instance/transport resolution, effective
+/// form for the commit gate). Resolved once per operation so
+/// no arm re-reads the config file mid-operation.
+struct ScopedExecution<'a> {
+    client: &'a geectl::obs::ObsClient<'a>,
+    instance_url: &'a str,
+    file_config: &'a geectl::config::Config,
+    config: &'a geectl::config::Config,
+}
+
+/// The owned form [`scoped_client`] resolves.
+struct ScopedClient<'a> {
+    client: geectl::obs::ObsClient<'a>,
+    instance_url: String,
+    file_config: geectl::config::Config,
+    config: geectl::config::Config,
+}
+
 /// The daemon OBS client for one scoped operation, with the
 /// effective instance URL it was built for. The URL is the
 /// stamped one; an empty stamp reads the configured default,
@@ -914,7 +1031,7 @@ fn scoped_client<'a>(
     http: &'a geectl::http::UreqClient,
     scope: &BrokerScope,
     auth_failed: &std::cell::Cell<bool>,
-) -> Result<(geectl::obs::ObsClient<'a>, String), String> {
+) -> Result<ScopedClient<'a>, String> {
     let file_config = geectl::config::load_config().map_err(|e| e.to_string())?;
     let effective = geectl::config::effective_config(&file_config).map_err(|e| e.to_string())?;
     let default_url = effective
@@ -932,7 +1049,12 @@ fn scoped_client<'a>(
             .map_err(|e| note_obs_auth(auth_failed, e))?;
     let client = geectl::obs::ObsClient::with_base_and_credentials(http, url, credentials)
         .map_err(|e| e.to_string())?;
-    Ok((client, url.to_string()))
+    Ok(ScopedClient {
+        client,
+        instance_url: url.to_string(),
+        file_config,
+        config: effective.config,
+    })
 }
 
 /// The server-derived scmsync URL of the stamped branch
@@ -992,19 +1114,13 @@ fn transport_from_credentials(
     })
 }
 
-/// True when an http(s) scmsync URL and the configured Gitea
-/// URL name the same host and port, so the token scoped to the
-/// Gitea URL is the token for that destination. An SSH scmsync
-/// URL never receives the token header, so it does not drop
-/// the token here; geectl's gate judges the live origin.
-fn token_covers_scmsync(gitea_url: &str, scmsync: &str) -> bool {
-    let clone = scmsync.split('#').next().unwrap_or(scmsync);
-    if !clone.starts_with("http://") && !clone.starts_with("https://") {
-        // An SSH (or other non-http) origin never receives the
-        // token header; geectl's gate judges the live origin.
-        return true;
-    }
-    let (Ok(gitea), Ok(clone)) = (url::Url::parse(gitea_url), url::Url::parse(clone)) else {
+/// True when the scmsync clone URL (geectl's typed
+/// derivation, fragment and query already stripped) and the
+/// configured Gitea URL name the same scheme, host and port,
+/// so the token scoped to the Gitea URL is the token for that
+/// destination.
+fn token_covers_clone_url(gitea_url: &str, clone_url: &str) -> bool {
+    let (Ok(gitea), Ok(clone)) = (url::Url::parse(gitea_url), url::Url::parse(clone_url)) else {
         return false;
     };
     gitea.scheme() == clone.scheme()
@@ -1012,48 +1128,92 @@ fn token_covers_scmsync(gitea_url: &str, scmsync: &str) -> bool {
         && gitea.port_or_known_default() == clone.port_or_known_default()
 }
 
+/// True when the plain Gitea credential scope may supply this
+/// scope's transport credential: only the default instance
+/// reads the plain scope, whether its alias is configured or
+/// synthesized. A non-default instance resolves strictly from
+/// its alias scope; the plain credential is never forwarded
+/// to it.
+fn plain_scope_allowed(scope: &BrokerScope) -> bool {
+    scope.instance_is_default
+}
+
 /// Resolve the Gitea transport credential for the stamped
 /// instance: the alias's own token and SSH key when the alias
-/// is configured in `[instances]`, the plain scope otherwise —
-/// never the configured default's token for another instance.
-/// A token that does not cover the server-derived scmsync
-/// destination is dropped rather than presented out of scope.
-/// Failures here are git-transport failures: they never latch
-/// the broker (see `note_obs_auth`).
+/// is configured in `[instances]`, with the plain scope as
+/// fallback only for the default instance (configured or
+/// synthesized) — never the plain credential for another
+/// instance. A token that does not cover the server-derived
+/// scmsync clone URL is dropped rather than presented out of
+/// scope. Failures here are git-transport failures: they
+/// never latch the broker (see `note_obs_auth`).
 fn gitea_transport(
     scope: &BrokerScope,
     scmsync: Option<&str>,
+    file_config: &geectl::config::Config,
+    gitea_url: Option<&str>,
 ) -> Result<Option<GiteaTransport>, String> {
     let Some(scmsync) = scmsync else {
         return Ok(None);
     };
-    let file_config = geectl::config::load_config().map_err(|e| e.to_string())?;
-    let effective = geectl::config::effective_config(&file_config).map_err(|e| e.to_string())?;
-    let url = effective
-        .config
-        .gitea_url
-        .clone()
+    // The destination derivation refuses a non-http(s)
+    // scmsync like the clone gate, before any credential
+    // resolves for it.
+    let destination =
+        geectl::working_copy::scmsync_destination(scmsync).map_err(|e| e.to_string())?;
+    let url = gitea_url
+        .map(str::to_string)
         .unwrap_or_else(|| geectl::config::DEFAULT_GITEA_URL.to_string());
+    let plain_token = |url: &str| {
+        geectl::auth::EnvGiteaAuth::credentials_for_url_optional(url, url, &file_config.instances)
+            .map_err(|e| e.to_string())
+    };
     let token = if scope.instance_alias_configured {
-        geectl::auth::EnvGiteaAuth::credentials_for_instance_optional(
+        match geectl::auth::EnvGiteaAuth::credentials_for_instance_optional(
             &scope.instance_alias,
             &file_config.instances,
         )
+        .map_err(|e| e.to_string())?
+        {
+            Some(token) => Some(token),
+            // A configured default alias with only the plain
+            // token set still resolves: the plain scope is the
+            // default instance's own. A non-default alias
+            // never falls back.
+            None if plain_scope_allowed(scope) => plain_token(&url)?,
+            None => None,
+        }
     } else {
-        geectl::auth::EnvGiteaAuth::credentials_for_url_optional(&url, &url, &file_config.instances)
-    }
-    .map_err(|e| e.to_string())?;
-    let token = token.filter(|_| token_covers_scmsync(&url, scmsync));
+        plain_token(&url)?
+    };
+    let token = token.filter(|_| token_covers_clone_url(&url, &destination.clone_url));
     let key = if scope.instance_alias_configured {
-        geectl::auth::GiteaSshKey::credentials_for_instance(
+        // Geectl's per-instance key resolution falls back to
+        // the plain key for any alias; the descriptor names
+        // the scope that supplied it, and a plain-scope key
+        // is dropped for a non-default instance, like the
+        // token.
+        match geectl::auth::GiteaSshKey::credentials_and_descriptor_for_instance(
             &scope.instance_alias,
             &file_config.instances,
         )
+        .map_err(|e| e.to_string())?
+        {
+            Some((key, descriptor))
+                if descriptor.effective_scope().is_plain() && !plain_scope_allowed(scope) =>
+            {
+                let _ = key;
+                geectl::auth::Credentials::None
+            }
+            Some((key, _)) => key,
+            None => geectl::auth::Credentials::None,
+        }
     } else {
         use geectl::auth::AuthProvider;
-        geectl::auth::GiteaSshKey.credentials()
-    }
-    .map_err(|e| e.to_string())?;
+        geectl::auth::GiteaSshKey
+            .credentials()
+            .map_err(|e| e.to_string())?
+    };
     Ok(transport_from_credentials(token, key, url))
 }
 
@@ -1181,12 +1341,17 @@ fn allowed_git_config_key(key: &str) -> bool {
 /// package the only remote is `origin`, its fetch and push
 /// URLs are exactly the scmsync clone URL, its fetch refspec
 /// is the standard one, and the current branch's upstream is
-/// that origin's expected branch — a repointed origin or
+/// that origin's tracked branch — a repointed origin or
 /// upstream refuses, so the daemon credential can only push
 /// where the stamped branch package's scmsync names. For an
-/// OBS-native package no remote may exist at all. The
-/// expected branch is the scmsync fragment (percent-decoded)
-/// when one is present, else the current branch itself.
+/// OBS-native package no remote may exist at all. The clone
+/// URL, tracked branch and pin come from geectl's typed
+/// scmsync derivation — the same one checkout executes — so
+/// every scmsync shape (fragment branch, `trackingbranch`
+/// query, empty fragment, query plus fragment) binds the
+/// destination checkout actually cloned. A scmsync pinning a
+/// commit, or naming no branch at all, refuses: neither
+/// names a branch the push can be bound to.
 fn verify_git_destination(
     entries: &[(String, String)],
     current_branch: Option<&str>,
@@ -1220,10 +1385,20 @@ fn verify_git_destination(
         }
         return Ok(());
     };
-    let (clone_url, fragment) = match scmsync.split_once('#') {
-        Some((clone, fragment)) => (clone, Some(fragment)),
-        None => (scmsync, None),
+    let destination =
+        geectl::working_copy::scmsync_destination(scmsync).map_err(|e| e.to_string())?;
+    if let Some(pin) = &destination.pinned_sha {
+        return Err(format!(
+            "stamped branch package scmsync pins commit {pin}; a pinned checkout has no branch to push to, refusing to commit"
+        ));
+    }
+    let Some(expected_branch) = destination.tracked_branch.as_deref() else {
+        return Err(
+            "stamped branch package scmsync names no branch to bind the push to; refusing to commit"
+                .to_string(),
+        );
     };
+    let clone_url = destination.clone_url.as_str();
     if values("remote.origin.url") != [clone_url] {
         return Err(
             "checkout origin does not name the stamped branch package's scmsync repository; refusing to commit"
@@ -1259,25 +1434,6 @@ fn verify_git_destination(
         return Err(
             "checkout HEAD is detached; refusing to commit without a branch binding".to_string(),
         );
-    };
-    let expected_branch = match fragment {
-        Some(fragment) if !fragment.is_empty() => {
-            let decoded = percent_encoding::percent_decode_str(fragment)
-                .decode_utf8()
-                .map_err(|_| {
-                    "stamped branch package scmsync fragment is not valid UTF-8; refusing"
-                        .to_string()
-                })?
-                .into_owned();
-            if decoded.len() == 40 && decoded.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Err(
-                    "stamped branch package scmsync pins a commit; a pinned checkout has no branch to push to, refusing to commit"
-                        .to_string(),
-                );
-            }
-            decoded
-        }
-        _ => current.to_string(),
     };
     let merge_key = format!("branch.{current}.merge");
     let remote_key = format!("branch.{current}.remote");
@@ -1390,7 +1546,33 @@ impl GeectlBrokerOps {
     ) -> Result<serde_json::Value, String> {
         let http = geectl::http::UreqClient::new(geectl::http::Timeout::default())
             .map_err(|e| e.to_string())?;
-        let (client, instance_url) = scoped_client(&http, scope, auth_failed)?;
+        let scoped = scoped_client(&http, scope, auth_failed)?;
+        self.execute_with_client(
+            scope,
+            op,
+            &ScopedExecution {
+                client: &scoped.client,
+                instance_url: &scoped.instance_url,
+                file_config: &scoped.file_config,
+                config: &scoped.config,
+            },
+            auth_failed,
+        )
+    }
+
+    /// Execute one authorized operation against the resolved
+    /// scoped client. Split from credential/config resolution
+    /// so the operation arms run in tests against a fake OBS
+    /// transport with a fixed config.
+    fn execute_with_client(
+        &mut self,
+        scope: &BrokerScope,
+        op: &BrokerOp,
+        execution: &ScopedExecution,
+        auth_failed: &std::cell::Cell<bool>,
+    ) -> Result<serde_json::Value, String> {
+        let client = execution.client;
+        let instance_url = execution.instance_url;
         let branch = scope.branch_project.as_str();
         let package = scope.package.as_str();
         match op {
@@ -1478,23 +1660,13 @@ impl GeectlBrokerOps {
                 }))
             }
             BrokerOp::Checkout => {
-                // Containment first: the checkout root is
-                // daemon-created at spawn, and a worker-planted
-                // symlink swap or a planted parent `.git` (whose
-                // config daemon git could discover) refuses
-                // before any daemon-side write.
-                ensure_broker_dir(&self.workdir_host, CHECKOUT_DIR)?;
-                for planted in [
-                    self.workdir_host.join(".git"),
-                    self.checkout_root().join(".git"),
-                ] {
-                    if planted.exists() {
-                        return Err(format!(
-                            "{} exists in the run workdir; refusing a daemon-side checkout over a planted git directory",
-                            planted.display()
-                        ));
-                    }
-                }
+                // Containment first, before the server read:
+                // the checkout root and encoded project
+                // directory are daemon-created at spawn and
+                // re-verified here, so a worker-planted
+                // intermediate symlink or planted parent `.git`
+                // refuses before any daemon-side write.
+                let expected_path = self.prepare_checkout(scope)?;
                 // The git destination is server-derived before
                 // checkout, so the transport credential resolves
                 // for the stamped instance and that destination,
@@ -1502,15 +1674,20 @@ impl GeectlBrokerOps {
                 // This OBS read is also the latch gate: an OBS
                 // authentication failure latches here, while the
                 // checkout's own git-transport failures do not.
-                let expected_scmsync = server_scmsync(&client, scope, auth_failed)?;
-                let transport = gitea_transport(scope, expected_scmsync.as_deref())?;
+                let expected_scmsync = server_scmsync(client, scope, auth_failed)?;
+                let transport = gitea_transport(
+                    scope,
+                    expected_scmsync.as_deref(),
+                    execution.file_config,
+                    execution.config.gitea_url.as_deref(),
+                )?;
                 let auth = transport.as_ref().map(|t| geectl::working_copy::GiteaAuth {
                     token: t.token.as_deref(),
                     url: t.url.as_str(),
                     ssh_key: t.ssh_key.as_deref(),
                 });
                 let wc = geectl::working_copy::checkout(
-                    &client,
+                    client,
                     branch,
                     package,
                     None,
@@ -1538,7 +1715,6 @@ impl GeectlBrokerOps {
                             .to_string(),
                     );
                 }
-                let expected_path = self.checkout_path(scope)?;
                 if wc.root != expected_path {
                     return Err(format!(
                         "checkout landed at {} instead of the derived {}; refusing",
@@ -1567,7 +1743,7 @@ impl GeectlBrokerOps {
                 verify_contained_dir(&self.workdir_host, &path.join(".git"))?;
                 verify_git_dir(&path)?;
                 let mut wc =
-                    geectl::working_copy::open_for(&client, &path).map_err(|e| e.to_string())?;
+                    geectl::working_copy::open_for(client, &path).map_err(|e| e.to_string())?;
                 if wc.project != branch || wc.package != package {
                     return Err(format!(
                         "checkout record names {}/{} instead of the stamped {branch}/{package}; refusing to commit",
@@ -1600,7 +1776,7 @@ impl GeectlBrokerOps {
                 // worker-writable state. This OBS read is the
                 // latch gate; the commit's own git-transport
                 // failures do not latch the broker.
-                let expected_scmsync = server_scmsync(&client, scope, auth_failed)?;
+                let expected_scmsync = server_scmsync(client, scope, auth_failed)?;
                 let backend_matches = matches!(
                     (&expected_scmsync, wc.backend),
                     (Some(_), geectl::working_copy::Backend::Git)
@@ -1622,20 +1798,22 @@ impl GeectlBrokerOps {
                     current_branch.as_deref(),
                     expected_scmsync.as_deref(),
                 )?;
-                let transport = gitea_transport(scope, expected_scmsync.as_deref())?;
+                let transport = gitea_transport(
+                    scope,
+                    expected_scmsync.as_deref(),
+                    execution.file_config,
+                    execution.config.gitea_url.as_deref(),
+                )?;
                 let auth = transport.as_ref().map(|t| geectl::working_copy::GiteaAuth {
                     token: t.token.as_deref(),
                     url: t.url.as_str(),
                     ssh_key: t.ssh_key.as_deref(),
                 });
-                let file_config = geectl::config::load_config().map_err(|e| e.to_string())?;
-                let effective =
-                    geectl::config::effective_config(&file_config).map_err(|e| e.to_string())?;
                 let report = geectl::working_copy::commit(
                     &mut wc,
-                    Some(&client),
-                    &instance_url,
-                    &effective.config,
+                    Some(client),
+                    instance_url,
+                    execution.config,
                     message,
                     // The local gate executes worker-controlled
                     // scripts; it runs in the worker container,
@@ -1762,7 +1940,7 @@ impl GeectlBrokerOps {
                         "no RPMs to download for {branch}/{package} {repository}/{arch}"
                     ));
                 }
-                let dest_dir = ensure_broker_dir(&self.workdir_host, RPMS_DIR)?;
+                let dest_dir = ensure_broker_dir(&self.workdir_host, Path::new(RPMS_DIR))?;
                 for name in &names {
                     let dest = dest_dir.join(name);
                     if dest.symlink_metadata().is_ok() {
@@ -1920,6 +2098,7 @@ mod tests {
             release_project: None,
             instance_alias: "default".to_string(),
             instance_alias_configured: false,
+            instance_is_default: true,
             obs_url: "https://api.opensuse.org".to_string(),
         }
     }
@@ -2038,6 +2217,12 @@ mod tests {
             "an out-of-scope operation refuses before the executor"
         );
         assert_eq!(seen.lock().unwrap().as_slice(), ["branch"]);
+        // The socket is owner-only, not the umask mode.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         handle.stop();
     }
 
@@ -2110,7 +2295,7 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let outside = crate::test_support::test_tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join(CHECKOUT_DIR)).unwrap();
-        assert!(ensure_broker_dir(dir.path(), CHECKOUT_DIR).is_err());
+        assert!(ensure_broker_dir(dir.path(), Path::new(CHECKOUT_DIR)).is_err());
         // Serving refuses the spawn over the planted symlink
         // instead of writing through it.
         let served = serve(
@@ -2126,11 +2311,37 @@ mod tests {
         // A daemon-created directory verifies, and a later
         // symlink swap at a nested component refuses.
         std::fs::remove_file(dir.path().join(CHECKOUT_DIR)).unwrap();
-        let checkout = ensure_broker_dir(dir.path(), CHECKOUT_DIR).unwrap();
+        let checkout = ensure_broker_dir(dir.path(), Path::new(CHECKOUT_DIR)).unwrap();
         std::os::unix::fs::symlink(outside.path(), checkout.join("home%3Ame")).unwrap();
         assert!(verify_contained_dir(dir.path(), &checkout.join("home%3Ame")).is_err());
-        let rpms = ensure_broker_dir(dir.path(), RPMS_DIR).unwrap();
+        let rpms = ensure_broker_dir(dir.path(), Path::new(RPMS_DIR)).unwrap();
         assert!(verify_contained_dir(dir.path(), &rpms).is_ok());
+        // A pre-planted symlink at the intermediate encoded
+        // project segment refuses the spawn: the daemon
+        // creates and verifies that directory too, so a
+        // checkout can never write through it outside the
+        // workdir.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let checkout = ensure_broker_dir(dir.path(), Path::new(CHECKOUT_DIR)).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path(),
+            checkout.join("home%3Ame%3Abranches%3Afoo-2.0"),
+        )
+        .unwrap();
+        let served = serve(
+            dir.path(),
+            scope(),
+            "token-1".to_string(),
+            Duration::from_secs(30),
+            Box::new(FakeOps {
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+        assert!(served.is_err());
+        assert!(
+            !outside.path().join("foo").exists(),
+            "nothing written outside"
+        );
     }
 
     #[test]
@@ -2196,6 +2407,90 @@ mod tests {
             .cloned()
             .collect();
         assert!(verify_git_destination(&obs_native, None, None).is_ok());
+        // Every scmsync shape geectl checkout accepts binds
+        // the clone URL and tracked branch it cloned: the
+        // query is not part of the origin, and the tracked
+        // branch comes from the fragment or the
+        // `trackingbranch` query.
+        let main_entries: Vec<(String, String)> = [
+            ("remote.origin.url", "https://src.opensuse.org/pool/foo.git"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("branch.main.remote", "origin"),
+            ("branch.main.merge", "refs/heads/main"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        for shape in [
+            "https://src.opensuse.org/pool/foo.git?trackingbranch=main",
+            "https://src.opensuse.org/pool/foo.git?trackingbranch=main#",
+            "https://src.opensuse.org/pool/foo.git?trackingbranch=other#main",
+            "https://src.opensuse.org/pool/foo.git?subdir=pkg#main",
+            "https://src.opensuse.org/pool/foo.git#main",
+        ] {
+            assert!(
+                verify_git_destination(&main_entries, Some("main"), Some(shape)).is_ok(),
+                "{shape} must bind origin + upstream main"
+            );
+        }
+        // A query-only scmsync still refuses a repointed
+        // upstream: the tracked branch is bound, not the
+        // worker's current branch.
+        let mut evil = main_entries.clone();
+        evil[3].1 = "refs/heads/evil".to_string();
+        assert!(
+            verify_git_destination(
+                &evil,
+                Some("main"),
+                Some("https://src.opensuse.org/pool/foo.git?trackingbranch=main")
+            )
+            .is_err()
+        );
+        // No branch named: nothing binds the push branch, so
+        // commit refuses instead of pushing the worker's
+        // arbitrary local branch.
+        let err = verify_git_destination(
+            &main_entries,
+            Some("main"),
+            Some("https://src.opensuse.org/pool/foo.git"),
+        )
+        .unwrap_err();
+        assert!(err.contains("names no branch"), "{err}");
+        // Pins refuse from the derivation, abbreviated,
+        // SHA-256 and tracking-branch forms alike: a pinned
+        // checkout has no branch to push to.
+        for shape in [
+            "https://src.opensuse.org/pool/foo.git#e490820".to_string(),
+            format!(
+                "https://src.opensuse.org/pool/foo.git?trackingbranch=main#{}",
+                "a".repeat(40)
+            ),
+            format!(
+                "https://src.opensuse.org/pool/foo.git?trackingbranch=main#{}",
+                "b".repeat(64)
+            ),
+        ] {
+            let err =
+                verify_git_destination(&main_entries, Some("main"), Some(&shape)).unwrap_err();
+            assert!(err.contains("pins commit"), "{shape}: {err}");
+        }
+        // An encoded fragment branch binds decoded.
+        let feature_entries: Vec<(String, String)> = [
+            ("remote.origin.url", "https://src.opensuse.org/pool/foo.git"),
+            ("branch.feature/x.remote", "origin"),
+            ("branch.feature/x.merge", "refs/heads/feature/x"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert!(
+            verify_git_destination(
+                &feature_entries,
+                Some("feature/x"),
+                Some("https://src.opensuse.org/pool/foo.git#feature%2Fx")
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2272,18 +2567,36 @@ mod tests {
             )
             .is_none()
         );
-        assert!(token_covers_scmsync(
+        assert!(token_covers_clone_url(
             "https://src.opensuse.org",
-            "https://src.opensuse.org/pool/foo.git#factory"
+            "https://src.opensuse.org/pool/foo.git"
         ));
-        assert!(!token_covers_scmsync(
+        assert!(!token_covers_clone_url(
             "https://src.opensuse.org",
-            "https://forge.example/pool/foo.git#factory"
+            "https://forge.example/pool/foo.git"
         ));
-        assert!(token_covers_scmsync(
+        assert!(!token_covers_clone_url(
             "https://src.opensuse.org",
-            "git@src.opensuse.org:pool/foo.git#factory"
+            "http://src.opensuse.org/pool/foo.git"
         ));
+    }
+
+    #[test]
+    fn plain_transport_scope_is_the_default_instance_only() {
+        // Synthesized default and configured default both read
+        // the plain scope as fallback; a configured
+        // non-default alias never does.
+        let mut scope = scope();
+        assert!(plain_scope_allowed(&scope));
+        scope.instance_alias_configured = true;
+        assert!(plain_scope_allowed(&scope), "configured default");
+        scope.instance_is_default = false;
+        assert!(!plain_scope_allowed(&scope), "configured non-default");
+        assert!(scope.validate().is_ok());
+        // A non-default scope with no configured alias has no
+        // strict scope to resolve and never validates.
+        scope.instance_alias_configured = false;
+        assert!(scope.validate().is_err());
     }
 
     #[test]
@@ -2322,5 +2635,270 @@ mod tests {
         abandon("opencode-1");
         assert!(call_at(&socket, "token-2", &BrokerOp::Branch).is_err());
         assert_eq!(seen.lock().unwrap().as_slice(), ["branch", "branch"]);
+    }
+    /// Canned OBS for the stamped branch package: meta (with
+    /// an optional scmsync), obsinfo absent, a one-file
+    /// listing, the spec download, and the commit
+    /// validate/upload/final/open-requests answers.
+    fn broker_http(scmsync: Option<&str>) -> crate::http::FakeHttpClient {
+        let branch = "home:me:branches:foo-2.0";
+        let base = format!("https://api.opensuse.org/source/{branch}/foo");
+        let meta = match scmsync {
+            Some(url) => format!(
+                "<package name=\"foo\" project=\"{branch}\"><scmsync>{url}</scmsync></package>"
+            ),
+            None => format!("<package name=\"foo\" project=\"{branch}\"></package>"),
+        };
+        let probe = crate::http::FakeHttpClient::new();
+        let search_url = {
+            let client = crate::test_support::test_obs_client(&probe);
+            client.package_requests_search_url(branch, "foo").unwrap()
+        };
+        crate::http::FakeHttpClient::new()
+            .with(&format!("{base}/_meta"), &meta)
+            .with_status(&format!("{base}/_scmsync.obsinfo"), 404, "")
+            .with(
+                &base,
+                "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+                 <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+                 </directory>",
+            )
+            .with(&format!("{base}/foo.spec?rev=1"), "Name: foo\n")
+            .with_post(
+                &format!(
+                    "{base}?cmd=commitfilelist&comment=test&user=test&withvalidate=1"
+                ),
+                "<directory error=\"missing\" name=\"foo\"><entry md5=\"967c8634c4d3e5d924ab4562b5767f13\" name=\"foo.spec\" /></directory>",
+            )
+            .with_put(
+                &format!("{base}/foo.spec?rev=repository"),
+                "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
+            )
+            .with_put(
+                &format!("{base}/_meta"),
+                "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
+            )
+            .with_post(
+                &format!("{base}?cmd=commitfilelist&comment=test&user=test"),
+                "<directory name=\"foo\" rev=\"2\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" vrev=\"2\" />",
+            )
+            .with(&search_url, "<collection matches=\"0\" />")
+    }
+
+    fn execute_broker(
+        ops: &mut GeectlBrokerOps,
+        scope: &BrokerScope,
+        http: &crate::http::FakeHttpClient,
+        op: &BrokerOp,
+    ) -> Result<serde_json::Value, String> {
+        let client = crate::test_support::test_obs_client(http);
+        let config = geectl::config::Config::default();
+        ops.execute_with_client(
+            scope,
+            op,
+            &ScopedExecution {
+                client: &client,
+                instance_url: "https://api.opensuse.org",
+                file_config: &config,
+                config: &config,
+            },
+            &std::cell::Cell::new(false),
+        )
+    }
+
+    #[test]
+    fn executor_checkout_refuses_planted_intermediate_symlink() {
+        // The encoded project segment is a pre-planted symlink
+        // out of the workdir: checkout refuses before the
+        // server read and before any daemon-side write, and
+        // nothing lands outside.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let outside = crate::test_support::test_tempdir().unwrap();
+        let checkout = ensure_broker_dir(dir.path(), Path::new(CHECKOUT_DIR)).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path(),
+            checkout.join("home%3Ame%3Abranches%3Afoo-2.0"),
+        )
+        .unwrap();
+        let http = crate::http::FakeHttpClient::new();
+        let mut ops = GeectlBrokerOps::new(dir.path().to_path_buf());
+        let err = execute_broker(&mut ops, &scope(), &http, &BrokerOp::Checkout).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+        assert!(
+            http.authed_gets().is_empty(),
+            "no server read before containment"
+        );
+        assert!(
+            !outside.path().join("foo").exists(),
+            "nothing written outside"
+        );
+    }
+
+    #[test]
+    fn executor_checkout_and_commit_obs_native() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = broker_http(None);
+        let mut ops = GeectlBrokerOps::new(dir.path().to_path_buf());
+        let result = execute_broker(&mut ops, &scope(), &http, &BrokerOp::Checkout).unwrap();
+        assert_eq!(
+            result["path"],
+            "/work/checkout/home%3Ame%3Abranches%3Afoo-2.0/foo"
+        );
+        let checkout = dir
+            .path()
+            .join("checkout/home%3Ame%3Abranches%3Afoo-2.0/foo");
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("foo.spec")).unwrap(),
+            "Name: foo\n"
+        );
+        // Edit, stage (the broker commits the index state),
+        // and commit through the executor.
+        std::fs::write(checkout.join("foo.spec"), "Name: foo\n# comment\n").unwrap();
+        let add = std::process::Command::new("git")
+            .args(["add", "foo.spec"])
+            .current_dir(&checkout)
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        let result = execute_broker(
+            &mut ops,
+            &scope(),
+            &http,
+            &BrokerOp::Commit {
+                message: "test".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(result["files"], serde_json::json!(["foo.spec"]));
+    }
+
+    #[test]
+    fn executor_download_rpms_and_refuses_planted_destination() {
+        let branch = "home:me:branches:foo-2.0";
+        let build = format!("https://api.opensuse.org/build/{branch}/standard/x86_64/foo");
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                &build,
+                "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"9\" mtime=\"1617270174\"/><binary filename=\"rpmlint.log\" size=\"3\" mtime=\"1617270174\"/></binarylist>",
+            )
+            .with(&format!("{build}/foo-1.0-1.x86_64.rpm"), "rpm-bytes");
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut ops = GeectlBrokerOps::new(dir.path().to_path_buf());
+        let op = BrokerOp::DownloadRpms {
+            repository: "standard".to_string(),
+            arch: "x86_64".to_string(),
+        };
+        let result = execute_broker(&mut ops, &scope(), &http, &op).unwrap();
+        assert_eq!(result["files"], serde_json::json!(["foo-1.0-1.x86_64.rpm"]));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("rpms/foo-1.0-1.x86_64.rpm")).unwrap(),
+            "rpm-bytes"
+        );
+        // A pre-planted destination refuses the whole
+        // operation instead of being overwritten or followed.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let outside = crate::test_support::test_tempdir().unwrap();
+        let rpms = ensure_broker_dir(dir.path(), Path::new(RPMS_DIR)).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("evil.rpm"),
+            rpms.join("foo-1.0-1.x86_64.rpm"),
+        )
+        .unwrap();
+        let mut ops = GeectlBrokerOps::new(dir.path().to_path_buf());
+        let err = execute_broker(&mut ops, &scope(), &http, &op).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(!outside.path().join("evil.rpm").exists());
+    }
+
+    /// A git-backed checkout fixture: a real repository at
+    /// the derived checkout path, origin and upstream bound
+    /// to `main` on a loopback clone URL, and the geectl
+    /// record naming `scmsync`.
+    fn git_checkout_fixture(
+        scmsync: &str,
+    ) -> (
+        crate::test_support::TestTempDir,
+        GeectlBrokerOps,
+        crate::http::FakeHttpClient,
+    ) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let checkout = dir
+            .path()
+            .join("checkout/home%3Ame%3Abranches%3Afoo-2.0/foo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&checkout)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        std::fs::write(checkout.join("foo.spec"), "Name: foo\n").unwrap();
+        git(&["add", "foo.spec"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ]);
+        let head = git(&["rev-parse", "HEAD"]);
+        for (key, value) in [
+            ("remote.origin.url", "http://127.0.0.1:9/pool/foo.git"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("branch.main.remote", "origin"),
+            ("branch.main.merge", "refs/heads/main"),
+            ("geectl.apiurl", "https://api.opensuse.org"),
+            ("geectl.project", "home:me:branches:foo-2.0"),
+            ("geectl.package", "foo"),
+            ("geectl.backend", "git"),
+            ("geectl.base-rev", head.as_str()),
+            ("geectl.base-srcmd5", ""),
+            ("geectl.scmsync-url", scmsync),
+            ("geectl.scmsync-branch", "main"),
+            ("geectl.mtimes", ""),
+        ] {
+            git(&["config", "--local", key, value]);
+        }
+        let ops = GeectlBrokerOps::new(dir.path().to_path_buf());
+        (dir, ops, broker_http(Some(scmsync)))
+    }
+
+    #[test]
+    fn executor_commit_binds_scmsync_shapes() {
+        let commit = BrokerOp::Commit {
+            message: "test".to_string(),
+        };
+        // Query-only scmsync: the binding accepts the origin
+        // checkout cloned and upstream main, so the commit
+        // reaches geectl's transport gate (an http origin
+        // needs a scoped Gitea token) instead of refusing as
+        // a repointed origin.
+        let (_dir, mut ops, http) =
+            git_checkout_fixture("http://127.0.0.1:9/pool/foo.git?trackingbranch=main");
+        let err = execute_broker(&mut ops, &scope(), &http, &commit).unwrap_err();
+        assert!(err.contains("Gitea token"), "{err}");
+        // No-branch scmsync refuses at the binding: no branch
+        // is named to push to.
+        let (_dir, mut ops, http) = git_checkout_fixture("http://127.0.0.1:9/pool/foo.git");
+        let err = execute_broker(&mut ops, &scope(), &http, &commit).unwrap_err();
+        assert!(err.contains("names no branch"), "{err}");
+        // A pinned scmsync refuses at the binding.
+        let (_dir, mut ops, http) = git_checkout_fixture(&format!(
+            "http://127.0.0.1:9/pool/foo.git?trackingbranch=main#{}",
+            "a".repeat(40)
+        ));
+        let err = execute_broker(&mut ops, &scope(), &http, &commit).unwrap_err();
+        assert!(err.contains("pins commit"), "{err}");
     }
 }

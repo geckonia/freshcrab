@@ -1867,21 +1867,29 @@ credential to resolve one with.
 The checkout lands at geectl's percent-encoded
 `checkout_target` under `checkout/`; the checkout result's
 `path` is the directory to edit, and commit derives the same
-path. The `checkout/` and `rpms/` directories are
-daemon-created at spawn, and containment inside the run
-workdir (no symlinked components, no planted `.git`, no
-object alternates) is re-verified before every daemon-side
-write; the shared writable filesystem leaves a
+path. The `checkout/`, encoded project and `rpms/`
+directories are daemon-created at spawn, and containment
+inside the run workdir (no symlinked components — the
+intermediate encoded project segment included — no planted
+`.git`, no object alternates) is re-verified before every
+daemon-side write; the shared writable filesystem leaves a
 check-then-write race a path-based library call cannot
 close. A commit re-derives the branch package's scmsync from
 the server and binds the checkout record, backend, origin,
-push URLs and upstream branch to it, refusing any other git
-config key — a repointed origin or an executable config
-surface (fsmonitor, sshCommand, credential helper, filter
-driver, insteadOf rewrite) refuses instead of steering the
-daemon's git. The Gitea transport credential (token and/or
-SSH key) resolves for the stamped instance and is dropped
-when it does not cover the scmsync destination; only OBS
+push URLs and upstream branch to the clone URL and tracked
+branch geectl's typed scmsync derivation names (fragment
+branch, `trackingbranch` query, empty fragment, or query
+plus fragment), refusing any other git config key, a
+scmsync pinning a commit, and a scmsync naming no branch to
+bind the push to — a repointed origin or an executable
+config surface (fsmonitor, sshCommand, credential helper,
+filter driver, insteadOf rewrite) refuses instead of
+steering the daemon's git. The Gitea transport credential
+(token and/or SSH key) resolves for the stamped instance —
+the plain credential scope is the fallback only for the
+default instance, configured or synthesized, and is never
+forwarded to another instance — and the token is dropped
+when it does not cover the scmsync clone URL; only OBS
 authentication failures latch the broker, so a Gitea
 transport problem does not refuse later OBS reads.
 
