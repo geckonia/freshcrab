@@ -57,7 +57,11 @@ fn finding(grade: OcrGrade, evidence: &str) -> OcrFinding {
 
 fn stamped_entry() -> QueueEntry {
     let mut entry = test_entry("foo", UpdateKind::Routine);
-    assert!(entry.record_gate_green(BTreeMap::from([("foo.spec".into(), "a".repeat(32))])));
+    assert!(entry.record_gate_green_stamped(
+        BTreeMap::from([("foo.spec".into(), "a".repeat(32))]),
+        crate::provenance::EvidenceProvenance::Attested,
+        crate::test_support::attested_gate_checks()
+    ));
     entry.pending_filing = Some(PendingFiling {
         tree: entry.gate_stamp.as_ref().unwrap().tree.clone(),
         ..test_filing()
@@ -82,11 +86,17 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
     assert_eq!(detail(&entry).0["ocr"]["verdict"], "Missing");
     graded(&mut entry, vec![]);
     assert!(detail(&entry).1.contains("Unverifiable"));
-    assert!(entry.record_gate_build("log"));
-    assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+    assert!(
+        entry.record_gate_build_stamped("log", crate::provenance::EvidenceProvenance::Attested)
+    );
+    assert!(entry.record_gate_review_stamped(
+        &tree[..12],
+        &"e".repeat(64),
+        crate::provenance::EvidenceProvenance::Attested
+    ));
     let (json, html) = detail(&entry);
     assert_eq!(json["ocr"]["tree"], tree);
-    assert_eq!(json["ocr"]["verdict"], "GO");
+    assert_eq!(json["ocr"]["verdict"], "GO · attested");
     assert_eq!(json["item"], serde_json::to_value(&entry).unwrap());
     assert!(html.contains("Stored stamp matches"));
     let panel = html.split_once("</article>").unwrap().0;
@@ -101,7 +111,7 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
         ],
     );
     let (json, html) = detail(&entry);
-    assert_eq!(json["ocr"]["verdict"], "GO · outstanding nits");
+    assert_eq!(json["ocr"]["verdict"], "GO · attested · outstanding nits");
     assert_eq!(json["ocr"]["findings"][1]["line"], 42);
     assert_eq!(html.matches("Line 42").count(), 2);
     assert_eq!(html.matches("a&lt;b&gt;.spec</code>").count(), 1);
@@ -123,7 +133,10 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
         None,
         None,
     ));
-    assert_eq!(detail(&entry).0["ocr"]["verdict"], "GO · nits waived");
+    assert_eq!(
+        detail(&entry).0["ocr"]["verdict"],
+        "GO · attested · nits waived"
+    );
     entry.pending_filing.as_mut().unwrap().tree = "replacement".into();
     let (json, html) = detail(&entry);
     assert_eq!(json["ocr"]["tree"], tree);
@@ -401,6 +414,31 @@ fn recorded_decision_copies_are_scrubbed_in_raw_views() {
 }
 
 #[test]
+fn provenance_gap_binding_names_provenance_not_missing_proof() {
+    let mut entry = stamped_entry();
+    entry.created_at = "1234567891".to_string();
+    let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+    assert!(
+        entry.record_gate_build_stamped("log", crate::provenance::EvidenceProvenance::Attested)
+    );
+    assert!(entry.record_gate_review_stamped(
+        &tree[..12],
+        &"e".repeat(64),
+        crate::provenance::EvidenceProvenance::Attested
+    ));
+    // Build and review proof are both present; the stored leg
+    // fails only on the unattributed RPM sub-record, so the
+    // binding names provenance, never missing build/review proof.
+    assert!(entry.record_gate_rpms("/tmp/rpms"));
+    graded(&mut entry, vec![]);
+    let (json, _html) = detail(&entry);
+    assert_eq!(
+        json["ocr"]["binding"],
+        "Unverifiable · unattributed or inconsistent evidence provenance"
+    );
+}
+
+#[test]
 fn moved_tree_block_is_not_a_superseded_review() {
     let entry = crate::pipeline::tests::collect_moved_tree_block("web-moved-block");
     let (json, html) = detail(&entry);
@@ -460,8 +498,14 @@ fn block_withholds_evidence_including_handoff_and_escalation_copies() {
 fn proved_entry() -> QueueEntry {
     let mut entry = stamped_entry();
     let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-    assert!(entry.record_gate_build("log"));
-    assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+    assert!(
+        entry.record_gate_build_stamped("log", crate::provenance::EvidenceProvenance::Attested)
+    );
+    assert!(entry.record_gate_review_stamped(
+        &tree[..12],
+        &"e".repeat(64),
+        crate::provenance::EvidenceProvenance::Attested
+    ));
     entry
 }
 

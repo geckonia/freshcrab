@@ -2149,8 +2149,11 @@ fn render_redmine_source_section(config: &Config, api_key: &Option<String>) -> S
 /// The gate verdict for a held filing, judged from the store
 /// alone: the entry's gate stamp names the filing's tree and
 /// carries a GREEN build and a PASS review, and the recorded OCR
-/// verdict is a clean GO for this tree. GREEN means
-/// the stored legs and the verdict leg both prove the tree;
+/// verdict is a clean GO for this tree. GREEN/<provenance>
+/// means the stored legs and the verdict leg both bind the tree,
+/// labelled by who stands behind the evidence (`attested` for
+/// executor/grader-reported legs, `proven` only when the daemon
+/// verified every leg);
 /// WAIT-NITS means a GO with nits (the filing waits for the fix
 /// loop); NO-GO means a recorded NO-GO (the submitter refuses
 /// it); STALE means a stamp exists but does not prove this
@@ -2162,18 +2165,22 @@ fn render_redmine_source_section(config: &Config, api_key: &Option<String>) -> S
 /// `QueueEntry::ocr_verdict_proof`): the live branch re-hash is
 /// the submitter's leg, not checked here — this section is
 /// store-read, and a GREEN here is the stored verdict.
-fn held_gate_verdict(entry: &QueueEntry, filing: &PendingFiling) -> &'static str {
+fn held_gate_verdict(entry: &QueueEntry, filing: &PendingFiling) -> String {
     if entry.gate_stamp.is_none() {
-        return "no stamp";
+        return "no stamp".to_string();
     }
     if !entry.stored_stamp_proves_tree(filing) {
-        return "STALE";
+        return "STALE".to_string();
     }
     match entry.ocr_verdict_proof(filing) {
-        VerdictProof::CleanGo => "GREEN",
-        VerdictProof::GoWithNits => "WAIT-NITS",
-        VerdictProof::NoGo => "NO-GO",
-        VerdictProof::NoVerdict | VerdictProof::WrongTree => "STALE",
+        // GREEN carries its provenance: attested evidence never
+        // reads as proven on the operator surface.
+        VerdictProof::CleanGo => format!("GREEN/{}", entry.evidence_provenance().label()),
+        VerdictProof::GoWithNits => "WAIT-NITS".to_string(),
+        VerdictProof::NoGo => "NO-GO".to_string(),
+        VerdictProof::NoVerdict | VerdictProof::WrongTree | VerdictProof::UnknownProvenance => {
+            "STALE".to_string()
+        }
     }
 }
 
@@ -4152,10 +4159,20 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         );
-        assert!(entry.record_gate_green(gate_files()));
+        assert!(entry.record_gate_green_stamped(
+            gate_files(),
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks()
+        ));
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-        assert!(entry.record_gate_build("obs"));
-        assert!(entry.record_gate_review(&tree[..12], &"0123456789abcdef".repeat(4)));
+        assert!(
+            entry.record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
+        );
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"0123456789abcdef".repeat(4),
+            crate::provenance::EvidenceProvenance::Attested
+        ));
         entry
     }
 
@@ -5598,7 +5615,7 @@ mod tests {
         );
         assert!(
             view.contains(&format!(
-                "foo submit devel:languages:python tree {} gate GREEN branch home:alice:branches:devel:languages:python fingerprint testing-review:{} — Update foo to 2.0",
+                "foo submit devel:languages:python tree {} gate GREEN/attested branch home:alice:branches:devel:languages:python fingerprint testing-review:{} — Update foo to 2.0",
                 &tree[..12], tree.as_str()
             )),
             "view was: {view}"

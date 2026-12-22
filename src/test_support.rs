@@ -55,6 +55,19 @@ pub fn dry() -> DryRun {
     DryRun::new(true)
 }
 
+/// Per-check provenance for a fixture gate stamp: every red-able
+/// check attested, matching a completed executor run.
+pub fn attested_gate_checks() -> Vec<crate::queue::GateCheckProvenance> {
+    crate::queue::GateCheck::all()
+        .into_iter()
+        .filter(|check| check.is_red_able())
+        .map(|check| crate::queue::GateCheckProvenance {
+            check: check.name().to_string(),
+            provenance: crate::provenance::EvidenceProvenance::Attested,
+        })
+        .collect()
+}
+
 /// A credentialed OBS client over `http` for tests: geectl
 /// builds no client without credentials, so suites build one
 /// with a Basic pair here instead of a credential-less

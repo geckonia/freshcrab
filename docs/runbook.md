@@ -397,12 +397,19 @@ The same snapshot data is available as `ocr` alongside `item`:
 curl -sS 'http://127.0.0.1:8080/api/item?kind=updater&package=foo' | jq .ocr
 ```
 
-For example, **GO · outstanding nits** on `foo.spec` line 42 means the
+For example, **GO · attested · outstanding nits** on `foo.spec` line 42 means the
 fix loop still has work. **BLOCK** is a NO-GO. Compare the reviewed tree
 with the pending filing: mismatched findings describe another tree.
 **Unproved · recorded GO** means the stored GO does not establish a
 current review for this filing. Even a matching stored review
 does not authorize filing: the dashboard never rechecks the live tree.
+A bound GO is labelled with its provenance (`GO · attested` for a
+grader-reported verdict); held filings in `status` read
+`GREEN/attested` the same way. `attested` means the executor or
+grader reported the evidence and the daemon recorded it without
+independently verifying it; only evidence the daemon verified
+itself reads `proven`. A filing whose stamp or verdict carries no
+provenance (a legacy store record) drops stale instead of filing.
 Line numbers refer to source files, not diff offsets.
 
 The dashboard shows up to 50 findings and 1,024 bytes of evidence per

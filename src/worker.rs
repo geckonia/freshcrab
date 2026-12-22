@@ -56,12 +56,14 @@
 use crate::cve::changelog_names_cve;
 use crate::dry_run::DryRun;
 use crate::gates::{
-    CheckOutcome, GateCheck, GateRecord, GateVerdict, evaluate_gate, validate_changelog_snapshots,
+    CheckOutcome, GateCheck, GateOutcome, GateRecord, GateVerdict, evaluate_gate,
+    validate_changelog_snapshots,
 };
 pub use crate::live_executor::CompletionFile;
 use crate::live_executor::{VERDICT_FILE, WorkdirReadError, read_workdir_file};
 use crate::metrics::{Metrics, STAGE_SPAWN};
 use crate::obs_gateway::{ObsGateway, is_missing_gitea_arm};
+use crate::provenance::EvidenceProvenance;
 use crate::queue::{
     HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
     Queue, QueueEntry, SpawnRecord, UpdateKind, now_unix,
@@ -253,6 +255,14 @@ pub struct OcrVerdict {
     model: Option<String>,
     /// Timestamp of the verdict (RFC 3339).
     at: String,
+    /// Who stands behind the verdict. A grader-reported verdict
+    /// is `attested`: the daemon recorded the claim, it did not
+    /// run the grader. Legacy records and verdict files carry
+    /// `unknown` until the daemon stamps them at record time; a
+    /// verdict file claiming `proven` is capped to `attested`
+    /// when recorded (see `Queue::record_ocr_verdict`).
+    #[serde(default)]
+    provenance: EvidenceProvenance,
 }
 
 /// The OCR verdict: GO (file) or NO-GO (refuse).
@@ -353,6 +363,7 @@ impl OcrSummary {
             },
             model: source.model().map(|m| clip(m, 256)),
             at: clip(source.at(), 128),
+            provenance: source.provenance(),
         };
         Self { verdict, truncated }
     }
@@ -408,6 +419,7 @@ impl OcrVerdict {
             grader,
             model,
             at,
+            provenance: EvidenceProvenance::Attested,
         };
         verdict.validate()?;
         Ok(verdict)
@@ -430,6 +442,7 @@ impl OcrVerdict {
             grader,
             model,
             at,
+            provenance: EvidenceProvenance::Attested,
         };
         verdict.validate()?;
         Ok(verdict)
@@ -455,6 +468,7 @@ impl OcrVerdict {
             grader,
             model,
             at,
+            provenance: EvidenceProvenance::Attested,
         };
         verdict.validate()?;
         Ok(verdict)
@@ -523,6 +537,20 @@ impl OcrVerdict {
     /// Timestamp of the verdict (RFC 3339).
     pub fn at(&self) -> &str {
         &self.at
+    }
+
+    /// Who stands behind the verdict (see the field docs).
+    pub fn provenance(&self) -> EvidenceProvenance {
+        self.provenance
+    }
+
+    /// This verdict with its provenance stamped by the daemon
+    /// recording it. Recording caps a grader-reported verdict at
+    /// `attested`: only a grader the daemon itself ran could
+    /// stamp `proven`, through a recording path that proves it.
+    pub(crate) fn with_provenance(mut self, provenance: EvidenceProvenance) -> Self {
+        self.provenance = provenance;
+        self
     }
 }
 
@@ -1374,6 +1402,8 @@ struct OcrVerdictShape {
     grader: String,
     model: Option<String>,
     at: String,
+    #[serde(default)]
+    provenance: EvidenceProvenance,
 }
 
 impl TryFrom<OcrVerdictShape> for OcrVerdict {
@@ -1387,6 +1417,7 @@ impl TryFrom<OcrVerdictShape> for OcrVerdict {
             grader: shape.grader,
             model: shape.model,
             at: shape.at,
+            provenance: shape.provenance,
         };
         verdict.validate()?;
         Ok(verdict)
@@ -3080,8 +3111,9 @@ impl<'a> Worker<'a> {
                         entry,
                         "pool-gate",
                         format!(
-                            "pool gate not met for {} on {base}: build_green={build_green}, review_pass={review_pass}",
-                            entry.package
+                            "pool gate not met for {} on {base}: build_green={build_green}, review_pass={review_pass}, provenance={}",
+                            entry.package,
+                            input.provenance.label()
                         ),
                         plan.branch_project.as_deref(),
                     );
@@ -3442,8 +3474,8 @@ impl<'a> Worker<'a> {
     /// plan resolved the target for a tracked entry). Proven by
     /// construction, not by the executor: SkillScripts (the daemon's
     /// checks are compiled in, so no separate script tree can drift)
-    /// and ParseSurface (never red). Proven by the executor's attested
-    /// steps: SourceValidator and DownloadFiles need the bump step;
+    /// and ParseSurface (never red), and ChangelogValidate, which
+    /// the daemon ran itself. Attested by the executor's steps: SourceValidator and DownloadFiles need the bump step;
     /// Rpmspec needs the spec-cleaner parse plus the OBS build (no
     /// local rpmspec run on this host: its package-code execution
     /// is the OBS build's job); Prep needs the OBS build, which
@@ -3464,92 +3496,85 @@ impl<'a> Worker<'a> {
     fn completed_gate_outcomes(
         steps: &CompletedSteps,
         changelog: CheckOutcome,
-    ) -> Vec<(GateCheck, CheckOutcome)> {
-        let pass_or_unknown = |attested: bool, steps_named: &str| {
+    ) -> Vec<GateOutcome> {
+        let attested_or_unknown = |check: GateCheck, attested: bool, steps_named: &str| {
             if attested {
-                CheckOutcome::Pass
+                GateOutcome::attested(check, CheckOutcome::Pass)
             } else {
-                CheckOutcome::Unknown {
-                    reason: format!("no {steps_named} attested by the executor"),
-                }
+                GateOutcome::attested(
+                    check,
+                    CheckOutcome::Unknown {
+                        reason: format!("no {steps_named} attested by the executor"),
+                    },
+                )
             }
         };
         // Rpmspec and Prep are the sandbox-bound checks: no local run
         // exists on this host, so the Unknown reason names the missing
         // sandbox as well as the missing attestation.
-        let sandbox_pass_or_unknown = |attested: bool, steps_named: &str| {
+        let sandbox_attested_or_unknown = |check: GateCheck, attested: bool, steps_named: &str| {
             if attested {
-                CheckOutcome::Pass
+                GateOutcome::attested(check, CheckOutcome::Pass)
             } else {
-                CheckOutcome::Unknown {
-                    reason: format!(
-                        "no sandbox on this host: no {steps_named} attested by the executor"
-                    ),
-                }
+                GateOutcome::attested(
+                    check,
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "no sandbox on this host: no {steps_named} attested by the executor"
+                        ),
+                    },
+                )
             }
         };
         vec![
-            (GateCheck::Target, CheckOutcome::Pass),
-            (GateCheck::Tracked, CheckOutcome::Pass),
-            (GateCheck::SkillScripts, CheckOutcome::Pass),
-            (GateCheck::ParseSurface, CheckOutcome::Pass),
-            (
-                GateCheck::SourceValidator,
-                pass_or_unknown(steps.bump, "bump step"),
-            ),
-            (
-                GateCheck::DownloadFiles,
-                pass_or_unknown(steps.bump, "bump step"),
-            ),
-            (
+            GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass),
+            GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
+            GateOutcome::proven(GateCheck::SkillScripts, CheckOutcome::Pass),
+            GateOutcome::proven(GateCheck::ParseSurface, CheckOutcome::Pass),
+            attested_or_unknown(GateCheck::SourceValidator, steps.bump, "bump step"),
+            attested_or_unknown(GateCheck::DownloadFiles, steps.bump, "bump step"),
+            sandbox_attested_or_unknown(
                 GateCheck::Rpmspec,
-                sandbox_pass_or_unknown(
-                    steps.spec_cleaner && steps.obs_build,
-                    "spec-cleaner parse and OBS build",
-                ),
+                steps.spec_cleaner && steps.obs_build,
+                "spec-cleaner parse and OBS build",
             ),
-            (
-                GateCheck::Prep,
-                sandbox_pass_or_unknown(steps.obs_build, "OBS build step"),
-            ),
-            (
+            sandbox_attested_or_unknown(GateCheck::Prep, steps.obs_build, "OBS build step"),
+            attested_or_unknown(
                 GateCheck::SpecCleaner,
-                pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
+                steps.spec_cleaner,
+                "spec-cleaner step",
             ),
-            (GateCheck::ChangelogValidate, changelog),
-            (
-                GateCheck::BranchAttestation,
-                pass_or_unknown(steps.branch, "branch step"),
-            ),
-            (
+            // The changelog validation ran in the daemon over
+            // gateway snapshots: proven, whatever its outcome.
+            GateOutcome::proven(GateCheck::ChangelogValidate, changelog),
+            attested_or_unknown(GateCheck::BranchAttestation, steps.branch, "branch step"),
+            attested_or_unknown(
                 GateCheck::AdversarialAudit,
-                pass_or_unknown(steps.adversarial_audit, "adversarial-audit step"),
+                steps.adversarial_audit,
+                "adversarial-audit step",
             ),
-            (
+            GateOutcome::proven(
                 GateCheck::ChangesRange,
                 CheckOutcome::Note {
                     detail: "one entry".to_string(),
                 },
             ),
-            (
-                GateCheck::BuildSummary,
-                pass_or_unknown(steps.obs_build, "OBS build step"),
-            ),
-            (
-                GateCheck::SpecNotices,
-                pass_or_unknown(steps.rpmcrab, "rpmcrab step"),
-            ),
-            (
+            attested_or_unknown(GateCheck::BuildSummary, steps.obs_build, "OBS build step"),
+            attested_or_unknown(GateCheck::SpecNotices, steps.rpmcrab, "rpmcrab step"),
+            attested_or_unknown(
                 GateCheck::SpecHeader,
-                pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
+                steps.spec_cleaner,
+                "spec-cleaner step",
             ),
-            (
+            attested_or_unknown(
                 GateCheck::SpecComments,
-                pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
+                steps.spec_cleaner,
+                "spec-cleaner step",
             ),
-            (
+            attested_or_unknown(
                 GateCheck::PatchTags,
-                pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
+                steps.spec_cleaner,
+                "spec-cleaner step",
             ),
         ]
     }
@@ -6263,11 +6288,11 @@ mod tests {
         }
     }
 
-    fn outcome_for(outcomes: &[(GateCheck, CheckOutcome)], check: GateCheck) -> &CheckOutcome {
+    fn outcome_for(outcomes: &[GateOutcome], check: GateCheck) -> &CheckOutcome {
         outcomes
             .iter()
-            .find(|(c, _)| *c == check)
-            .map(|(_, outcome)| outcome)
+            .find(|result| result.check == check)
+            .map(|result| &result.outcome)
             .expect("check present")
     }
 
@@ -6277,7 +6302,8 @@ mod tests {
         // check passes except ChangesRange, which is a note only.
         let outcomes = Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass);
         assert_eq!(outcomes.len(), 18);
-        for (check, outcome) in &outcomes {
+        for result in &outcomes {
+            let (check, outcome) = (&result.check, &result.outcome);
             match check {
                 GateCheck::ChangesRange => assert!(
                     matches!(outcome, CheckOutcome::Note { .. }),
@@ -6395,7 +6421,7 @@ mod tests {
         assert!(
             !outcomes
                 .iter()
-                .any(|(check, _)| matches!(check.name(), "changes-guard" | "changes-entry")),
+                .any(|result| matches!(result.check.name(), "changes-guard" | "changes-entry")),
             "no plan-entry check survives: {outcomes:?}"
         );
         let unaudited = Worker::completed_gate_outcomes(

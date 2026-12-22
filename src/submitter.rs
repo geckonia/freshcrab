@@ -1541,6 +1541,19 @@ fn stamp_proves_tree(
     // The stored legs first: a stamp that does not prove the
     // filing's tree in the store cannot prove it live either.
     if !entry.stored_stamp_proves_tree(filing) {
+        // A provenance gap names the leg actually at fault; any
+        // other stored-leg failure (missing sub-record, wrong
+        // tree, invalid kind) is the generic stale reason — a
+        // consistent stamp is never blamed for missing provenance
+        // it carries.
+        if let Some(reason) = entry
+            .gate_stamp
+            .as_ref()
+            .filter(|stamp| stamp.tree == filing.tree)
+            .and_then(|stamp| stamp.provenance_gap())
+        {
+            return Ok(StampProof::Unproved(reason.to_string()));
+        }
         return Ok(unproved());
     }
     // The branch tree as it stands now: a branch change after the
@@ -1608,6 +1621,10 @@ fn stamp_proves_tree(
                 .expect("a NO-GO proof implies a recorded verdict");
             StampProof::NoGo(ocr_nogo_reason(entry, verdict))
         }
+        VerdictProof::UnknownProvenance => StampProof::Unproved(format!(
+            "the recorded OCR verdict for {} carries no provenance: unattributed evidence does not file",
+            entry.package
+        )),
         VerdictProof::NoVerdict => StampProof::Unproved(format!(
             "no OCR verdict recorded for the filing for {}",
             entry.package
@@ -2502,7 +2519,8 @@ fn file_maintenance_gitea(
                 review_pass,
             } => {
                 return FileOutcome::Stale(format!(
-                    "pool gate not met on {base} (build_green={build_green}, review_pass={review_pass})"
+                    "pool gate not met on {base} (build_green={build_green}, review_pass={review_pass}, provenance={})",
+                    input.provenance.label()
                 ));
             }
             PoolRoute::Refused { reasons } => {
@@ -6117,10 +6135,20 @@ mod tests {
             crate::queue::UpdateKind::Routine,
         );
         let files = gate_files();
-        assert!(entry.record_gate_green(files));
+        assert!(entry.record_gate_green_stamped(
+            files,
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks()
+        ));
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-        assert!(entry.record_gate_build("obs"));
-        assert!(entry.record_gate_review(&tree[..12], &"0123456789abcdef".repeat(4)));
+        assert!(
+            entry.record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
+        );
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"0123456789abcdef".repeat(4),
+            crate::provenance::EvidenceProvenance::Attested
+        ));
         entry
     }
 
@@ -6380,10 +6408,20 @@ mod tests {
             crate::queue::UpdateKind::Routine,
         );
         let files = gate_files();
-        assert!(entry.record_gate_green(files));
+        assert!(entry.record_gate_green_stamped(
+            files,
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks()
+        ));
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-        assert!(entry.record_gate_build("obs"));
-        assert!(entry.record_gate_review(&tree[..12], &"0123456789abcdef".repeat(4)));
+        assert!(
+            entry.record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
+        );
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"0123456789abcdef".repeat(4),
+            crate::provenance::EvidenceProvenance::Attested
+        ));
         entry
     }
 
@@ -8177,6 +8215,55 @@ mod tests {
             StampProof::Proved => panic!("a NO-GO must not prove the tree"),
             StampProof::Unproved(_) => panic!("a NO-GO is not a failed leg"),
             StampProof::WaitNits(_) => panic!("a NO-GO is not a GO with nits"),
+        }
+    }
+
+    #[test]
+    fn direct_stamp_proves_tree_stale_reason_names_the_actual_gap() {
+        let gateway = FakeObsGateway::new();
+        // Consistent attested stamp, build sub-record missing: the
+        // stale reason is the generic proof failure, never a
+        // provenance claim about a stamp that carries provenance.
+        let mut entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        entry.gate_stamp.as_mut().unwrap().build = None;
+        let filing = submit_filing(tree.clone());
+        match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+            StampProof::Unproved(reason) => {
+                assert_eq!(reason, "the gate stamp no longer proves its tree");
+            }
+            _ => panic!("a missing build leg must not prove the tree"),
+        }
+        // Build present but unattributed: the reason names the build.
+        let mut entry = stamped_entry();
+        entry
+            .gate_stamp
+            .as_mut()
+            .unwrap()
+            .build
+            .as_mut()
+            .unwrap()
+            .provenance = crate::provenance::EvidenceProvenance::Unknown;
+        match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+            StampProof::Unproved(reason) => {
+                assert!(
+                    reason.contains("recorded build carries no provenance"),
+                    "the reason names the build leg: {reason}"
+                );
+            }
+            _ => panic!("an unattributed build must not prove the tree"),
+        }
+        // RPM sub-record present but unattributed: named likewise.
+        let mut entry = stamped_entry();
+        assert!(entry.record_gate_rpms("/tmp/rpms"));
+        match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+            StampProof::Unproved(reason) => {
+                assert!(
+                    reason.contains("recorded RPM check carries no provenance"),
+                    "the reason names the RPM leg: {reason}"
+                );
+            }
+            _ => panic!("an unattributed RPM check must not prove the tree"),
         }
     }
 
