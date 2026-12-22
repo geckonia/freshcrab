@@ -4081,8 +4081,17 @@ impl<'a> ReviewQueue<'a> {
                     // The intent was recorded for the old
                     // binding's write, so it goes with the grace:
                     // it must never escalate a follow-up on the
-                    // new binding.
-                    existing.pending_action_intent = None;
+                    // new binding. A forward filing intent is
+                    // the exception: it names a possibly-landed
+                    // POST and stands until live forward
+                    // evaluation reconciles it.
+                    if !existing
+                        .pending_action_intent
+                        .as_deref()
+                        .is_some_and(|intent| intent.starts_with("file forward"))
+                    {
+                        existing.pending_action_intent = None;
+                    }
                     // The refusal streak was earned on the old
                     // content's refusals, so it goes with the
                     // classification: a count for content nobody
@@ -4385,7 +4394,15 @@ impl<'a> ReviewQueue<'a> {
                         existing.grace_tier = None;
                         existing.grace_fingerprint = None;
                         existing.grace_started = None;
-                        existing.pending_action_intent = None;
+                        // A forward filing intent stands until
+                        // live forward evaluation reconciles it.
+                        if !existing
+                            .pending_action_intent
+                            .as_deref()
+                            .is_some_and(|intent| intent.starts_with("file forward"))
+                        {
+                            existing.pending_action_intent = None;
+                        }
                         existing.approval_approver = None;
                         existing.approval_review_id = None;
                         existing.approval_snapshot = None;
@@ -4663,6 +4680,9 @@ impl<'a> ReviewQueue<'a> {
         if let Some(id) = filed_id {
             record.self_filed_id = Some(id.to_string());
             record.self_filed_at = Some(now.to_string());
+            // The filing reconciled: the intent clears with the
+            // recorded id.
+            record.pending_action_intent = None;
         }
         if clear_verdict {
             record.forward_verdict = None;
@@ -5103,6 +5123,44 @@ impl<'a> ReviewQueue<'a> {
     pub fn action_intent(&self, instance: &str, reference: &str) -> Option<String> {
         self.find(instance, reference)
             .and_then(|record| record.pending_action_intent.clone())
+    }
+
+    /// Record the forward filing intent before the POST: the
+    /// durable record that the forward may have landed if the
+    /// POST fails ambiguously or the run crashes. Unlike
+    /// `record_action_intent` no lock is required — forward
+    /// candidates hold no review lock; the submitter's live
+    /// re-evaluation is the reconcile. First wins: an existing
+    /// intent stands until reconciled. Returns false when no
+    /// such record exists or an intent already stands. In
+    /// dry-run, logs the would-do and changes nothing.
+    pub fn record_forward_intent(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        intent: &str,
+        dry_run: &DryRun,
+    ) -> bool {
+        if !dry_run.allow(&format!("record forward intent for {reference}: {intent}")) {
+            return false;
+        }
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        if self.records[i].pending_action_intent.is_some() {
+            return false;
+        }
+        self.records[i].pending_action_intent = Some(intent.to_string());
+        self.records[i].updated_at = now_iso();
+        true
+    }
+
+    /// Clear the forward filing intent: the POST proved nothing
+    /// landed, or live re-evaluation reconciled it. Clears in
+    /// this view and the store behind it, like
+    /// `clear_action_intent`.
+    pub fn clear_forward_intent(&mut self, instance: &str, reference: &str) {
+        self.clear_action_intent(instance, reference);
     }
 
     /// Reclaim locks that are old and stale (see
