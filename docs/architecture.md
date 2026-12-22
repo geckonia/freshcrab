@@ -1010,8 +1010,8 @@ operation goes through the single dry-run guard (`src/dry_run.rs`:
 `DryRun::allow`) before any write, API call, or external action. Reads
 are not gated (the watcher still polls the collectors; the queue still
 evaluates the dedup rules). In dry-run, the operation is skipped and
-the would-do plan is printed (to stderr) and recorded; in live mode,
-the operation proceeds. The effective mode resolves as CLI flag
+every would-do line is printed (to stderr); only the latest 4096
+lines are retained for `plan()`. In live mode, the operation proceeds. The effective mode resolves as CLI flag
 (`--dry-run` / `--live`) > env var (`FRESHCRAB_DRY_RUN`) > config
 (`dry_run`, default `true`) and is logged loudly at startup.
 Testing mode has no effect under dry-run: dry-run plans, never
