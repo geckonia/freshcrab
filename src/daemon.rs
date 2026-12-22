@@ -3576,6 +3576,7 @@ pub fn run_daemon(
             if let Some(dir) = crate::watcher::repology_state_dir(queue_path) {
                 watcher = watcher.with_repology_state_dir(dir);
             }
+            watcher = watcher.with_forge_tokens_from_env();
             let fingerprint = credential_fingerprint(&current, auth_breaker.salt());
             let (outcome, mut clean, poll) = cycle(
                 geectl_http,
