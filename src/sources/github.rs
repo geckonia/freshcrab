@@ -5158,7 +5158,7 @@ mod tests {
         assert_eq!(page.items.len(), 2);
         // The list read is among the bearer reads; the per-PR
         // reviews reads follow it and do not disturb the encoding.
-        assert!(http.bearer_gets().contains(&url.to_string()));
+        assert!(http.bearer_gets().iter().any(|i| i == url));
     }
 
     #[test]

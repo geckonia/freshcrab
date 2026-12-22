@@ -4719,9 +4719,9 @@ mod tests {
         // runs with the crate root as the working directory.
         let cfg = load_config("config.yaml").unwrap();
         assert!(cfg.packages.is_empty());
-        assert!(cfg.exclusions.contains(&"gcc".to_string()));
-        assert!(cfg.exclusions.contains(&"qemu".to_string()));
-        assert!(cfg.exclusions.contains(&"kernel".to_string()));
+        assert!(cfg.exclusions.iter().any(|i| i == "gcc"));
+        assert!(cfg.exclusions.iter().any(|i| i == "qemu"));
+        assert!(cfg.exclusions.iter().any(|i| i == "kernel"));
         assert_eq!(cfg.targets, vec![Target::Factory]);
         assert!(cfg.report_only);
         assert!(!cfg.kill_switch);
@@ -5177,7 +5177,8 @@ mod tests {
         // A repo listed for host A is never returned for host B.
         assert!(
             !cfg.github_repos_for_host("ghe.example.com")
-                .contains(&"geckonia/freshcrab".to_string())
+                .iter()
+                .any(|i| i == "geckonia/freshcrab")
         );
         // A host with no list polls nothing, even when the default
         // list is set: the default list never leaks to a second host.

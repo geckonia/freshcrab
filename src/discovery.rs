@@ -8226,7 +8226,7 @@ mod tests {
             ..DeltaInput::default()
         })
         .unwrap();
-        assert!(outcome.skipped_legs.contains(&"incoming".to_string()));
+        assert!(outcome.skipped_legs.iter().any(|i| i == "incoming"));
         assert!(!outcome.lines.iter().any(|line| matches!(
             line,
             DeltaLine::NewIncomingSr { .. } | DeltaLine::ResolveIncomingSr { .. }
