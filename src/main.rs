@@ -42,7 +42,7 @@ use freshcrab::sources::registry::DownSet;
 use freshcrab::testing::resolve as resolve_testing;
 use freshcrab::watcher::Watcher;
 use geectl::auth::Credentials;
-use geectl::error::GeectlError;
+use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs_name::valid_obs_name;
 use std::process::ExitCode;
 
@@ -2400,7 +2400,10 @@ fn obs_credentials_for_default() -> Result<(String, Option<Credentials>), Geectl
         &file_config.instances,
     )? {
         Credentials::None => Ok((obs_default.to_string(), None)),
-        creds => Ok((obs_default.to_string(), Some(creds))),
+        creds => match freshcrab::credential_policy::obs_credential_refusal(&creds) {
+            Some(refusal) => Err(GeectlError::new(ErrorKind::InvalidInput, refusal)),
+            None => Ok((obs_default.to_string(), Some(creds))),
+        },
     }
 }
 
@@ -3067,7 +3070,7 @@ mod tests {
             message.ends_with(", or pass explicit --project"),
             "{message}"
         );
-        assert!(message.contains("remove that scope's API key"), "{message}");
+        assert!(message.contains("SSH-only"), "{message}");
     }
 
     #[test]

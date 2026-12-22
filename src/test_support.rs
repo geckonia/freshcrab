@@ -2542,7 +2542,7 @@ impl FakeObsGateway {
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_pool_calls: std::cell::RefCell::new(Vec::new()),
             file_maintenance_update_calls: std::cell::RefCell::new(Vec::new()),
-            acting_login: None,
+            acting_login: Some("alice".to_string()),
             gitea_endpoint: None,
             by_instance: BTreeMap::new(),
             default_alias: None,
@@ -4253,6 +4253,7 @@ impl ProjectMetaRead for FakeSource {
 #[cfg(test)]
 pub(crate) fn gateway_for_foo(devel_version: &str, open_sr: bool) -> FakeObsGateway {
     let mut gateway = FakeObsGateway::new();
+    gateway.acting_login = Some("scarabeus_iv".to_string());
     gateway.devel_project = Ok(Some((
         "devel:languages:python".to_string(),
         "foo".to_string(),
@@ -4357,6 +4358,7 @@ pub(crate) fn build_matrix(
 #[cfg(test)]
 pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
     let mut gateway = FakeObsGateway::new();
+    gateway.acting_login = Some("scarabeus_iv".to_string());
     // Production repository shape: the Leap release project
     // builds in `standard`; the candidate branch project
     // carries the specified repository against it.
@@ -4407,6 +4409,7 @@ pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
 #[cfg(test)]
 pub(crate) fn gateway_for_leap_foo() -> FakeObsGateway {
     let mut gateway = FakeObsGateway::new();
+    gateway.acting_login = Some("scarabeus_iv".to_string());
     // Production repository shape: the update project builds
     // in `standard`; the maintenance branch project carries
     // the specified repository against it.

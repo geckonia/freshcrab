@@ -41,33 +41,31 @@ Pull=never
 # is this unit's choice, not the image's. The dashboard itself is
 # the freshcrab-ui unit, at http://127.0.0.1:8080.
 Network=host
-# Credentials entering the daemon process as its environment
-# (workers receive only the provider key and a broker token;
-# OBS credentials, forge tokens, the Gitea token, source keys
-# and webhook URLs stay daemon-only):
-# the OBS login (GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD) and
-# the Gitea token (GEECTL_GITEA_TOKEN) geectl reads, the source
-# keys (BUGZILLA_API_KEY, REDMINE_API_KEY, GITHUB_TOKEN,
+# Credentials entering the daemon process (workers receive
+# only the provider key and a broker token; OBS credentials,
+# forge tokens, the Gitea token, source keys and webhook
+# URLs stay daemon-only): the OBS login is SSH-only — the
+# username secret (GEECTL_OBS_USERNAME) plus the SSH private
+# key as a file secret mounted at
+# /run/secrets/freshcrab-geectl-obs-ssh-key, named by
+# GEECTL_OBS_SSH_KEY below — and the Gitea token
+# (GEECTL_GITEA_TOKEN) geectl reads, the source keys
+# (BUGZILLA_API_KEY, REDMINE_API_KEY, GITHUB_TOKEN,
 # GITLAB_TOKEN, JIRA_USER / JIRA_TOKEN), and the notification
 # webhook URLs (FRESHCRAB_DISCORD_WEBHOOK_URL,
-# FRESHCRAB_SLACK_WEBHOOK_URL). A missing secret stops the unit
-# starting, so every secret below is created before the first
-# start; the optional source and webhook secrets may hold a
-# single space, which the daemon reads as unconfigured. The OBS
-# pair may hold a single space when the API-key drop-in is set
-# (Bearer wins over Basic, the pair is never validated), but
-# not beside an SSH-key drop-in: a password beside an SSH key
-# is refused even when blank, so Signature needs a local unit
-# copy without the password Secret= line. A single-space
-# Gitea token is recorded as a credential
-# misconfiguration, not as unconfigured. The
-# credential names the unit cannot list (the OBS API key
-# alternative, per-alias and per-host tokens, the provider key)
-# are added by drop-in; see README.md. No SSH key, no agent
-# password, no tea config: those were the interactive agent's,
-# not the daemon's.
+# FRESHCRAB_SLACK_WEBHOOK_URL). Password and API-key OBS
+# credentials are refused, never presented. A missing secret
+# stops the unit starting, so every secret below is created
+# before the first start; the optional source and webhook
+# secrets may hold a single space, which the daemon reads as
+# unconfigured. A single-space Gitea token is recorded as a
+# credential misconfiguration, not as unconfigured. The
+# credential names the unit cannot list (per-alias OBS/Gitea
+# variables, per-host tokens, the provider key) are added by
+# drop-in; see README.md.
 Secret=freshcrab-geectl-obs-username,type=env,target=GEECTL_OBS_USERNAME
-Secret=freshcrab-geectl-obs-password,type=env,target=GEECTL_OBS_PASSWORD
+Secret=freshcrab-geectl-obs-ssh-key,type=mount,target=/run/secrets/freshcrab-geectl-obs-ssh-key
+Environment=GEECTL_OBS_SSH_KEY=/run/secrets/freshcrab-geectl-obs-ssh-key
 Secret=freshcrab-gitea-token,type=env,target=GEECTL_GITEA_TOKEN
 Secret=freshcrab-bugzilla-api-key,type=env,target=BUGZILLA_API_KEY
 Secret=freshcrab-redmine-api-key,type=env,target=REDMINE_API_KEY

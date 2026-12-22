@@ -25,6 +25,7 @@ pub mod cleanup;
 pub mod cli;
 pub mod collectors;
 pub mod config;
+pub mod credential_policy;
 pub mod cve;
 pub mod daemon;
 pub mod discovery;

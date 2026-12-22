@@ -49,9 +49,8 @@ report_only: true
 dry_run: true
 
 # The OBS home project the worker branches into. Empty derives
-# it from the acting OBS login (home:{username}); an API-key
-# credential provides no login, so set this when the deployment
-# authenticates with GEECTL_OBS_APIKEY.
+# it from the acting OBS login (home:{username}). A set value
+# must name that same login; another user's home refuses.
 home_project: ""
 
 # Daemon API listener. 0.0.0.0 is a bridge-network necessity,

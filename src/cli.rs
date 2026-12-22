@@ -1785,6 +1785,7 @@ mod tests {
                 "Pull",
                 "Network",
                 "Secret",
+                "Environment",
                 "Volume",
                 "Tmpfs",
                 "Exec",
@@ -1877,6 +1878,21 @@ mod tests {
             let value = section_single(unit, "Container", key, key)?;
             if value != expected {
                 return Err(format!("quadlet {key}= is {value}, expected {expected}"));
+            }
+        }
+        if !ui {
+            // The one environment assignment the daemon unit
+            // carries: the SSH key file secret's mount path.
+            // Any other Environment= is unchecked wiring.
+            let environment = section_values(unit, "Container", "Environment")?;
+            let expected = vec![format!(
+                "{}=/run/secrets/freshcrab-geectl-obs-ssh-key",
+                geectl::auth::OBS_SSH_KEY_VAR
+            )];
+            if environment != expected {
+                return Err(format!(
+                    "quadlet Environment= drifted: {environment:?}, expected {expected:?}"
+                ));
             }
         }
         // The command is pinned here, by argv, so every checker
@@ -2122,10 +2138,10 @@ mod tests {
     }
 
     /// One `Secret=` spec as (podman secret name, environment target).
-    /// The fields after the name are `key=value` pairs in any order;
-    /// exactly `type=env` and one `target=` must be present, with no
-    /// duplicate or unknown field — an unrecognised field is a
-    /// different secret shape than the environment wiring checked.
+    /// One `Secret=` spec as (podman secret name, target).
+    /// exactly one `type=` (`env` for an environment variable,
+    /// `mount` for a file at an absolute path) and one `target=`
+    /// must be present, with no duplicate or unknown field.
     fn parse_secret(spec: &str) -> Result<(String, String), String> {
         let mut fields = spec.split(',');
         let name = fields.next().unwrap_or("");
@@ -2148,14 +2164,16 @@ mod tests {
             }
             *slot = Some(value);
         }
-        if secret_type != Some("env") {
-            return Err(format!(
-                "quadlet Secret is not an environment secret: {spec}"
-            ));
-        }
-        match target {
-            Some(target) if !target.is_empty() => Ok((name.to_string(), target.to_string())),
-            _ => Err(format!("quadlet Secret has no target: {spec}")),
+        match (secret_type, target) {
+            (Some("env"), Some(target)) if !target.is_empty() && !target.starts_with('/') => {
+                Ok((name.to_string(), target.to_string()))
+            }
+            (Some("mount"), Some(target)) if target.starts_with('/') => {
+                Ok((name.to_string(), target.to_string()))
+            }
+            _ => Err(format!(
+                "quadlet Secret is not an env or file-mount secret with a target: {spec}"
+            )),
         }
     }
 
@@ -2246,11 +2264,12 @@ mod tests {
         }
     }
 
-    /// The fixed credential wiring: (podman secret name, environment
-    /// target, optional). The targets are the daemon readers' own
+    /// The fixed credential wiring: (podman secret name, target,
+    /// optional). Env targets are the daemon readers' own
     /// constants, never a second spelling of the names: renaming a
     /// reader variable moves this expectation with it, and the unit
-    /// and README must follow. Every fixed secret is provisioned
+    /// and README must follow. The OBS SSH key target is its file
+    /// mount path. Every fixed env secret is provisioned
     /// in the placeholder form: unset, it holds a single space,
     /// which the daemon reads as unconfigured (the geectl
     /// credentials then fail closed at use, or the API-key
@@ -2263,9 +2282,9 @@ mod tests {
                 true,
             ),
             (
-                "freshcrab-geectl-obs-password",
-                geectl::auth::OBS_PASSWORD_VAR.to_string(),
-                true,
+                "freshcrab-geectl-obs-ssh-key",
+                "/run/secrets/freshcrab-geectl-obs-ssh-key".to_string(),
+                false,
             ),
             (
                 "freshcrab-gitea-token",
@@ -2336,7 +2355,11 @@ mod tests {
     /// reads as unconfigured when the variable is unset; the
     /// plain form is only for the documented alternatives.
     fn provisioning_line(name: &str, target: &str, optional: bool) -> String {
-        if optional {
+        if target.starts_with('/') {
+            // A file secret is provisioned from the key file
+            // itself, never from an environment value.
+            format!("podman secret create {name} \"$HOME/.ssh/id_ed25519\"")
+        } else if optional {
             format!("printf '%s' \"${{{target}:- }}\" | podman secret create {name} -")
         } else {
             format!("printf '%s' \"${target}\" | podman secret create {name} -")
@@ -2374,7 +2397,7 @@ mod tests {
     }
 
     /// Every provisioning command the README must carry, in
-    /// order: the wired secrets, the OBS API key alternative,
+    /// order: the wired secrets, the per-alias SSH key example,
     /// and the per-host example.
     fn expected_provisioning_lines() -> Vec<String> {
         let mut expected: Vec<String> = expected_secrets()
@@ -2382,8 +2405,8 @@ mod tests {
             .map(|(name, target, optional)| provisioning_line(name, &target, optional))
             .collect();
         expected.push(provisioning_line(
-            "freshcrab-geectl-obs-apikey",
-            geectl::auth::OBS_APIKEY_VAR,
+            "freshcrab-geectl-obs-ssh-key-suse",
+            "/run/secrets/freshcrab-geectl-obs-ssh-key-suse",
             false,
         ));
         expected.push(provisioning_line(
@@ -2398,25 +2421,28 @@ mod tests {
         expected
     }
 
-    /// The exact drop-in lines the README must carry.
+    /// The exact drop-in lines the README must carry: a
+    /// per-alias SSH key file secret with the environment
+    /// assignment naming it, and a per-host token secret.
     fn expected_drop_ins() -> Vec<String> {
         let per_host = crate::sources::token_var_for_host(
             crate::sources::github::TOKEN_ENV,
             crate::sources::github::DEFAULT_HOST,
             "ghe.example.com",
         );
+        let (_username, _password, _password_file, _apikey, _apikey_file, ssh_key) =
+            geectl::auth::obs_alias_vars("suse");
         vec![
-            format!(
-                "Secret=freshcrab-geectl-obs-apikey,type=env,target={}",
-                geectl::auth::OBS_APIKEY_VAR
-            ),
+            "Secret=freshcrab-geectl-obs-ssh-key-suse,type=mount,target=/run/secrets/freshcrab-geectl-obs-ssh-key-suse"
+                .to_string(),
+            format!("Environment={ssh_key}=/run/secrets/freshcrab-geectl-obs-ssh-key-suse"),
             format!("Secret=freshcrab-github-token-ghe-example-com,type=env,target={per_host}"),
         ]
     }
 
     /// The README provisions every wired secret with its exact
-    /// command, plus the drop-in example: the OBS API key secret
-    /// and the two drop-in `Secret=` lines naming it and a per-host
+    /// command, plus the drop-in example: the per-alias SSH key
+    /// secret with its environment assignment, and a per-host
     /// GitHub token. Naming a secret somewhere in prose provisions
     /// nothing; the command line is the contract.
     fn check_readme_provisioning(readme: &str) -> Result<(), String> {
@@ -2785,13 +2811,14 @@ mod tests {
             })
             .map(|(line, _)| line)
             .collect();
-        let expected_drop_ins: Vec<String> = expected_drop_ins()
+        let drop_in_lines: Vec<String> = expected_drop_ins()
             .iter()
+            .filter(|line| line.starts_with("Secret="))
             .map(|line| normalized_readme_line(line))
             .collect();
-        if drop_ins != expected_drop_ins.iter().collect::<Vec<_>>() {
+        if drop_ins != drop_in_lines.iter().collect::<Vec<_>>() {
             return Err(format!(
-                "quadlet README drop-in Secret lines drifted:\n  readme:   {drop_ins:?}\n  expected: {expected_drop_ins:?}"
+                "quadlet README drop-in Secret lines drifted:\n  readme:   {drop_ins:?}\n  expected: {drop_in_lines:?}"
             ));
         }
         let environment: Vec<&String> = lines
@@ -2805,7 +2832,12 @@ mod tests {
             })
             .map(|(line, _)| line)
             .collect();
-        if environment != ["Environment=XDG_CONFIG_HOME=/etc/freshcrab"] {
+        let expected_environment: Vec<String> = expected_drop_ins()
+            .into_iter()
+            .filter(|line| line.starts_with("Environment="))
+            .chain(["Environment=XDG_CONFIG_HOME=/etc/freshcrab".to_string()])
+            .collect();
+        if environment != expected_environment.iter().collect::<Vec<_>>() {
             return Err(format!(
                 "quadlet README drop-in Environment lines drifted: {environment:?}"
             ));
@@ -2814,24 +2846,22 @@ mod tests {
     }
 
     /// The credential names the unit cannot list, as the README must
-    /// document them: the OBS API key alternative, every per-alias
-    /// OBS variable and the per-alias Gitea token (derived from
-    /// geectl's own alias derivation, so a renamed base moves the
-    /// documented form), the per-host forge tokens, and the provider
-    /// key form the spawner derives.
+    /// document them: the per-alias OBS username/SSH-key variables
+    /// and the per-alias Gitea token (derived from geectl's own
+    /// alias derivation, so a renamed base moves the documented
+    /// form), the per-host forge tokens, and the provider key form
+    /// the spawner derives. Password and API-key OBS variables are
+    /// refused forms, not documented alternatives.
     fn documented_dynamic_names() -> Vec<String> {
-        let (username, password, _password_file, apikey, _apikey_file, ssh_key) =
+        let (username, _password, _password_file, _apikey, _apikey_file, ssh_key) =
             geectl::auth::obs_alias_vars("<alias>");
         let (gitea_token, _gitea_token_file) = geectl::auth::gitea_alias_vars("<alias>");
         let provider = crate::live_executor::provider_api_key_env("provider/model")
             .expect("provider/model derives a provider key name")
             .replace("PROVIDER", "<PROVIDER>");
         vec![
-            geectl::auth::OBS_APIKEY_VAR.to_string(),
             geectl::auth::OBS_SSH_KEY_VAR.to_string(),
             username,
-            password,
-            apikey,
             ssh_key,
             gitea_token,
             format!("{}_<HOST>", crate::sources::github::TOKEN_ENV),
@@ -2923,10 +2953,10 @@ mod tests {
     #[test]
     fn quadlet_unit_wires_daemon_secrets_and_state_volume() {
         // Every fixed credential name the daemon reads is wired
-        // as a podman secret targeting that environment name.
-        // The names the unit cannot list (the OBS API key, the
-        // per-alias, per-host and provider names) are added by
-        // drop-in; the README documents it, and the test pins
+        // Every fixed credential name the daemon reads is wired
+        // as a podman secret (the OBS SSH key as a file secret).
+        // The names the unit cannot list (the per-alias,
+        // per-host and provider names) are added by drop-in;
         // that documentation.
         let unit = deployment_file("freshcrab.container");
         check_secrets(&unit).unwrap();

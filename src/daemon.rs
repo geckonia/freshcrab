@@ -552,6 +552,9 @@ fn default_obs_binding(geectl_http: &UreqClient) -> Result<(ObsClient<'_>, Strin
     let credentials =
         geectl::auth::EnvObsAuth::credentials_for_url(obs_url, obs_url, &file_config.instances)
             .map_err(|e| e.to_string())?;
+    if let Some(refusal) = crate::credential_policy::obs_credential_refusal(&credentials) {
+        return Err(refusal);
+    }
     ObsClient::with_base_and_credentials(geectl_http, obs_url, credentials)
         .map(|client| (client, obs_url.to_owned()))
         .map_err(|e| e.to_string())

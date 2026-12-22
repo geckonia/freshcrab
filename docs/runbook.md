@@ -89,11 +89,13 @@ image reads):
 
 ```sh
 export GEECTL_OBS_USERNAME=<username>
-export GEECTL_OBS_PASSWORD=<password>
+export GEECTL_OBS_SSH_KEY=/path/to/obs-key   # private key file, mode 0600
 export GITHUB_TOKEN=<token>
 mkdir -p state
 podman run --rm \
-  -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD -e GITHUB_TOKEN \
+  -e GEECTL_OBS_USERNAME -e GITHUB_TOKEN \
+  -v "$GEECTL_OBS_SSH_KEY:/run/secrets/obs-key:ro,z" \
+  -e GEECTL_OBS_SSH_KEY=/run/secrets/obs-key \
   -v "$PWD/config.yaml:/app/config.yaml:ro,z" \
   -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
   -v "$PWD/state:/app/state:z" \
@@ -121,7 +123,7 @@ observer budget (`token_cap` and/or `money_cap_micros` in the
 `observer:` section of the config) or the daemon refuses to start;
 see Run the daemon. The example passes the minimal set; the full
 credential set is in Credentials below (`GITLAB_TOKEN`, the
-`GEECTL_OBS_APIKEY` alternative, the Gitea token, the
+Gitea token, the
 Bugzilla/Redmine/Jira source keys, the webhook URLs, per-host
 `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`, the
 `GEECTL_OBS_*_<ALIAS>` per-instance variables, the provider key) —
@@ -705,8 +707,8 @@ maintenance_gitea_host: ""
 # instance's own client. Instances come from the geectl config
 # file's `[instances]` table (alias to URL); credentials come from
 # the alias variables in the daemon environment
-# (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD_<ALIAS>` /
-# `GEECTL_OBS_APIKEY_<ALIAS>`). An entry whose instance has no
+# (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_SSH_KEY_<ALIAS>`).
+# An entry whose instance has no
 # client escalates instead of filing through another instance's
 # credentials. Worker containers receive no OBS credential:
 # OBS operations go through the daemon broker scoped to the
@@ -1129,14 +1131,11 @@ entry stays `pending`. In live mode the worker files the SR
 (`POST /request?cmd=create`) and the entry is marked `done` with the
 request id — once the live executor exists. The live executor is the
 remaining work: live mode refuses to file (the update steps were not
-performed) and the entry escalates instead. Set `home_project` in
-`config.yaml`, or remove the API key in the same credential scope
-(`GEECTL_OBS_APIKEY[_FILE]` or `GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`)
-so Basic or Signature username credentials supply the acting login
-the worker derives `home:{username}` from; setting
-`GEECTL_OBS_USERNAME` alone does not derive it while that scope's
-API key is configured. Without a branch project, live filing
-escalates and dry-run planning notes the gap.
+performed) and the entry escalates instead. The branch project
+derives from the acting OBS login (`home:{username}`) the
+Signature credential carries; a set `home_project` must name
+that same login, another user's home refuses. Without a branch
+project, live filing escalates and dry-run planning notes the gap.
 
 Durability: every run starts by resetting entries stranded in
 `in_progress` by a crashed earlier run back to `pending`, and a filed
@@ -1384,19 +1383,12 @@ through geectl's membership list, minus the `hygiene_projects`
 exclusion list in `config.yaml` (empty by default: nothing is
 excluded). On a lookup failure nothing is swept that run.
 The sweeps need OBS credentials
-(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`,
-`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or `GEECTL_OBS_APIKEY`):
+(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or the alias
+forms; OBS authentication is SSH-only):
 the build results and the request search are authenticated reads,
 and without them the run fails closed. Discovery with no
-`--project` needs a username, so it needs Basic or Signature
-credentials: an API key authenticates but provides no username
-and wins over Basic credentials in the same credential scope,
-with no Signature credential configured there (Signature would
-win over the API key), so remove that scope's API key
-(`GEECTL_OBS_APIKEY[_FILE]` or
-`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`) to use Basic credentials,
-or configure an SSH key for Signature credentials; explicit
-`--project` is the alternative.
+`--project` needs the acting login the Signature credential
+carries; explicit `--project` is the alternative.
 The package list comes from geectl's authenticated read, so a project that
 is not visible to these credentials cannot be swept — the run fails instead of
 reporting an unchecked result.
@@ -1471,16 +1463,12 @@ not consult the review queue, so a FIXABLE hold on a review
 record is not reflected — the submitter's verdict is HOLD there.
 
 The check needs OBS credentials
-(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`,
-`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or
-`GEECTL_OBS_APIKEY`): without any credentials the OBS client
-cannot be built and the run exits 1. An API key authenticates
-but carries no login and wins over Basic credentials in the
-same credential scope, with no Signature credential
-configured there (Signature would win over the API key), so
-the check reads UNREADABLE until that scope's API key is
-removed or an SSH key is configured — the gate
-cannot judge maintainership for an unknown caller.
+(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or the alias
+forms; OBS authentication is SSH-only): without them the OBS
+client cannot be built and the run exits 1. The Signature
+credential carries the acting login maintainership is judged
+under; a password or API-key credential is refused and never
+presented.
 
 ## Change updater scope
 
@@ -1742,63 +1730,60 @@ keys, the webhook URLs and the agent provider key are injected
 at run time:
 
 - **In the container:** pass environment variables by name,
-  e.g. `podman run --rm -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD freshcrab ...` with the values pre-exported.
+  e.g. `podman run --rm -e GEECTL_OBS_USERNAME freshcrab ...` with the values pre-exported, and mount the SSH key file.
 - **In CI:** GitHub Actions secrets.
 
 Every run, report-only included, needs OBS credentials: since geectl 0.4.0
 no anonymous OBS client is built, so the Factory and devel-project reads
-are authenticated reads. The credentials for the default instance resolve
-through geectl's per-URL resolver (`EnvObsAuth::credentials_for_url`) over
-the config file's `[instances]` table and the environment, so the alias
-variables and the `_FILE` variants work the same for the watcher, the
-pipeline, and the review queue, in geectl's precedence order —
-Signature, then Bearer, then Basic: a username with an SSH key
-(`GEECTL_OBS_SSH_KEY`, a key file path or an agent-held key
-fingerprint) authenticates with HTTP Signature and wins over an
-API key in the same credential scope, an API key
-(`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a Bearer token
-and wins over Basic credentials in that scope, and a
-username/password pair authenticates with HTTP Basic. A password
-source beside an SSH key in one scope is refused, never read as
-either form — a deployment that supplies only an API key runs dedup
-authenticated, not unauthenticated. Without any credentials the OBS client
-cannot be constructed at all (`MissingCredentials`), so the run fails at
-startup ("cannot build the OBS client") before any package is processed —
-there is no per-package anonymous dedup search, and no package is queued
-on an unchecked dedup. The open-submit-request dedup check uses the OBS
-search API, which has no public equivalent. Filing a submit request needs
-credentials too. Geectl never reads an oscrc file, so no credential file
-is mounted. Pass them to the container with `-e`:
+are authenticated reads. OBS authentication is SSH-only. The credentials
+for the default instance resolve through geectl's per-URL resolver
+(`EnvObsAuth::credentials_for_url`) over the config file's `[instances]`
+table and the environment, so the alias variables work the same for the
+watcher, the pipeline, and the review queue — and only a username with
+an SSH key (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or the alias
+forms; the key value is a private key file path, a public-key file whose
+companion private key or agent signs, or an agent-held key fingerprint)
+is accepted. Register the public half with the identity provider first
+(SUSE ID: Settings, Credentials, Keys) or OBS rejects the signature.
+A password pair, an API key, a bare SSH key with no username, or a blank
+username is refused at resolution and never presented: presenting a
+password risks an account lockout, and an API key carries no acting
+login to bind filings, branch projects and adoption to. Unset
+`GEECTL_OBS_PASSWORD`/`GEECTL_OBS_APIKEY` (and their `_FILE`/alias forms)
+entirely; a password beside an SSH key in one scope is refused even when
+blank. Without credentials the OBS client cannot be constructed at all
+(`MissingCredentials`), so the run fails at startup ("cannot build the
+OBS client") before any package is processed — there is no per-package
+anonymous dedup search, and no package is queued on an unchecked dedup.
+The open-submit-request dedup check uses the OBS search API, which has
+no public equivalent. Filing a submit request needs the Signature
+credential too, and its username is the acting login: a configured
+`home_project` must equal `home:{username}`, and adoption, stranded and
+direct-submit judgements never abstain on a missing identity. Geectl
+never reads an oscrc file, so no credential file is mounted. Pass the
+username by name and mount the key:
 
 ```sh
-export GEECTL_OBS_APIKEY=<redacted>
-podman run --rm -e GEECTL_OBS_APIKEY \
+export GEECTL_OBS_USERNAME=<username>
+export GEECTL_OBS_SSH_KEY=/path/to/obs-key
+podman run --rm -e GEECTL_OBS_USERNAME \
+  -v "$GEECTL_OBS_SSH_KEY:/run/secrets/obs-key:ro,z" \
+  -e GEECTL_OBS_SSH_KEY=/run/secrets/obs-key \
   -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo
 ```
 
-A username/password pair works the same way (`GEECTL_OBS_USERNAME` /
-`GEECTL_OBS_PASSWORD`), and a username with an SSH key file
-(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, the public key
-registered on the OBS profile) authenticates with HTTP Signature and
-no password. Host-path variables — the `_FILE` variants and the SSH key —
+Host-path variables — the `_FILE` variants and the SSH key —
 stay in the daemon: the worker container receives no OBS
 credential name, file, agent socket, or geectl config, and OBS
 operations go through the daemon broker (see below). A
 Signature private key file therefore needs to be readable only
 by the daemon user, never by the worker container user.
 Blank geectl credentials are rejected, not read as
-unconfigured, when they are the winning form: a blank
-`GEECTL_OBS_APIKEY` with no Signature credential configured
-fails resolution instead of resurrecting the Basic pair, and a
-blank username/password pair on its own fails. A blank losing
-form is never validated: a blank username/password pair beside
-a real API key (Bearer wins over Basic, no SSH key configured)
-and a blank API key beside an SSH key (Signature wins over
-Bearer) both resolve as the winning form. The same holds per
-alias. A blank password beside an SSH key is the exception
-that is not a losing form: the password-beside-SSH refusal is
-presence-based, so even a blank placeholder password refuses
-beside an SSH key — unset the password variable entirely.
+unconfigured: a blank username beside an SSH key refuses, and
+a blank password beside an SSH key refuses by presence — unset
+the password variable entirely. A shadowed API key beside a
+winning Signature credential is ignored, never presented
+(unsetting it is migration hygiene).
 
 Logging excludes the values. Without them the run fails at startup as
 above, and any live filing attempt fails loudly.
@@ -1848,7 +1833,10 @@ assignment (branch, maintenance-branch, prjconf-show/set,
 checkout, commit, build-display, build-log, rebuild,
 download-rpms, list-repositories, ensure-specified-repository,
 source-files), and the daemon executes them with its own
-credential through geectl's typed library. Branch vs
+credential through geectl's typed library. That credential
+is the SSH-only Signature credential: a password or API-key
+resolution refuses the operation and latches the broker,
+never presented. Branch vs
 maintenance-branch is authorized from the stamped arm
 (Factory / Leap-OBS / Leap-Gitea): a git-maintained Leap plan
 carries the release project only as its specified-repository

@@ -7949,7 +7949,7 @@ fn poll_maintained_login(
     }
     let Some(login) = login.filter(|v| !v.trim().is_empty()) else {
         return Err(
-            "missing OBS login for the maintained-only poll default: a bearer token alone authenticates but provides no username, and a configured API key in the same credential scope wins over Basic credentials in that scope, and no Signature credential is configured there (Signature would win over the API key); set watch_all_packages: true to scan all of Factory, or remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to run with Basic OBS credentials, or configure an SSH key for Signature OBS credentials"
+            "missing OBS login for the maintained-only poll default: OBS authentication is SSH-only, configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY (or the alias forms), or set watch_all_packages: true to scan all of Factory"
                 .to_string(),
         );
     };
@@ -33189,17 +33189,8 @@ pub(crate) mod tests {
         let config = Config::default();
         let err = poll_maintained_login(&config, None, None).unwrap_err();
         assert!(err.contains("missing OBS login"), "{err}");
-        assert!(err.contains("bearer token alone authenticates"), "{err}");
-        assert!(
-            err.contains("Signature would win over the API key"),
-            "{err}"
-        );
-        assert!(
-            err.contains("configured API key in the same credential scope wins over Basic"),
-            "{err}"
-        );
-        assert!(err.contains("remove that scope's API key"), "{err}");
-        assert!(err.contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"), "{err}");
+        assert!(err.contains("SSH-only"), "{err}");
+        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
         assert!(err.contains("watch_all_packages"), "{err}");
         let err = poll_maintained_login(&config, None, Some("   ")).unwrap_err();
         assert!(err.contains("missing OBS login"), "{err}");

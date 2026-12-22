@@ -37,9 +37,9 @@ fn compose_obs_username_is_plain_env_not_a_secret_file() {
     // geectl reads the OBS username only as the plain
     // GEECTL_OBS_USERNAME variable; there is no
     // GEECTL_OBS_USERNAME_FILE reader, so a compose secret for
-    // it leaves the daemon with a password and no username and
+    // it leaves the daemon with a key and no username and
     // it refuses to start. The username is not secret: it rides
-    // daemon.env, and only the password is a secret file.
+    // daemon.env, and only the SSH key is a secret file.
     let compose = std::fs::read_to_string("contrib/compose/compose.yaml").unwrap();
     // No environment assignment and no secret mount for the
     // username; naming the absent reader in a comment is fine.
@@ -49,7 +49,9 @@ fn compose_obs_username_is_plain_env_not_a_secret_file() {
             .any(|line| line.trim_start().starts_with("GEECTL_OBS_USERNAME_FILE:"))
     );
     assert!(!compose.contains("obs_username"));
-    assert!(compose.contains("GEECTL_OBS_PASSWORD_FILE"));
+    assert!(compose.contains("GEECTL_OBS_SSH_KEY: /run/secrets/obs_ssh_key"));
+    assert!(!compose.contains("GEECTL_OBS_PASSWORD"));
+    assert!(!compose.contains("GEECTL_OBS_APIKEY"));
     let daemon_env = std::fs::read_to_string("contrib/compose/daemon.env.example").unwrap();
     assert!(
         daemon_env
@@ -182,8 +184,8 @@ fn compose_secret_readability_is_host_ownership_not_a_remap() {
             "compose.yaml must not claim the ignored secret remap {remap}"
         );
     }
-    // The optional OBS SSH-key bind mount relabels like every
-    // other bind mount in the file.
+    // The OBS SSH-key bind mount relabels like every other
+    // bind mount in the file.
     assert!(compose.contains("./secrets/obs_ssh_key:/run/secrets/obs_ssh_key:ro,z"));
     let readme = std::fs::read_to_string("contrib/compose/README.md").unwrap();
     for needle in [
@@ -193,7 +195,7 @@ fn compose_secret_readability_is_host_ownership_not_a_remap() {
         // grant per file, and the probe dropping all
         // capabilities like the services do (a probe with DAC
         // override would mask exactly this failure).
-        "setfacl -m u:0:r-- secrets/obs_password.txt",
+        "setfacl -m u:0:r-- secrets/obs_ssh_key",
         "setfacl -m u:0:r-- secrets/api_token.txt",
         "setfacl -m u:0:r-- secrets/ui_password_hash.txt",
         "--cap-drop ALL",
@@ -241,7 +243,7 @@ fn compose_readme_secret_modes_and_backup_are_explicit() {
         "secret modes must not rely on a umask from an earlier block"
     );
     for secret in [
-        "obs_password.txt",
+        "obs_ssh_key",
         "gitea_token.txt",
         "api_token.txt",
         "ui_password_hash.txt",
@@ -253,9 +255,7 @@ fn compose_readme_secret_modes_and_backup_are_explicit() {
             "creation of {secret} must chmod 600 explicitly"
         );
     }
-    // The alternative OBS credential forms are prose steps; they
-    // name the mode too.
-    assert!(readme.contains("`secrets/obs_apikey.txt` at mode `0600`"));
+    // The OBS SSH key is a prose step too; it names the mode.
     assert!(readme.contains("`secrets/obs_ssh_key` at mode `0600`"));
     // Rotation, both runtimes: chmod 600 on the recreated file,
     // before the chown handover and before setfacl (a chmod after

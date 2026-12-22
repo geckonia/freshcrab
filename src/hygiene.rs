@@ -64,17 +64,12 @@ pub const BROKEN_DURATION_SECS: u64 = BROKEN_DURATION_DAYS * 24 * 60 * 60;
 pub const MAINTAINED_PROJECTS_LOOKUP_FAILED: &str = "cannot list maintained projects";
 
 /// The static error maintained-project discovery fails with when
-/// no login is available: discovery needs a username, not just
-/// authentication — a bearer token alone authenticates but
-/// provides no username: a configured API key in the same
-/// credential scope wins over Basic credentials there, and
-/// no Signature credential is configured there (Signature
-/// would win over the API key), so the diagnostic names
-/// removing the key instead of merely adding a username.
-/// The CLI adds the explicit `--project`
+/// no login is available: discovery needs the acting login the
+/// Signature credential carries, and a refused credential form
+/// provides none. The CLI adds the explicit `--project`
 /// alternative; the daemon has no such flag, so the shared
 /// diagnostic does not name it.
-pub const MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY: &str = "cannot discover maintained projects without an OBS login: a bearer token alone authenticates but provides no username, and a configured API key in the same credential scope wins over Basic credentials in that scope, and no Signature credential is configured there (Signature would win over the API key); remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or their alias forms), or configure an SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or their alias forms) for Signature credentials";
+pub const MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY: &str = "cannot discover maintained projects without an OBS login: OBS authentication is SSH-only, configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or their alias forms";
 
 /// How many job-history entries to read per repository when dating
 /// the last success. The entries arrive newest-first — geectl's
@@ -408,7 +403,7 @@ fn require_credentials(obs: &ObsClient) -> Result<(), GeectlError> {
         }
         _ => Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "project hygiene needs OBS credentials (GEECTL_OBS_APIKEY[_FILE], GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
+            "project hygiene needs OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or their alias forms; OBS authentication is SSH-only)",
         )),
     }
 }
@@ -1886,13 +1881,9 @@ fn resolve_git_repo_groups(
 /// project-level maintainerships from OBS, minus the
 /// `hygiene_projects` exclusion list from the config. Duplicates
 /// are kept here; `run_hygiene` dedupes them.
-/// `login` is the authenticated OBS username (None when the
-/// selected credentials provide no username — a bearer token
-/// alone authenticates but provides no username: a configured
-/// API key in the same credential scope wins over Basic
-/// credentials there, with no Signature credential configured
-/// (Signature would win over the API key), so discovery
-/// fails with [`MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY`]
+/// `login` is the acting OBS username the Signature credential
+/// carries (None when no identity is proven, so discovery fails
+/// with [`MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY`]
 /// unless explicit `--project` values are given);
 /// `maintained_projects` lists that login's maintained
 /// projects and runs only when no CLI override
@@ -2738,17 +2729,8 @@ mod tests {
         // --project bypasses discovery (below).
         let err = resolve_hygiene_projects(&cfg, &[], None, &never_called).unwrap_err();
         assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
-        assert!(err.contains("bearer token alone authenticates"), "{err}");
-        assert!(
-            err.contains("Signature would win over the API key"),
-            "{err}"
-        );
-        assert!(
-            err.contains("configured API key in the same credential scope wins over Basic"),
-            "{err}"
-        );
-        assert!(err.contains("remove that scope's API key"), "{err}");
-        assert!(err.contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"), "{err}");
+        assert!(err.contains("SSH-only"), "{err}");
+        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
         // The shared diagnostic names no --project: the daemon
         // path has no such flag; the CLI hint adds it.
         assert!(!err.contains("--project"), "{err}");

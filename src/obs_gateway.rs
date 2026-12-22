@@ -84,7 +84,7 @@ pub struct ResolvedInstance {
 /// plain pair. One wording, shared by the invalid-credentials
 /// error and the auth-rejected hints, so the two paths can never
 /// drift on what the operator should check.
-pub const OBS_CREDENTIAL_SOURCES: &str = "geectl config file, GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY, GEECTL_OBS_*_<ALIAS>, _FILE variants, or GEECTL_OBS_APIKEY";
+pub const OBS_CREDENTIAL_SOURCES: &str = "geectl config file or GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY (or the GEECTL_OBS_USERNAME_<ALIAS>/GEECTL_OBS_SSH_KEY_<ALIAS> alias forms); OBS authentication is SSH-only, password and API-key credentials are refused";
 
 /// The refusal for a label with no OBS client: the instance is
 /// not scannable from the configured instances, so the work

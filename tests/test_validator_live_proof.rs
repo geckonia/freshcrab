@@ -30,9 +30,9 @@
 //! changelog error), `FRESHCRAB_LIVE_WARN_SR` (a real SR carrying
 //! validator warnings only) and `FRESHCRAB_LIVE_CLEAN_SR` (a real SR
 //! with no validator error). OBS credentials from
-//! `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` when set
-//! (authenticated reads; the post needs them); without them the
-//! gateway reads anonymously and the `post` mode refuses.
+//! `GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY` (OBS
+//! authentication is SSH-only; authenticated reads, the post
+//! needs them).
 //!
 //! The SR ids are env, not constants: a live SR merges or declines
 //! and the proof picks new ids. The `read` run prints the signal,
@@ -53,7 +53,7 @@ use freshcrab::review_queue::{
     ReviewRecord, Ruleset, SignalSnapshot, classify, classify_records, comment_on, freshness_token,
     read_signals, refresh_signals, request_changes_on, triage_comment_body,
 };
-use geectl::auth::Credentials;
+use geectl::auth::{Credentials, SignatureKey};
 use geectl::pull_request::{
     PullRequestBackend, PullRequestClient, PullRequestRef, PullRequestStatus,
 };
@@ -72,11 +72,16 @@ fn now_unix() -> u64 {
 
 fn obs_credentials() -> Option<Credentials> {
     let username = env::var("GEECTL_OBS_USERNAME").ok()?;
-    let password = env::var("GEECTL_OBS_PASSWORD").ok()?;
-    if username.is_empty() || password.is_empty() {
+    let key = env::var("GEECTL_OBS_SSH_KEY").ok()?;
+    if username.trim().is_empty() || key.trim().is_empty() {
         return None;
     }
-    Some(Credentials::Basic { username, password })
+    let key = if key.starts_with("SHA256:") {
+        SignatureKey::Fingerprint(key)
+    } else {
+        SignatureKey::File(key.into())
+    };
+    Some(Credentials::Signature { username, key })
 }
 
 fn live_record(id: &str, author: &str) -> ReviewRecord {
@@ -155,8 +160,7 @@ fn validator_live_proof() {
     // Every mode reads through the client, and geectl 0.4.0
     // builds no anonymous client: the live proof needs OBS
     // credentials in scan mode too, not just post mode.
-    let creds =
-        obs_credentials().expect("live proof needs GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD");
+    let creds = obs_credentials().expect("live proof needs GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY");
 
     let http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
     let obs = geectl::obs::ObsClient::with_credentials(&http, creds.clone()).unwrap();
