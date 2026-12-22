@@ -98,8 +98,8 @@ use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::obs_gateway::ObsGateway;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
-    DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
-    QueueError, SpawnRecord, UpdateKind, now_iso, now_unix,
+    DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, PreparedEntryScope,
+    Queue, QueueEntry, QueueError, SpawnRecord, UpdateKind, now_iso, now_unix,
 };
 use crate::sources::ForgeKind;
 use crate::sources::registry::{DownMatch, DownSet};
@@ -433,6 +433,12 @@ fn gate_kind_name(kind: GateKind) -> &'static str {
 }
 
 pub struct Dispatcher<'a> {
+    /// The entry watch scope, prepared once at construction:
+    /// the dispatch scan asks per entry.
+    entry_scope: PreparedEntryScope,
+    /// The review index for entry-scope lookups, prepared
+    /// from the first queue this run scans.
+    entry_reviews: std::cell::RefCell<Option<crate::queue::ReviewIndex>>,
     membership: Option<&'a BTreeSet<String>>,
     scope_gateway: Option<&'a dyn ObsGateway>,
     worker: &'a dyn WorkerRunner,
@@ -1015,6 +1021,8 @@ impl<'a> Dispatcher<'a> {
         gate_source: &'a dyn GateSource,
     ) -> Self {
         Dispatcher {
+            entry_scope: PreparedEntryScope::new(config),
+            entry_reviews: std::cell::RefCell::new(None),
             membership: None,
             scope_gateway: None,
             worker,
@@ -1051,7 +1059,17 @@ impl<'a> Dispatcher<'a> {
         {
             return false;
         }
-        queue.watches_entry_with_gateway(self.config, entry, self.membership, self.scope_gateway)
+        if self.entry_reviews.borrow().is_none() {
+            *self.entry_reviews.borrow_mut() = Some(crate::queue::ReviewIndex::prepare(queue));
+        }
+        let reviews = self.entry_reviews.borrow();
+        self.entry_scope.watches_indexed(
+            queue,
+            entry,
+            self.membership,
+            self.scope_gateway,
+            reviews.as_ref(),
+        )
     }
 
     /// Set the down-forges for this run: the

@@ -35,8 +35,8 @@ use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PageShares,
-    PollLedger, PollPage, PollScope, RowDedup, SourceError, SourceHealth, SourceItem, env_token,
-    parse_failure_description, redmine_handle, row_admission,
+    PartialPoll, PollLedger, PollPage, PollScope, RowDedup, SourceError, SourceHealth, SourceItem,
+    env_token, parse_failure_description, redmine_handle, row_admission,
 };
 use crate::version::parse_rfc3339_to_epoch;
 use serde::Deserialize;
@@ -272,6 +272,11 @@ impl ForgeSource for RedmineSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        // The admit-nothing guard runs first, configured or
+        // not: no credential presented, empty truncated page.
+        if scope.admit_none {
+            return Ok(PollPage::empty());
+        }
         if let Some(reason) = self.missing_reason() {
             return Err(SourceError::NotConfigured(reason));
         }
@@ -295,6 +300,7 @@ impl ForgeSource for RedmineSource<'_> {
         // after it, so a busy first leg cannot spend the tail
         // legs' pages. Hitting a leg cap reports truncated
         // (more may exist) and the next leg still polls.
+        let prepared_scope = scope.prepare(ForgeKind::Redmine);
         let mut ledger = PollLedger::new(scope);
         let leg_count = u32::try_from(self.assignees.len()).unwrap_or(u32::MAX);
         let shares = PageShares::new(MAX_POLL_PAGES.max(leg_count), leg_count);
@@ -304,6 +310,11 @@ impl ForgeSource for RedmineSource<'_> {
         // is per leg, below.
         let mut dedup: RowDedup<u64> = RowDedup::new();
         let mut pages: u32 = 0;
+        // The shared partial-failure rule: one leg failing
+        // keeps the legs that answered (truncated), a
+        // credential refusal stops the sequence, and no leg
+        // answering reads as the failure.
+        let mut partial = PartialPoll::new();
         'legs: for (leg_index, assignee) in self.assignees.iter().enumerate() {
             let leg_index = u32::try_from(leg_index).unwrap_or(u32::MAX);
             let per_leg_pages = shares.allowance(leg_index, pages);
@@ -326,7 +337,20 @@ impl ForgeSource for RedmineSource<'_> {
                     break;
                 }
                 let page_size = ledger.remaining_page_size(items.len(), POLL_LIMIT);
-                let page = self.fetch_page(*assignee, page_size, offset, api_key)?;
+                let page = match self.fetch_page(*assignee, page_size, offset, api_key) {
+                    Ok(page) => {
+                        partial.note_answered();
+                        page
+                    }
+                    Err(error) => {
+                        eprintln!("redmine: leg for assignee {assignee} failed ({error})");
+                        ledger.note_truncated();
+                        if partial.note_failure(error)? {
+                            break;
+                        }
+                        break 'legs;
+                    }
+                };
                 pages += 1;
                 leg_pages += 1;
                 leg_max_total = leg_max_total.max(page.total_count);
@@ -358,7 +382,7 @@ impl ForgeSource for RedmineSource<'_> {
                     if dedup.is_kept(&issue.id) {
                         continue;
                     }
-                    if !scope.admits(&issue.project.name) {
+                    if !prepared_scope.admits(&issue.project.name) {
                         continue;
                     }
                     // Assignee-only: only issues assigned to a
@@ -468,6 +492,7 @@ impl ForgeSource for RedmineSource<'_> {
                 offset = offset.saturating_add(u32::try_from(raw).unwrap_or(u32::MAX));
             }
         }
+        partial.finish()?;
         Ok(ledger.finish_capped(items))
     }
 }
@@ -529,6 +554,59 @@ mod tests {
             "limit": 100,
         })
         .to_string()
+    }
+
+    #[test]
+    fn poll_leg_failure_keeps_legs_that_answered() {
+        // One assignee leg failing does not discard the legs
+        // that answered, in either order: their rows stand and
+        // the page truncates. No leg answering reads as the
+        // failure, and an auth rejection stops the sequence.
+        let leg_ok = |http: FakeHttpClient, assignee: u64, id: u64| {
+            http.with_header(
+                &search_url(base_url(), assignee, POLL_LIMIT, 0),
+                API_KEY_HEADER,
+                "redmine-key-9",
+                &page(vec![issue(id, "Factory", Some(assignee), None)], 1),
+            )
+        };
+        let leg_down = |http: FakeHttpClient, assignee: u64| {
+            http.with_status(
+                &search_url(base_url(), assignee, POLL_LIMIT, 0),
+                500,
+                "boom",
+            )
+        };
+        for http in [
+            leg_down(leg_ok(FakeHttpClient::new(), 7, 101), 9),
+            leg_ok(leg_down(FakeHttpClient::new(), 7), 9, 103),
+        ] {
+            let source = configured_source(&http);
+            let poll = source.poll(&PollScope::default()).unwrap();
+            assert_eq!(poll.items.len(), 1);
+            assert!(poll.truncated);
+        }
+        let http = leg_down(leg_down(FakeHttpClient::new(), 7), 9);
+        let source = configured_source(&http);
+        assert!(matches!(
+            source.poll(&PollScope::default()),
+            Err(SourceError::Down(_))
+        ));
+    }
+
+    #[test]
+    fn poll_admit_none_searches_nothing() {
+        let http = FakeHttpClient::new();
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated, "admit-nothing never reads complete");
+        assert!(http.header_gets().is_empty());
+        let unconfigured = RedmineSource::new(&http, "redmine", "", &[], None);
+        let page = unconfigured.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+        assert!(http.header_gets().is_empty());
     }
 
     #[test]

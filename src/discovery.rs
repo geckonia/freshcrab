@@ -31,7 +31,7 @@
 
 use crate::collectors::Collector;
 use crate::collectors::VersionOutcome;
-use crate::ident::{package_of_target, split_repository};
+use crate::ident::{QueuedPackageMembership, identity_name, split_repository};
 use crate::review_queue::PullRequestSource;
 use crate::sources::github::GitHubSource;
 use crate::sources::{ForgeKind, RowDedup, RowVerdict, SourceItem, summary_is_open_on_arm};
@@ -371,7 +371,7 @@ impl DiscoveryRow for ReviewRow {
     }
 
     fn leg_row_state(&self, forge: ForgeKind) -> LegRowState {
-        if !self.handle.starts_with(forge.handle_prefix()) {
+        if forge.strip_handle_prefix(&self.handle).is_none() {
             return LegRowState::Malformed;
         }
         match self.status.as_str() {
@@ -598,10 +598,10 @@ impl ProjectMetaRead for ObsClient<'_> {
     }
 
     fn reviewers(&self, project: &str, package: &str) -> Result<Vec<String>, GeectlError> {
-        let mut holders: Vec<String> = Vec::new();
+        let mut holders: BTreeSet<String> = BTreeSet::new();
         for person in crate::error::guarded_geectl(|| self.project_meta(project))?.persons {
-            if person.role == "reviewer" && !holders.contains(&person.name) {
-                holders.push(person.name);
+            if person.role == "reviewer" {
+                holders.insert(person.name);
             }
         }
         // A package that does not exist yet has no package meta
@@ -616,12 +616,11 @@ impl ProjectMetaRead for ObsClient<'_> {
                 Err(e) => return Err(e),
             };
         for person in package_persons {
-            if person.role == "reviewer" && !holders.contains(&person.name) {
-                holders.push(person.name);
+            if person.role == "reviewer" {
+                holders.insert(person.name);
             }
         }
-        holders.sort();
-        Ok(holders)
+        Ok(holders.into_iter().collect())
     }
 }
 
@@ -814,6 +813,13 @@ pub fn reviewer_discovery_split(
     let group_names = obs_groups
         .as_ref()
         .map(|groups| groups.iter().map(String::as_str).collect::<BTreeSet<_>>());
+    // The queued-package membership, prepared once per leg:
+    // exact for OBS, folded once for Gitea — never re-scanned
+    // per row by the sort key, the cap, or the classifier.
+    let obs_scope =
+        packages.map(|packages| QueuedPackageMembership::prepare(ForgeKind::Obs, packages));
+    let gitea_scope =
+        packages.map(|packages| QueuedPackageMembership::prepare(ForgeKind::Gitea, packages));
     discovery.obs_leg = discover_leg(
         || {
             let groups = match &obs_groups {
@@ -837,7 +843,7 @@ pub fn reviewer_discovery_split(
         None,
         obs_user,
         row_limit,
-        packages,
+        obs_scope.as_ref(),
         ForgeKind::Obs,
         &mut discovery,
         &mut |acting_user, summary, leg_discovery| {
@@ -848,7 +854,7 @@ pub fn reviewer_discovery_split(
                 summary,
                 &mut *lookups,
                 max_detail_lookups,
-                packages,
+                obs_scope.as_ref(),
                 leg_discovery,
                 &mut directory,
                 &memberships,
@@ -878,7 +884,7 @@ pub fn reviewer_discovery_split(
         None,
         gitea_user,
         row_limit,
-        packages,
+        gitea_scope.as_ref(),
         ForgeKind::Gitea,
         &mut discovery,
         &mut |acting_user, summary, leg_discovery| {
@@ -888,7 +894,7 @@ pub fn reviewer_discovery_split(
                 summary,
                 &mut *lookups,
                 max_detail_lookups,
-                packages,
+                gitea_scope.as_ref(),
                 &teams,
                 leg_discovery,
             );
@@ -913,12 +919,14 @@ pub fn reviewer_discovery_split(
 /// project/package") instead of being dropped on a guessed
 /// segment. A GitLab project path names its package by the last
 /// segment. A target naming no package reads `""` and is kept.
-fn in_scope(forge: ForgeKind, repository: &str, packages: Option<&BTreeSet<String>>) -> bool {
-    let Some(packages) = packages else {
-        return true;
-    };
-    let package = package_of_target(forge, repository);
-    package.is_empty() || packages.contains(package)
+fn in_scope(repository: &str, scope: Option<&QueuedPackageMembership>) -> bool {
+    // The package match reads the forge's identity rule
+    // (`QueuedPackageMembership`, prepared once per leg — the same
+    // match the hoisted GitHub poll scope reads): a
+    // case-variant repo segment on a folding forge is the
+    // queued package; an OBS package name stays exact.
+    // Unscoped (`None`) keeps every row.
+    scope.is_none_or(|scope| scope.matches(repository))
 }
 
 /// One discovery-leg driver, parameterized by forge: the legs
@@ -975,7 +983,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     host: Option<&str>,
     user: Option<&str>,
     row_limit: usize,
-    packages: Option<&BTreeSet<String>>,
+    packages: Option<&QueuedPackageMembership>,
     forge: ForgeKind,
     discovery: &mut ReviewerDiscovery,
     classify: &mut dyn FnMut(&str, &R, &mut ReviewerDiscovery),
@@ -1020,6 +1028,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // filters drop this copy too); a repeat retained after
     // every earlier copy was dropped says so — diagnostics
     // align with the retained rows.
+    let user_identity = forge.normalize_login(user);
     let mut dedup: RowDedup<String> = RowDedup::new();
     let mut duplicate = false;
     let mut duplicate_dropped = false;
@@ -1027,13 +1036,11 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     let mut malformed = false;
     let mut kept_rows: Vec<R> = Vec::new();
     for row in rows {
-        // The dedup key folds case on the forges whose logins
-        // fold: a case-variant handle is the same identity, the
-        // way the GitHub poll's dedup key folds owner/repo.
-        let handle = match forge {
-            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::GitLab => row.handle().to_lowercase(),
-            _ => row.handle(),
-        };
+        // The dedup key folds case on the forges whose
+        // identities fold: a case-variant handle is the same
+        // identity, the way the GitHub poll's dedup key folds
+        // owner/repo.
+        let handle = identity_name(forge, &row.handle());
         let repeat = match dedup.observe(&handle, &mut duplicate) {
             RowVerdict::Proceed => false,
             RowVerdict::ProceedRepeat => true,
@@ -1054,7 +1061,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
                 continue;
             }
         }
-        if forge.logins_equal(row.author(), user) {
+        if forge.login_matches_prepared(row.author(), &user_identity) {
             duplicate_dropped |= repeat;
             continue;
         }
@@ -1093,8 +1100,8 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // last on a stale summary target still classifies on
     // its fresh detail target when the cap covers it.
     let mut rows = kept_rows;
-    rows.sort_by_key(|row| !in_scope(forge, row.target_repository(), packages));
-    let (kept, capped) = cap_leg(rows, row_limit, leg, host, packages, forge, discovery);
+    rows.sort_by_cached_key(|row| !in_scope(row.target_repository(), packages));
+    let (kept, capped) = cap_leg(rows, row_limit, leg, host, packages, discovery);
     let truncated = capped || duplicate || malformed;
     let shown = kept.len();
     let mut auth_stopped = false;
@@ -1155,8 +1162,7 @@ fn cap_leg<R: DiscoveryRow>(
     row_limit: usize,
     leg: &str,
     host: Option<&str>,
-    packages: Option<&BTreeSet<String>>,
-    forge: ForgeKind,
+    packages: Option<&QueuedPackageMembership>,
     discovery: &mut ReviewerDiscovery,
 ) -> (Vec<R>, bool) {
     if row_limit == 0 || rows.len() <= row_limit {
@@ -1173,7 +1179,7 @@ fn cap_leg<R: DiscoveryRow>(
         None => total,
         Some(packages) => rows
             .iter()
-            .filter(|row| in_scope(forge, row.target_repository(), Some(packages)))
+            .filter(|row| in_scope(row.target_repository(), Some(packages)))
             .count(),
     };
     let kept: Vec<R> = match packages {
@@ -1195,7 +1201,7 @@ fn cap_leg<R: DiscoveryRow>(
             let mut kept = Vec::with_capacity(total.min(row_limit.max(in_scope_total)));
             let mut out_kept = 0usize;
             for row in rows {
-                if in_scope(forge, row.target_repository(), Some(packages)) {
+                if in_scope(row.target_repository(), Some(packages)) {
                     kept.push(row);
                 } else if out_kept < allowance {
                     out_kept += 1;
@@ -1663,7 +1669,7 @@ fn classify_obs(
     summary: &PullRequestSummary,
     lookups: &mut usize,
     max_detail_lookups: usize,
-    packages: Option<&BTreeSet<String>>,
+    packages: Option<&QueuedPackageMembership>,
     discovery: &mut ReviewerDiscovery,
     directory: &mut GroupDirectory<'_>,
     memberships: &GroupMembershipCache,
@@ -1688,7 +1694,7 @@ fn classify_obs(
     // summary target outside the queue proves nothing. A detail
     // target outside the queue drops the row — proven irrelevant
     // on fresh data. A detail target naming no package is kept.
-    if !in_scope(ForgeKind::Obs, &pull_request.target.repository, packages) {
+    if !in_scope(&pull_request.target.repository, packages) {
         return;
     }
     // The bucketed summary carries the detail target: membership
@@ -1943,7 +1949,7 @@ fn classify_gitea(
     summary: &PullRequestSummary,
     lookups: &mut usize,
     max_detail_lookups: usize,
-    packages: Option<&BTreeSet<String>>,
+    packages: Option<&QueuedPackageMembership>,
     teams: &TeamMembershipCache,
     discovery: &mut ReviewerDiscovery,
 ) {
@@ -1965,7 +1971,7 @@ fn classify_gitea(
     // summary — see `classify_obs`: only fresh data can drop a
     // row, and the bucketed summary carries the detail target so
     // the stored package is the detail-derived one.
-    if !in_scope(ForgeKind::Gitea, &pull_request.target.repository, packages) {
+    if !in_scope(&pull_request.target.repository, packages) {
         return;
     }
     let mut summary = summary.clone();
@@ -1976,6 +1982,7 @@ fn classify_gitea(
     // pass with neither buckets it nowhere. An unverifiable ask
     // never aborts the scan — a later ask may still name the user.
     let mut unknown: Option<String> = None;
+    let user_identity = ForgeKind::Gitea.normalize_login(user);
     for review in &pull_request.reviews {
         if crate::error::auth_rejection_noted() {
             unknown.get_or_insert_with(|| {
@@ -1990,7 +1997,7 @@ fn classify_gitea(
             continue;
         }
         // Asked of the user by login, folded per the forge's case rule.
-        if ForgeKind::Gitea.logins_equal(&review.reviewer, user) {
+        if ForgeKind::Gitea.login_matches_prepared(&review.reviewer, &user_identity) {
             discovery.bucket_c.push(summary.clone());
             return;
         }
@@ -2023,10 +2030,11 @@ fn classify_gitea(
                         Ok(false) => {}
                         Err(error) => {
                             crate::error::note_geectl_auth_rejection(&error);
+                            let refusal = crate::error::geectl_refusal(&error);
                             unknown.get_or_insert_with(|| {
                                 format!("team membership read failed: {error}")
                             });
-                            if crate::error::auth_rejection_noted() {
+                            if refusal.is_some() || crate::error::auth_rejection_noted() {
                                 break;
                             }
                         }
@@ -2069,7 +2077,7 @@ pub(crate) fn classify_github(
     row: &ReviewRow,
     lookups: &mut usize,
     max_detail_lookups: usize,
-    packages: Option<&BTreeSet<String>>,
+    packages: Option<&QueuedPackageMembership>,
     discovery: &mut ReviewerDiscovery,
 ) {
     // Only open rows classify: the poll lists open pull
@@ -2082,14 +2090,15 @@ pub(crate) fn classify_github(
     // no detail fetch stands between the row and its scope. A
     // target naming no package is kept — it cannot be proven
     // irrelevant, so dropping it would be a silent loss.
-    if !in_scope(ForgeKind::GitHub, &row.target, packages) {
+    if !in_scope(&row.target, packages) {
         return;
     }
+    let user_identity = ForgeKind::GitHub.normalize_login(user);
     // Asked of the user by login, folded per the forge's case rule.
     if row
         .asked_direct
         .iter()
-        .any(|login| ForgeKind::GitHub.logins_equal(login, user))
+        .any(|login| ForgeKind::GitHub.login_matches_prepared(login, &user_identity))
     {
         discovery.bucket_github.push(row.clone());
         return;
@@ -2098,7 +2107,7 @@ pub(crate) fn classify_github(
     if row
         .assignees
         .iter()
-        .any(|assignee| ForgeKind::GitHub.logins_equal(assignee, user))
+        .any(|assignee| ForgeKind::GitHub.login_matches_prepared(assignee, &user_identity))
     {
         discovery.bucket_github.push(row.clone());
         return;
@@ -2160,12 +2169,17 @@ pub(crate) fn classify_github(
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        if matches!(error, crate::sources::SourceError::AuthRejected(_)) {
+                        // The one refusal classification: auth,
+                        // forbidden, rate-limit, and
+                        // not-configured stop the ask loop; only
+                        // auth notes the daemon breaker.
+                        let refusal = error.refusal();
+                        if refusal == Some(crate::sources::Refusal::Auth) {
                             crate::error::note_auth_rejection(error.to_string());
                         }
                         unknown
                             .get_or_insert_with(|| format!("team membership read failed: {error}"));
-                        if crate::error::auth_rejection_noted() {
+                        if refusal.is_some() || crate::error::auth_rejection_noted() {
                             break;
                         }
                     }
@@ -2193,7 +2207,7 @@ pub(crate) fn classify_github(
 pub(crate) fn classify_gitlab(
     user: &str,
     row: &ReviewRow,
-    packages: Option<&BTreeSet<String>>,
+    packages: Option<&QueuedPackageMembership>,
     discovery: &mut ReviewerDiscovery,
 ) {
     // GitLab spells the open state `opened`.
@@ -2203,17 +2217,18 @@ pub(crate) fn classify_gitlab(
     // Scope is decided on the list target — see
     // `classify_github`: only fresh data can drop a row, and the
     // list target is the fresh data here.
-    if !in_scope(ForgeKind::GitLab, &row.target, packages) {
+    if !in_scope(&row.target, packages) {
         return;
     }
+    let user_identity = ForgeKind::GitLab.normalize_login(user);
     if row
         .asked_direct
         .iter()
-        .any(|login| ForgeKind::GitLab.logins_equal(login, user))
+        .any(|login| ForgeKind::GitLab.login_matches_prepared(login, &user_identity))
         || row
             .assignees
             .iter()
-            .any(|assignee| ForgeKind::GitLab.logins_equal(assignee, user))
+            .any(|assignee| ForgeKind::GitLab.login_matches_prepared(assignee, &user_identity))
     {
         discovery.bucket_gitlab.push(row.clone());
     }
@@ -2346,7 +2361,11 @@ impl UpdaterDiscovery {
         // the first reason to every package. Built after the
         // sweep, once every affected package is known.
         let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut lost_warning_index: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
         let mut lost_sources: Vec<String> = Vec::new();
+        let mut lost_source_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut undetermined: Vec<String> = Vec::new();
         let mut covered = Vec::new();
         for package in packages {
@@ -2369,21 +2388,22 @@ impl UpdaterDiscovery {
                     SourceRead::Lost(reason) => {
                         sources.push((name.clone(), SourceState::Lost));
                         lost.push(name.clone());
-                        if !lost_sources.contains(&name) {
+                        if lost_source_seen.insert(name.clone()) {
                             lost_sources.push(name.clone());
                         }
-                        match lost_warnings
-                            .iter_mut()
-                            .find(|(lost, lost_reason, _)| lost == &name && lost_reason == &reason)
-                        {
-                            Some((_, _, packages)) => {
-                                packages.push(package.clone());
+                        match lost_warning_index.get(&(name.clone(), reason.clone())) {
+                            Some(&index) => {
+                                lost_warnings[index].2.push(package.clone());
                             }
-                            None => lost_warnings.push((
-                                name.clone(),
-                                reason.clone(),
-                                vec![package.clone()],
-                            )),
+                            None => {
+                                lost_warning_index
+                                    .insert((name.clone(), reason.clone()), lost_warnings.len());
+                                lost_warnings.push((
+                                    name.clone(),
+                                    reason.clone(),
+                                    vec![package.clone()],
+                                ));
+                            }
                         }
                     }
                 }
@@ -5947,21 +5967,18 @@ mod tests {
         // split, so it is kept, never dropped on a guessed
         // segment — `classify_obs` reads it UNKNOWN.
         let packages: BTreeSet<String> = ["project".to_string()].into_iter().collect();
-        assert!(in_scope(
-            ForgeKind::Obs,
-            "group/sub/project",
-            Some(&packages)
-        ));
-        assert!(in_scope(ForgeKind::Obs, "group/sub/other", Some(&packages)));
+        let scope = QueuedPackageMembership::prepare(ForgeKind::Obs, &packages);
+        assert!(in_scope("group/sub/project", Some(&scope)));
+        assert!(in_scope("group/sub/other", Some(&scope)));
         // A two-segment target reads the package.
-        assert!(in_scope(ForgeKind::Obs, "owner/project", Some(&packages)));
-        assert!(!in_scope(ForgeKind::Obs, "owner/repo", Some(&packages)));
+        assert!(in_scope("owner/project", Some(&scope)));
+        assert!(!in_scope("owner/repo", Some(&scope)));
         // A target naming no package is kept, never dropped.
-        assert!(in_scope(ForgeKind::Obs, "", Some(&packages)));
-        assert!(in_scope(ForgeKind::Obs, "devel:foo", Some(&packages)));
-        assert!(in_scope(ForgeKind::Obs, "group//project", Some(&packages)));
+        assert!(in_scope("", Some(&scope)));
+        assert!(in_scope("devel:foo", Some(&scope)));
+        assert!(in_scope("group//project", Some(&scope)));
         // Unscoped keeps every row.
-        assert!(in_scope(ForgeKind::Obs, "group/sub/other", None));
+        assert!(in_scope("group/sub/other", None));
     }
 
     #[test]
@@ -5969,33 +5986,32 @@ mod tests {
         // A nested GitLab path matches on its project, never
         // bypasses the filter as an unparsable target.
         let packages: BTreeSet<String> = ["project".to_string()].into_iter().collect();
-        assert!(in_scope(
-            ForgeKind::GitLab,
-            "group/sub/project",
-            Some(&packages)
-        ));
-        assert!(!in_scope(
-            ForgeKind::GitLab,
-            "group/sub/other",
-            Some(&packages)
-        ));
+        let scope = QueuedPackageMembership::prepare(ForgeKind::GitLab, &packages);
+        assert!(in_scope("group/sub/project", Some(&scope)));
+        assert!(!in_scope("group/sub/other", Some(&scope)));
         // A two-segment target reads the same as the strict split.
-        assert!(in_scope(
-            ForgeKind::GitLab,
-            "owner/project",
-            Some(&packages)
-        ));
-        assert!(!in_scope(ForgeKind::GitLab, "owner/repo", Some(&packages)));
+        assert!(in_scope("owner/project", Some(&scope)));
+        assert!(!in_scope("owner/repo", Some(&scope)));
         // A target naming no package is kept, never dropped.
-        assert!(in_scope(ForgeKind::GitLab, "", Some(&packages)));
-        assert!(in_scope(ForgeKind::GitLab, "devel:foo", Some(&packages)));
-        assert!(in_scope(
-            ForgeKind::GitLab,
-            "group//project",
-            Some(&packages)
-        ));
+        assert!(in_scope("", Some(&scope)));
+        assert!(in_scope("devel:foo", Some(&scope)));
+        assert!(in_scope("group//project", Some(&scope)));
         // Unscoped keeps every row.
-        assert!(in_scope(ForgeKind::GitLab, "group/sub/other", None));
+        assert!(in_scope("group/sub/other", None));
+    }
+
+    #[test]
+    fn in_scope_folds_package_on_folding_forges_only() {
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let gitea = QueuedPackageMembership::prepare(ForgeKind::Gitea, &packages);
+        let github = QueuedPackageMembership::prepare(ForgeKind::GitHub, &packages);
+        let gitlab = QueuedPackageMembership::prepare(ForgeKind::GitLab, &packages);
+        let obs = QueuedPackageMembership::prepare(ForgeKind::Obs, &packages);
+        assert!(in_scope("openSUSE/Foo", Some(&gitea)));
+        assert!(in_scope("owner/FOO", Some(&github)));
+        assert!(in_scope("group/sub/Foo", Some(&gitlab)));
+        assert!(!in_scope("devel:bar/Foo", Some(&obs)));
+        assert!(!in_scope("openSUSE/bar", Some(&gitea)));
     }
 
     #[test]
@@ -6781,6 +6797,26 @@ mod tests {
         )
     }
 
+    #[test]
+    fn leg_row_state_canonicalizes_prefix_case() {
+        // A legacy capitalised handle prefix is the same
+        // handle, not a malformed row: the prefix is the
+        // forge's name, its case is not identity.
+        let row = review_row(
+            "GitHub:github.com:geckonia/freshcrab#12",
+            "alice",
+            "geckonia/freshcrab",
+            "open",
+            &[],
+            &[],
+            &[],
+        );
+        assert!(matches!(
+            row.leg_row_state(ForgeKind::GitHub),
+            LegRowState::Open
+        ));
+    }
+
     fn github_row(
         author: &str,
         asked_direct: &[&str],
@@ -7041,6 +7077,35 @@ mod tests {
     }
 
     #[test]
+    fn classify_github_team_refusal_stops_ask_loop() {
+        // A forbidden or rate-limited team read stops the ask
+        // loop like an auth rejection: the second team's read
+        // must not present the same token within the same row.
+        for status in [403, 429] {
+            let _ = crate::error::take_auth_rejection();
+            let http = FakeHttpClient::new()
+                .with_status(
+                    "https://api.github.com/orgs/geckonia/teams/team-a/memberships/octocat",
+                    status,
+                    "refused",
+                )
+                .with(
+                    "https://api.github.com/orgs/geckonia/teams/team-b/memberships/octocat",
+                    r#"{"state": "active"}"#,
+                );
+            let source = github_source(&http);
+            let (discovery, lookups) = classify_github_row(
+                &source,
+                &github_row("alice", &[], &["team-a", "team-b"], &[]),
+                10,
+            );
+            assert_eq!(lookups, 1, "status {status}: second team presented");
+            assert!(discovery.bucket_github.is_empty(), "status {status}");
+            assert_eq!(discovery.unknown_items.len(), 1, "status {status}");
+        }
+    }
+
+    #[test]
     fn classify_github_detail_budget_reached_is_unknown() {
         // Past the shared detail budget the membership read is not
         // attempted: the item reads UNKNOWN with the budget reason.
@@ -7162,12 +7227,13 @@ mod tests {
         let mut row = gitlab_row("alice", &["octocat"], &[]);
         row.target = "group/sub/project".to_string();
         let mut discovery = ReviewerDiscovery::default();
-        classify_gitlab("octocat", &row, Some(&packages), &mut discovery);
+        let scope = QueuedPackageMembership::prepare(ForgeKind::GitLab, &packages);
+        classify_gitlab("octocat", &row, Some(&scope), &mut discovery);
         assert_eq!(discovery.bucket_gitlab.len(), 1);
         let mut other = gitlab_row("alice", &["octocat"], &[]);
         other.target = "group/sub/other".to_string();
         let mut discovery = ReviewerDiscovery::default();
-        classify_gitlab("octocat", &other, Some(&packages), &mut discovery);
+        classify_gitlab("octocat", &other, Some(&scope), &mut discovery);
         assert!(discovery.bucket_gitlab.is_empty());
     }
 

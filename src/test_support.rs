@@ -3274,6 +3274,9 @@ pub type ExpandLinkAnswer = (
 pub struct FakeSource {
     search_results: Vec<PullRequestSummary>,
     search_error: Option<GeectlError>,
+    /// A canned error for one numbered search call (1-based):
+    /// a multi-repo search answering, then failing.
+    search_error_on_call: Option<(usize, GeectlError)>,
     /// Canned per-backend search answers, as (backend, answer)
     /// pairs, checked before the default search results: the
     /// discovery tests scope a search to one backend.
@@ -3401,6 +3404,7 @@ impl FakeSource {
         FakeSource {
             search_results,
             search_error: None,
+            search_error_on_call: None,
             search_by_backend: Vec::new(),
             show_answers: Vec::new(),
             show_error: None,
@@ -3621,6 +3625,14 @@ impl FakeSource {
         self
     }
 
+    /// Can an error for the numbered search call (1-based),
+    /// checked before the search results: earlier searches
+    /// answer, that one fails.
+    pub fn with_search_error_on_call(mut self, call: usize, error: GeectlError) -> Self {
+        self.search_error_on_call = Some((call, error));
+        self
+    }
+
     /// Can project-maintainer logins for the project-meta read.
     pub fn with_meta_project_maintainers(mut self, project: &str, logins: Vec<String>) -> Self {
         self.project_maintainers_meta
@@ -3757,6 +3769,11 @@ impl FakeSource {
                     };
                 }
             }
+        }
+        if let Some((call, e)) = &self.search_error_on_call
+            && *call == self.searches.borrow().len()
+        {
+            return Err(GeectlError::new(e.kind(), e.to_string()));
         }
         match &self.search_error {
             Some(e) => Err(GeectlError::new(e.kind(), e.to_string())),

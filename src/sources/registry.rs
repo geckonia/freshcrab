@@ -42,8 +42,8 @@ use crate::sources::gitlab::GitLabSource;
 use crate::sources::jira::JiraSource;
 use crate::sources::redmine::RedmineSource;
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource, ItemKind, PollPage,
-    PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, gitea_handle,
+    ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource, ItemKind, PartialPoll,
+    PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, gitea_handle,
     obs_handle, summary_is_open_on_arm,
 };
 use crate::target::MaintenanceRoute;
@@ -63,22 +63,22 @@ use std::collections::HashSet;
 /// the status view's orphan check both read through it, so a forge
 /// is added once, not in both.
 pub fn forge_instance_label(entry: &ForgeEntry) -> Option<(ForgeKind, String)> {
-    match entry.forge.as_str() {
-        "github" => Some((
+    match entry.kind()? {
+        ForgeKind::GitHub => Some((
             ForgeKind::GitHub,
             ForgeKind::GitHub.normalize_host(&entry.instance),
         )),
-        "gitlab" => Some((
+        ForgeKind::GitLab => Some((
             ForgeKind::GitLab,
             ForgeKind::GitLab.normalize_host(&entry.instance),
         )),
-        "bugwarden" => Some((
+        ForgeKind::Bugwarden => Some((
             ForgeKind::Bugwarden,
             crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
         )),
-        "jira" => Some((ForgeKind::Jira, entry.instance.clone())),
-        "redmine" => Some((ForgeKind::Redmine, entry.instance.clone())),
-        _ => None,
+        ForgeKind::Jira => Some((ForgeKind::Jira, entry.instance.clone())),
+        ForgeKind::Redmine => Some((ForgeKind::Redmine, entry.instance.clone())),
+        ForgeKind::Obs | ForgeKind::Gitea => None,
     }
 }
 
@@ -103,9 +103,13 @@ pub fn forge_instance_labels(config: &Config) -> HashSet<String> {
 /// this cycle instead of reading as a partial list — unless the
 /// read-back failed as NotFound, which is a pull request deleted
 /// between search and read-back: that item is dropped and the poll
-/// stands. A read-back skipped as AuthFailed is a rejected
-/// credential, loud like `map_search_error` reads it: never a
-/// Down skip the other sources poll past. (geectl 0.3.0 reports
+/// stands. A read-back skipped on a refusal keeps its refusal
+/// kind, the one classification (`crate::error::geectl_refusal`)
+/// every sequence reads: AuthFailed is a rejected credential,
+/// loud like `map_search_error` reads it, never a Down skip the
+/// other sources poll past; RateLimited stops the scoped
+/// searches with the answered repos standing; missing
+/// credentials are NotConfigured. (geectl 0.3.0 reports
 /// only NotFound read-backs as skipped items; any other read-back
 /// failure aborts the search, and the OBS arm never produces
 /// them.)
@@ -119,17 +123,42 @@ fn check_search_result(
             "{name} credentials are not configured: geectl skipped the {name} arm"
         )));
     }
-    if result
+    let refusal = result
         .skipped_items
         .iter()
-        .any(|item| item.kind == ErrorKind::AuthFailed)
-    {
-        let reason = format!(
-            "geectl search read-back failed ({:?}): the forge rejected the credentials",
-            ErrorKind::AuthFailed
-        );
-        crate::error::note_auth_rejection(reason.clone());
-        return Err(SourceError::AuthRejected(reason));
+        .filter_map(|item| {
+            crate::error::geectl_refusal(&geectl::error::GeectlError::new(
+                item.kind,
+                item.error.clone(),
+            ))
+        })
+        .min_by_key(|refusal| match refusal {
+            crate::sources::Refusal::Auth => 0,
+            crate::sources::Refusal::RateLimited => 1,
+            crate::sources::Refusal::NotConfigured => 2,
+            crate::sources::Refusal::Forbidden => 3,
+        });
+    match refusal {
+        Some(crate::sources::Refusal::Auth) => {
+            let reason = format!(
+                "geectl search read-back failed ({:?}): the forge rejected the credentials",
+                ErrorKind::AuthFailed
+            );
+            crate::error::note_auth_rejection(reason.clone());
+            return Err(SourceError::AuthRejected(reason));
+        }
+        Some(crate::sources::Refusal::RateLimited) => {
+            return Err(SourceError::RateLimited(format!(
+                "geectl search read-back failed ({:?}): rate limit reached",
+                ErrorKind::RateLimited
+            )));
+        }
+        Some(crate::sources::Refusal::NotConfigured) => {
+            return Err(SourceError::NotConfigured(format!(
+                "geectl search read-back failed: {name} credentials are not configured"
+            )));
+        }
+        Some(crate::sources::Refusal::Forbidden) | None => {}
     }
     let unread: Vec<_> = result
         .skipped_items
@@ -203,22 +232,14 @@ fn summaries_to_page(
     instance: &str,
     scope: &PollScope,
 ) -> PollPage {
-    // The dedup key folds Gitea owner/repo case: those logins
-    // fold, so a case-variant reference is the same identity.
-    let key = |summary: &PullRequestSummary| match &summary.reference {
-        PullRequestRef::Obs(id) => format!("obs:{id}"),
-        PullRequestRef::Gitea {
-            owner,
-            repo,
-            number,
-        } => format!(
-            "gitea:{}/{}#{number}",
-            owner.to_lowercase(),
-            repo.to_lowercase()
-        ),
+    // The dedup key is the reference identity: a
+    // case-variant Gitea reference is the same identity.
+    let key = |summary: &PullRequestSummary| {
+        crate::ident::identity_reference(&summary.reference.to_string())
     };
     // The shared RowDedup rule, not a local copy: a repeat
     // truncates and drops only when a copy is already kept.
+    let prepared_scope = scope.prepare(forge);
     let mut dedup: RowDedup<String> = RowDedup::new();
     let mut truncated = false;
     let mut items: Vec<SourceItem> = Vec::new();
@@ -233,7 +254,7 @@ fn summaries_to_page(
         }
         // Scope before construction: a rejected row clones
         // none of its fields into an item nobody keeps.
-        if !scope.admits(&summary.target.repository) {
+        if !prepared_scope.admits(&summary.target.repository) {
             continue;
         }
         let Some(item) = summary_to_item(summary, forge, instance) else {
@@ -251,6 +272,48 @@ fn summaries_to_page(
         None => items,
     };
     PollPage { items, truncated }
+}
+
+/// Run the Gitea arm's scoped searches, one per repo scope,
+/// under the shared partial-failure rule (`PartialPoll`): a
+/// repo whose search fails does not discard the repos that
+/// answered — their summaries stand and the page truncates,
+/// the same isolation review discovery keeps between its
+/// repo searches. A credential refusal stops the sequence at
+/// once: it is never re-presented to the next repo. When no
+/// search answered, the first failure stands as the poll's
+/// error, so a down arm still reads down, never as an empty
+/// page.
+fn collect_gitea_searches(
+    repos: Vec<Option<(String, String)>>,
+    mut search: impl FnMut(Option<(String, String)>) -> Result<Vec<PullRequestSummary>, SourceError>,
+) -> Result<(Vec<PullRequestSummary>, bool), SourceError> {
+    let mut summaries: Vec<PullRequestSummary> = Vec::new();
+    let mut partial = PartialPoll::new();
+    for repo in repos {
+        match search(repo.clone()) {
+            Ok(found) => {
+                partial.note_answered();
+                summaries.extend(found);
+            }
+            Err(error) => {
+                let scope = repo
+                    .as_ref()
+                    .map(|(owner, name)| format!("{owner}/{name}"))
+                    .unwrap_or_else(|| "global".to_string());
+                eprintln!(
+                    "gitea poll: search for {} failed ({error})",
+                    strip_newlines(&scope)
+                );
+                if !partial.note_failure(error)? {
+                    break;
+                }
+            }
+        }
+    }
+    let truncated = partial.truncated();
+    partial.finish()?;
+    Ok((summaries, truncated))
 }
 
 /// The OBS source: open submit requests via geectl's library.
@@ -289,6 +352,9 @@ impl ForgeSource for ObsSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        if scope.admit_none {
+            return Ok(PollPage::empty());
+        }
         let query = PullRequestSearch {
             backend: Some(PullRequestBackend::Obs),
             states: vec![PullRequestStatus::Open],
@@ -341,19 +407,42 @@ impl ForgeSource for GiteaSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
-        let query = PullRequestSearch {
-            backend: Some(PullRequestBackend::Gitea),
-            states: vec![PullRequestStatus::Open],
-            ..Default::default()
+        // A named scope scopes the search to its Gitea
+        // `owner/repo` entries: the global search has no
+        // bounded result set and fails `search_too_broad` on a
+        // busy instance, while the scope filter would drop
+        // everything outside the named repos anyway. A scope
+        // naming only OBS-shaped entries admits no Gitea
+        // target, so it searches nothing. The broad default
+        // (no repositories named) keeps the global search.
+        let repos: Vec<Option<(String, String)>> = if scope.admit_none {
+            // Admits nothing: no search.
+            Vec::new()
+        } else if scope.repositories.is_empty() {
+            vec![None]
+        } else {
+            crate::ident::gitea_search_repos(scope.repositories.iter().map(String::as_str))
+                .into_iter()
+                .map(Some)
+                .collect()
         };
-        let result = self.client.search(&query).map_err(map_search_error)?;
-        check_search_result(&result, PullRequestBackend::Gitea, "Gitea")?;
-        Ok(summaries_to_page(
-            &result.summaries,
-            ForgeKind::Gitea,
-            &self.instance,
-            scope,
-        ))
+        if repos.is_empty() {
+            return Ok(PollPage::empty());
+        }
+        let (summaries, search_truncated) = collect_gitea_searches(repos, |repo| {
+            let query = PullRequestSearch {
+                backend: Some(PullRequestBackend::Gitea),
+                states: vec![PullRequestStatus::Open],
+                repo,
+                ..Default::default()
+            };
+            let result = self.client.search(&query).map_err(map_search_error)?;
+            check_search_result(&result, PullRequestBackend::Gitea, "Gitea")?;
+            Ok(result.summaries)
+        })?;
+        let mut page = summaries_to_page(&summaries, ForgeKind::Gitea, &self.instance, scope);
+        page.truncated = page.truncated || search_truncated;
+        Ok(page)
     }
 }
 
@@ -639,11 +728,17 @@ impl<'a> SourceRegistry<'a> {
                         },
                     });
                 }
-                Err(SourceError::Down(reason)) => outcomes.push(ForgePoll {
-                    forge: description.kind,
-                    instance: description.instance,
-                    outcome: PollOutcome::SkippedDown { reason },
-                }),
+                // A rate limit that escapes the poll (no unit
+                // answered) records as a down skip, like Down:
+                // the quota is this forge's, the other forges
+                // still poll.
+                Err(SourceError::Down(reason) | SourceError::RateLimited(reason)) => {
+                    outcomes.push(ForgePoll {
+                        forge: description.kind,
+                        instance: description.instance,
+                        outcome: PollOutcome::SkippedDown { reason },
+                    })
+                }
                 Err(SourceError::NotConfigured(reason)) => outcomes.push(ForgePoll {
                     forge: description.kind,
                     instance: description.instance,
@@ -741,7 +836,7 @@ pub fn build_registry<'a>(
     // same as the client dedupe above.
     let mut seen_hosts: HashSet<(ForgeKind, String)> = HashSet::new();
     for entry in &config.forges {
-        let Ok(kind) = entry.forge.parse::<ForgeKind>() else {
+        let Some(kind) = entry.kind() else {
             // The config parser rejects unknown forge names at load,
             // so this is unreachable for a loaded config; skip
             // defensively rather than panicking the poll cycle.
@@ -1747,6 +1842,139 @@ mod tests {
                 PollOutcome::SkippedNotConfigured { .. }
             ));
         }
+    }
+
+    #[test]
+    fn gitea_scoped_search_failure_keeps_the_repos_that_answered() {
+        // One watched repo's search failing (renamed, deleted,
+        // too broad) must not discard the other repos' rows:
+        // they stand, the page truncates, and only an arm where
+        // no search answered reads as the failure. An auth
+        // rejection stops the sequence — the credential is
+        // never re-presented to the next repo.
+        let repos = vec![
+            Some(("openSUSE".to_string(), "foo".to_string())),
+            Some(("openSUSE".to_string(), "gone".to_string())),
+            Some(("openSUSE".to_string(), "bar".to_string())),
+        ];
+        let (summaries, truncated) = collect_gitea_searches(repos.clone(), |repo| {
+            let (_, name) = repo.unwrap();
+            if name == "gone" {
+                return Err(SourceError::Down("search failed".to_string()));
+            }
+            Ok(vec![summary(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: name.clone(),
+                    number: 1,
+                },
+                PullRequestStatus::Open,
+                &format!("openSUSE/{name}"),
+            )])
+        })
+        .unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert!(truncated);
+
+        let err = collect_gitea_searches(repos.clone(), |_| {
+            Err(SourceError::Down("search failed".to_string()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, SourceError::Down(_)));
+
+        let mut presented = 0;
+        let err = collect_gitea_searches(repos, |_| {
+            presented += 1;
+            Err(SourceError::AuthRejected("bad token".to_string()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, SourceError::AuthRejected(_)));
+        assert_eq!(presented, 1, "rejected credential re-presented");
+    }
+
+    #[test]
+    fn gitea_scoped_search_forbidden_stops_the_sequence() {
+        // A forbidden is a credential refusal like an auth
+        // rejection (the registry reads it loud when it escapes
+        // the poll): the sequence stops and the credential is
+        // never re-presented to the next repo, instead of the
+        // failure truncating past and the next repo answering
+        // over it.
+        let repos = vec![
+            Some(("openSUSE".to_string(), "foo".to_string())),
+            Some(("openSUSE".to_string(), "bar".to_string())),
+        ];
+        let mut presented = 0;
+        let err = collect_gitea_searches(repos, |_| {
+            presented += 1;
+            Err(SourceError::Forbidden("no access".to_string()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, SourceError::Forbidden(_)));
+        assert_eq!(presented, 1, "refused credential re-presented");
+    }
+
+    #[test]
+    fn gitea_scoped_search_rate_limit_stops_the_sequence() {
+        // A geectl RateLimited search (the map_search_error arm,
+        // not a keyed-source string) stops the scoped searches:
+        // the repo that answered stands truncated and the next
+        // repo search never presents against the exhausted quota.
+        let repos = vec![
+            Some(("openSUSE".to_string(), "foo".to_string())),
+            Some(("openSUSE".to_string(), "bar".to_string())),
+            Some(("openSUSE".to_string(), "baz".to_string())),
+        ];
+        let mut presented = 0;
+        let (summaries, truncated) = collect_gitea_searches(repos, |repo| {
+            presented += 1;
+            let (_, name) = repo.unwrap();
+            if name == "bar" {
+                return Err(map_search_error(geectl::error::GeectlError::new(
+                    ErrorKind::RateLimited,
+                    "http status: 429",
+                )));
+            }
+            Ok(vec![summary(
+                PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: name.clone(),
+                    number: 1,
+                },
+                PullRequestStatus::Open,
+                &format!("openSUSE/{name}"),
+            )])
+        })
+        .unwrap();
+        assert_eq!(presented, 2, "rate-limited credential re-presented");
+        assert_eq!(summaries.len(), 1);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn gitea_poll_scopes_a_named_scope_and_skips_an_obs_only_scope() {
+        // No Gitea client behind the source: a search that ran
+        // would error, so an Ok empty page proves no search
+        // ran, and an Err proves the repo-scoped search did.
+        let client = PullRequestClient::new(None, None);
+        let source = GiteaSource::new(&client, "default");
+        let obs_only = PollScope {
+            repositories: vec!["devel:foo/foo".to_string()],
+            limit: None,
+            admit_none: false,
+        };
+        let page = source.poll(&obs_only).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated, "searched nothing, never complete");
+        let named = PollScope {
+            repositories: vec!["openSUSE/foo".to_string()],
+            limit: None,
+            admit_none: false,
+        };
+        assert!(source.poll(&named).is_err());
+        let admit_none = PollScope::listed(&[]);
+        let page = source.poll(&admit_none).unwrap();
+        assert!(page.items.is_empty());
     }
 
     #[test]

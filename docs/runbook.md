@@ -906,8 +906,8 @@ configured projects: `health: configured` when the selection and
 the credential are configured — a config check only, not a
 reachability probe, so a down instance still reads `configured`
 — otherwise `health: not configured` with the first missing
-piece (search, projects, assignees, base URL, credential, in
-that order).
+piece (the `jira` entry in `forges`, then search, projects,
+assignees, base URL, credential, in that order).
 
 ## Redmine tasks
 
@@ -948,8 +948,8 @@ them.
 configured assignee ids: `health: configured` when the
 selection and the key are configured — a config check only,
 not a reachability probe — otherwise `health: not configured`
-with the first missing piece (assignees, base URL, key, in
-that order).
+with the first missing piece (the `redmine` entry in
+`forges`, then assignees, base URL, key, in that order).
 
 ## GitHub and GitLab discovery
 

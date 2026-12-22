@@ -103,10 +103,14 @@ use crate::api_dto::{
 };
 mod update_check;
 pub use crate::api_dto::{ActivityStats, DayActivity};
-use crate::config::{Config, Priority, load_config, set_priority_override, valid_override_handle};
+use crate::config::{
+    Config, PreparedPriorityOverrides, Priority, load_config, set_priority_override,
+    valid_override_handle,
+};
 use crate::daemon::{PollAttempt, PollState, effective_dry_run};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
+use crate::ident::identity_reference;
 use crate::metrics::Metrics;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
@@ -3232,9 +3236,10 @@ fn priority_default_for(
         .find(|entry| entry.package == handle)
         .map(|entry| entry.kind.default_priority())
         .or_else(|| {
+            let identity = identity_reference(handle);
             reviews
                 .iter()
-                .find(|record| record.reference == handle)
+                .find(|record| identity_reference(&record.reference) == identity)
                 .map(|record| {
                     if record.hotfix {
                         Priority::Hotfix
@@ -4070,11 +4075,15 @@ pub fn item_from_query<'a>(
         }
         "review" => {
             let reference = get("ref").ok_or(ItemLookupError::BadRequest)?;
+            let identity = identity_reference(reference);
             let matches: Vec<&ReviewRecord> = snapshot
                 .reviews
                 .iter()
                 .filter(|record| {
-                    record.reference == reference
+                    // A folding-forge reference spelled in
+                    // another case names the stored record;
+                    // OBS references stay exact.
+                    identity_reference(&record.reference) == identity
                         && instance.is_none_or(|pin| record.instance == pin)
                 })
                 .collect();
@@ -4412,9 +4421,14 @@ fn remaining_secs(until: Option<&str>, now: u64) -> Option<u64> {
 /// stale after the take still shows fresh against it. The ask
 /// reads only while the entry waits on a human: a handoff record
 /// on another status is fix-work routing, not an open question.
-fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now: u64) -> QueueRow {
+fn entry_row(
+    entry: &QueueEntry,
+    snapshot: &QueueSnapshot,
+    overrides: &PreparedPriorityOverrides,
+    now: u64,
+) -> QueueRow {
     let (priority, overridden) =
-        config.effective_priority_with_override(&entry.package, entry.kind.default_priority());
+        overrides.effective_with_override(&entry.package, entry.kind.default_priority());
     QueueRow {
         handle: entry.package.clone(),
         entry_index: None,
@@ -4450,14 +4464,17 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
 /// One review record as a dashboard row. A record's default
 /// priority is hotfix when flagged hotfix, routine otherwise —
 /// records carry no update kind to derive one from.
-pub fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
+pub fn record_row(
+    record: &ReviewRecord,
+    overrides: &PreparedPriorityOverrides,
+    now: u64,
+) -> QueueRow {
     let default = if record.hotfix {
         Priority::Hotfix
     } else {
         Priority::Routine
     };
-    let (priority, overridden) =
-        config.effective_priority_with_override(&record.reference, default);
+    let (priority, overridden) = overrides.effective_with_override(&record.reference, default);
     QueueRow {
         handle: record.reference.clone(),
         entry_index: None,
@@ -4544,6 +4561,8 @@ pub fn dashboard_rows(
     query: &ListQuery,
     now: u64,
 ) -> Vec<QueueRow> {
+    // Overrides prepared once for every row this render builds.
+    let overrides = config.prepare_priority_overrides();
     let mut rows: Vec<QueueRow> = snapshot
         .entries
         .iter()
@@ -4551,14 +4570,14 @@ pub fn dashboard_rows(
         .filter(|(_, entry)| list_day_matches_entry(entry, query))
         .map(|(index, entry)| QueueRow {
             entry_index: Some(index),
-            ..entry_row(entry, snapshot, config, now)
+            ..entry_row(entry, snapshot, &overrides, now)
         })
         .chain(
             snapshot
                 .reviews
                 .iter()
                 .filter(|record| list_day_matches_record(record, query))
-                .map(|record| record_row(record, config, now)),
+                .map(|record| record_row(record, &overrides, now)),
         )
         .collect();
     // Lowercase the search needle once, not once per row.
@@ -4592,12 +4611,14 @@ pub fn dashboard_rows(
 
 pub fn apply_status_and_sort(rows: &mut Vec<QueueRow>, query: &ListQuery) {
     rows.retain(|row| matches_status(row, query));
-    rows.sort_by(|a, b| {
-        a.priority
-            .rank()
-            .cmp(&b.priority.rank())
-            .then_with(|| updated_at_secs(&a.updated_at).cmp(&updated_at_secs(&b.updated_at)))
-            .then_with(|| a.handle.cmp(&b.handle))
+    // The key parses `updated_at` once per row, never once
+    // per comparison.
+    rows.sort_by_cached_key(|row| {
+        (
+            row.priority.rank(),
+            updated_at_secs(&row.updated_at),
+            row.handle.clone(),
+        )
     });
 }
 
@@ -12787,14 +12808,19 @@ mod tests {
         let mut working = test_entry("working", UpdateKind::Routine);
         working.status = "in_progress".to_string();
         working.lock = Some(ItemLock::new("worker-1", now));
-        let row = entry_row(&working, &snapshot, &config, now);
+        let row = entry_row(
+            &working,
+            &snapshot,
+            &config.prepare_priority_overrides(),
+            now,
+        );
         assert_eq!(row.phase, "updating");
         assert!(!row.stale);
         assert_eq!(row.ask, None);
         let mut stale = test_entry("stale", UpdateKind::Routine);
         stale.status = "in_progress".to_string();
         stale.lock = Some(ItemLock::new("worker-1", now - 3600));
-        let row = entry_row(&stale, &snapshot, &config, now);
+        let row = entry_row(&stale, &snapshot, &config.prepare_priority_overrides(), now);
         assert_eq!(row.phase, "updating");
         assert!(row.stale);
         let mut waiting = test_entry("waiting", UpdateKind::Routine);
@@ -12813,7 +12839,12 @@ mod tests {
             )
             .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
         );
-        let row = entry_row(&waiting, &snapshot, &config, now);
+        let row = entry_row(
+            &waiting,
+            &snapshot,
+            &config.prepare_priority_overrides(),
+            now,
+        );
         assert_eq!(row.phase, "waiting-user");
         assert!(!row.stale);
         assert_eq!(row.ask.as_deref(), Some("which path?"));
@@ -12834,18 +12865,28 @@ mod tests {
             )
             .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
         );
-        let row = entry_row(&routing, &snapshot, &config, now);
+        let row = entry_row(
+            &routing,
+            &snapshot,
+            &config.prepare_priority_overrides(),
+            now,
+        );
         assert_eq!(row.phase, "queued");
         assert_eq!(row.ask, None);
         // Skipped work is off the board: a done entry without an
         // SR projects as no phase, never queued.
         let mut skipped = test_entry("skipped", UpdateKind::Routine);
         skipped.status = "done".to_string();
-        let row = entry_row(&skipped, &snapshot, &config, now);
+        let row = entry_row(
+            &skipped,
+            &snapshot,
+            &config.prepare_priority_overrides(),
+            now,
+        );
         assert_eq!(row.phase, "");
         assert_eq!(row.state, "done");
         let record = test_record("obs:9", "default");
-        let row = record_row(&record, &config, now_unix());
+        let row = record_row(&record, &config.prepare_priority_overrides(), now_unix());
         assert_eq!(row.phase, "");
         assert!(!row.stale);
         assert_eq!(row.ask, None);
@@ -15816,6 +15857,31 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn review_item_lookup_folds_folding_forge_references() {
+        // A Gitea/GitHub reference spelled in another case
+        // names the stored record; the priority default
+        // lookup reads the same identity.
+        let mut snapshot = canned_snapshot();
+        snapshot
+            .reviews
+            .push(test_record("gitea:openSUSE/Foo#7", "api"));
+        let item = item_from_query(
+            &snapshot,
+            &parse_query("kind=review&ref=gitea:opensuse/foo%237&instance=api"),
+        )
+        .unwrap()
+        .unwrap();
+        let Item::Reviewer(record) = item else {
+            panic!("reviewer item");
+        };
+        assert_eq!(record.reference, "gitea:openSUSE/Foo#7");
+        assert_eq!(
+            priority_default_for("gitea:OPENSUSE/FOO#7", &snapshot.entries, &snapshot.reviews),
+            Some(Priority::Routine)
+        );
     }
 
     #[test]

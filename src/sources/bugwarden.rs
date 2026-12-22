@@ -32,9 +32,9 @@ use crate::collectors::encode_query;
 use crate::error::{BUGZILLA_AUTH_MARKER, map_keyed_error};
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollLedger, PollPage,
-    PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, bugzilla_handle,
-    parse_failure_description, row_admission,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PartialPoll, PollLedger,
+    PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem,
+    bugzilla_handle, parse_failure_description, row_admission,
 };
 use serde::Deserialize;
 
@@ -339,6 +339,11 @@ impl ForgeSource for BugwardenSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        // The admit-nothing guard runs first, configured or
+        // not: no credential presented, empty truncated page.
+        if scope.admit_none {
+            return Ok(PollPage::empty());
+        }
         if self.search.trim().is_empty() {
             return Err(SourceError::NotConfigured(
                 "no bugzilla_search configured".to_string(),
@@ -364,14 +369,38 @@ impl ForgeSource for BugwardenSource<'_> {
         // pages: a narrow scope over a huge result set must not turn
         // one poll into an unbounded sweep, and hitting the cap
         // reports truncated (more may exist).
+        let prepared_scope = scope.prepare(ForgeKind::Bugwarden);
+        // Assignee emails prepared once, lowercased: the match
+        // is case-insensitive, decided by set membership per
+        // bug instead of re-scanning the configured list.
+        let assignees: std::collections::HashSet<String> = self
+            .assignees
+            .iter()
+            .map(|email| email.to_ascii_lowercase())
+            .collect();
         let mut ledger = PollLedger::new(scope);
         let page_size = ledger.probe_page_size(u32::MAX);
         let mut items: Vec<SourceItem> = Vec::new();
         let mut dedup: RowDedup<u64> = RowDedup::new();
         let mut offset: u32 = 0;
         let mut pages = 0;
+        // The shared partial-failure rule: a later page
+        // failing keeps the pages that answered (truncated);
+        // the first page failing reads as the failure.
+        let mut partial = PartialPoll::new();
         loop {
-            let bugs = self.fetch_page(offset, page_size)?;
+            let bugs = match self.fetch_page(offset, page_size) {
+                Ok(bugs) => {
+                    partial.note_answered();
+                    bugs
+                }
+                Err(error) => {
+                    eprintln!("bugwarden: search page at offset {offset} failed ({error})");
+                    ledger.note_truncated();
+                    partial.note_failure(error)?;
+                    break;
+                }
+            };
             pages += 1;
             let exhausted = bugs.len() < page_size as usize;
             for bug in bugs {
@@ -403,7 +432,7 @@ impl ForgeSource for BugwardenSource<'_> {
                 if dedup.observe(&bug.id, &mut ledger.truncated) == RowVerdict::DropKeptRepeat {
                     continue;
                 }
-                if !scope.admits(&target) {
+                if !prepared_scope.admits(&target) {
                     continue;
                 }
                 // Assignee-only: only bugs assigned
@@ -412,11 +441,7 @@ impl ForgeSource for BugwardenSource<'_> {
                 // and never match; the match is case-insensitive
                 // — Bugzilla emails are matched as addresses,
                 // not as exact strings.
-                if !self
-                    .assignees
-                    .iter()
-                    .any(|email| email.eq_ignore_ascii_case(&bug.assigned_to))
-                {
+                if !assignees.contains(&bug.assigned_to.to_ascii_lowercase()) {
                     continue;
                 }
                 // Status backstop: only bugs in
@@ -471,6 +496,7 @@ impl ForgeSource for BugwardenSource<'_> {
             }
             offset = offset.saturating_add(page_size);
         }
+        partial.finish()?;
         Ok(ledger.finish_capped(items))
     }
 }
@@ -493,6 +519,53 @@ mod tests {
             "alice@example.com".to_string(),
             "bob@example.com".to_string(),
         ]
+    }
+
+    #[test]
+    fn poll_page_failure_keeps_pages_that_answered() {
+        // A later page failing does not discard the pages that
+        // answered: their rows stand and the page truncates.
+        // The first page failing reads as the failure.
+        let search = "foo";
+        let scope = PollScope {
+            limit: Some(1),
+            ..PollScope::default()
+        };
+        let body = r#"{"bugs": [
+            {"id": 7, "summary": "mine", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 8, "summary": "theirs", "status": "CONFIRMED", "creator": "mallory@example.com", "assigned_to": "mallory@example.com", "product": "p", "component": "c"}
+        ]}"#;
+        let http = FakeHttpClient::new()
+            .with(&search_url(search, &assignees(), 2), body)
+            .with_status(
+                &format!("{}&offset=2", search_url(search, &assignees(), 2)),
+                500,
+                "boom",
+            );
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let page = source.poll(&scope).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
+
+        let http =
+            FakeHttpClient::new().with_status(&search_url(search, &assignees(), 2), 500, "boom");
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        assert!(matches!(source.poll(&scope), Err(SourceError::Down(_))));
+    }
+
+    #[test]
+    fn poll_admit_none_searches_nothing() {
+        let http = FakeHttpClient::new();
+        let source = BugwardenSource::new(&http, "foo", &assignees(), None);
+        let page = source.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated, "admit-nothing never reads complete");
+        assert!(http.gets().is_empty());
+        let unconfigured = BugwardenSource::new(&http, "", &[], None);
+        let page = unconfigured.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+        assert!(http.gets().is_empty());
     }
 
     #[test]

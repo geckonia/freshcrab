@@ -218,17 +218,58 @@ impl Queue {
     }
 
     pub(crate) fn retry_watched(&self, config: &crate::config::Config, package: &str) -> bool {
-        config.watched(package)
+        self.retry_watched_prepared(
+            &config.prepare_scope(crate::sources::ForgeKind::Obs),
+            config,
+            package,
+        )
+    }
+
+    /// `retry_watched` on a prepared OBS scope: the dispatch
+    /// scan asks per entry, never re-scanning the configured
+    /// lists.
+    pub(crate) fn retry_watched_prepared(
+        &self,
+        scope: &crate::config::PreparedWatchScope,
+        config: &crate::config::Config,
+        package: &str,
+    ) -> bool {
+        scope.watched(package)
             && (config.watch_all_packages
                 || !config.packages.is_empty()
                 || self.retry_scope.contains(package))
     }
 
     pub(super) fn retry_filing_blocked(&self, entry: &QueueEntry) -> bool {
+        self.retry_filing_blocked_by(entry, |pred| {
+            self.entries
+                .iter()
+                .any(|other| other.package == entry.package && pred(other))
+        })
+    }
+
+    /// `retry_filing_blocked` on a prepared by-package entry
+    /// index: the dispatch scan asks per retried-cancellation
+    /// entry, never re-scanning every entry per entry.
+    pub(super) fn retry_filing_blocked_indexed(
+        &self,
+        entry: &QueueEntry,
+        entries: &EntryIndex,
+    ) -> bool {
+        self.retry_filing_blocked_by(entry, |pred| {
+            entries.any_for_package(self, &entry.package, pred)
+        })
+    }
+
+    fn retry_filing_blocked_by(
+        &self,
+        entry: &QueueEntry,
+        any_for_package: impl FnOnce(&dyn Fn(&QueueEntry) -> bool) -> bool,
+    ) -> bool {
         entry.filed_filing.as_ref().is_some_and(|f| {
             self.submission_baseline()
                 .is_some_and(|b| b.filing_unresolved(&f.instance, &f.sr_id))
-        }) || self.entries.iter().any(|other| {
+        }) || any_for_package(&|other: &QueueEntry| {
             other.matches_work_item(&entry.package, &entry.instance)
                 && other.declined_filing.as_ref().is_some_and(|d| {
                     compare_evr(&d.upstream_version, &entry.upstream_version) == Ordering::Equal

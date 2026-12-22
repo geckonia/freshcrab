@@ -78,9 +78,9 @@ use crate::hygiene::is_branch_of;
 use crate::ident::split_repository;
 use crate::obs_gateway::{FilingError, ObsGateway};
 use crate::queue::{
-    DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
-    VerdictProof, graduation_releases, instance_key, intent_escalates_on_reconcile, now_iso,
-    now_unix, testing_hold_withholds,
+    DecisionRecord, EntryIndex, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue,
+    QueueEntry, ReviewIndex, VerdictProof, graduation_releases, instance_key,
+    intent_escalates_on_reconcile, now_iso, now_unix, testing_hold_withholds,
 };
 use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_forward_intent};
 use crate::scope::{ValidationContext, specified_repository};
@@ -426,6 +426,7 @@ enum FileOutcome {
 #[allow(clippy::too_many_arguments)]
 fn record_direct_filed(
     queue: &mut Queue,
+    entries: &mut EntryIndex,
     gateway: &dyn ObsGateway,
     package: &str,
     instance: &str,
@@ -484,8 +485,9 @@ fn record_direct_filed(
                     .is_ok_and(|route| route.url == target.url)
             })
             .map_or(instance, |r| r.alias.as_str());
-        if let Some(at) = queue
-            .find_for(package, instance)
+        entries.refresh(queue);
+        if let Some(at) = entries
+            .get(queue, package, instance)
             .and_then(|e| e.filed_at.as_deref())
             .and_then(|s| s.parse().ok())
         {
@@ -539,21 +541,23 @@ fn run_direct_filings(
                 .map(|filing| (entry.package.clone(), entry.instance.clone(), filing))
         })
         .collect();
+    // Entry scope and the entry index prepared once: the
+    // loop asks per filing, never re-scanning every entry
+    // per filing. The index refreshes per filing so entries
+    // appended mid-loop index instead of scanning.
+    let entry_scope = crate::queue::PreparedEntryScope::new(config).with_queue(queue);
+    let mut entries = EntryIndex::prepare(queue);
     for (package, instance, filing) in pending {
         if crate::error::auth_rejection_noted() {
             break;
         }
-        let Some(entry) = queue
-            .entries()
-            .iter()
-            .find(|entry| entry.matches_identity(&package, &instance))
-            .cloned()
-        else {
+        entries.refresh(queue);
+        let Some(entry) = entries.get(queue, &package, &instance).cloned() else {
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             continue;
         };
         // A deferred filing can outlive the scope that admitted its worker.
-        if !queue.watches_entry_with_gateway(config, &entry, membership, Some(gateway)) {
+        if !entry_scope.watches(queue, &entry, membership, Some(gateway)) {
             queue.release_sr_slot(&entry);
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
@@ -723,6 +727,7 @@ fn run_direct_filings(
                 });
                 record_direct_filed(
                     queue,
+                    &mut entries,
                     gateway,
                     &package,
                     &instance,
@@ -783,6 +788,7 @@ fn run_direct_filings(
                 if let Some(id) = &filed_id {
                     record_direct_filed(
                         queue,
+                        &mut entries,
                         gateway,
                         &package,
                         &instance,
@@ -961,10 +967,9 @@ fn run_direct_filings(
                 // owns it. No hour backoff: a nit is not a
                 // transient failure, and the backoff would stall
                 // the fix loop for an hour per nit round.
-                let entry = queue
-                    .entries()
-                    .iter()
-                    .find(|entry| entry.matches_identity(&package, &instance))
+                entries.refresh(queue);
+                let entry = entries
+                    .get(queue, &package, &instance)
                     .cloned()
                     .unwrap_or(entry);
                 let evidence = entry
@@ -1041,13 +1046,16 @@ fn run_direct_filings(
                 crate::error::note_geectl_auth_rejection(&error);
                 // The forward pass won't run, and rejected credentials cannot resolve aliases.
                 if testing && dry_run.live() {
+                    let mut reviews = ReviewIndex::prepare(queue);
+                    let scope = config.prepare_scope(ForgeKind::Obs);
+                    let facts = ForwardMembershipFacts::prepare(config, &scope, membership);
                     for candidate in all_forward_candidates(queue) {
                         if let Some(record) =
-                            queue.find_review_mut(&candidate.instance, &candidate.reference)
+                            reviews.get_mut(queue, &candidate.instance, &candidate.reference)
                         {
                             let target =
                                 format!("{}/{}", candidate.devel_project, candidate.package);
-                            hold_unresolved_forward(record, config, &target, membership);
+                            hold_unresolved_forward(record, &scope, &facts, &target, membership);
                         }
                     }
                 }
@@ -2865,6 +2873,7 @@ impl ForwardCandidate {
     fn resolve_destination(
         &mut self,
         queue: &Queue,
+        reviews: &ReviewIndex,
         gateway: &dyn ObsGateway,
     ) -> Result<ForwardMapping, GeectlError> {
         let names = gateway.factory_packages_for_devel(&self.devel_project, &self.package)?;
@@ -2887,8 +2896,8 @@ impl ForwardCandidate {
             self.factory_package.clone_from(name);
             self.mapping = MappingCheck::Confirmed;
         } else {
-            let previously_renamed = queue
-                .find_review(&self.instance, &self.reference)
+            let previously_renamed = reviews
+                .get(queue, &self.instance, &self.reference)
                 .is_some_and(|r| {
                     r.testing_factory_package
                         .iter()
@@ -3450,12 +3459,13 @@ fn stranded_or_landed(
     }
     // An explicit devel mapping supersedes a same-named candidate.
     let devel = gateway.devel_project(FACTORY_PROJECT, &entry.package)?;
+    let reviews = ReviewIndex::prepare(queue);
     for mut candidate in candidates {
         if !candidate.matches_devel(&entry.package, devel.as_ref()) {
             continue;
         }
         if !matches!(
-            candidate.resolve_destination(queue, gateway)?,
+            candidate.resolve_destination(queue, &reviews, gateway)?,
             ForwardMapping::Resolved
         ) || candidate.factory_package != entry.package
         {
@@ -3499,6 +3509,7 @@ fn forward_target_supported(gateway: &dyn ObsGateway, instance: &str) -> bool {
 /// graduation to consult, so the hold applies.
 fn forward_released_by_graduation(
     queue: &Queue,
+    entries: &EntryIndex,
     record: &ReviewRecord,
     filing_instance: Option<&str>,
 ) -> bool {
@@ -3518,9 +3529,9 @@ fn forward_released_by_graduation(
     // another instance's graduation must not release it. With
     // no filing instance known, `default` is the fallback, as
     // before: the literal was the filing instance then.
-    let entry = queue.find_for(package, &record.instance).or_else(|| {
+    let entry = entries.get(queue, package, &record.instance).or_else(|| {
         if record.instance == filing_instance.unwrap_or("default") {
-            queue.find_for(package, "")
+            entries.get(queue, package, "")
         } else {
             None
         }
@@ -3539,17 +3550,82 @@ fn all_forward_candidates(queue: &Queue) -> Vec<ForwardCandidate> {
         .collect()
 }
 
+/// The membership facts `hold_unresolved_forward` reads,
+/// prepared once per run, so the per-candidate check is O(1)
+/// and never scans the membership or the configured list.
+/// Each fact is about a bare name — non-empty, no slash —
+/// because the bound package a forward resolves through is a
+/// bare package name: an empty or slash-containing name is
+/// never eligible, the same shape `repository_in_scope`
+/// refuses for a bound package.
+struct ForwardMembershipFacts {
+    /// Some member name is bare and unexcluded.
+    has_bare_unexcluded_member: bool,
+    /// Some configured package is both a member and bare and
+    /// unexcluded, so the package list names it.
+    has_bare_unexcluded_member_package: bool,
+    /// Some configured package is bare and unexcluded, so the
+    /// package list names it.
+    has_bare_unexcluded_configured_package: bool,
+}
+
+impl ForwardMembershipFacts {
+    fn prepare(
+        config: &Config,
+        scope: &crate::config::PreparedWatchScope,
+        membership: Option<&std::collections::BTreeSet<String>>,
+    ) -> Self {
+        let bare_unexcluded =
+            |name: &str| !name.is_empty() && !name.contains('/') && !scope.excludes_name(name);
+        Self {
+            has_bare_unexcluded_member: membership
+                .is_some_and(|names| names.iter().any(|name| bare_unexcluded(name))),
+            has_bare_unexcluded_member_package: membership.is_some_and(|names| {
+                config
+                    .packages
+                    .iter()
+                    .any(|name| names.contains(name) && bare_unexcluded(name))
+            }),
+            has_bare_unexcluded_configured_package: config
+                .packages
+                .iter()
+                .any(|name| bare_unexcluded(name)),
+        }
+    }
+}
+
 fn hold_unresolved_forward(
     record: &mut ReviewRecord,
-    config: &Config,
+    scope: &crate::config::PreparedWatchScope,
+    facts: &ForwardMembershipFacts,
     target: &str,
     membership: Option<&std::collections::BTreeSet<String>>,
 ) {
-    let eligible = |name: &String| config.repository_in_scope(target, Some(name));
-    if membership.map_or_else(
-        || config.watched_repository(target) || config.packages.iter().any(eligible),
-        |names| names.iter().any(eligible),
-    ) {
+    // A name is eligible when the prepared scope admits the
+    // target with it as the bound package
+    // (`repository_in_scope(target, Some(name))`): the target
+    // names an unexcluded package, the name is bare and
+    // unexcluded, and the package list is empty, names the
+    // target, or names the name. Decided from the prepared
+    // facts: a bare configured package is named by the list
+    // itself, so with no membership a bare unexcluded
+    // configured package is eligible whatever the list names
+    // besides; with a membership, a list that is empty or
+    // names the target admits any bare unexcluded member,
+    // and any other list admits only a member it names.
+    let eligible_any = scope.repository_target_admissible(target)
+        && match membership {
+            None => {
+                scope.packages_empty()
+                    || scope.packages_contain(target)
+                    || facts.has_bare_unexcluded_configured_package
+            }
+            Some(_) if scope.packages_empty() || scope.packages_contain(target) => {
+                facts.has_bare_unexcluded_member
+            }
+            Some(_) => facts.has_bare_unexcluded_member_package,
+        };
+    if eligible_any {
         record.testing_mapping_hold = true;
     }
 }
@@ -3578,6 +3654,13 @@ fn run_forward_evaluations(
     // instance is only the fallback for a candidate with no
     // instance label.
     let candidates = all_forward_candidates(queue);
+    // Indexes and scope prepared once: the candidate loops
+    // ask per candidate, never re-scanning records, entries,
+    // or the configured lists per candidate.
+    let mut reviews = ReviewIndex::prepare(queue);
+    let entries = EntryIndex::prepare(queue);
+    let scope = config.prepare_scope(ForgeKind::Obs);
+    let facts = ForwardMembershipFacts::prepare(config, &scope, membership);
     // A deferred forward can outlive its watch scope. Leave its verdict untouched.
     let mut scoped = Vec::new();
     let mut mapping_auth_failed = false;
@@ -3585,16 +3668,17 @@ fn run_forward_evaluations(
         let target = format!("{}/{}", candidate.devel_project, candidate.package);
         let eligible = |name: &str| {
             membership.is_none_or(|names| names.contains(name))
-                && config.repository_in_scope(&target, Some(name))
+                && scope.repository_in_scope(&target, Some(name))
         };
         // A missing client or failed lookup cannot rule out an in-scope alias.
         let hold_unresolved = |record: &mut ReviewRecord| {
             if testing && dry_run.live() {
-                hold_unresolved_forward(record, config, &target, membership);
+                hold_unresolved_forward(record, &scope, &facts, &target, membership);
             }
         };
         if crate::error::auth_rejection_noted() {
-            if let Some(record) = queue.find_review_mut(&candidate.instance, &candidate.reference) {
+            if let Some(record) = reviews.get_mut(queue, &candidate.instance, &candidate.reference)
+            {
                 hold_unresolved(record);
             }
             continue;
@@ -3608,11 +3692,12 @@ fn run_forward_evaluations(
         // missing client or unsupported instance rebind a testing decision.
         let resolution = match gateway.for_instance(instance) {
             Ok(view) if forward_target_supported(gateway, instance) => {
-                candidate.resolve_destination(queue, view)
+                candidate.resolve_destination(queue, &reviews, view)
             }
             Err(err) if is_auth_error(&err) => Err(err),
             unavailable => {
-                let Some(record) = queue.find_review_mut(&candidate.instance, &candidate.reference)
+                let Some(record) =
+                    reviews.get_mut(queue, &candidate.instance, &candidate.reference)
                 else {
                     continue;
                 };
@@ -3674,8 +3759,8 @@ fn run_forward_evaluations(
                     && config.packages.is_empty()
                     && config.exclusions.is_empty()
                     && eligible(&candidate.package)
-                    && queue
-                        .find_review(&candidate.instance, &candidate.reference)
+                    && reviews
+                        .get(queue, &candidate.instance, &candidate.reference)
                         .is_some_and(|r| {
                             !r.forward_withheld()
                                 || (r.has_forward_fingerprint()
@@ -3693,7 +3778,7 @@ fn run_forward_evaluations(
             Ok(ForwardMapping::Resolved) => "outside updater scope".to_string(),
             unresolved => {
                 if let Some(record) =
-                    queue.find_review_mut(&candidate.instance, &candidate.reference)
+                    reviews.get_mut(queue, &candidate.instance, &candidate.reference)
                 {
                     hold_unresolved(record);
                 }
@@ -3739,10 +3824,7 @@ fn run_forward_evaluations(
     if dry_run.live() {
         let mut changed = false;
         for candidate in &candidates {
-            let Some(record) = queue
-                .reviews_mut()
-                .iter_mut()
-                .find(|r| r.instance == candidate.instance && r.reference == candidate.reference)
+            let Some(record) = reviews.get_mut(queue, &candidate.instance, &candidate.reference)
             else {
                 continue;
             };
@@ -3777,10 +3859,10 @@ fn run_forward_evaluations(
         let released: Vec<bool> = candidates
             .iter()
             .map(|candidate| {
-                queue
-                    .find_review(&candidate.instance, &candidate.reference)
+                reviews
+                    .get(queue, &candidate.instance, &candidate.reference)
                     .is_some_and(|record| {
-                        forward_released_by_graduation(queue, record, filing_instance)
+                        forward_released_by_graduation(queue, &entries, record, filing_instance)
                     })
             })
             .collect();
@@ -3891,8 +3973,8 @@ fn run_forward_evaluations(
         // Graduation releases the hold too, like the
         // direct leg: a graduated package files live, unless this
         // forward was declined for its own tree.
-        let held = queue
-            .find_review(&candidate.instance, &candidate.reference)
+        let held = reviews
+            .get(queue, &candidate.instance, &candidate.reference)
             .is_some_and(|record| {
                 record.has_saved_refusal(&candidate.factory_package)
                     || testing_hold_withholds(
@@ -3900,7 +3982,12 @@ fn run_forward_evaluations(
                         record.forward_package() == Some(&candidate.factory_package)
                             && record.testing_review_approved(),
                         record.forward_package() == Some(&candidate.factory_package)
-                            && forward_released_by_graduation(queue, record, filing_instance),
+                            && forward_released_by_graduation(
+                                queue,
+                                &entries,
+                                record,
+                                filing_instance,
+                            ),
                     )
             });
         if held {
@@ -4409,7 +4496,7 @@ fn build_forward_input(
     candidate: &ForwardCandidate,
     acting_login: &str,
 ) -> Result<Option<ForwardRead>, GeectlError> {
-    let Some(id_str) = candidate.reference.strip_prefix("obs:") else {
+    let Some(id_str) = ForgeKind::Obs.strip_handle_prefix(&candidate.reference) else {
         return Ok(None);
     };
     let Ok(id) = id_str.parse::<u64>() else {
@@ -6108,6 +6195,65 @@ mod tests {
             daily_sr_cap,
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn hold_unresolved_forward_requires_a_bare_eligible_name() {
+        // The bound name a forward resolves through is a bare
+        // package name: an empty or slash-containing membership
+        // name is never eligible, even under the broad package
+        // list with a valid unexcluded target.
+        let hold = |packages: &[&str], exclusions: &[&str], membership: Option<&[&str]>| -> bool {
+            let config = Config {
+                packages: packages.iter().map(|name| name.to_string()).collect(),
+                exclusions: exclusions.iter().map(|name| name.to_string()).collect(),
+                ..Config::default()
+            };
+            let scope = config.prepare_scope(ForgeKind::Obs);
+            let membership: Option<std::collections::BTreeSet<String>> =
+                membership.map(|names| names.iter().map(|name| name.to_string()).collect());
+            let facts = ForwardMembershipFacts::prepare(&config, &scope, membership.as_ref());
+            let mut record = crate::review_queue::ReviewRecord::new(
+                "obs:1001",
+                "default",
+                "obs",
+                "Update foo to 2.0",
+                "alice",
+                None,
+            );
+            hold_unresolved_forward(
+                &mut record,
+                &scope,
+                &facts,
+                "devel:languages:python/foo",
+                membership.as_ref(),
+            );
+            record.testing_mapping_hold
+        };
+        // Broad packages: only a bare unexcluded member holds.
+        assert!(!hold(&[], &[], Some(&["a/b"])));
+        assert!(!hold(&[], &[], Some(&[""])));
+        assert!(hold(&[], &[], Some(&["bar"])));
+        assert!(!hold(&[], &["bar"], Some(&["bar"])));
+        assert!(!hold(&[], &[], Some(&[])));
+        // A package list naming neither target nor member: the
+        // member must be a configured bare package.
+        assert!(hold(&["bar"], &[], Some(&["bar"])));
+        assert!(!hold(&["bar"], &[], Some(&["baz"])));
+        assert!(!hold(&["a/b"], &[], Some(&["a/b"])));
+        // A package list naming the target: a bare member holds,
+        // a slash member does not.
+        assert!(hold(&["devel:languages:python/foo"], &[], Some(&["bar"])));
+        assert!(!hold(&["devel:languages:python/foo"], &[], Some(&["a/b"])));
+        // No membership: the target alone, or a bare configured
+        // package, holds; a slash configured entry does not.
+        assert!(hold(&[], &[], None));
+        assert!(hold(&["bar"], &[], None));
+        assert!(!hold(&["a/b"], &[], None));
+        assert!(!hold(&[""], &[], None));
+        // An excluded target package never holds.
+        assert!(!hold(&[], &["foo"], Some(&["bar"])));
+        assert!(!hold(&["bar"], &["foo"], None));
     }
 
     fn gate_files() -> BTreeMap<String, String> {
@@ -17088,11 +17234,17 @@ mod tests {
             .add(default_entry, DedupChecks::none(), &dry)
             .expect("queue add");
         assert!(
-            !forward_released_by_graduation(&queue, &suse_record, None),
+            !forward_released_by_graduation(
+                &queue,
+                &EntryIndex::prepare(&queue),
+                &suse_record,
+                None
+            ),
             "a default-instance graduation releases no suse forward"
         );
         assert!(forward_released_by_graduation(
             &queue,
+            &EntryIndex::prepare(&queue),
             &forward_record(),
             None
         ));
@@ -17111,9 +17263,19 @@ mod tests {
         queue
             .add(suse_entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        assert!(forward_released_by_graduation(&queue, &suse_record, None));
+        assert!(forward_released_by_graduation(
+            &queue,
+            &EntryIndex::prepare(&queue),
+            &suse_record,
+            None
+        ));
         assert!(
-            !forward_released_by_graduation(&queue, &forward_record(), None),
+            !forward_released_by_graduation(
+                &queue,
+                &EntryIndex::prepare(&queue),
+                &forward_record(),
+                None
+            ),
             "a suse graduation releases no default forward"
         );
     }
@@ -17145,11 +17307,21 @@ mod tests {
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
         assert!(
-            forward_released_by_graduation(&queue, &production_record, Some("production")),
+            forward_released_by_graduation(
+                &queue,
+                &EntryIndex::prepare(&queue),
+                &production_record,
+                Some("production")
+            ),
             "a production record falls back to the unlabeled entry on the filing instance"
         );
         assert!(
-            !forward_released_by_graduation(&queue, &forward_record(), Some("production")),
+            !forward_released_by_graduation(
+                &queue,
+                &EntryIndex::prepare(&queue),
+                &forward_record(),
+                Some("production")
+            ),
             "a default record takes no graduation from the filing instance's unlabeled entry"
         );
         // A tagged graduation still releases its own record.
@@ -17169,6 +17341,7 @@ mod tests {
             .expect("queue add");
         assert!(forward_released_by_graduation(
             &queue,
+            &EntryIndex::prepare(&queue),
             &production_record,
             Some("production")
         ));

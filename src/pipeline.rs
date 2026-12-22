@@ -43,7 +43,10 @@ use crate::handover::{
     HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED, HandoverExecutor, HandoverFile,
     HandoverReadError, MarkCollectedOutcome, handover_data_dir, mark_handover_collected,
 };
-use crate::ident::{forge_of_backend, package_of_target, split_repository};
+use crate::ident::{
+    QueuedPackageMembership, forge_of_backend, identity_reference, package_of_target,
+    split_repository,
+};
 use crate::live_executor::{
     CompletionFile, ContainerInspector, ContainerState, LOG_FILE, LiveExecutor, PodmanInspector,
     WorkdirReadError, reports_missing_container,
@@ -52,22 +55,23 @@ use crate::metrics::{
     Metrics, STAGE_COLLECT, STAGE_DELTA_WATCH, STAGE_DISPATCH, STAGE_RECLAIM, STAGE_RECONCILE,
     STAGE_REVIEW_CLASSIFY, STAGE_REVIEW_COMMENT, STAGE_REVIEW_DISCOVERY, STAGE_REVIEW_FOLLOWUP,
     STAGE_REVIEW_REQUEST_CHANGES, STAGE_REVIEW_SIGNALS, STAGE_REVIEW_TRIVIAL,
-    STAGE_REVIEWER_DISCOVERY, STAGE_REVIEWER_VERDICT, STAGE_SPAWN_TO_COLLECT, STAGE_WORKER_RUN,
+    STAGE_REVIEWER_DISCOVERY, STAGE_REVIEWER_VERDICT, STAGE_SPAWN_TO_COLLECT,
+    STAGE_UPDATE_DISCOVERY, STAGE_WORKER_RUN,
 };
 use crate::notify::strip_newlines;
 use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::Observer;
 use crate::queue::checks::{self, Outcome};
 use crate::queue::{
-    DAILY_SR_CAP_REASON, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue,
-    QueueEntry, QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
-    ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem, SubmissionBaseline, UnknownItemRecord,
-    devel_credentials_unavailable, now_iso, now_unix,
+    DAILY_SR_CAP_REASON, DedupChecks, EntryIndex, HandoffKind, HandoffProgress, HandoffRecord,
+    Queue, QueueEntry, QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem,
+    ReviewerDiscoveryInstance, ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem,
+    SubmissionBaseline, UnknownItemRecord, devel_credentials_unavailable, now_iso, now_unix,
 };
 use crate::review_queue::{
     ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewActionKind, ReviewQueue,
-    ReviewStage, act_accept_trivial, act_follow_up, acting_login, classify_records, discover,
-    dispatch_review_handovers, effective_obs_url_and_instances, enumerate_instances,
+    ReviewRecord, ReviewStage, act_accept_trivial, act_follow_up, acting_login, classify_records,
+    discover, dispatch_review_handovers, effective_obs_url_and_instances, enumerate_instances,
     filing_obs_instance, format_cap, freshness_token, human_handoff_report, instance_clients,
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
     post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
@@ -322,8 +326,11 @@ fn fold_submitter_report(
 /// cannot re-date its filing. Failures to record one
 /// package's states warn and move on, never fail the run.
 fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: &DryRun) {
+    // The entry index prepared once: the coverage loop asks
+    // per package, never re-scanning every entry per package.
+    let entries = EntryIndex::prepare(queue);
     for package_coverage in &coverage.packages {
-        if queue.find_for(&package_coverage.package, "").is_none() {
+        if entries.get(queue, &package_coverage.package, "").is_none() {
             continue;
         }
         for (source, state) in &package_coverage.sources {
@@ -3643,6 +3650,10 @@ pub fn run_pipeline_once(
     } = poll_or_reconcile(
         |queue| {
             auth_stop(&mut auth_rejected)?;
+            // The stage times the discovery sweep itself:
+            // confirm_run_sync before it and a cancellation
+            // collect after an error are not update discovery.
+            let _update_discovery_timer = metrics.timer(STAGE_UPDATE_DISCOVERY);
             discover_updates(
                 filing_obs,
                 factory,
@@ -5352,7 +5363,7 @@ fn discovery_sources_with<'a, S>(
     for entry in config
         .forges
         .iter()
-        .filter(|entry| entry.forge == forge.as_str())
+        .filter(|entry| entry.kind() == Some(forge))
     {
         let host = forge.normalize_host(&entry.instance);
         if !seen.insert(host.clone()) {
@@ -5425,20 +5436,22 @@ fn gitlab_discovery_sources_with<'a>(
 }
 
 /// The repos a hoisted GitHub scope admits: the configured repos
-/// whose package is queued. A malformed entry (no slash, so no
-/// package name) is kept: it names no package, so it cannot be
-/// proven out of scope — the same unparsable-target rule as
-/// `in_scope` in `src/discovery.rs`.
+/// whose package is queued, under GitHub's identity rule — a
+/// repo spelled in another case is the queued package, the
+/// same match discovery's `in_scope` reads
+/// (`QueuedPackageMembership`), so mixed scope never silently
+/// drops the case-variant repo before its rows can reach the
+/// folding leg. A malformed entry (no slash, so no package
+/// name) is kept: it names no package, so it cannot be proven
+/// out of scope.
 fn github_scope_repositories(
     repos: &[String],
     packages: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
+    let scope = QueuedPackageMembership::prepare(ForgeKind::GitHub, packages);
     repos
         .iter()
-        .filter(|repo| {
-            let package = package_of_target(ForgeKind::GitHub, repo);
-            package.is_empty() || packages.contains(package)
-        })
+        .filter(|repo| scope.matches(repo))
         .cloned()
         .collect()
 }
@@ -5516,7 +5529,7 @@ fn run_direct_forge_legs<S, H, I, C>(
     sources: &[S],
     primary: &Option<String>,
     row_limit: usize,
-    packages: &std::collections::BTreeSet<String>,
+    scope: &QueuedPackageMembership,
     discovery: &mut ReviewerDiscovery,
     legs: &mut std::collections::BTreeMap<String, LegOutcome>,
     buckets: &mut std::collections::BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
@@ -5561,7 +5574,7 @@ fn run_direct_forge_legs<S, H, I, C>(
             Some(host.as_str()),
             host_user.as_deref(),
             row_limit,
-            Some(packages),
+            Some(scope),
             forge,
             &mut leg_discovery,
             &mut |acting_user, row, leg_discovery| {
@@ -5876,6 +5889,7 @@ fn run_reviewer_discovery_with(
             String,
             Vec<ReviewerDiscoveryBucketItem>,
         > = std::collections::BTreeMap::new();
+        let github_scope = QueuedPackageMembership::prepare(ForgeKind::GitHub, &packages);
         run_direct_forge_legs(
             ForgeKind::GitHub,
             "GitHub",
@@ -5883,7 +5897,7 @@ fn run_reviewer_discovery_with(
             github,
             &github_primary,
             row_limit,
-            &packages,
+            &github_scope,
             &mut discovery,
             &mut github_legs,
             &mut github_buckets,
@@ -5896,7 +5910,7 @@ fn run_reviewer_discovery_with(
                     row,
                     &mut lookups,
                     max_detail_lookups,
-                    Some(&packages),
+                    Some(&github_scope),
                     leg_discovery,
                 );
             },
@@ -5908,6 +5922,7 @@ fn run_reviewer_discovery_with(
             String,
             Vec<ReviewerDiscoveryBucketItem>,
         > = std::collections::BTreeMap::new();
+        let gitlab_scope = QueuedPackageMembership::prepare(ForgeKind::GitLab, &packages);
         run_direct_forge_legs(
             ForgeKind::GitLab,
             "GitLab",
@@ -5915,14 +5930,14 @@ fn run_reviewer_discovery_with(
             gitlab,
             &gitlab_primary,
             row_limit,
-            &packages,
+            &gitlab_scope,
             &mut discovery,
             &mut gitlab_legs,
             &mut gitlab_buckets,
             |source| source.host(),
             |source| source.identity_username(),
             |_source, acting_user, row, leg_discovery| {
-                classify_gitlab(acting_user, row, Some(&packages), leg_discovery);
+                classify_gitlab(acting_user, row, Some(&gitlab_scope), leg_discovery);
             },
         );
         discovery.user = user.clone();
@@ -6281,106 +6296,265 @@ fn key_deferred(handle: &str, deferred: &std::collections::BTreeSet<String>) -> 
     }
 }
 
-// Whether a baseline handle is an explicitly tracked filing: some
-// queue entry carries `filed_filing` evidence for this (instance,
-// request id) (#766, plusky CR 6386493844). Only a keyed OBS
-// handle can match: a bare key or a Gitea reference names no
-// filing, so it stays unknown — an unknown pre-baseline request
-// keeps the deferred skip, while a tracked filing earns the
-// final-state read its absence from a healthy listing implies.
-fn baseline_tracked_filing(queue: &Queue, handle: &str) -> bool {
-    let Some((instance, reference)) = handle.split_once("::") else {
-        return false;
-    };
-    let Some(sr_id) = reference.strip_prefix("obs:") else {
-        return false;
-    };
-    queue.entries().iter().any(|entry| {
-        entry
-            .filed_filing
-            .as_ref()
-            .is_some_and(|filed| filed.instance == instance && filed.sr_id == sr_id)
-    })
+/// The explicitly tracked filings, prepared for per-handle
+/// questions: the (instance, request id) pairs queue entries
+/// carry `filed_filing` evidence for, indexed once so the
+/// delta watch never re-scans every entry per handle.
+struct TrackedFilings {
+    filings: std::collections::HashSet<(String, String)>,
 }
 
-// Whether a previous baseline key belongs to an open record
-// skipped for lack of a binding: its old entry carries forward
-// at the save, so the diff must skip it like an unknown or
-// deferred key — never read as RESOLVE. A bare previous key
-// matches a skipped key by its reference half (it may belong to
-// that instance, so it is kept, never resolved away); a keyed
-// previous key matches only its own instance.
-fn key_skipped(handle: &str, skipped_keys: &[String]) -> bool {
-    let (handle_instance, handle_reference) = match handle.split_once("::") {
-        Some((instance, reference)) => (Some(instance), reference),
-        None => (None, handle),
-    };
-    skipped_keys.iter().any(|key| {
-        let (skipped_instance, skipped_reference) = match key.split_once("::") {
-            Some((instance, reference)) => (instance, reference),
-            None => ("", key.as_str()),
+impl TrackedFilings {
+    fn prepare(queue: &Queue) -> Self {
+        Self {
+            filings: queue
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.filed_filing.as_ref())
+                .map(|filed| (filed.instance.clone(), filed.sr_id.clone()))
+                .collect(),
+        }
+    }
+
+    /// Whether a baseline handle is an explicitly tracked
+    /// filing (#766): only a keyed OBS handle can match — a
+    /// bare key or a Gitea reference names no filing, so it
+    /// stays unknown — an unknown pre-baseline request keeps
+    /// the deferred skip, while a tracked filing earns the
+    /// final-state read its absence from a healthy listing
+    /// implies.
+    fn contains(&self, handle: &str) -> bool {
+        let Some((instance, reference)) = handle.split_once("::") else {
+            return false;
         };
-        skipped_reference == handle_reference
-            && (handle_instance.is_none() || handle_instance == Some(skipped_instance))
-    })
+        let Some(sr_id) = ForgeKind::Obs.strip_handle_prefix(reference) else {
+            return false;
+        };
+        self.filings
+            .contains(&(instance.to_string(), sr_id.to_string()))
+    }
 }
 
-/// Look a current handle up in a previous baseline: a keyed
-/// lookup first, else the bare reference half (a legacy
-/// baseline stored bare keys, and matching them keeps the run
-/// from logging them as NEW).
+/// A baseline key's identity: the reference half folds on a
+/// folding forge, so a record stored under another spelling
+/// carries its baseline state instead of reading as new.
+fn baseline_key_identity(key: &str) -> String {
+    match key.split_once("::") {
+        Some((instance, reference)) => {
+            format!("{instance}::{}", identity_reference(reference))
+        }
+        None => identity_reference(key),
+    }
+}
+
+/// The skipped baseline keys, prepared for per-handle
+/// questions: reference identities fold once here, keyed to
+/// the instances that skipped them, so the diff never
+/// re-scans and re-folds every skipped key per previous
+/// handle.
+struct SkippedKeys {
+    instances_by_identity: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl SkippedKeys {
+    fn prepare(skipped_keys: &[String]) -> Self {
+        let mut instances_by_identity: std::collections::HashMap<
+            String,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
+        for key in skipped_keys {
+            let (instance, reference) = match key.split_once("::") {
+                Some((instance, reference)) => (instance, reference),
+                None => ("", key.as_str()),
+            };
+            instances_by_identity
+                .entry(identity_reference(reference))
+                .or_default()
+                .insert(instance.to_string());
+        }
+        Self {
+            instances_by_identity,
+        }
+    }
+
+    /// Whether a previous baseline key belongs to an open
+    /// record skipped for lack of a binding: its old entry
+    /// carries forward at the save, so the diff must skip it
+    /// like an unknown or deferred key — never read as
+    /// RESOLVE. A bare previous key matches a skipped key by
+    /// its reference half (it may belong to that instance, so
+    /// it is kept, never resolved away); a keyed previous key
+    /// matches only its own instance.
+    fn contains(&self, handle: &str) -> bool {
+        let (handle_instance, handle_reference) = match handle.split_once("::") {
+            Some((instance, reference)) => (Some(instance), reference),
+            None => (None, handle),
+        };
+        let Some(instances) = self
+            .instances_by_identity
+            .get(&identity_reference(handle_reference))
+        else {
+            return false;
+        };
+        handle_instance.is_none_or(|instance| instances.contains(instance))
+    }
+}
+
+#[cfg(test)]
+fn key_skipped(handle: &str, skipped_keys: &[String]) -> bool {
+    SkippedKeys::prepare(skipped_keys).contains(handle)
+}
+
+/// A previous baseline leg prepared for per-handle lookups:
+/// key identities fold once here, so the diff never re-scans
+/// and re-folds every previous key per current handle. The
+/// first key in map order wins a folded collision, the same
+/// reading the scan gave.
+struct BaselinePrevious<'a> {
+    map: &'a std::collections::BTreeMap<String, String>,
+    by_identity: std::collections::HashMap<String, (&'a String, &'a String)>,
+    bare_by_identity: std::collections::HashMap<String, (&'a String, &'a String)>,
+}
+
+impl<'a> BaselinePrevious<'a> {
+    fn prepare(map: &'a std::collections::BTreeMap<String, String>) -> Self {
+        let mut by_identity = std::collections::HashMap::new();
+        let mut bare_by_identity = std::collections::HashMap::new();
+        for (key, state) in map {
+            by_identity
+                .entry(baseline_key_identity(key))
+                .or_insert((key, state));
+            if !key.contains("::") {
+                bare_by_identity
+                    .entry(identity_reference(key))
+                    .or_insert((key, state));
+            }
+        }
+        Self {
+            map,
+            by_identity,
+            bare_by_identity,
+        }
+    }
+
+    /// Look a current handle up in the previous baseline: a
+    /// keyed lookup first, else the bare reference half (a
+    /// legacy baseline stored bare keys, and matching them
+    /// keeps the run from logging them as NEW), else the
+    /// folded identity, else a legacy bare key under another
+    /// case — a keyed previous key never matches that last
+    /// arm, its instance is part of its identity above.
+    /// Keeping the previous key: the caller re-inserts under
+    /// it, so a bare entry survives verbatim.
+    fn entry(&self, handle: &str) -> Option<(&'a String, &'a String)> {
+        self.map
+            .get_key_value(handle)
+            .or_else(|| {
+                handle
+                    .split_once("::")
+                    .and_then(|(_, reference)| self.map.get_key_value(reference))
+            })
+            .or_else(|| {
+                self.by_identity
+                    .get(&baseline_key_identity(handle))
+                    .copied()
+            })
+            .or_else(|| {
+                let (_, reference) = handle.split_once("::")?;
+                self.bare_by_identity
+                    .get(&identity_reference(reference))
+                    .copied()
+            })
+    }
+
+    fn state(&self, handle: &str) -> Option<&'a String> {
+        self.entry(handle).map(|(_, state)| state)
+    }
+}
+
+#[cfg(test)]
 fn baseline_previous<'a>(
     previous: &'a std::collections::BTreeMap<String, String>,
     handle: &str,
 ) -> Option<&'a String> {
-    baseline_previous_entry(previous, handle).map(|(_, state)| state)
+    BaselinePrevious::prepare(previous).state(handle)
 }
 
-/// The same lookup, keeping the previous key: the caller
-/// re-inserts under the previous key, so a bare entry survives
-/// verbatim.
-fn baseline_previous_entry<'a>(
-    previous: &'a std::collections::BTreeMap<String, String>,
-    handle: &str,
-) -> Option<(&'a String, &'a String)> {
-    previous.get_key_value(handle).or_else(|| {
-        handle
-            .split_once("::")
-            .and_then(|(_, reference)| previous.get_key_value(reference))
-    })
+/// A current baseline leg prepared for per-previous-key
+/// questions: key and reference identities fold once here.
+struct BaselineCurrent<'a> {
+    map: &'a std::collections::BTreeMap<String, String>,
+    identities: std::collections::HashSet<String>,
+    reference_identities: std::collections::HashSet<String>,
 }
 
-/// Whether a previous key is still present in the current map: an
-/// exact match, else a bare previous key matches any current key
-/// with the same reference half.
+impl<'a> BaselineCurrent<'a> {
+    fn prepare(map: &'a std::collections::BTreeMap<String, String>) -> Self {
+        Self {
+            map,
+            identities: map.keys().map(|key| baseline_key_identity(key)).collect(),
+            reference_identities: map
+                .keys()
+                .filter_map(|key| key.split_once("::"))
+                .map(|(_, reference)| identity_reference(reference))
+                .collect(),
+        }
+    }
+
+    /// Whether a previous key is still present in the current
+    /// map: an exact match, else a bare previous key matches
+    /// any current key with the same reference half.
+    fn still_present(&self, previous_key: &str) -> bool {
+        if self.map.contains_key(previous_key) {
+            return true;
+        }
+        let identity = baseline_key_identity(previous_key);
+        self.identities.contains(&identity) || self.reference_identities.contains(&identity)
+    }
+}
+
+#[cfg(test)]
 fn baseline_still_present(
     current: &std::collections::BTreeMap<String, String>,
     previous_key: &str,
 ) -> bool {
-    if current.contains_key(previous_key) {
-        return true;
-    }
-    current
-        .keys()
-        .any(|key| key.split_once("::").map(|(_, reference)| reference) == Some(previous_key))
+    BaselineCurrent::prepare(current).still_present(previous_key)
 }
 
-/// Whether a baseline handle targets a maintenance project: the
-/// exact key first, else — for a bare previous key only — any key
-/// with the same reference half.
-fn baseline_maintenance(
-    maintenance: &std::collections::HashMap<String, bool>,
-    handle: &str,
-) -> bool {
-    if let Some(maintenance) = maintenance.get(handle) {
-        return *maintenance;
+/// The maintenance reading prepared for per-handle questions:
+/// the reference identities of maintenance keys index once.
+struct MaintenanceIndex<'a> {
+    map: &'a std::collections::HashMap<String, bool>,
+    true_reference_identities: std::collections::HashSet<String>,
+}
+
+impl<'a> MaintenanceIndex<'a> {
+    fn prepare(map: &'a std::collections::HashMap<String, bool>) -> Self {
+        Self {
+            map,
+            true_reference_identities: map
+                .iter()
+                .filter(|(_, maintenance)| **maintenance)
+                .filter_map(|(key, _)| key.split_once("::"))
+                .map(|(_, reference)| identity_reference(reference))
+                .collect(),
+        }
     }
-    if baseline_instance(handle).is_some() {
-        return false;
+
+    /// Whether a baseline handle targets a maintenance
+    /// project: the exact key first, else — for a bare
+    /// previous key only — any key with the same reference
+    /// half.
+    fn is_maintenance(&self, handle: &str) -> bool {
+        if let Some(maintenance) = self.map.get(handle) {
+            return *maintenance;
+        }
+        if baseline_instance(handle).is_some() {
+            return false;
+        }
+        self.true_reference_identities
+            .contains(&identity_reference(handle))
     }
-    maintenance.iter().any(|(key, maintenance)| {
-        *maintenance && key.split_once("::").map(|(_, reference)| reference) == Some(handle)
-    })
 }
 
 /// Diff the review records against the stored submission baseline
@@ -6535,6 +6709,10 @@ fn run_delta_watch(
     // binding: their old entries carry forward at the save, so a
     // record the run could not classify is not resolved away.
     let mut skipped_keys: Vec<String> = Vec::new();
+    // The per-instance Gitea user, folded once per instance:
+    // records never re-fold the invariant user.
+    let mut prepared_gitea_users: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for record in queue.reviews() {
         // A stored record whose instance or reference contains the
         // separator cannot key a baseline entry at all. Skip it
@@ -6617,7 +6795,14 @@ fn run_delta_watch(
                     prs_identity_unknown.insert(record.instance.clone());
                     continue;
                 }
-                if gitea_user.as_deref() == Some(record.author.as_str()) {
+                if gitea_user.as_deref().is_some_and(|user| {
+                    ForgeKind::Gitea.login_matches_prepared(
+                        &record.author,
+                        prepared_gitea_users
+                            .entry(record.instance.clone())
+                            .or_insert_with(|| ForgeKind::Gitea.normalize_login(user)),
+                    )
+                }) {
                     prs.insert(key, record.status.clone());
                 }
             }
@@ -6738,11 +6923,19 @@ fn run_delta_watch(
     // retains the handle, so the next cycle retries it instead
     // of resolving it away for good (#766).
     let mut resolve_final: Vec<(String, u64, &'static str, String)> = Vec::new();
+    // Baseline indexes prepared once: the diff asks per
+    // handle, never re-scanning entries, skipped keys, or
+    // previous/current keys per handle.
+    let tracked_filings = TrackedFilings::prepare(queue);
+    let skipped = SkippedKeys::prepare(&skipped_keys);
+    let maintenance_index = MaintenanceIndex::prepare(&maintenance);
     for (leg, current, previous) in [
         ("outgoing", &outgoing, &old.outgoing),
         ("incoming", &incoming, &old.incoming),
         ("prs", &prs, &old.prs),
     ] {
+        let previous_index = BaselinePrevious::prepare(previous);
+        let current_index = BaselineCurrent::prepare(current);
         for (handle, state) in current {
             // A failed, identity-unknown or deferred instance
             // keeps its old entries: its keys skip the diff,
@@ -6760,9 +6953,9 @@ fn run_delta_watch(
             if unknown {
                 continue;
             }
-            match baseline_previous(previous, handle) {
+            match previous_index.state(handle) {
                 None => {
-                    if leg == "incoming" && baseline_maintenance(&maintenance, handle) {
+                    if leg == "incoming" && maintenance_index.is_maintenance(handle) {
                         maintenance_changed += 1;
                     } else {
                         eprintln!(
@@ -6773,7 +6966,7 @@ fn run_delta_watch(
                     }
                 }
                 Some(old_state) if old_state != state => {
-                    if leg == "incoming" && baseline_maintenance(&maintenance, handle) {
+                    if leg == "incoming" && maintenance_index.is_maintenance(handle) {
                         maintenance_changed += 1;
                     } else {
                         eprintln!(
@@ -6805,7 +6998,7 @@ fn run_delta_watch(
                 _ => {
                     obs_key_unknown(handle, refresh_failed_obs)
                         || (key_deferred(handle, &old.deferred_obs)
-                            && !baseline_tracked_filing(queue, handle))
+                            && !tracked_filings.contains(handle))
                 }
             };
             if unknown {
@@ -6815,10 +7008,10 @@ fn run_delta_watch(
             // its old entry at the save: the diff skips it like an
             // unknown or deferred key, never a false RESOLVE (and
             // never a bogus outgoing final-state read).
-            if key_skipped(handle, &skipped_keys) {
+            if skipped.contains(handle) {
                 continue;
             }
-            if !baseline_still_present(current, handle) {
+            if !current_index.still_present(handle) {
                 // A resolved maintenance item aggregates into the
                 // counted line (the skill protocol's INCOMING
                 // MAINTENANCE closed line), never a per-item
@@ -6828,7 +7021,7 @@ fn run_delta_watch(
                 // the decline like any other incoming resolve
                 // (#766); the read itself stays silent, the
                 // aggregated line is the only log line.
-                if leg == "incoming" && baseline_maintenance(&maintenance, handle) {
+                if leg == "incoming" && maintenance_index.is_maintenance(handle) {
                     maintenance_resolved
                         .push((handle.clone(), strip_newlines(baseline_display(handle))));
                 } else {
@@ -6844,8 +7037,8 @@ fn run_delta_watch(
                     // above still prints; a maintenance resolve
                     // prints only the aggregated line).
                     if let Some((instance, rest)) = handle.split_once("::")
-                        && let Some(id) = rest
-                            .strip_prefix("obs:")
+                        && let Some(id) = ForgeKind::Obs
+                            .strip_handle_prefix(rest)
                             .and_then(|rest| rest.parse::<u64>().ok())
                     {
                         resolve_final.push((instance.to_string(), id, leg, handle.clone()));
@@ -6878,11 +7071,13 @@ fn run_delta_watch(
         // reconstruction (#766).
         type PendingFinalRead = (u64, &'static str, String);
         let mut by_instance: Vec<(String, Vec<PendingFinalRead>)> = Vec::new();
+        let mut group_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (instance, id, leg, handle) in &resolve_final {
-            match by_instance.iter_mut().find(|(alias, _)| alias == instance) {
-                Some((_, ids)) => ids.push((*id, leg, handle.clone())),
-                None => by_instance.push((instance.clone(), vec![(*id, leg, handle.clone())])),
-            }
+            let group = *group_of.entry(instance.as_str()).or_insert_with(|| {
+                by_instance.push((instance.clone(), Vec::new()));
+                by_instance.len() - 1
+            });
+            by_instance[group].1.push((*id, leg, handle.clone()));
         }
         for (instance, ids) in by_instance {
             if crate::error::auth_rejection_noted() {
@@ -6917,7 +7112,7 @@ fn run_delta_watch(
                 // closure is already in the aggregated line,
                 // never a per-item RESOLVE — but a decline is
                 // still recorded below (#766).
-                let silent = *leg == "incoming" && baseline_maintenance(&maintenance, handle);
+                let silent = *leg == "incoming" && maintenance_index.is_maintenance(handle);
                 match result {
                     Ok(request) => {
                         // A still-open detail is not a resolution:
@@ -6993,13 +7188,14 @@ fn run_delta_watch(
     // contradict the persisted state (#766). Only handles whose
     // outcome was actually read are listed; if none resolved,
     // no line prints at all.
+    let failed_incoming: std::collections::HashSet<&str> = failed_final
+        .iter()
+        .filter(|(leg, _)| *leg == "incoming")
+        .map(|(_, handle)| handle.as_str())
+        .collect();
     let maintenance_closed: Vec<&str> = maintenance_resolved
         .iter()
-        .filter(|(handle, _)| {
-            !failed_final
-                .iter()
-                .any(|(leg, failed)| *leg == "incoming" && failed == handle)
-        })
+        .filter(|(handle, _)| !failed_incoming.contains(handle.as_str()))
         .map(|(_, display)| display.as_str())
         .collect();
     if !maintenance_closed.is_empty() {
@@ -7035,14 +7231,17 @@ fn run_delta_watch(
             new_incoming.insert(handle.clone(), state.clone());
         }
     }
+    let old_outgoing = BaselinePrevious::prepare(&old.outgoing);
+    let old_incoming = BaselinePrevious::prepare(&old.incoming);
+    let old_prs = BaselinePrevious::prepare(&old.prs);
     for key in &skipped_keys {
-        if let Some((old_key, state)) = baseline_previous_entry(&old.outgoing, key) {
+        if let Some((old_key, state)) = old_outgoing.entry(key) {
             new_outgoing.insert(old_key.to_string(), state.clone());
         }
-        if let Some((old_key, state)) = baseline_previous_entry(&old.incoming, key) {
+        if let Some((old_key, state)) = old_incoming.entry(key) {
             new_incoming.insert(old_key.to_string(), state.clone());
         }
-        if let Some((old_key, state)) = baseline_previous_entry(&old.prs, key) {
+        if let Some((old_key, state)) = old_prs.entry(key) {
             new_prs.insert(old_key.to_string(), state.clone());
         }
     }
@@ -7106,7 +7305,7 @@ fn run_delta_watch(
         .keys()
         .chain(new_incoming.keys())
         .filter(|handle| {
-            obs_key_unknown(handle, refresh_failed_obs) && baseline_tracked_filing(queue, handle)
+            obs_key_unknown(handle, refresh_failed_obs) && tracked_filings.contains(handle)
         })
         .cloned()
         .collect();
@@ -7153,6 +7352,243 @@ fn run_delta_watch(
     save_failed
 }
 
+/// One instance's reviewer-discovery state prepared for
+/// per-entry gate questions: the leg/unknown errors render
+/// once, and bucket references index by package in bucket
+/// chain order, so a gate call never re-chains every bucket
+/// or re-renders every leg error per entry.
+struct PreparedGateInstance {
+    alias: String,
+    errors: Vec<String>,
+    references: Vec<String>,
+    by_package: std::collections::HashMap<String, Vec<usize>>,
+    empty_package: Vec<usize>,
+}
+
+/// The reviewer-discovery record prepared for the gate.
+struct PreparedGateDiscovery {
+    unresolved_devel_packages: std::collections::HashSet<String>,
+    instances: Vec<PreparedGateInstance>,
+}
+
+impl PreparedGateDiscovery {
+    fn prepare(
+        record: &ReviewerDiscoveryRecord,
+        listed_unknowns: &std::collections::BTreeSet<(String, String)>,
+    ) -> Self {
+        Self {
+            unresolved_devel_packages: record
+                .unresolved_devel_packages
+                .iter()
+                .cloned()
+                .collect(),
+            instances: record
+                .instances
+                .iter()
+                .map(|instance| {
+                    let mut errors = Vec::new();
+                    // Listed unknowns are known-unknowns: recorded
+                    // on the durable list, never acted upon, and
+                    // not a gate failure — but only when this
+                    // run's reason is stable. The list holds
+                    // stably unclassifiable items only (see
+                    // `Queue::merge_unknown_items`); an item
+                    // listed for a stable reason that this run
+                    // fails transiently is not exempt — the
+                    // transient read may succeed next run, so it
+                    // keeps failing until the item is
+                    // reclassified. Only unlisted or transiently
+                    // unknown items fail closed. The match is on
+                    // the owning alias plus the structured handle
+                    // and reason, never a parsed string; the list
+                    // keys on (alias, key) with the key built by
+                    // `UnknownItemRecord::key_for`, so the pair
+                    // stays exact even when aliases contain `:`.
+                    let unlisted: Vec<&StoredUnknownItem> = instance
+                        .unknown_items
+                        .iter()
+                        .filter(|item| {
+                            !(UnknownItem::reason_is_stable(&item.reason)
+                                && listed_unknowns.contains(&(
+                                    instance.alias.clone(),
+                                    UnknownItemRecord::key_for(&instance.alias, &item.handle),
+                                )))
+                        })
+                        .collect();
+                    if !unlisted.is_empty() {
+                        errors.push(format!(
+                            "reviewer discovery: {} unknown item(s) on instance {}, first {}",
+                            unlisted.len(),
+                            instance.alias,
+                            unlisted[0].render()
+                        ));
+                    }
+                    for (leg, outcome) in [
+                        ("obs", &instance.obs_leg),
+                        ("gitea", &instance.gitea_leg),
+                        ("github", &instance.github_leg),
+                        ("gitlab", &instance.gitlab_leg),
+                    ] {
+                        if !outcome.is_known() {
+                            errors.push(format!(
+                                "reviewer discovery: {leg} leg not known on instance {}: {outcome}",
+                                instance.alias
+                            ));
+                        }
+                    }
+                    for (forge, legs) in [
+                        ("github", &instance.github_legs),
+                        ("gitlab", &instance.gitlab_legs),
+                    ] {
+                        for (host, leg) in legs {
+                            if !leg.is_known() {
+                                errors.push(format!(
+                                    "reviewer discovery: {forge} leg not known on host {host} on instance {}: {leg}",
+                                    instance.alias
+                                ));
+                            }
+                        }
+                    }
+                    let mut references = Vec::new();
+                    let mut by_package: std::collections::HashMap<String, Vec<usize>> =
+                        std::collections::HashMap::new();
+                    let mut empty_package = Vec::new();
+                    for item in instance.bucket_items() {
+                        let position = references.len();
+                        references.push(item.reference.clone());
+                        if item.package.is_empty() {
+                            empty_package.push(position);
+                        } else {
+                            by_package
+                                .entry(item.package.clone())
+                                .or_default()
+                                .push(position);
+                        }
+                    }
+                    PreparedGateInstance {
+                        alias: instance.alias.clone(),
+                        errors,
+                        references,
+                        by_package,
+                        empty_package,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The store's review records prepared for per-entry gate
+/// questions: indexed by the package their binding targets,
+/// so a gate call reads the records for its package (and
+/// devel package) instead of scanning every record per
+/// dispatched entry. A record with no binding, or a binding
+/// target that names no package, is an always-candidate:
+/// the gate must read it live every call (an unparsable
+/// target fails the gate closed for every package), so it
+/// never hides behind the index. Candidates return in
+/// record order, the scan's order. Prepared from the first
+/// queue the gate scans and refreshed per call, so records
+/// appended mid-run index instead of scanning; the queue's
+/// reviews shape generation tells append-only growth from
+/// records that moved or were rekeyed under the index, and
+/// a refresh that finds the generation moved rebuilds. A
+/// candidate position that no longer holds a record for its
+/// key falls back to every position — the full scan — so
+/// the gate reads the scan's records either way. Status and
+/// instance read live on each candidate.
+struct PreparedGateReviews {
+    by_target_package: std::collections::HashMap<String, Vec<usize>>,
+    always: Vec<usize>,
+    prepared_len: usize,
+    /// The reviews shape generation the positions were
+    /// prepared from.
+    shape: u64,
+}
+
+impl PreparedGateReviews {
+    fn prepare(queue: &Queue) -> Self {
+        let mut index = Self {
+            by_target_package: std::collections::HashMap::new(),
+            always: Vec::new(),
+            prepared_len: 0,
+            shape: queue.reviews_shape(),
+        };
+        index.refresh(queue);
+        index
+    }
+
+    /// The index key for one record: the package its binding
+    /// targets, or `None` for an always-candidate (no
+    /// binding, or a target naming no package).
+    fn key(record: &ReviewRecord) -> Option<String> {
+        let binding = record.binding.as_ref()?;
+        split_repository(
+            forge_of_backend(&record.backend),
+            &binding.target_repository,
+        )
+        .map(|(_, target)| target.to_string())
+    }
+
+    fn refresh(&mut self, queue: &Queue) {
+        let records = queue.reviews();
+        if self.shape != queue.reviews_shape() || records.len() < self.prepared_len {
+            self.by_target_package.clear();
+            self.always.clear();
+            self.prepared_len = 0;
+            self.shape = queue.reviews_shape();
+        }
+        for (offset, record) in records.iter().skip(self.prepared_len).enumerate() {
+            let position = self.prepared_len + offset;
+            match Self::key(record) {
+                Some(package) => self
+                    .by_target_package
+                    .entry(package)
+                    .or_default()
+                    .push(position),
+                None => self.always.push(position),
+            }
+        }
+        self.prepared_len = records.len();
+    }
+
+    /// The candidate record positions for one gate call, in
+    /// record order: the always-candidates plus the records
+    /// targeting `package` or `devel_package`, validated
+    /// against the live records, with the full scan as the
+    /// fallback when validation fails.
+    fn candidates(&mut self, queue: &Queue, package: &str, devel_package: &str) -> Vec<usize> {
+        self.refresh(queue);
+        let records = queue.reviews();
+        let mut positions: Vec<usize> = self.always.clone();
+        for name in [package, devel_package] {
+            if let Some(found) = self.by_target_package.get(name) {
+                positions.extend(found.iter().copied());
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        for &position in &positions {
+            let Some(record) = records.get(position) else {
+                return (0..records.len()).collect();
+            };
+            // A position whose live record still qualifies as
+            // a candidate for this call (always-candidate, or
+            // targeting this package or its devel name) reads
+            // as the scan would read it; anything else means
+            // the records moved under the index.
+            let valid = match Self::key(record) {
+                None => true,
+                Some(target) => target == package || target == devel_package,
+            };
+            if !valid {
+                return (0..records.len()).collect();
+            }
+        }
+        positions
+    }
+}
+
 /// The production dispatch-gate source:
 /// gate inputs built from the store's review records plus live
 /// OBS reads, all through geectl. The reviewer-discovery record
@@ -7163,6 +7599,11 @@ struct PipelineGateSource<'h, 'o> {
     obs: &'o geectl::obs::ObsClient<'h>,
     identities: InstanceIdentities,
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
+    /// The discovery record prepared for per-entry gate
+    /// questions (see `PreparedGateDiscovery`): rebuilt when
+    /// the listed unknowns land, since they decide the
+    /// unknown-item errors.
+    gate_discovery: Option<PreparedGateDiscovery>,
     /// The durable unknown-items list's (alias, key) pairs, for
     /// the gate's listed-unknown exemption: an unknown item
     /// whose (alias, key) is listed is a recorded known-unknown,
@@ -7187,6 +7628,11 @@ struct PipelineGateSource<'h, 'o> {
     /// cached, so a transient failure retries on the next gate
     /// call.
     devel_cache: std::cell::RefCell<DevelCache>,
+    /// The review-record index for gate questions, prepared
+    /// from the first queue this run scans (see
+    /// `PreparedGateReviews`): a gate call reads its
+    /// package's records, never every record per entry.
+    gate_reviews: std::cell::RefCell<Option<PreparedGateReviews>>,
     /// One OBS client per instance: the same numeric request id
     /// on two instances is two requests, and reading both on the
     /// filing instance's client misjudges the second. The map
@@ -7343,10 +7789,11 @@ fn poll_in_scope<'a>(
     config: &Config,
     maintained: Option<&BTreeSet<String>>,
 ) -> Vec<&'a str> {
+    let scope = config.prepare_scope(ForgeKind::Obs);
     candidates
         .iter()
         .copied()
-        .filter(|&p| config.watched(p))
+        .filter(|&p| scope.watched(p))
         .filter(|&p| maintained.is_none_or(|m| m.contains(p)))
         .collect()
 }
@@ -7366,6 +7813,28 @@ pub(crate) struct UpdateDiscovery {
     entries: Vec<crate::watcher::QueueEntry>,
     coverage: WatchCoverage,
     maintained: Option<BTreeSet<String>>,
+}
+
+/// The packages a set of git-scope failures affects,
+/// prepared once for per-check questions: a failure naming
+/// packages affects those; a failure naming none affects
+/// every Factory package (the scope it could not read), or
+/// nothing when the Factory list itself is unknown.
+fn git_failure_affected_packages<'a>(
+    failures: impl IntoIterator<Item = &'a crate::hygiene::GitScopeFailure>,
+    factory_packages: Option<&'a [String]>,
+) -> std::collections::HashSet<&'a str> {
+    let mut affected = std::collections::HashSet::new();
+    for failure in failures {
+        if failure.packages.is_empty() {
+            if let Some(all) = factory_packages {
+                affected.extend(all.iter().map(String::as_str));
+            }
+        } else {
+            affected.extend(failure.packages.iter().map(String::as_str));
+        }
+    }
+    affected
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7459,31 +7928,31 @@ pub(crate) fn discover_updates(
         Err(e) => return scope_error(queue, e),
     };
     let maintained = scope.maintained.as_ref();
-    let affected = |failure: &crate::hygiene::GitScopeFailure, package: &String| {
-        if failure.packages.is_empty() {
-            scope
-                .factory_packages
-                .as_ref()
-                .is_some_and(|all| all.contains(package))
-        } else {
-            failure.packages.contains(package)
-        }
-    };
+    let watch_scope = config.prepare_scope(ForgeKind::Obs);
     let rejected = scope
         .git_failures
         .iter()
         .chain(scope_git_failures)
         .find(|failure| crate::error::auth_rejection_reason(&failure.error).is_some());
     if rejected.is_some() || crate::error::auth_rejection_noted() {
+        // The rejected failure's affected packages prepared
+        // once: the pending filter asks per check, never
+        // re-scanning the failure's list (or the whole Factory
+        // list, when the failure names no packages) per check.
+        let rejected_affected = rejected.map(|failure| {
+            git_failure_affected_packages([failure], scope.factory_packages.as_deref())
+        });
         // A requested wake resolves scope for one check. A poll can also contain
         // unrelated packages whose probes have not run yet.
         let results = pending
             .iter()
             .filter(|c| {
                 sweep == Sweep::Requested
-                    || (config.watched(&c.package)
+                    || (watch_scope.watched(&c.package)
                         && !maintained.is_some_and(|packages| packages.contains(&c.package))
-                        && rejected.is_some_and(|failure| affected(failure, &c.package)))
+                        && rejected_affected
+                            .as_ref()
+                            .is_some_and(|affected| affected.contains(c.package.as_str())))
             })
             .map(|c| (c.id, Outcome::ScopeFailed))
             .collect();
@@ -7514,11 +7983,14 @@ pub(crate) fn discover_updates(
     };
     let names: Vec<_> = list.iter().map(String::as_str).collect();
     let in_scope = poll_in_scope(&names, config, maintained);
+    let in_scope_set: std::collections::HashSet<&str> = in_scope.iter().copied().collect();
     let requested: Vec<_> = candidates
         .iter()
         .copied()
-        .filter(|p| in_scope.contains(p))
+        .filter(|p| in_scope_set.contains(p))
         .collect();
+    let requested_set: std::collections::HashSet<&str> = requested.iter().copied().collect();
+    let candidates_set: std::collections::HashSet<&str> = candidates.iter().copied().collect();
     let poll = if sweep == Sweep::Requested {
         &requested
     } else {
@@ -7553,7 +8025,7 @@ pub(crate) fn discover_updates(
     // did not admit.
     let entries: Vec<_> = entries
         .into_iter()
-        .filter(|e| config.watched(&e.package))
+        .filter(|e| watch_scope.watched(&e.package))
         .filter(|e| maintained.is_none_or(|m| m.contains(&e.package)))
         .collect();
 
@@ -7564,55 +8036,110 @@ pub(crate) fn discover_updates(
     // guard in `Queue::save`) — unless the loop below fails loudly on
     // an auth rejection, which returns before `save`; the next run
     // re-derives the entries that were dropped.
-    let mut results: Vec<_> = pending.iter().map(|c| {
-        let outcome = if !requested.contains(&c.package.as_str()) {
-            // A failed Git lookup can leave an otherwise eligible package out of membership.
-            if config.watched(&c.package)
-                && candidates.contains(&c.package.as_str())
-                && scope.git_failures.iter().any(|failure| affected(failure, &c.package))
-            {
-                Outcome::ScopeFailed
+    // Membership sets prepared once: the outcome map asks per
+    // pending check, never re-scanning entries, notes, or the
+    // candidate lists per check.
+    let in_flight_packages: std::collections::HashSet<&str> = queue
+        .entries()
+        .iter()
+        .filter(|e| e.status == "pending" || e.status == "in_progress")
+        .map(|e| e.package.as_str())
+        .collect();
+    let skip_notes: std::collections::HashSet<&str> = coverage
+        .notes
+        .iter()
+        .filter(|note| note.override_applied == crate::watcher::OverrideKind::Skip)
+        .map(|note| note.package.as_str())
+        .collect();
+    let non_registry_notes: std::collections::HashSet<&str> = coverage
+        .notes
+        .iter()
+        .filter(|note| note.override_applied != crate::watcher::OverrideKind::Registry)
+        .map(|note| note.package.as_str())
+        .collect();
+    let coverage_packages: std::collections::HashSet<&str> = coverage
+        .packages
+        .iter()
+        .map(|p| p.package.as_str())
+        .collect();
+    // The git failures' affected packages and the coverage
+    // verdict's undetermined packages, prepared once like the
+    // sets above: the outcome map asks per pending check,
+    // never re-scanning the failure lists, the Factory list,
+    // or the undetermined list per check.
+    let git_failure_affected =
+        git_failure_affected_packages(&scope.git_failures, scope.factory_packages.as_deref());
+    let undetermined_packages: std::collections::HashSet<&str> = match &coverage.verdict {
+        crate::discovery::CoverageVerdict::Partial { undetermined, .. } => {
+            undetermined.iter().map(String::as_str).collect()
+        }
+        _ => std::collections::HashSet::new(),
+    };
+    let mut results: Vec<_> = pending
+        .iter()
+        .map(|c| {
+            let outcome = if !requested_set.contains(c.package.as_str()) {
+                // A failed Git lookup can leave an otherwise eligible package out of membership.
+                if watch_scope.watched(&c.package)
+                    && candidates_set.contains(c.package.as_str())
+                    && git_failure_affected.contains(c.package.as_str())
+                {
+                    Outcome::ScopeFailed
+                } else {
+                    Outcome::OutsideScope
+                }
+            } else if in_flight_packages.contains(c.package.as_str()) {
+                Outcome::InFlight
+            } else if skip_notes.contains(c.package.as_str()) {
+                // Skips have no probe, so Git failures can mark even OBS-confirmed skips undetermined.
+                Outcome::Overridden
+            } else if undetermined_packages.contains(c.package.as_str()) {
+                // A discarded candidate can leave a track note even when the authority failed.
+                Outcome::Failed
+            } else if non_registry_notes.contains(c.package.as_str()) {
+                Outcome::Overridden
+            } else if !coverage_packages.contains(c.package.as_str()) {
+                Outcome::Failed
             } else {
-                Outcome::OutsideScope
-            }
-        } else if queue.in_flight(&c.package) {
-            Outcome::InFlight
-        } else if coverage.notes.iter().any(|note| {
-            note.package == c.package && note.override_applied == crate::watcher::OverrideKind::Skip
-        }) {
-            // Skips have no probe, so Git failures can mark even OBS-confirmed skips undetermined.
-            Outcome::Overridden
-        } else if matches!(&coverage.verdict, crate::discovery::CoverageVerdict::Partial { undetermined, .. } if undetermined.contains(&c.package)) {
-            // A discarded candidate can leave a track note even when the authority failed.
-            Outcome::Failed
-        } else if coverage.notes.iter().any(|note| {
-            note.package == c.package && note.override_applied != crate::watcher::OverrideKind::Registry
-        }) {
-            Outcome::Overridden
-        } else if !coverage.packages.iter().any(|p| p.package == c.package) {
-            Outcome::Failed
-        } else {
-            Outcome::Current
-        };
-        (c.id, outcome)
-    }).collect();
+                Outcome::Current
+            };
+            (c.id, outcome)
+        })
+        .collect();
     let before = (!pending.is_empty()).then(|| queue.begin_discovery());
+    // First pending check per package, prepared once: the
+    // entry loop asks per entry.
+    let mut pending_by_package: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (index, check) in pending.iter().enumerate() {
+        pending_by_package
+            .entry(check.package.as_str())
+            .or_insert(index);
+    }
     let mut handled = BTreeSet::new();
     let mut auth_error = None;
+    // The by-package entry index prepared once: the requested
+    // sweep asks per entry, never re-scanning every entry per
+    // requested entry. It refreshes per entry — `Queue::add`
+    // grows the queue in this loop, and the appended entries
+    // index instead of scanning.
+    let mut entry_index = EntryIndex::prepare(queue);
     for (index, entry) in entries.iter().enumerate() {
+        entry_index.refresh(queue);
         let package = entry.package.as_str();
         let declined =
             |old: &QueueEntry| old.parks_decline(package, "", &entry.upstream_version, entry.kind);
-        let check = pending
-            .iter()
-            .position(|c| c.package == package && requested.contains(&package));
+        let check = pending_by_package
+            .get(package)
+            .copied()
+            .filter(|_| requested_set.contains(package));
         if let Some(i) = check {
             if !handled.insert(i) || results[i].1 == Outcome::InFlight {
                 continue;
             }
             // Scheduled polls always use Queue::add, including its late-decline handling.
             if sweep == Sweep::Requested
-                && queue.entries().iter().any(|old| {
+                && entry_index.any_for_package(queue, package, |old| {
                     declined(old)
                         || (old.matches_work_item(package, "")
                             && old.sr_id.is_some()
@@ -7703,13 +8230,12 @@ pub(crate) fn discover_updates(
         ) {
             Ok(added) => {
                 if let Some(i) = check {
+                    entry_index.refresh(queue);
                     results[i].1 = if added.is_some() {
                         Outcome::Queued
-                    } else if queue
-                        .entries()
-                        .iter()
-                        .any(|old| old.status == "escalated" && declined(old))
-                    {
+                    } else if entry_index.any_for_package(queue, package, |old| {
+                        old.status == "escalated" && declined(old)
+                    }) {
                         Outcome::Escalated
                     } else {
                         skipped.get()
@@ -7824,13 +8350,18 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
                 "dispatch gate: no reviewer-discovery record: contributor items cannot be matched, other-authored items read as foreign"
             );
         }
+        let gate_discovery = reviewer_discovery
+            .as_ref()
+            .map(|record| PreparedGateDiscovery::prepare(record, &Default::default()));
         PipelineGateSource {
             obs,
             identities,
             reviewer_discovery,
+            gate_discovery,
             listed_unknowns: std::collections::BTreeSet::new(),
             devel_resolutions: std::collections::BTreeMap::new(),
             devel_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            gate_reviews: std::cell::RefCell::new(None),
             instance_obs,
             filing_alias,
         }
@@ -7844,6 +8375,10 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
         listed_unknowns: std::collections::BTreeSet<(String, String)>,
     ) -> Self {
         self.listed_unknowns = listed_unknowns;
+        self.gate_discovery = self
+            .reviewer_discovery
+            .as_ref()
+            .map(|record| PreparedGateDiscovery::prepare(record, &self.listed_unknowns));
         self
     }
 
@@ -8143,12 +8678,14 @@ impl GateSource for PipelineGateSource<'_, '_> {
         {
             filing_users.push(user);
         }
+        let filing_user_set: std::collections::HashSet<&str> =
+            filing_users.iter().map(String::as_str).collect();
         let reviewer_role = match obs.reviewers(&devel_project, &devel_package) {
             Ok(holders) => {
                 let others: Vec<&str> = holders
                     .iter()
                     .map(String::as_str)
-                    .filter(|holder| !filing_users.iter().any(|user| user == holder))
+                    .filter(|holder| !filing_user_set.contains(holder))
                     .collect();
                 if others.is_empty() {
                     ReviewerRoleRead::None
@@ -8187,84 +8724,20 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // ("incomplete: nothing pending cannot be read from this
         // run") and by the watcher coverage verdict — it is not
         // silent, it just does not block this filing.
-        if let Some(record) = &self.reviewer_discovery {
+        if let Some(discovery) = &self.gate_discovery {
             // A package whose devel name could not be resolved
             // this run fails closed on its own: the scope may have
             // dropped its contributor rows, so the gate must not
             // PROCEED over them — but only that package waits, not
             // the whole batch.
-            if record
-                .unresolved_devel_packages
-                .iter()
-                .any(|name| name == package)
-            {
+            if discovery.unresolved_devel_packages.contains(package) {
                 input_errors.push(format!(
                     "reviewer discovery: devel name for {package} could not be resolved: the scope may have dropped its contributor rows"
                 ));
             }
-            for instance in &record.instances {
-                if !self.instance_in_gate_scope(entry, &instance.alias) {
-                    continue;
-                }
-                // Listed unknowns are known-unknowns: recorded on
-                // the durable list, never acted upon, and not a
-                // gate failure — but only when this run's reason
-                // is stable. The list holds stably unclassifiable
-                // items only (see `Queue::merge_unknown_items`);
-                // an item listed for a stable reason that this run
-                // fails transiently is not exempt — the transient
-                // read may succeed next run, so it keeps failing
-                // until the item is reclassified. Only unlisted or
-                // transiently unknown items fail closed. The match
-                // is on the owning alias plus the structured handle
-                // and reason, never a parsed string; the list keys
-                // on (alias, key) with the key built by
-                // `UnknownItemRecord::key_for`, so the pair stays
-                // exact even when aliases contain `:`.
-                let unlisted: Vec<&StoredUnknownItem> = instance
-                    .unknown_items
-                    .iter()
-                    .filter(|item| {
-                        !(UnknownItem::reason_is_stable(&item.reason)
-                            && self.listed_unknowns.contains(&(
-                                instance.alias.clone(),
-                                UnknownItemRecord::key_for(&instance.alias, &item.handle),
-                            )))
-                    })
-                    .collect();
-                if !unlisted.is_empty() {
-                    input_errors.push(format!(
-                        "reviewer discovery: {} unknown item(s) on instance {}, first {}",
-                        unlisted.len(),
-                        instance.alias,
-                        unlisted[0].render()
-                    ));
-                }
-                for (leg, outcome) in [
-                    ("obs", &instance.obs_leg),
-                    ("gitea", &instance.gitea_leg),
-                    ("github", &instance.github_leg),
-                    ("gitlab", &instance.gitlab_leg),
-                ] {
-                    if !outcome.is_known() {
-                        input_errors.push(format!(
-                            "reviewer discovery: {leg} leg not known on instance {}: {outcome}",
-                            instance.alias
-                        ));
-                    }
-                }
-                for (forge, legs) in [
-                    ("github", &instance.github_legs),
-                    ("gitlab", &instance.gitlab_legs),
-                ] {
-                    for (host, leg) in legs {
-                        if !leg.is_known() {
-                            input_errors.push(format!(
-                                "reviewer discovery: {forge} leg not known on host {host} on instance {}: {leg}",
-                                instance.alias
-                            ));
-                        }
-                    }
+            for instance in &discovery.instances {
+                if self.instance_in_gate_scope(entry, &instance.alias) {
+                    input_errors.extend(instance.errors.iter().cloned());
                 }
             }
         }
@@ -8283,63 +8756,37 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // filing's, and must not INCOMING-gate a filing on the
         // first. When the filing instance is unknown (None)
         // there is nothing to scope to, so every instance reads
-        // as before.
-        let mut contributor: Vec<String> = self
-            .reviewer_discovery
-            .as_ref()
-            .map(|record| {
-                record
-                    .instances
-                    .iter()
-                    .filter(|instance| self.instance_in_gate_scope(entry, &instance.alias))
-                    .flat_map(|instance| {
-                        instance
-                            .bucket_a
-                            .iter()
-                            .chain(instance.bucket_b.iter())
-                            .chain(instance.bucket_c.iter())
-                            .chain(instance.bucket_github.iter())
-                            .chain(instance.bucket_gitlab.iter())
-                            // The per-host maps carry every host
-                            // including the primary, so a contributor
-                            // item bucketed solely on a secondary
-                            // host gates here too. The single fields
-                            // stay chained: a queue file written
-                            // before the maps existed loads with
-                            // empty maps, and its items still gate.
-                            .chain(
-                                instance
-                                    .bucket_github_by_host
-                                    .values()
-                                    .flat_map(|items| items.iter()),
-                            )
-                            .chain(
-                                instance
-                                    .bucket_gitlab_by_host
-                                    .values()
-                                    .flat_map(|items| items.iter()),
-                            )
-                            // An empty package cannot be proven
-                            // irrelevant: the target was unparsable,
-                            // so the item matches (fails closed) —
-                            // filing over it would submit on top of
-                            // an unknown in-flight update.
-                            .filter(|item| {
-                                item.package.is_empty()
-                                    || item.package == package
-                                    || item.package == devel_package
-                            })
-                            .map(|item| item.reference.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // A primary-host item sits in both its single field and
-        // its per-host map entry: list each reference once, so
-        // the INCOMING reason names it a single time.
-        {
+        // as before. An empty package cannot be proven
+        // irrelevant: the target was unparsable, so the item
+        // matches (fails closed) — filing over it would submit
+        // on top of an unknown in-flight update. Positions merge
+        // in bucket chain order; a primary-host item sits in both
+        // its single field and its per-host map entry, so each
+        // reference lists once, first occurrence wins.
+        let mut contributor: Vec<String> = Vec::new();
+        if let Some(discovery) = &self.gate_discovery {
             let mut seen = std::collections::HashSet::new();
-            contributor.retain(|reference| seen.insert(reference.clone()));
+            for instance in &discovery.instances {
+                if !self.instance_in_gate_scope(entry, &instance.alias) {
+                    continue;
+                }
+                let mut positions: Vec<usize> = instance.empty_package.clone();
+                if let Some(found) = instance.by_package.get(package) {
+                    positions.extend(found.iter().copied());
+                }
+                if devel_package != package
+                    && let Some(found) = instance.by_package.get(devel_package.as_str())
+                {
+                    positions.extend(found.iter().copied());
+                }
+                positions.sort_unstable();
+                for position in positions {
+                    let reference = &instance.references[position];
+                    if seen.insert(reference.clone()) {
+                        contributor.push(reference.clone());
+                    }
+                }
+            }
         }
         // The open records for this package, partitioned by target
         // and author. Only the filing instance's records count:
@@ -8353,9 +8800,15 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // set_bugowner, add_role or delete request moves no code
         // and is not an update in flight. An unreadable request
         // fails the gate closed.
+        let contributor_set: std::collections::HashSet<&str> =
+            contributor.iter().map(String::as_str).collect();
         let mut outgoing = Vec::new();
         let mut own_incoming = Vec::new();
         let mut own_prs = Vec::new();
+        // The per-instance Gitea user, folded once per
+        // instance: records never re-fold the invariant user.
+        let mut prepared_gitea_users: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let mut sweep_blocking = Vec::new();
         let mut foreign_in_flight = Vec::new();
         let mut stranded_forward = false;
@@ -8363,7 +8816,18 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // the unresolvable-identity error is reported once each.
         let mut gitea_identity_unproven: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        for record in queue.reviews() {
+        // The records for this package (and its devel name),
+        // plus the always-candidates, in record order: the
+        // prepared index decides, never a scan of every
+        // record per dispatched entry.
+        let candidate_positions = {
+            let mut gate_reviews = self.gate_reviews.borrow_mut();
+            gate_reviews
+                .get_or_insert_with(|| PreparedGateReviews::prepare(queue))
+                .candidates(queue, package, &devel_package)
+        };
+        for position in candidate_positions {
+            let record = &queue.reviews()[position];
             if record.status == "terminal" {
                 continue;
             }
@@ -8420,9 +8884,8 @@ impl GateSource for PipelineGateSource<'_, '_> {
             }
             match record.backend.as_str() {
                 "obs" => {
-                    let id = match record
-                        .reference
-                        .strip_prefix("obs:")
+                    let id = match ForgeKind::Obs
+                        .strip_handle_prefix(&record.reference)
                         .and_then(|rest| rest.parse::<u64>().ok())
                     {
                         Some(id) => id,
@@ -8488,7 +8951,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
                     } else if target_project(ForgeKind::Obs, &binding.target_repository)
                         == devel_project
                     {
-                        if !contributor.contains(&record.reference) {
+                        if !contributor_set.contains(record.reference.as_str()) {
                             foreign_in_flight.push(record.reference.clone());
                         }
                     } else {
@@ -8513,7 +8976,13 @@ impl GateSource for PipelineGateSource<'_, '_> {
                             // scmsync devel project: with no
                             // scmsync the list stays empty, or the
                             // gate would error on its own input.
-                            if user == record.author && devel_scmsync == Some(true) {
+                            if ForgeKind::Gitea.login_matches_prepared(
+                                &record.author,
+                                prepared_gitea_users
+                                    .entry(record.instance.clone())
+                                    .or_insert_with(|| ForgeKind::Gitea.normalize_login(&user)),
+                            ) && devel_scmsync == Some(true)
+                            {
                                 own_prs.push(record.reference.clone());
                             }
                         }
@@ -8664,6 +9133,29 @@ mod delta_watch_tests {
                 "malformed".to_string(),
                 "owner/other".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn github_scope_repositories_folds_github_case() {
+        // A configured repo spelled in another case is the
+        // queued package: discovery folds GitHub package case,
+        // so the hoisted poll scope must keep the repo or its
+        // rows never reach the folding leg. Mixed scope (one
+        // exact, one case-variant) must not silently drop the
+        // variant.
+        let packages: std::collections::BTreeSet<String> =
+            ["freshcrab".to_string(), "bar".to_string()]
+                .into_iter()
+                .collect();
+        let repos = vec![
+            "Geckonia/Freshcrab".to_string(),
+            "geckonia/bar".to_string(),
+            "geckonia/other".to_string(),
+        ];
+        assert_eq!(
+            github_scope_repositories(&repos, &packages),
+            vec!["Geckonia/Freshcrab".to_string(), "geckonia/bar".to_string(),]
         );
     }
 
@@ -12567,6 +13059,16 @@ mod delta_watch_tests {
             Some("open")
         );
         assert!(baseline_previous(&previous, "api::obs:43").is_none());
+        // A legacy bare Gitea key under another case is the
+        // same record: it matches the keyed handle folded,
+        // never logs NEW once.
+        let mut previous = BTreeMap::new();
+        previous.insert("gitea:openSUSE/Foo#1".to_string(), "open".to_string());
+        assert_eq!(
+            baseline_previous(&previous, "api::gitea:opensuse/foo#1").map(String::as_str),
+            Some("open")
+        );
+        assert!(baseline_previous(&previous, "api::gitea:opensuse/bar#1").is_none());
         let mut current = BTreeMap::new();
         current.insert("api::obs:42".to_string(), "open".to_string());
         assert!(baseline_still_present(&current, "obs:42"));
@@ -19220,6 +19722,117 @@ mod gate_tests {
     }
 
     #[test]
+    fn gate_reviews_index_candidates_in_record_order_with_always_candidates() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.reviews_mut().push(obs_record(
+            "obs:1",
+            "api",
+            "alice",
+            "openSUSE:Factory/other",
+        ));
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:2", "api", "alice", "devel:foo/foo"));
+        // An unparsable target and an unbound record are
+        // always-candidates: the gate reads them live on
+        // every call.
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:3", "api", "alice", "malformed"));
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:4",
+            "api",
+            "obs",
+            "update foo",
+            "alice",
+            None,
+        ));
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:5", "api", "alice", "openSUSE:Factory/foo"));
+        let mut index = PreparedGateReviews::prepare(&queue);
+        // Record order, other packages excluded, always
+        // candidates included.
+        assert_eq!(index.candidates(&queue, "foo", "foo"), vec![1, 2, 3, 4]);
+        assert_eq!(index.candidates(&queue, "other", "other"), vec![0, 2, 3]);
+        // A record appended after preparation indexes on the
+        // next call instead of hiding behind the index.
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:6", "api", "alice", "devel:foo/bar"));
+        assert_eq!(index.candidates(&queue, "foo", "bar"), vec![1, 2, 3, 4, 5]);
+        // Records moved under the index rebuild it on the
+        // next call: the swapped-in foo record leads the
+        // candidates and the swapped-out other record drops.
+        queue.reviews_mut().swap(0, 4);
+        assert_eq!(index.candidates(&queue, "foo", "foo"), vec![0, 1, 2, 3]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gate_reviews_index_rebuilds_after_duplicate_boundary_insert() {
+        // Duplicate boundary key: the last two records share
+        // (instance, reference), so inserting a targeting
+        // record at the front leaves a record with the boundary
+        // key at the old boundary position. Boundary-only
+        // shift detection reads that as append-only and the
+        // inserted record hides behind the index: every foo
+        // record must still be a candidate.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:1", "api", "alice", "devel:foo/foo"));
+        queue
+            .reviews_mut()
+            .push(obs_record("obs:2", "api", "alice", "devel:foo/foo"));
+        queue.reviews_mut().push(obs_record(
+            "obs:3",
+            "api",
+            "alice",
+            "openSUSE:Factory/other",
+        ));
+        queue.reviews_mut().push(obs_record(
+            "obs:3",
+            "api",
+            "alice",
+            "openSUSE:Factory/other",
+        ));
+        let mut index = PreparedGateReviews::prepare(&queue);
+        queue
+            .reviews_mut()
+            .insert(0, obs_record("obs:0", "api", "alice", "devel:foo/foo"));
+        assert_eq!(index.candidates(&queue, "foo", "foo"), vec![0, 1, 2]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn git_failure_affected_packages_unions_named_and_factory_wide_failures() {
+        let failure = |packages: &[&str]| crate::hygiene::GitScopeFailure {
+            project: "devel:foo".to_string(),
+            packages: packages.iter().map(|name| name.to_string()).collect(),
+            error: "offline".to_string(),
+        };
+        let factory = vec!["foo".to_string(), "bar".to_string()];
+        let named = failure(&["baz"]);
+        let nameless = failure(&[]);
+        // A failure naming packages affects those; a failure
+        // naming none affects the whole Factory list.
+        let affected = git_failure_affected_packages([&named, &nameless], Some(&factory));
+        assert_eq!(
+            affected,
+            std::collections::HashSet::from(["foo", "bar", "baz"])
+        );
+        // With no Factory list known, a nameless failure
+        // affects nothing it cannot name.
+        let affected = git_failure_affected_packages([&nameless], None);
+        assert!(affected.is_empty());
+        let affected = git_failure_affected_packages([&named], None);
+        assert_eq!(affected, std::collections::HashSet::from(["baz"]));
+    }
+
+    #[test]
     fn gate_input_returns_auth_error_when_the_forge_rejects_credentials() {
         // Rotated credentials must abort the run, never gate/skip
         // every package with a green exit: an AuthFailed forge
@@ -21563,7 +22176,7 @@ pub(crate) mod tests {
             &sources,
             &Some("b.example.com".to_string()),
             0,
-            &BTreeSet::new(),
+            &QueuedPackageMembership::prepare(ForgeKind::GitHub, &BTreeSet::new()),
             &mut discovery,
             &mut legs,
             &mut buckets,
@@ -21678,6 +22291,10 @@ pub(crate) mod tests {
             report.stdout_json.contains("\"entries\""),
             "{}",
             report.stdout_json
+        );
+        assert!(
+            metrics.stage(STAGE_UPDATE_DISCOVERY).is_some(),
+            "update discovery did not record its stage"
         );
         for stage in [
             STAGE_REVIEW_DISCOVERY,

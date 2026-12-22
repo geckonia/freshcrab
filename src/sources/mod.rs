@@ -139,7 +139,22 @@ impl ForgeKind {
     pub fn has_handle_prefix(text: &str) -> bool {
         Self::ALL
             .iter()
-            .any(|forge| text.starts_with(forge.handle_prefix()))
+            .any(|forge| forge.strip_handle_prefix(text).is_some())
+    }
+
+    /// The text past this forge's handle prefix, when `text`
+    /// carries it. The prefix is the forge's name: its case is
+    /// not identity (`Gitea:...` and `gitea:...` are one
+    /// handle, the reading `identity_reference` canonicalizes
+    /// on), so a legacy or user-spelled capitalised prefix
+    /// strips the same as the stored lowercase one. The one
+    /// prefix parse every handle reader reads, so no site can
+    /// recognise the handle and then fail to parse it.
+    pub fn strip_handle_prefix<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let prefix = self.handle_prefix();
+        let head = text.get(..prefix.len())?;
+        head.eq_ignore_ascii_case(prefix)
+            .then(|| &text[prefix.len()..])
     }
 
     /// True for the forges geectl covers: their reads go through
@@ -166,23 +181,32 @@ impl ForgeKind {
         )
     }
 
-    /// Normalize a login for comparison on this forge: the case
-    /// rule is the forge's identity rule, not a caller choice.
-    /// GitHub, Gitea and GitLab logins are case-insensitive —
-    /// GitHub resolves every casing to the same account, Gitea
-    /// keys accounts on a unique lowercased column, GitLab
-    /// usernames are case-insensitively unique — so both sides
-    /// fold to lowercase before comparing. OBS logins are
-    /// case-sensitive (uniqueness is case-sensitive and the login
-    /// column is byte-exact), so the login is returned unchanged.
-    /// Every other forge compares exactly — the fail-closed
-    /// default, like any unknown one. A false refusal is safe
-    /// noise; a false acceptance is not.
+    /// True when this forge's identities fold case: GitHub,
+    /// Gitea, and GitLab logins and repository names are
+    /// case-insensitive — GitHub resolves every casing to the
+    /// same account, Gitea keys accounts on a unique
+    /// lowercased column, GitLab usernames are
+    /// case-insensitively unique — so both sides fold to
+    /// lowercase before comparing. OBS identities are
+    /// case-sensitive (uniqueness is case-sensitive and the
+    /// login column is byte-exact), and every other forge
+    /// compares exactly — the fail-closed default, like any
+    /// unknown one. A false refusal is safe noise; a false
+    /// acceptance is not. The one statement of the rule:
+    /// `crate::ident`'s fold, login comparison, admission,
+    /// poll scope, and record keys all read it here.
+    pub fn folds_identity(&self) -> bool {
+        matches!(
+            self,
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::GitLab
+        )
+    }
+
+    /// Normalize a login for comparison on this forge: the
+    /// forge's identity rule (`folds_identity`), not a caller
+    /// choice.
     pub fn normalize_login(&self, login: &str) -> String {
-        match self {
-            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::GitLab => login.to_lowercase(),
-            _ => login.to_string(),
-        }
+        crate::ident::identity_name(*self, login)
     }
 
     /// True when two logins name the same account on this forge:
@@ -190,7 +214,15 @@ impl ForgeKind {
     /// Gitea, or GitLab still matches. OBS and the other exact
     /// forges compare exactly.
     pub fn logins_equal(&self, left: &str, right: &str) -> bool {
-        self.normalize_login(left) == self.normalize_login(right)
+        crate::ident::identity_equal(*self, left, right)
+    }
+
+    /// True when `login` names the prepared identity
+    /// (`normalize_login` of the invariant user, folded once
+    /// outside a scan): the user side is never re-folded per
+    /// row, review, or assignee.
+    pub fn login_matches_prepared(&self, login: &str, prepared: &str) -> bool {
+        crate::ident::identity_matches_prepared(*self, login, prepared)
     }
 
     /// Normalize a configured instance label to its host: trim,
@@ -573,6 +605,13 @@ pub enum SourceError {
     /// per-repository endpoint denial, while the registry reads
     /// it as loud as an auth rejection when it escapes the poll.
     Forbidden(String),
+    /// The forge is rate-limiting (429, or a throttled 403 the
+    /// transport already classified): the quota is gone, so a
+    /// sequence stops instead of presenting against it again.
+    /// Typed, never a `Down` message spelling: the registry
+    /// records it as a down skip, like `Down`, but every
+    /// sequence reads the kind through [`SourceError::refusal`].
+    RateLimited(String),
     /// The forge answered with something unusable (a malformed
     /// response). Carries only a fixed description of the failure,
     /// never the forge's own text, so no proxy-echoed body can land
@@ -581,13 +620,137 @@ pub enum SourceError {
     WrongResponse(String),
 }
 
+/// The one refusal classification every credential-presenting
+/// sequence reads: the forge refused the presentation itself,
+/// so the next unit in the sequence would only repeat it.
+/// Spelled once here; `SourceError::refusal` classifies a
+/// source failure and `crate::error::geectl_refusal` a geectl
+/// failure into the same four states, so no sequence re-derives
+/// the rule from a message spelling or a foreign kind again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The credential was rejected (401).
+    Auth,
+    /// The credential may not do this here (403). A sequence
+    /// that can scope the denial to one endpoint (GitHub
+    /// enrichment) does; every other sequence stops.
+    Forbidden,
+    /// The quota is exhausted (429 / throttled 403).
+    RateLimited,
+    /// No credential is configured for the arm.
+    NotConfigured,
+}
+
+impl SourceError {
+    /// The refusal this failure is, if any: auth, forbidden,
+    /// rate-limit, and not-configured stop a sequence; a down
+    /// or malformed forge is a per-unit failure the sequence
+    /// may continue past.
+    pub(crate) fn refusal(&self) -> Option<Refusal> {
+        match self {
+            SourceError::AuthRejected(_) => Some(Refusal::Auth),
+            SourceError::Forbidden(_) => Some(Refusal::Forbidden),
+            SourceError::RateLimited(_) => Some(Refusal::RateLimited),
+            SourceError::NotConfigured(_) => Some(Refusal::NotConfigured),
+            SourceError::Down(_) | SourceError::WrongResponse(_) => None,
+        }
+    }
+}
+
+/// The partial-failure accounting one multi-unit poll carries:
+/// a poll that reads several independent units (repos, legs,
+/// pages, searches) keeps the units that answered when one
+/// fails — their rows stand and the page truncates, so the
+/// list never reads complete — and only a poll where no unit
+/// answered reads as the failure. A credential refusal (or an
+/// unconfigured arm) propagates at once and stops the
+/// sequence: the refused credential is never re-presented to
+/// the next unit. A rate limit stops the sequence the same
+/// way, but the answered units still stand. Every poll loop
+/// reads this one rule, so no loop can discard answered work
+/// on a sibling's failure again.
+#[derive(Debug, Default)]
+pub(crate) struct PartialPoll {
+    answered: bool,
+    first_error: Option<SourceError>,
+    rate_limit_stopped: bool,
+}
+
+impl PartialPoll {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// One unit answered, even with no rows: the poll is no
+    /// longer a failure waiting to happen.
+    pub(crate) fn note_answered(&mut self) {
+        self.answered = true;
+    }
+
+    /// Note one unit's failure. `Ok(true)` continues to the
+    /// next unit, `Ok(false)` stops the sequence with the
+    /// answered units standing (the caller truncates), and
+    /// `Err` propagates: a credential refusal or an
+    /// unconfigured arm, never a per-unit skip. A down or
+    /// malformed unit records the first error, which stands
+    /// as the poll's failure only when no unit answered
+    /// (`finish`).
+    pub(crate) fn note_failure(&mut self, error: SourceError) -> Result<bool, SourceError> {
+        match error.refusal() {
+            // A credential refusal or an unconfigured arm
+            // propagates at once, answered units or not.
+            Some(Refusal::Auth | Refusal::Forbidden | Refusal::NotConfigured) => Err(error),
+            // A rate limit stops the sequence with the answered
+            // units standing.
+            Some(Refusal::RateLimited) => {
+                self.rate_limit_stopped = true;
+                if self.first_error.is_none() {
+                    self.first_error = Some(error);
+                }
+                Ok(false)
+            }
+            None => {
+                if self.first_error.is_none() {
+                    self.first_error = Some(error);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// True when a rate limit stopped the sequence: a later
+    /// phase presenting the same credential (GitHub
+    /// enrichment after the list) must not present it again.
+    pub(crate) fn rate_limit_stopped(&self) -> bool {
+        self.rate_limit_stopped
+    }
+
+    /// True when a unit failed and the answered units stand:
+    /// the page truncates, never reads complete.
+    pub(crate) fn truncated(&self) -> bool {
+        self.first_error.is_some()
+    }
+
+    /// The poll's failure when no unit answered: the first
+    /// error stands, so a down arm still reads down, never as
+    /// an empty page.
+    pub(crate) fn finish(self) -> Result<(), SourceError> {
+        match (self.answered, self.first_error) {
+            (false, Some(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl fmt::Display for SourceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SourceError::NotConfigured(reason) => {
                 write!(f, "source not configured: {reason}")
             }
-            SourceError::Down(reason) => write!(f, "source down: {reason}"),
+            SourceError::Down(reason) | SourceError::RateLimited(reason) => {
+                write!(f, "source down: {reason}")
+            }
             SourceError::AuthRejected(reason) => {
                 write!(f, "source auth rejected: {reason}")
             }
@@ -823,10 +986,12 @@ pub struct PollScope {
     /// empty for the broad default (every repository).
     pub repositories: Vec<String>,
     /// True when the scope admits nothing: a Listed scope with an
-    /// empty list. Distinct from the broad default — an empty
-    /// `repositories` admits everything, while an empty Listed list
-    /// names no target, so it admits none. Set only by
-    /// `PollScope::listed`; every other scope leaves it false.
+    /// empty list, or a watch list no entry of which can admit a
+    /// target on this forge (bare names only, every qualified
+    /// entry excluded, a nested path on a one-slash forge).
+    /// Distinct from the broad default — an empty `repositories`
+    /// admits everything, while an admit-nothing scope names no
+    /// target, so it admits none and searches nothing.
     pub admit_none: bool,
     /// The most items one poll takes from one source, or None for
     /// the source's default (Bugzilla: its `POLL_LIMIT`; the geectl
@@ -840,8 +1005,8 @@ impl PollScope {
     /// none when the list is empty, unlike the broad default whose
     /// empty list admits everything. The one place the Listed
     /// empty-means-none rule lives on the poll side; the ingest
-    /// side reads the same rule through `listed_admits` (see
-    /// `Config::admits_target`).
+    /// side reads the same rule through
+    /// `PreparedWatchScope::admits_target`.
     pub fn listed(projects: &[String]) -> Self {
         Self {
             repositories: projects.to_vec(),
@@ -850,14 +1015,46 @@ impl PollScope {
         }
     }
 
-    /// True when `target` is in scope: every repository is in
-    /// scope when the scope names none — unless the scope admits
-    /// nothing (see `listed`).
-    pub fn admits(&self, target: &str) -> bool {
-        if self.admit_none {
-            return false;
+    /// A scope that admits nothing, carrying `limit`: the
+    /// admit-nothing state spelled once, so no derivation can
+    /// build it as the broad default by forgetting the flag.
+    pub fn admit_none(limit: Option<usize>) -> Self {
+        Self {
+            repositories: Vec::new(),
+            limit,
+            admit_none: true,
         }
-        self.repositories.is_empty() || self.repositories.iter().any(|r| r == target)
+    }
+
+    /// The scope prepared for per-row questions under
+    /// `forge`'s identity rule: the repository list folds
+    /// once here, so a poll asking once per row reads set
+    /// membership instead of re-scanning and re-folding the
+    /// list per row.
+    pub fn prepare(&self, forge: ForgeKind) -> PreparedPollScope {
+        PreparedPollScope {
+            admit_none: self.admit_none,
+            broad: self.repositories.is_empty(),
+            repositories: crate::ident::IdentityMembership::prepare(
+                forge,
+                self.repositories.iter().map(String::as_str),
+            ),
+        }
+    }
+
+    /// True when `target` is in scope, exact: every
+    /// repository is in scope when the scope names none —
+    /// unless the scope admits nothing (see `listed`).
+    pub fn admits(&self, target: &str) -> bool {
+        self.prepare(ForgeKind::Obs).admits(target)
+    }
+
+    /// `admits` for one forge, under the forge's identity
+    /// rule: a scope entry spelled in another case admits
+    /// the GitHub/Gitea/GitLab target the server lists; OBS
+    /// and every other forge stay exact.
+    pub fn admits_for(&self, forge: ForgeKind, target: &str) -> bool {
+        self.prepare(forge).admits(target)
     }
 
     /// The concrete per-page cap for a poll: the configured limit,
@@ -869,6 +1066,26 @@ impl PollScope {
         self.limit
             .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
             .unwrap_or(POLL_LIMIT)
+    }
+}
+
+/// A [`PollScope`] prepared for per-row questions: the
+/// repository identities fold once at preparation, so each
+/// row's admission is one set lookup. The broad default (an
+/// empty repository list) admits everything; an admit-nothing
+/// scope admits none — the distinction `PollScope` carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPollScope {
+    admit_none: bool,
+    broad: bool,
+    repositories: crate::ident::IdentityMembership,
+}
+
+impl PreparedPollScope {
+    /// True when `target` is in scope under the identity rule
+    /// the scope was prepared with.
+    pub fn admits(&self, target: &str) -> bool {
+        !self.admit_none && (self.broad || self.repositories.contains(target))
     }
 }
 
@@ -890,6 +1107,22 @@ pub struct PollPage {
     /// than the limit asked for, or a listed item cannot be
     /// keyed, so the poll cannot enumerate identities completely.
     pub truncated: bool,
+}
+
+impl PollPage {
+    /// The empty page an admit-nothing scope returns: it
+    /// searched nothing and presented no credential, configured
+    /// or not — and it never reads complete. Enumeration is
+    /// unproven, so the page truncates: a swept forge's
+    /// admit-nothing poll (Jira with no projects, the Listed
+    /// scope that derives admit-nothing) can never retire a
+    /// record on a false complete reading.
+    pub fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            truncated: true,
+        }
+    }
 }
 
 /// The limit/truncation accounting one poll carries: the
@@ -1236,10 +1469,11 @@ impl PageShares {
 /// The acting identity, read best-effort: a transient failure
 /// polls without an identity (every item counts foreign, and
 /// the discovery leg reads UNKNOWN from the missing identity)
-/// instead of failing the poll. A rejected token fails the
-/// poll here: listing would present the same rejected token
-/// again, and a list that happened to accept it would read as
-/// credentials fine while the identity read keeps rejecting
+/// instead of failing the poll. A refusal fails the poll here:
+/// listing would present the same credential again — rejected,
+/// forbidden, against an exhausted quota, or unconfigured —
+/// and a list that happened to accept it would read as
+/// credentials fine while the identity read keeps refusing
 /// every cycle.
 pub(crate) fn best_effort_identity(
     forge: &str,
@@ -1247,8 +1481,10 @@ pub(crate) fn best_effort_identity(
 ) -> Result<Option<String>, SourceError> {
     match result {
         Ok(login) => Ok(Some(login)),
-        Err(error) if matches!(error, SourceError::AuthRejected(_)) => {
-            crate::error::note_auth_rejection(error.to_string());
+        Err(error) if error.refusal().is_some() => {
+            if error.refusal() == Some(Refusal::Auth) {
+                crate::error::note_auth_rejection(error.to_string());
+            }
             Err(error)
         }
         Err(error) => {
@@ -1261,11 +1497,14 @@ pub(crate) fn best_effort_identity(
 }
 
 /// True when `author` is the acting user on `forge`, by the
-/// forge's login case rule. Without an identity nothing is
-/// own: every item counts foreign, the limit may truncate,
-/// and the next cycle re-polls — never a silent loss.
-pub(crate) fn is_own_item(forge: ForgeKind, identity: Option<&str>, author: &str) -> bool {
-    identity.is_some_and(|id| forge.logins_equal(id, author))
+/// forge's login case rule. `prepared_identity` is the
+/// acting identity folded once per poll
+/// (`ForgeKind::normalize_login`), never re-folded per row.
+/// Without an identity nothing is own: every item counts
+/// foreign, the limit may truncate, and the next cycle
+/// re-polls — never a silent loss.
+pub(crate) fn is_own_item(forge: ForgeKind, prepared_identity: Option<&str>, author: &str) -> bool {
+    prepared_identity.is_some_and(|id| forge.login_matches_prepared(author, id))
 }
 
 /// A pollable forge source: poll for new items, describe the forge,
@@ -1290,9 +1529,13 @@ pub trait ForgeSource {
     fn health(&self) -> SourceHealth;
 
     /// Poll for new items in `scope`. A down forge returns
-    /// [`SourceError::Down`]; an unconfigured one
+    /// [`SourceError::Down`]; a rate-limited one
+    /// [`SourceError::RateLimited`]; an unconfigured one
     /// [`SourceError::NotConfigured`]; a malformed response
-    /// [`SourceError::WrongResponse`]. A successful poll returns
+    /// [`SourceError::WrongResponse`]. An admit-nothing scope
+    /// returns the empty truncated page before any
+    /// configuration check, presenting no credential. A
+    /// successful poll returns
     /// the items found (possibly none) — never an error for an
     /// empty forge — in a [`PollPage`] that says whether the poll
     /// truncated (the list may omit open items).
@@ -1365,7 +1608,12 @@ impl ForgeSource for InertSource {
         }
     }
 
-    fn poll(&self, _scope: &PollScope) -> Result<PollPage, SourceError> {
+    fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        // The admit-nothing guard runs first on every source,
+        // inert included: no credential, empty truncated page.
+        if scope.admit_none {
+            return Ok(PollPage::empty());
+        }
         Err(SourceError::NotConfigured(self.reason.clone()))
     }
 }
@@ -1418,6 +1666,40 @@ pub fn redmine_handle(instance: &str, id: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prepared_poll_scope_broad_admit_none_and_fold() {
+        let broad = PollScope::default().prepare(ForgeKind::GitHub);
+        assert!(broad.admits("anything/at-all"));
+        let none = PollScope::admit_none(None).prepare(ForgeKind::GitHub);
+        assert!(!none.admits("anything/at-all"));
+        let listed = PollScope::listed(&["FACTORY".to_string()]).prepare(ForgeKind::Jira);
+        assert!(listed.admits("FACTORY"));
+        assert!(!listed.admits("factory"));
+        let scoped = PollScope {
+            repositories: vec!["OpenSUSE/Foo".to_string()],
+            limit: None,
+            admit_none: false,
+        }
+        .prepare(ForgeKind::Gitea);
+        assert!(scoped.admits("opensuse/foo"));
+        assert!(!scoped.admits("opensuse/bar"));
+    }
+
+    #[test]
+    fn poll_scope_admits_for_folds_folding_forges_only() {
+        let scope = PollScope {
+            repositories: vec!["openSUSE/foo".to_string(), "Group/Sub/Project".to_string()],
+            limit: None,
+            admit_none: false,
+        };
+        assert!(scope.admits_for(ForgeKind::Gitea, "opensuse/FOO"));
+        assert!(scope.admits_for(ForgeKind::GitHub, "opensuse/FOO"));
+        assert!(scope.admits_for(ForgeKind::GitLab, "group/sub/project"));
+        assert!(!scope.admits_for(ForgeKind::Obs, "opensuse/FOO"));
+        assert!(!scope.admits_for(ForgeKind::Jira, "opensuse/FOO"));
+        assert!(!scope.admits_for(ForgeKind::GitHub, "other/foo"));
+    }
+
     use super::*;
 
     #[test]
@@ -1770,6 +2052,82 @@ mod tests {
     }
 
     #[test]
+    fn partial_poll_keeps_answered_units_and_stops_on_refusal() {
+        // Down/malformed units continue, answered units stand
+        // truncated, no unit answering reads as the first
+        // failure, a rate limit stops the sequence with the
+        // answered units standing, and a credential refusal
+        // propagates at once.
+        let mut partial = PartialPoll::new();
+        assert!(
+            partial
+                .note_failure(SourceError::Down("boom".to_string()))
+                .unwrap()
+        );
+        partial.note_answered();
+        assert!(partial.truncated());
+        assert!(partial.finish().is_ok());
+
+        let mut partial = PartialPoll::new();
+        assert!(
+            partial
+                .note_failure(SourceError::WrongResponse("bad".to_string()))
+                .unwrap()
+        );
+        assert!(matches!(
+            partial.finish(),
+            Err(SourceError::WrongResponse(_))
+        ));
+
+        let mut partial = PartialPoll::new();
+        partial.note_answered();
+        assert!(
+            !partial
+                .note_failure(SourceError::RateLimited(
+                    "github rate limit reached".to_string(),
+                ))
+                .unwrap()
+        );
+        assert!(partial.finish().is_ok());
+
+        for error in [
+            SourceError::AuthRejected("bad token".to_string()),
+            SourceError::Forbidden("no access".to_string()),
+            SourceError::NotConfigured("no token".to_string()),
+        ] {
+            let mut partial = PartialPoll::new();
+            partial.note_answered();
+            assert!(partial.note_failure(error).is_err());
+        }
+    }
+
+    #[test]
+    fn inert_admit_none_is_empty_truncated_not_not_configured() {
+        let source = InertSource::new(ForgeKind::Jira, "not configured");
+        let page = source.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+        assert!(matches!(
+            source.poll(&PollScope::default()),
+            Err(SourceError::NotConfigured(_))
+        ));
+    }
+
+    #[test]
+    fn strip_handle_prefix_canonicalizes_prefix_case() {
+        assert_eq!(
+            ForgeKind::Gitea.strip_handle_prefix("Gitea:openSUSE/Foo#1"),
+            Some("openSUSE/Foo#1")
+        );
+        assert_eq!(
+            ForgeKind::Obs.strip_handle_prefix("OBS:1400001"),
+            Some("1400001")
+        );
+        assert_eq!(ForgeKind::Obs.strip_handle_prefix("obsolete:1"), None);
+        assert!(ForgeKind::has_handle_prefix("GitHub:owner/repo#1"));
+    }
+
+    #[test]
     fn best_effort_identity_polls_without_identity_but_not_on_rejection() {
         assert_eq!(
             best_effort_identity("github", Ok("someone".to_string())).unwrap(),
@@ -1787,9 +2145,29 @@ mod tests {
             ),
             Err(SourceError::AuthRejected(_))
         ));
-        assert!(is_own_item(ForgeKind::GitHub, Some("SomeOne"), "someone"));
+        // A rate-limited or forbidden identity read stops the
+        // poll the same way: listing would present the token
+        // against the exhausted quota / the same denial.
+        let rate_limited = crate::error::map_keyed_error(
+            crate::http::HttpError::RateLimited("http status: 429".to_string()),
+            "github rate limit reached",
+            "github token rejected",
+            "github request forbidden",
+            "github request failed",
+        );
+        assert!(best_effort_identity("github", Err(rate_limited)).is_err());
+        assert!(
+            best_effort_identity(
+                "gitlab",
+                Err(SourceError::Forbidden("no access".to_string()))
+            )
+            .is_err()
+        );
+        let prepared = ForgeKind::GitHub.normalize_login("SomeOne");
+        assert!(is_own_item(ForgeKind::GitHub, Some(&prepared), "someone"));
         assert!(!is_own_item(ForgeKind::GitHub, None, "someone"));
-        assert!(!is_own_item(ForgeKind::Obs, Some("SomeOne"), "someone"));
+        let prepared = ForgeKind::Obs.normalize_login("SomeOne");
+        assert!(!is_own_item(ForgeKind::Obs, Some(&prepared), "someone"));
     }
 }
 

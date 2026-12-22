@@ -165,7 +165,7 @@ pub fn auth_rejection_reason(message: &str) -> Option<String> {
 use crate::http::HttpError;
 use crate::queue::QueueError;
 use crate::review_queue::ReviewQueueError;
-use crate::sources::SourceError;
+use crate::sources::{Refusal, SourceError};
 use geectl::error::ErrorKind as GeectlErrorKind;
 use geectl::error::GeectlError;
 
@@ -233,6 +233,29 @@ pub(crate) fn is_rate_limited_geectl(e: &geectl::error::GeectlError) -> bool {
     e.kind() == GeectlErrorKind::RateLimited || e.status() == Some(429)
 }
 
+/// The refusal a geectl failure is, in the one classification
+/// (`crate::sources::Refusal`) every credential-presenting
+/// sequence reads: `AuthFailed` is the auth refusal (geectl
+/// folds 401/403 into it, so there is no separate forbidden
+/// state on this arm), a rate limit is the kind or a recorded
+/// 429, and missing or unforwarded credentials are the
+/// not-configured refusal. Everything else is a per-unit
+/// failure a sequence may continue past.
+pub(crate) fn geectl_refusal(e: &geectl::error::GeectlError) -> Option<Refusal> {
+    if e.kind() == GeectlErrorKind::AuthFailed {
+        Some(Refusal::Auth)
+    } else if is_rate_limited_geectl(e) {
+        Some(Refusal::RateLimited)
+    } else if matches!(
+        e.kind(),
+        GeectlErrorKind::MissingCredentials | GeectlErrorKind::CredentialsNotForwarded
+    ) {
+        Some(Refusal::NotConfigured)
+    } else {
+        None
+    }
+}
+
 /// Map a keyed-call failure to a source error with fixed strings:
 /// the error text may echo the request URL, and the token travels
 /// in the header, so no failure carries either. The four strings
@@ -240,8 +263,9 @@ pub(crate) fn is_rate_limited_geectl(e: &geectl::error::GeectlError) -> bool {
 /// string, the forbidden string, and the generic failure string.
 /// A forge with no distinct rate-limit string passes its generic
 /// string for both. This is the single mapping point for keyed
-/// source calls: a rate limit reads `Down` (skip, keep polling),
-/// an auth rejection reads `AuthRejected` (stop the cycle, fail
+/// source calls: a rate limit reads `RateLimited` (typed, so a
+/// sequence stops on the kind, never on the string), an auth
+/// rejection reads `AuthRejected` (stop the cycle, fail
 /// loudly), a forbidden reads `Forbidden` (the caller decides
 /// whether it is per-repo or loud), and any other failure reads
 /// `Down`.
@@ -253,7 +277,7 @@ pub(crate) fn map_keyed_error(
     failed: &str,
 ) -> SourceError {
     if error.is_rate_limited() {
-        return SourceError::Down(rate_limited.to_string());
+        return SourceError::RateLimited(rate_limited.to_string());
     }
     match error {
         HttpError::AuthRejected(_) => SourceError::AuthRejected(rejected.to_string()),
@@ -273,24 +297,44 @@ pub(crate) fn store_error(context: &str) -> geectl::error::GeectlError {
     GeectlError::new(ErrorKind::InternalError, format!("submitter: {context}"))
 }
 
-/// Map a geectl search error to a source error: a malformed forge
-/// response is a wrong response; an auth rejection is AuthRejected
-/// — the poll stops the cycle loudly, the way the keyed-source
-/// path reads it, never a per-cycle skip with a green exit; a
-/// transient failure — network, timeout, config, or a transient
-/// HTTP 5xx — is the forge down for this cycle. All three carry
-/// only a fixed string naming the failure kind: the context may
-/// quote the forge's own text, so it never reaches the outcome or
-/// the daemon's stderr report.
+/// Map a geectl search error to a source error, reading the one
+/// refusal classification (`geectl_refusal`): an auth rejection
+/// is AuthRejected — the poll stops the cycle loudly, the way
+/// the keyed-source path reads it, never a per-cycle skip with a
+/// green exit; a rate limit is RateLimited, so the scoped
+/// searches stop with the answered repos standing; missing
+/// credentials are NotConfigured; a malformed forge response is
+/// a wrong response; a transient failure — network, timeout,
+/// config, or a transient HTTP 5xx — is the forge down for this
+/// cycle. All carry only a fixed string naming the failure
+/// kind: the context may quote the forge's own text, so it
+/// never reaches the outcome or the daemon's stderr report.
 pub(crate) fn map_search_error(e: GeectlError) -> SourceError {
     // An auth rejection is loud, never a skip: one bad OBS/Gitea
     // token pauses ingest until it is fixed, the same contract
     // the keyed-source path and the Jira search already keep.
-    if e.kind() == GeectlErrorKind::AuthFailed {
-        return SourceError::AuthRejected(format!(
-            "geectl search failed ({:?}): the forge rejected the credentials",
-            e.kind()
-        ));
+    match geectl_refusal(&e) {
+        Some(Refusal::Auth) => {
+            return SourceError::AuthRejected(format!(
+                "geectl search failed ({:?}): the forge rejected the credentials",
+                e.kind()
+            ));
+        }
+        Some(Refusal::RateLimited) => {
+            return SourceError::RateLimited(format!(
+                "geectl search failed ({:?}): rate limit reached",
+                e.kind()
+            ));
+        }
+        Some(Refusal::NotConfigured) => {
+            return SourceError::NotConfigured(format!(
+                "geectl search failed ({:?}): credentials are not configured",
+                e.kind()
+            ));
+        }
+        // Geectl folds forbidden into AuthFailed; no separate
+        // state reaches here.
+        Some(Refusal::Forbidden) | None => {}
     }
     if e.kind() == GeectlErrorKind::ServerError && !is_transient_server_error(&e) {
         SourceError::WrongResponse(format!(
@@ -490,7 +534,7 @@ mod tests {
                 "forbidden",
                 "failed",
             ),
-            SourceError::Down(_)
+            SourceError::RateLimited(_)
         ));
         assert!(matches!(
             map_keyed_error(
@@ -561,7 +605,7 @@ mod tests {
         let rate_limited = GeectlError::new(GeectlErrorKind::RateLimited, "http status: 429");
         assert!(matches!(
             map_search_error(rate_limited),
-            SourceError::Down(_)
+            SourceError::RateLimited(_)
         ));
         let rate_limited_status = GeectlError::new(
             GeectlErrorKind::ServerError,
@@ -570,7 +614,12 @@ mod tests {
         .with_status(429);
         assert!(matches!(
             map_search_error(rate_limited_status),
-            SourceError::Down(_)
+            SourceError::RateLimited(_)
+        ));
+        let missing = GeectlError::new(GeectlErrorKind::MissingCredentials, "no token");
+        assert!(matches!(
+            map_search_error(missing),
+            SourceError::NotConfigured(_)
         ));
         // A 404 stays a wrong response even when its text quotes a 5xx.
         let not_found = GeectlError::new(
@@ -616,7 +665,10 @@ mod tests {
             "https://x returned 404: the gateway returned 500",
         )
         .with_status(429);
-        assert!(matches!(map_search_error(status_429), SourceError::Down(_)));
+        assert!(matches!(
+            map_search_error(status_429),
+            SourceError::RateLimited(_)
+        ));
         let status_404 = GeectlError::new(
             GeectlErrorKind::ServerError,
             "https://api.opensuse.org/request returned 500",

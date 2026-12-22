@@ -20,6 +20,7 @@ use crate::atomic::{
 };
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
+use crate::ident::identity_reference;
 pub use crate::live_executor::WorkdirReadError;
 use crate::live_executor::{MAX_COMPLETION_FILE_BYTES, read_workdir_file};
 use crate::obs_gateway::ObsGateway;
@@ -273,6 +274,9 @@ pub struct ReviewHandoverFile {
 
 /// True when `file` is a handover for this review: the kind,
 /// instance, handle, and expected grader all name this review.
+/// The handle reads the forge's identity rule
+/// (`identity_reference`): a case-variant folding-forge
+/// handle is the same pull request, an OBS handle is exact.
 /// The dispatch checks this before trusting a handover file's
 /// state or replacing it — a file at a computed path is not
 /// proof it belongs to the review the path names: a foreign
@@ -285,9 +289,21 @@ pub fn review_handover_belongs_to_review(
     instance: &str,
     reference: &str,
 ) -> bool {
+    review_handover_belongs_to_identity(file, instance, &identity_reference(reference))
+}
+
+/// `review_handover_belongs_to_review` against a reference
+/// identity folded once (`identity_reference(reference)`), so
+/// a cleanup scan over candidate files never re-folds the
+/// invariant reference per file.
+fn review_handover_belongs_to_identity(
+    file: &ReviewHandoverFile,
+    instance: &str,
+    identity: &str,
+) -> bool {
     file.kind == REVIEW_HANDOVER_KIND
         && file.instance == instance
-        && file.handle == reference
+        && identity_reference(&file.handle) == identity
         && file.expected_grader == SkillVerdictSource::IncomingReview.grader()
 }
 
@@ -311,6 +327,74 @@ fn sanitize_review_handover_segment(value: &str) -> String {
         }
     }
     out
+}
+
+/// Decode one sanitized segment back to its input: the
+/// inverse of `sanitize_review_handover_segment` (`--` is a
+/// dash, `-xx` is the byte `xx`, anything else is itself).
+/// `None` when the segment is not a sanitized encoding.
+fn decode_review_handover_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' {
+            match bytes.get(i + 1) {
+                Some(b'-') => {
+                    out.push(b'-');
+                    i += 2;
+                }
+                Some(_) => {
+                    let hex = segment.get(i + 1..i + 3)?;
+                    out.push(u8::from_str_radix(hex, 16).ok()?);
+                    i += 3;
+                }
+                None => return None,
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The candidate name prefix for `instance`, built once per
+/// cleanup scan, not per directory entry.
+fn review_handover_candidate_prefix(instance: &str) -> String {
+    format!("review-{}-", sanitize_review_handover_segment(instance))
+}
+
+/// The stamp key `name` carries when it is a review handover
+/// candidate for (`instance`, `identity`): the instance
+/// segment is exact (an alias is exact), the reference
+/// segment decodes and compares under the forge identity
+/// rule — a file written under an older casing of a
+/// folding-forge handle is still this review's file, where
+/// stripping an exact sanitized prefix skipped it. A claimed
+/// file (`<name>.claimed.json`) is never a candidate. The
+/// content check (`review_handover_belongs_to_identity`)
+/// remains the authority before anything is removed; this
+/// only selects which files to read.
+fn review_handover_candidate_key<'a>(
+    name: &'a str,
+    prefix: &str,
+    identity: &str,
+) -> Option<&'a str> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".json")?;
+    if rest.ends_with(".claimed") {
+        return None;
+    }
+    let (segment, key) = rest.rsplit_once('-')?;
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let reference = decode_review_handover_segment(segment)?;
+    (identity_reference(&reference) == identity).then_some(key)
 }
 
 /// The review handover file name for (`instance`, `reference`,
@@ -343,7 +427,13 @@ pub fn review_handover_file_name(
     Ok(format!(
         "review-{}-{}-{}.json",
         sanitize_review_handover_segment(instance),
-        sanitize_review_handover_segment(reference),
+        // The reference segment names the forge identity, not
+        // the spelling the record happened to carry: a
+        // case-variant folding-forge handle is the same pull
+        // request and names the same file, so dispatch dedupes
+        // by existence across casings. An exact forge keeps
+        // its case past the canonical prefix.
+        sanitize_review_handover_segment(&identity_reference(reference)),
         stamp_key
     ))
 }
@@ -460,11 +550,14 @@ pub fn reap_superseded_review_handovers(
     reference: &str,
     stamp_key: &str,
 ) -> usize {
-    let prefix = format!(
-        "review-{}-{}-",
-        sanitize_review_handover_segment(instance),
-        sanitize_review_handover_segment(reference)
-    );
+    let identity = identity_reference(reference);
+    let prefix = review_handover_candidate_prefix(instance);
+    // The current key's own file, under its canonical name:
+    // a same-key file under any other name is a superseded
+    // spelling of it (written before the name read the forge
+    // identity) and reaps like an old-key file, or it stays
+    // claimable beside the fresh dispatch.
+    let current_name = review_handover_file_name(instance, reference, stamp_key).ok();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return 0,
@@ -472,25 +565,10 @@ pub fn reap_superseded_review_handovers(
     let mut reaped = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix(&prefix) else {
+        let Some(key) = review_handover_candidate_key(&name, &prefix, &identity) else {
             continue;
         };
-        let Some(key) = rest.strip_suffix(".json") else {
-            continue;
-        };
-        // A claimed file is `<name>.claimed.json`, not
-        // `<name>.json`: the key parse below would swallow the
-        // `.claimed` suffix, so claimed files are excluded up
-        // front.
-        if key.ends_with(".claimed") {
-            continue;
-        }
-        if key == stamp_key
-            || key.len() != 64
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if key == stamp_key && current_name.as_deref() == Some(name.as_str()) {
             continue;
         }
         let path = entry.path();
@@ -507,7 +585,7 @@ pub fn reap_superseded_review_handovers(
         // A file whose content does not belong to this review
         // is not a superseded handover for it, whatever its
         // name says: leave it, like an unparsable one.
-        if !review_handover_belongs_to_review(&file, instance, reference) {
+        if !review_handover_belongs_to_identity(&file, instance, &identity) {
             eprintln!(
                 "review queue: superseded review handover {} does not belong to this review, leaving it",
                 path.display()
@@ -571,11 +649,8 @@ pub fn retire_unclaimed_review_handovers(
     reference: &str,
     dry_run: bool,
 ) -> usize {
-    let prefix = format!(
-        "review-{}-{}-",
-        sanitize_review_handover_segment(instance),
-        sanitize_review_handover_segment(reference)
-    );
+    let identity = identity_reference(reference);
+    let prefix = review_handover_candidate_prefix(instance);
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return 0,
@@ -583,26 +658,9 @@ pub fn retire_unclaimed_review_handovers(
     let mut retired = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix(&prefix) else {
+        let Some(key) = review_handover_candidate_key(&name, &prefix, &identity) else {
             continue;
         };
-        let Some(key) = rest.strip_suffix(".json") else {
-            continue;
-        };
-        // A claimed file is `<name>.claimed.json`, not
-        // `<name>.json`: the key parse below would swallow the
-        // `.claimed` suffix, so claimed files are excluded up
-        // front — the same guard the superseded reap uses.
-        if key.ends_with(".claimed") {
-            continue;
-        }
-        if key.len() != 64
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            continue;
-        }
         let path = entry.path();
         let file = match ReviewHandoverFile::read_from(&path) {
             Ok(file) => file,
@@ -617,7 +675,7 @@ pub fn retire_unclaimed_review_handovers(
         // A file whose content does not belong to this review
         // is not a closed handover for it, whatever its name
         // says: leave it, like an unparsable one.
-        if !review_handover_belongs_to_review(&file, instance, reference) {
+        if !review_handover_belongs_to_identity(&file, instance, &identity) {
             eprintln!(
                 "review queue: unclaimed review handover {} does not belong to this review, leaving it",
                 path.display()
@@ -5842,6 +5900,141 @@ always `null`
     }
 
     #[test]
+    fn review_handover_belongs_folds_folding_forge_handle() {
+        // A case-variant Gitea handle names the same pull
+        // request (the stored reference spelling may have
+        // changed after the file was written); an OBS handle
+        // stays exact.
+        let file = ReviewHandoverFile {
+            kind: REVIEW_HANDOVER_KIND.to_string(),
+            handle: "gitea:OpenSUSE/Foo#7".to_string(),
+            instance: "default".to_string(),
+            package: "foo".to_string(),
+            stamp_key: "a".repeat(64),
+            expected_grader: SkillVerdictSource::IncomingReview.grader().to_string(),
+            config_path: "/srv/freshcrab/config.yaml".to_string(),
+            queue_path: "/srv/freshcrab/queue.json".to_string(),
+            state: HANDOVER_STATE_REQUESTED.to_string(),
+            created_at: "2026-12-22T00:00:00Z".to_string(),
+        };
+        assert!(review_handover_belongs_to_review(
+            &file,
+            "default",
+            "gitea:opensuse/foo#7"
+        ));
+        assert!(!review_handover_belongs_to_review(
+            &file,
+            "default",
+            "gitea:opensuse/bar#7"
+        ));
+        let obs = ReviewHandoverFile {
+            handle: "obs:42".to_string(),
+            ..file
+        };
+        assert!(review_handover_belongs_to_review(&obs, "default", "obs:42"));
+        assert!(!review_handover_belongs_to_review(
+            &obs, "default", "obs:43"
+        ));
+    }
+
+    #[test]
+    fn review_handover_cleanup_selects_a_changed_casing_file() {
+        // The file was written under the server's old casing;
+        // the record now spells the same Gitea pull request in
+        // another case. Both cleanup scans select by forge
+        // identity, not by the exact sanitized prefix, so the
+        // superseded reap and the unclaimed retire both find it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let old_key = "a".repeat(64);
+        let new_key = "b".repeat(64);
+        let written = write_review_handover(
+            &handover_dir,
+            "default",
+            "gitea:OpenSUSE/Foo#7",
+            "foo",
+            &old_key,
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        // The legacy name the old casing produced on disk:
+        // selection must find it under the new casing.
+        let reap_path = handover_dir.join(format!(
+            "review-default-gitea-3aOpenSUSE-2fFoo-237-{old_key}.json"
+        ));
+        std::fs::rename(&written, &reap_path).unwrap();
+        assert_eq!(
+            reap_superseded_review_handovers(
+                &handover_dir,
+                "default",
+                "gitea:opensuse/foo#7",
+                &new_key,
+            ),
+            1
+        );
+        assert!(!reap_path.exists());
+        let written = write_review_handover(
+            &handover_dir,
+            "default",
+            "gitea:OpenSUSE/Foo#7",
+            "foo",
+            &old_key,
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        let retire_path = handover_dir.join(format!(
+            "review-default-gitea-3aOpenSUSE-2fFoo-237-{old_key}.json"
+        ));
+        std::fs::rename(&written, &retire_path).unwrap();
+        assert_eq!(
+            retire_unclaimed_review_handovers(
+                &handover_dir,
+                "default",
+                "gitea:opensuse/foo#7",
+                false,
+            ),
+            1
+        );
+        assert!(!retire_path.exists());
+        // Both spellings on disk for one key: the reap keeps
+        // the canonical file and removes the legacy duplicate,
+        // so only one request stays claimable.
+        let canonical = write_review_handover(
+            &handover_dir,
+            "default",
+            "gitea:opensuse/foo#7",
+            "foo",
+            &old_key,
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        let legacy = handover_dir.join(format!(
+            "review-default-gitea-3aOpenSUSE-2fFoo-237-{old_key}.json"
+        ));
+        // On a case-insensitive filesystem (macOS APFS) the
+        // two spellings are one file: there is no duplicate
+        // to reap, and the segment below cannot be built.
+        if !legacy.exists() {
+            std::fs::copy(&canonical, &legacy).unwrap();
+            assert_eq!(
+                reap_superseded_review_handovers(
+                    &handover_dir,
+                    "default",
+                    "gitea:opensuse/foo#7",
+                    &old_key,
+                ),
+                1
+            );
+            assert!(canonical.exists());
+            assert!(!legacy.exists());
+        }
+        std::fs::remove_file(&canonical).unwrap();
+    }
+
+    #[test]
     fn review_handover_file_name_sanitizes_and_refuses_a_malformed_key() {
         let key = "b".repeat(64);
         assert_eq!(
@@ -5851,6 +6044,12 @@ always `null`
         assert!(review_handover_file_name("default", "obs:42", "xyz").is_err());
         assert!(review_handover_file_name("default", "obs:42", &"c".repeat(63)).is_err());
         assert!(review_handover_file_name("default", "obs:42", &"G".repeat(64)).is_err());
+        // A case-variant folding-forge handle names the same
+        // file; an exact forge keeps its case.
+        assert_eq!(
+            review_handover_file_name("default", "gitea:OpenSUSE/Foo#7", &key).unwrap(),
+            review_handover_file_name("default", "gitea:opensuse/foo#7", &key).unwrap()
+        );
     }
 
     #[test]

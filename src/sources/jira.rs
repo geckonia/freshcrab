@@ -39,9 +39,9 @@ use crate::config::build_jira_jql;
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PollLedger,
-    PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, env_token,
-    jira_handle, parse_failure_description, row_admission,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PartialPoll,
+    PollLedger, PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem,
+    env_token, jira_handle, parse_failure_description, row_admission,
 };
 use serde::Deserialize;
 
@@ -424,6 +424,12 @@ impl ForgeSource for JiraSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        // The admit-nothing guard runs first, configured or
+        // not: no credential presented, empty truncated page
+        // (never a complete poll the sweep could retire on).
+        if scope.admit_none {
+            return Ok(PollPage::empty());
+        }
         if let Some(reason) = self.missing_reason() {
             return Err(SourceError::NotConfigured(reason));
         }
@@ -452,18 +458,43 @@ impl ForgeSource for JiraSource<'_> {
         // still open plus one, so a page past the limit stops the
         // sweep instead of fetching a full page the poll cannot
         // use. Mirrors the Bugzilla poll's `limit + 1` page size.
+        let prepared_scope = scope.prepare(ForgeKind::Jira);
+        // Project keys and assignee accountIds prepared once:
+        // both backstops ask per issue, decided by set
+        // membership instead of re-scanning the configured
+        // lists.
+        let projects: std::collections::HashSet<&str> =
+            self.projects.iter().map(String::as_str).collect();
+        let assignees: std::collections::HashSet<&str> =
+            self.assignees.iter().map(String::as_str).collect();
         let mut ledger = PollLedger::new(scope);
         let mut items: Vec<SourceItem> = Vec::new();
         let mut dedup: RowDedup<String> = RowDedup::new();
         let mut next_page_token: Option<String> = None;
         let mut pages = 0;
+        // The shared partial-failure rule: a later page
+        // failing keeps the pages that answered (truncated);
+        // the first page failing reads as the failure.
+        let mut partial = PartialPoll::new();
         loop {
             // One past the slots still open, capped at the page
             // cap: the probe item is what tells a full window
             // from a truncated one.
             let page_size = ledger.remaining_page_size(items.len(), POLL_LIMIT);
             let page =
-                self.fetch_page(&jql, next_page_token.as_deref(), username, token, page_size)?;
+                match self.fetch_page(&jql, next_page_token.as_deref(), username, token, page_size)
+                {
+                    Ok(page) => {
+                        partial.note_answered();
+                        page
+                    }
+                    Err(error) => {
+                        eprintln!("jira: search page failed ({error})");
+                        ledger.note_truncated();
+                        partial.note_failure(error)?;
+                        break;
+                    }
+                };
             pages += 1;
             for issue in page.issues {
                 let JiraIssue { key, fields } = issue;
@@ -491,7 +522,7 @@ impl ForgeSource for JiraSource<'_> {
                 if dedup.observe(&key, &mut ledger.truncated) == RowVerdict::DropKeptRepeat {
                     continue;
                 }
-                if !scope.admits(&fields.project.key) {
+                if !prepared_scope.admits(&fields.project.key) {
                     continue;
                 }
                 // Project backstop: the JQL asks for the
@@ -503,7 +534,7 @@ impl ForgeSource for JiraSource<'_> {
                 // validated uppercase project keys.
                 if !ledger.admit(row_admission(
                     true,
-                    Some(self.projects.iter().any(|p| p == &fields.project.key)),
+                    Some(projects.contains(fields.project.key.as_str())),
                 )) {
                     continue;
                 }
@@ -514,10 +545,7 @@ impl ForgeSource for JiraSource<'_> {
                 // accountId is an opaque identifier, not a login
                 // to fold.
                 let assigned = match &fields.assignee {
-                    Some(user) => self
-                        .assignees
-                        .iter()
-                        .any(|assignee| assignee == &user.account_id),
+                    Some(user) => assignees.contains(user.account_id.as_str()),
                     None => false,
                 };
                 if !assigned {
@@ -603,6 +631,7 @@ impl ForgeSource for JiraSource<'_> {
                 }
             }
         }
+        partial.finish()?;
         Ok(ledger.finish_capped(items))
     }
 }
@@ -743,6 +772,56 @@ mod tests {
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 1);
         assert!(page.truncated);
+    }
+
+    #[test]
+    fn poll_page_failure_keeps_pages_that_answered() {
+        // A later page failing does not discard the pages that
+        // answered: their rows stand and the page truncates.
+        // The first page failing reads as the failure.
+        let first = page(
+            vec![issue(
+                "FACTORY-1",
+                "Open",
+                "new",
+                Some(account()),
+                "FACTORY",
+            )],
+            false,
+            Some("next-token"),
+        );
+        let http = FakeHttpClient::new()
+            .with(&expected_url(None, POLL_LIMIT), &first)
+            .with_status(&expected_url(Some("next-token"), POLL_LIMIT), 500, "boom");
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
+
+        let http = FakeHttpClient::new().with_status(&expected_url(None, POLL_LIMIT), 500, "boom");
+        let source = configured_source(&http);
+        assert!(matches!(
+            source.poll(&PollScope::default()),
+            Err(SourceError::Down(_))
+        ));
+    }
+
+    #[test]
+    fn poll_admit_none_searches_nothing() {
+        let http = FakeHttpClient::new();
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated, "admit-nothing never reads complete");
+        assert!(http.gets().is_empty());
+        // Unconfigured (no projects: the Listed scope that
+        // derives admit-nothing) reads the same page, never a
+        // complete empty poll the sweep could retire on.
+        let unconfigured = JiraSource::with_instance(&http, "jira");
+        let page = unconfigured.poll(&PollScope::admit_none(None)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.truncated);
+        assert!(http.gets().is_empty());
     }
 
     #[test]
@@ -1141,14 +1220,14 @@ mod tests {
     }
 
     #[test]
-    fn poll_maps_rate_limit_to_down() {
+    fn poll_maps_rate_limit_to_rate_limited() {
         let http =
             FakeHttpClient::new().with_status(&expected_url(None, POLL_LIMIT), 429, "slow down");
         let source = configured_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
         assert_eq!(
             err,
-            SourceError::Down("jira rate limit reached".to_string())
+            SourceError::RateLimited("jira rate limit reached".to_string())
         );
     }
 
