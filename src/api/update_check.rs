@@ -19,7 +19,10 @@ fn reply(status: u16, reason: &'static str, id: Option<u64>, message: &str) -> R
 pub(super) fn handle(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
+    queue_path: &str,
     published: &ArcSwap<PublishedState>,
+    dashboard: &DashboardSnapshot,
+    config_path: &str,
     config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
@@ -29,7 +32,10 @@ pub(super) fn handle(
     handle_with(
         request,
         queue,
+        queue_path,
         published,
+        dashboard.snapshot.check_instance.as_deref(),
+        config_path,
         config,
         config_error,
         dry_run_override,
@@ -43,18 +49,24 @@ pub(super) fn handle(
 fn handle_with(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
+    queue_path: &str,
     published: &ArcSwap<PublishedState>,
+    snapshot_check_instance: Option<&str>,
+    config_path: &str,
     config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
-    resolve: impl FnOnce() -> Option<String>,
+    resolve: impl FnMut() -> Option<String>,
 ) -> Response {
     let response = post(
         request,
         queue,
+        queue_path,
         published,
+        snapshot_check_instance,
+        config_path,
         config,
         config_error,
         dry_run_override,
@@ -72,17 +84,39 @@ fn handle_with(
     response
 }
 
+/// Read the disk-refreshed checks back into the publication:
+/// overlay on the disk path, refresh on the live path. The
+/// act changed no store state, so a live refresh only
+/// updates an existing snapshot instead of creating a
+/// half-publication with no budget take.
+fn read_back_checks(
+    published: &ArcSwap<PublishedState>,
+    locked: &OperatorQueue<'_>,
+    before_checks: &[crate::queue::checks::Check],
+) {
+    if locked.is_live() {
+        if published.load().snapshot.is_some() {
+            refresh_published_snapshot(published, locked);
+        }
+    } else {
+        overlay_published_checks(published, before_checks, &locked.update_checks);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn post(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
+    queue_path: &str,
     published: &ArcSwap<PublishedState>,
+    snapshot_check_instance: Option<&str>,
+    config_path: &str,
     config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
-    resolve: impl FnOnce() -> Option<String>,
+    mut resolve: impl FnMut() -> Option<String>,
 ) -> Response {
     // Loopback-only: a loopback peer with no credential, or
     // the UI attesting its validated loopback caller with
@@ -115,84 +149,135 @@ fn post(
     if !request.query.is_empty() || !checks::valid(&body.package) {
         return Response::bad_request(true);
     }
-    let mut locked = match lock_queue_or_503(queue, "update check") {
-        Ok(q) => q,
-        Err(response) => return response,
-    };
     // The config is the per-request reload the router already
     // clamped to the mode boundary; a failed reload refuses
-    // here instead of acting on the last good config.
+    // here instead of acting on the last good config. The
+    // per-attempt reload below is clamped to a boundary seeded
+    // from that clamped config, so a file flip toward live
+    // between attempts cannot loosen the mode either.
     if config_error.is_some() {
         return Response::service_unavailable(true, "Cannot verify the current configuration");
     }
-    if locked.check_instance.as_ref() != Some(&body.instance)
-        || resolve().as_ref() != Some(&body.instance)
-        || body.target != "factory"
-        || !checks::supported(config)
-    {
-        return reply(409, "Conflict", None, "Blocked: refresh the Factory target");
-    }
-    if config.kill_switch
-        || config.report_only
-        || effective_dry_run(dry_run_override, config.dry_run)
-    {
-        return reply(
-            409,
-            "Conflict",
-            None,
-            "Blocked: paused, report-only or dry-run mode",
-        );
-    }
-    if !config.watched(&body.package) {
-        return reply(
-            409,
-            "Conflict",
-            None,
-            "Blocked: package outside the configured scope",
-        );
-    }
+    let mut boundary = crate::config::ModeBoundary::new(config, dry_run_override, None);
+    // During a cycle the live queue is held: the check lands on
+    // the coordinated disk queue instead of refusing for the
+    // cycle's whole length, and the scheduled cycle picks the
+    // pending check up (no wake channel crosses to the disk
+    // queue). The instance binding validates against the live
+    // queue's bound instance, or the published snapshot's while
+    // the cycle holds the lock. `request_check` is itself a
+    // disk CAS; a `Changed` answer retries on a fresh queue with
+    // the whole binding — config, scope, kill switch, resolved
+    // instance — re-validated per attempt, so a scope apply or
+    // kill switch landing between attempts binds the retry.
     let package = sanitize_for_log(&body.package);
     let instance = sanitize_for_log(&body.instance);
     // The admission outcome rides the outer peer/status
     // line as deferred detail: one combined single-line
     // entry, never a pretty-printed body and never a
     // detail line suppressing the summary.
-    let (response, outcome) = match locked.request_check(&body.instance, body.package, now_unix()) {
-        Ok(Admission::Queued(id)) => {
-            refresh_published_snapshot(published, &locked);
-            if let Some(wake) = &locked.check_wake {
-                let _ = wake.try_send(());
-            }
-            (
-                reply(202, "Accepted", Some(id), "queued"),
-                format!("instance={instance} package={package} outcome=queued id=Some({id})"),
-            )
+    let mut outcome = format!("instance={instance} package={package} outcome=changed");
+    let mut response = reply(409, "Conflict", None, "Queue changed: retry the check");
+    for attempt in 1..=crate::queue::HEARTBEAT_SAVE_ATTEMPTS {
+        let Ok(mut config) = load_config(config_path) else {
+            return Response::service_unavailable(true, "Cannot verify the current configuration");
+        };
+        boundary.clamp_reload(&mut config);
+        let resolved = resolve();
+        let mut locked = match operator_queue(queue, queue_path, config.ui_base_url.clone()) {
+            Ok(locked) => locked,
+            Err(response) => return response,
+        };
+        let bound_instance = if locked.is_live() {
+            locked.check_instance.as_deref()
+        } else {
+            snapshot_check_instance
+        };
+        if bound_instance != Some(body.instance.as_str())
+            || resolved.as_deref() != Some(body.instance.as_str())
+            || body.target != "factory"
+            || !checks::supported(&config)
+        {
+            return reply(409, "Conflict", None, "Blocked: refresh the Factory target");
         }
-        Ok(Admission::Pending(id)) => (
-            reply(200, "OK", Some(id), "already pending"),
-            format!("instance={instance} package={package} outcome=already pending id=Some({id})"),
-        ),
-        Ok(Admission::Limited(id)) => (
-            reply(
-                429,
-                "Too Many Requests",
-                id,
-                "Blocked: retry in five minutes",
-            ),
-            format!("instance={instance} package={package} outcome=limited id={id:?}"),
-        ),
-        Ok(Admission::Changed) => (
-            reply(409, "Conflict", None, "Queue changed: retry the check"),
-            format!("instance={instance} package={package} outcome=changed"),
-        ),
-        Err(e) => (
-            Response::service_unavailable(true, "Could not save the check"),
-            format!(
-                "instance={instance} package={package} outcome=save failed: {}",
-                sanitize_for_log(&e.to_string())
-            ),
-        ),
-    };
+        if config.kill_switch
+            || config.report_only
+            || effective_dry_run(dry_run_override, config.dry_run)
+        {
+            return reply(
+                409,
+                "Conflict",
+                None,
+                "Blocked: paused, report-only or dry-run mode",
+            );
+        }
+        if !config.watched(&body.package) {
+            return reply(
+                409,
+                "Conflict",
+                None,
+                "Blocked: package outside the configured scope",
+            );
+        }
+        let before_checks = locked.update_checks.clone();
+        let admission = locked.request_check(&body.instance, body.package.clone(), now_unix());
+        let changed = matches!(admission, Ok(Admission::Changed));
+        response = match admission {
+            Ok(Admission::Queued(id)) => {
+                if locked.is_live() {
+                    refresh_published_snapshot(published, &locked);
+                    if let Some(wake) = &locked.check_wake {
+                        let _ = wake.try_send(());
+                    }
+                } else {
+                    overlay_published_checks(published, &before_checks, &locked.update_checks);
+                }
+                outcome =
+                    format!("instance={instance} package={package} outcome=queued id=Some({id})");
+                reply(202, "Accepted", Some(id), "queued")
+            }
+            Ok(Admission::Pending(id)) => {
+                // `request_check` refreshed the caller's checks
+                // from disk; read that state back on either
+                // path, like the queued arm.
+                read_back_checks(published, &locked, &before_checks);
+                outcome = format!(
+                    "instance={instance} package={package} outcome=already pending id=Some({id})"
+                );
+                reply(200, "OK", Some(id), "already pending")
+            }
+            Ok(Admission::Limited(id)) => {
+                // A cooling-down completed outcome reads back
+                // with its disk label, not the stale snapshot
+                // label, on either path.
+                read_back_checks(published, &locked, &before_checks);
+                outcome =
+                    format!("instance={instance} package={package} outcome=limited id={id:?}");
+                reply(
+                    429,
+                    "Too Many Requests",
+                    id,
+                    "Blocked: retry in five minutes",
+                )
+            }
+            Ok(Admission::Changed) => {
+                reply(409, "Conflict", None, "Queue changed: retry the check")
+            }
+            Err(e) => {
+                outcome = format!(
+                    "instance={instance} package={package} outcome=save failed: {}",
+                    sanitize_for_log(&e.to_string())
+                );
+                Response::service_unavailable(true, "Could not save the check")
+            }
+        };
+        if !changed {
+            break;
+        }
+        if attempt < crate::queue::HEARTBEAT_SAVE_ATTEMPTS {
+            std::thread::sleep(crate::queue::HEARTBEAT_SAVE_RETRY_DELAY);
+        }
+    }
     crate::api::audit_detail(outcome);
     response
 }
@@ -266,7 +351,10 @@ mod tests {
             let response = handle_with(
                 &request,
                 queue,
+                path.to_str().unwrap(),
                 &published,
+                Some(INSTANCE),
+                config.to_str().unwrap(),
                 &loaded,
                 None,
                 None,
@@ -290,7 +378,10 @@ mod tests {
         let response = handle_with(
             &request,
             &queue,
+            path.to_str().unwrap(),
             &published,
+            Some(INSTANCE),
+            config.to_str().unwrap(),
             &loaded,
             None,
             None,
@@ -341,6 +432,212 @@ mod tests {
     }
 
     #[test]
+    fn disk_check_overlay_survives_progress_and_limited_reads_back() {
+        // During a cycle a queued check overlays the published
+        // snapshot and a cooling-down completed outcome
+        // (Limited) refreshes its stale label; the
+        // stage-boundary progress publish rebuilds the
+        // snapshot from the live queue, which has not merged
+        // either disk write yet, and must not erase them.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let queue = Mutex::new(Queue::open(path).unwrap());
+        {
+            let mut locked = queue.lock().unwrap();
+            locked.check_instance = Some(INSTANCE.into());
+            locked.update_checks.push(crate::queue::checks::Check {
+                id: 1,
+                instance: INSTANCE.to_owned(),
+                package: "foo".to_string(),
+                requested_at: now_unix().saturating_sub(10),
+                completed_at: Some(now_unix().saturating_sub(10)),
+                outcome: crate::queue::checks::Outcome::Current,
+            });
+            locked.save(&DryRun::new(false)).unwrap();
+        }
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        refresh_published_snapshot(&published, &queue.lock().unwrap());
+        // The published label lags the disk outcome.
+        published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            snapshot.update_checks[0].label =
+                crate::queue::checks::Outcome::Pending.label().to_owned();
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, "dry_run: false\nreport_only: false\n").unwrap();
+        let send = |body: &str| {
+            let wire = format!(
+                "POST {PATH} HTTP/1.1\r\nHost: localhost:8081\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\nFreshcrab-Update-Check: v1\r\n\r\n{body}",
+                body.len()
+            );
+            let request = read_request(
+                &mut wire.as_bytes(),
+                Instant::now() + Duration::from_secs(5),
+                Some("127.0.0.1:1234".parse().unwrap()),
+            )
+            .unwrap();
+            post(
+                &request,
+                &queue,
+                path,
+                &published,
+                Some(INSTANCE),
+                config.to_str().unwrap(),
+                &load_config(config.to_str().unwrap()).unwrap(),
+                None,
+                None,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+                || Some(INSTANCE.to_string()),
+            )
+        };
+        let held = queue.lock().unwrap();
+        assert_eq!(send(BODY).status, 429);
+        let label = |id: u64| {
+            published
+                .load()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .update_checks
+                .iter()
+                .find(|check| check.id == id)
+                .map(|check| check.label.clone())
+        };
+        assert_eq!(
+            label(1).as_deref(),
+            Some(crate::queue::checks::Outcome::Current.label()),
+            "Limited outcome stayed stale-labelled in read-back"
+        );
+        assert_eq!(send(&BODY.replace("foo", "bar")).status, 202);
+        assert_eq!(
+            label(2).as_deref(),
+            Some(crate::queue::checks::Outcome::Pending.label())
+        );
+        refresh_published_snapshot(&published, &held);
+        assert_eq!(
+            label(1).as_deref(),
+            Some(crate::queue::checks::Outcome::Current.label()),
+            "checks overlay erased by progress publish"
+        );
+        assert_eq!(
+            label(2).as_deref(),
+            Some(crate::queue::checks::Outcome::Pending.label()),
+            "queued check overlay erased by progress publish"
+        );
+    }
+
+    #[test]
+    fn checks_overlay_never_resurrects_merge_pruned_check() {
+        // At the cap the disk act prunes id1 to queue id33,
+        // but the daemon moved id1 in memory (fresh
+        // completion), so its save merge keeps id1, adopts
+        // id33, and prunes id2 instead. The retained overlay
+        // must not push id2 back or drop id1 on the next
+        // snapshot rebuild: read-back ids equal queue ids,
+        // on the first rebuild and the second. Pre-merge the
+        // transient union may sit past the cap; the
+        // overlay never removes a row outside the act diff.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let queue = Mutex::new(Queue::open(path).unwrap());
+        {
+            let mut locked = queue.lock().unwrap();
+            locked.check_instance = Some(INSTANCE.into());
+            for id in 1..=32u64 {
+                locked.update_checks.push(crate::queue::checks::Check {
+                    id,
+                    instance: INSTANCE.to_owned(),
+                    package: format!("pkg{id}"),
+                    requested_at: 10,
+                    completed_at: Some(20),
+                    outcome: crate::queue::checks::Outcome::Current,
+                });
+            }
+            locked.save(&DryRun::new(false)).unwrap();
+        }
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, "dry_run: false\nreport_only: false\n").unwrap();
+        let send = |body: &str| {
+            let wire = format!(
+                "POST {PATH} HTTP/1.1\r\nHost: localhost:8081\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\nFreshcrab-Update-Check: v1\r\n\r\n{body}",
+                body.len()
+            );
+            let request = read_request(
+                &mut wire.as_bytes(),
+                Instant::now() + Duration::from_secs(5),
+                Some("127.0.0.1:1234".parse().unwrap()),
+            )
+            .unwrap();
+            post(
+                &request,
+                &queue,
+                path,
+                &published,
+                Some(INSTANCE),
+                config.to_str().unwrap(),
+                &load_config(config.to_str().unwrap()).unwrap(),
+                None,
+                None,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+                || Some(INSTANCE.to_string()),
+            )
+        };
+        let snapshot_ids = || {
+            published
+                .load()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .update_checks
+                .iter()
+                .map(|check| check.id)
+                .collect::<Vec<u64>>()
+        };
+        let mut held = queue.lock().unwrap();
+        let moved = held
+            .update_checks
+            .iter_mut()
+            .find(|check| check.id == 1)
+            .unwrap();
+        moved.outcome = crate::queue::checks::Outcome::Failed;
+        moved.completed_at = Some(now_unix());
+        refresh_published_snapshot(&published, &held);
+        assert_eq!(send(&BODY.replace("foo", "newpkg")).status, 202);
+        let read_back = snapshot_ids();
+        assert!(
+            read_back.contains(&1) && read_back.contains(&33),
+            "overlay dropped the fresh completion or the queued check: {read_back:?}"
+        );
+        held.save(&DryRun::new(false)).unwrap();
+        let queue_ids: Vec<u64> = held.update_checks.iter().map(|c| c.id).collect();
+        assert!(
+            queue_ids.contains(&1) && !queue_ids.contains(&2),
+            "{queue_ids:?}"
+        );
+        refresh_published_snapshot(&published, &held);
+        assert_eq!(snapshot_ids(), queue_ids, "overlay diverged after merge");
+        refresh_published_snapshot(&published, &held);
+        assert_eq!(snapshot_ids(), queue_ids, "overlay re-diverged on rebuild");
+        // A no-op read-back overlay (Limited(None) shape)
+        // cannot resurrect the merge-pruned check either.
+        overlay_published_checks(&published, &held.update_checks, &held.update_checks);
+        refresh_published_snapshot(&published, &held);
+        assert_eq!(
+            snapshot_ids(),
+            queue_ids,
+            "no-op overlay resurrected a prune"
+        );
+    }
+
+    #[test]
     fn update_check_authorizes_reloads_and_only_acknowledges_durable_intent() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
@@ -387,7 +684,10 @@ mod tests {
             post(
                 &request,
                 &queue,
+                path,
                 &published,
+                Some(INSTANCE),
+                config.to_str().unwrap(),
                 &current.borrow(),
                 config_error.as_deref(),
                 None,
@@ -574,27 +874,18 @@ mod tests {
         ] {
             assert_eq!(send(&bad, local).status, 409);
         }
+        // During a cycle (the lock held) the check lands on the
+        // coordinated disk queue instead of refusing, and a
+        // duplicate answers already-pending from disk.
         let guard = queue.lock().unwrap();
-        assert_eq!(send(BODY, local).status, 503);
-        drop(guard);
-        std::fs::create_dir(path).unwrap();
-        assert_eq!(send(BODY, local).status, 503);
-        assert!(queue.lock().unwrap().update_checks.is_empty());
-        std::fs::remove_dir(path).unwrap();
         assert_eq!(send(BODY, local).status, 202);
+        assert_eq!(send(BODY, local).status, 200);
+        drop(guard);
+        assert_eq!(Queue::open_read(path).unwrap().update_checks.len(), 1);
         let duplicate = send(BODY, local);
         assert_eq!(duplicate.status, 200);
-        assert_eq!(requests.try_iter().count(), 1);
-        assert_eq!(
-            published
-                .load()
-                .snapshot
-                .as_ref()
-                .unwrap()
-                .update_checks
-                .len(),
-            1
-        );
+        assert_eq!(requests.try_iter().count(), 0);
+        assert!(published.load().snapshot.is_none());
         let disk = Queue::open_read(path).unwrap();
         assert_eq!(disk.update_checks.len(), 1);
         assert_eq!(
@@ -663,13 +954,13 @@ mod attestation_tests {
     #[test]
     fn update_check_attested_ui_token_opens_remote_peer() {
         let dir = crate::test_support::test_tempdir().unwrap();
-        let queue =
-            Mutex::new(Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap());
+        let queue_path = dir.path().join("queue.json");
+        let queue = Mutex::new(Queue::open(queue_path.to_str().unwrap()).unwrap());
         queue.lock().unwrap().check_instance = Some(INSTANCE_FOR_TEST.into());
         let published = ArcSwap::from_pointee(PublishedState::default());
-        let config = dir.path().join("config.yaml");
-        std::fs::write(&config, "dry_run: false\nreport_only: false\n").unwrap();
-        let loaded = load_config(config.to_str().unwrap()).unwrap();
+        let config_path = dir.path().join("config.yaml");
+        std::fs::write(&config_path, "dry_run: false\nreport_only: false\n").unwrap();
+        let loaded = load_config(config_path.to_str().unwrap()).unwrap();
         let token = "test-token-0123456789abcdef0123456789";
         let remote: SocketAddr = "10.89.0.5:1234".parse().unwrap();
         let request = |authorization: Option<&str>, protocol: bool| HttpRequest {
@@ -692,7 +983,10 @@ mod attestation_tests {
             post(
                 request,
                 &queue,
+                queue_path.to_str().unwrap(),
                 &published,
+                Some(INSTANCE_FOR_TEST),
+                config_path.to_str().unwrap(),
                 config,
                 config_error,
                 None,

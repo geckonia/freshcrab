@@ -218,6 +218,7 @@ mod tests {
                 )]),
             },
             mutation_token_configured: true,
+            coverage: None,
             tool_metrics: ToolMetricsDto {
                 geectl: GeectlMetricsDto {
                     http_requests: 100,

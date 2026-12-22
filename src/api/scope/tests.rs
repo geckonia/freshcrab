@@ -4,8 +4,23 @@ use crate::target::Target;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+#[test]
+fn configured_ui_base_reads_the_config_not_a_default() {
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    fs::write(&path, "ui_base_url: https://freshcrab.lab.example\n").unwrap();
+    assert_eq!(
+        configured_ui_base(&path).as_deref(),
+        Some("https://freshcrab.lab.example")
+    );
+    fs::write(&path, "dry_run: false\n").unwrap();
+    assert_eq!(configured_ui_base(&path), None);
+    assert_eq!(configured_ui_base(&dir.path().join("missing.yaml")), None);
+}
+
 struct Fixture {
     queue: Mutex<Queue>,
+    queue_path: String,
     path: String,
     _dir: crate::test_support::TestTempDir,
 }
@@ -15,9 +30,11 @@ impl Fixture {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml").to_str().unwrap().to_string();
         fs::write(&path, text).unwrap();
-        let queue = Queue::open(dir.path().join("queue").to_str().unwrap()).unwrap();
+        let queue_path = dir.path().join("queue").to_str().unwrap().to_string();
+        let queue = Queue::open(&queue_path).unwrap();
         Self {
             queue: Mutex::new(queue),
+            queue_path,
             path,
             _dir: dir,
         }
@@ -45,6 +62,8 @@ impl Fixture {
             &request,
             &self.path,
             &self.queue,
+            &self.queue_path,
+            &ArcSwap::from_pointee(PublishedState::default()),
             Some("127.0.0.1:1234".parse().unwrap()),
             &mut replaced,
             true,
@@ -128,6 +147,7 @@ fn api_fixture(f: Fixture) -> (Arc<ApiState>, Config, crate::test_support::TestT
         metrics: Arc::new(Metrics::new()),
         observer: Arc::new(Mutex::new(observer)),
         config_path: f.path.clone(),
+        queue_path: f.queue_path.clone(),
         dry_run_override: None,
         testing_override: None,
         mode_boundary: SharedModeBoundary::new(&config, None, None),
@@ -665,6 +685,8 @@ fn scope_bodies_reject_unknown_and_duplicate_fields() {
             &request,
             &f.path,
             &f.queue,
+            &f.queue_path,
+            &ArcSwap::from_pointee(PublishedState::default()),
             Some("127.0.0.1:1234".parse().unwrap()),
             &mut replaced,
             true,
@@ -1246,6 +1268,58 @@ fn confirmation_binds_entries_awaiting_a_decision() {
 }
 
 #[test]
+fn confirmation_rechecks_decision_revision_with_identical_impact() {
+    // The entry re-escalates the same fingerprint with a fresh
+    // decision revision between preview and apply: the impact
+    // rows are identical, but the question the operator
+    // confirmed against changed, so the confirmation must
+    // refuse instead of applying over the new question.
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    f.enqueue("foo", "pending");
+    let dry = DryRun::new(false);
+    let handoff = crate::queue::HandoffRecord::new(
+        crate::queue::HandoffKind::Human,
+        "build",
+        crate::queue::HandoffProgress::default(),
+        vec![],
+        "why?",
+        "",
+        1,
+        "worker-1",
+        None,
+    );
+    f.queue
+        .lock()
+        .unwrap()
+        .escalate_with_handoff_for("foo", "", "first reason", Some(handoff), &dry)
+        .unwrap();
+    let edit = json!({"add_exclusion":"foo"});
+    let (stale, before) = f.propose(edit.clone());
+    let replacement = crate::queue::HandoffRecord::new(
+        crate::queue::HandoffKind::Human,
+        "build",
+        crate::queue::HandoffProgress::default(),
+        vec![],
+        "why?",
+        "new evidence",
+        2,
+        "worker-1",
+        None,
+    );
+    f.queue
+        .lock()
+        .unwrap()
+        .escalate_with_handoff_for("foo", "", "first reason", Some(replacement), &dry)
+        .unwrap();
+    let (fresh, after) = f.propose(edit);
+    assert_eq!(before["impact"], after["impact"]);
+    f.call("/apply", stale, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    f.call("/apply", fresh, 200);
+}
+
+#[test]
 fn confirmation_rechecks_pending_version_without_exposing_it() {
     let text = "packages:\n  - foo\n";
     let f = Fixture::new(text);
@@ -1477,6 +1551,7 @@ fn graduation_without_a_filing_invalidates_forward_confirmation() {
                 let response = handle_decide(
                     &request,
                     &f.queue,
+                    &f.queue_path,
                     &ArcSwap::from_pointee(PublishedState::default()),
                     &Config::default(),
                     Some(false),
@@ -1637,6 +1712,8 @@ fn large_scope_preview_shares_forward_candidates() {
         &request,
         &f.path,
         &f.queue,
+        &f.queue_path,
+        &ArcSwap::from_pointee(PublishedState::default()),
         Some("127.0.0.1:1234".parse().unwrap()),
         &mut false,
         true,
@@ -1751,7 +1828,17 @@ fn scope_get_requires_a_loopback_peer() {
     let f = Fixture::new("packages:\n  - foo\n");
     let request = parse_request(b"GET /api/scope HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
     for peer in [None, Some("192.0.2.1:1234".parse().unwrap())] {
-        let response = handle(&request, &f.path, &f.queue, peer, &mut false, false, None);
+        let response = handle(
+            &request,
+            &f.path,
+            &f.queue,
+            &f.queue_path,
+            &ArcSwap::from_pointee(PublishedState::default()),
+            peer,
+            &mut false,
+            false,
+            None,
+        );
         assert_eq!(response.status, 403);
         assert!(!response.body.contains("foo"));
     }
@@ -1773,7 +1860,17 @@ fn scope_browser_bearer_token_does_not_open_scope() {
     ] {
         for action in ["", "/preview", "/apply"] {
             request.path = format!("/api/scope{action}");
-            let response = handle(&request, &f.path, &f.queue, peer, &mut false, false, None);
+            let response = handle(
+                &request,
+                &f.path,
+                &f.queue,
+                &f.queue_path,
+                &ArcSwap::from_pointee(PublishedState::default()),
+                peer,
+                &mut false,
+                false,
+                None,
+            );
             assert_eq!(response.status, 403, "{action} {peer:?}");
             assert!(!response.body.contains("foo"));
         }
@@ -1814,7 +1911,17 @@ fn scope_protocol_refusal_yields_to_topology_and_credential() {
                 forwarded_present: false,
                 origin_null: false,
             };
-            let response = handle(&request, &f.path, &f.queue, peer, &mut false, false, None);
+            let response = handle(
+                &request,
+                &f.path,
+                &f.queue,
+                &f.queue_path,
+                &ArcSwap::from_pointee(PublishedState::default()),
+                peer,
+                &mut false,
+                false,
+                None,
+            );
             // Method before protocol: POST on the read route
             // from the loopback legacy proxy is 405; every
             // topology/credential refusal still outranks it.
@@ -1878,6 +1985,8 @@ fn strict_browser_posts_only() {
             &request,
             &f.path,
             &f.queue,
+            &f.queue_path,
+            &ArcSwap::from_pointee(PublishedState::default()),
             None,
             &mut replaced,
             false,
@@ -1894,6 +2003,8 @@ fn strict_browser_posts_only() {
                 &request,
                 &f.path,
                 &f.queue,
+                &f.queue_path,
+                &ArcSwap::from_pointee(PublishedState::default()),
                 peer,
                 &mut replaced,
                 false,
@@ -1908,6 +2019,8 @@ fn strict_browser_posts_only() {
             &request,
             &f.path,
             &f.queue,
+            &f.queue_path,
+            &ArcSwap::from_pointee(PublishedState::default()),
             remote,
             &mut replaced,
             true,
@@ -1922,6 +2035,8 @@ fn strict_browser_posts_only() {
             &request,
             &f.path,
             &f.queue,
+            &f.queue_path,
+            &ArcSwap::from_pointee(PublishedState::default()),
             remote,
             &mut replaced,
             false,
@@ -1937,9 +2052,16 @@ fn strict_browser_posts_only() {
         400,
     );
     let (apply, _) = f.propose(json!({"watch_all_packages":true}));
+    // During a cycle the apply lands from the coordinated disk
+    // view instead of refusing for the cycle's whole length;
+    // the running cycle finishes on its starting config.
     let _busy = f.queue.lock().unwrap();
-    f.call("/apply", apply, 503);
-    assert_eq!(fs::read_to_string(&f.path).unwrap(), "");
+    f.call("/apply", apply, 200);
+    assert!(
+        fs::read_to_string(&f.path)
+            .unwrap()
+            .contains("watch_all_packages")
+    );
 }
 
 #[test]
@@ -2361,6 +2483,8 @@ fn scope_read_refuses_duplicate_query_keys() {
         &request,
         &f.path,
         &f.queue,
+        &f.queue_path,
+        &ArcSwap::from_pointee(PublishedState::default()),
         Some("127.0.0.1:1234".parse().unwrap()),
         &mut replaced,
         true,
@@ -2397,6 +2521,8 @@ fn scope_attested_ui_token_opens_remote_peer() {
         &get(Some(&format!("Bearer {token}"))),
         &f.path,
         &f.queue,
+        &f.queue_path,
+        &ArcSwap::from_pointee(PublishedState::default()),
         Some(remote),
         &mut replaced,
         true,
@@ -2408,6 +2534,8 @@ fn scope_attested_ui_token_opens_remote_peer() {
         &get(Some(&format!("Bearer {token}"))),
         &f.path,
         &f.queue,
+        &f.queue_path,
+        &ArcSwap::from_pointee(PublishedState::default()),
         Some(remote),
         &mut replaced,
         false,
@@ -2425,6 +2553,8 @@ fn scope_attested_ui_token_opens_remote_peer() {
             &get(authorization),
             &f.path,
             &f.queue,
+            &f.queue_path,
+            &ArcSwap::from_pointee(PublishedState::default()),
             Some(remote),
             &mut replaced,
             true,

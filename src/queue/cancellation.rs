@@ -200,6 +200,13 @@ impl Queue {
         }
     }
 
+    /// Test hook: the next run-action save loses its CAS to a
+    /// writer landing mid-attempt (see `RACE_RUN_SAVE`).
+    #[cfg(test)]
+    pub(crate) fn race_next_run_save() {
+        RACE_RUN_SAVE.set(true);
+    }
+
     #[cfg(test)]
     pub(crate) fn with_failed_run_save<T>(
         path: &Path,
@@ -287,20 +294,36 @@ impl Queue {
                 })
     }
 
+    #[cfg(test)]
     pub(crate) fn request_run_action(
         &mut self,
         action: RunAction,
         body: &RunRequest,
         dry: &DryRun,
     ) -> Result<bool, QueueError> {
+        Ok(self.request_run_action_rows(action, body, dry)?.is_some())
+    }
+
+    /// `request_run_action` returning the rows before and
+    /// after the act, captured after the disk merge inside
+    /// the CAS: the diff is the act's own change only, never
+    /// fields a concurrent writer landed between the caller's
+    /// load and the CAS, so the snapshot overlay built from
+    /// it cannot overwrite cycle progress with writer fields.
+    pub(crate) fn request_run_action_rows(
+        &mut self,
+        action: RunAction,
+        body: &RunRequest,
+        dry: &DryRun,
+    ) -> Result<Option<(DiskRows, DiskRows)>, QueueError> {
         if !dry.live() {
-            return Ok(false);
+            return Ok(None);
         }
         // A rejected click can still adopt a CLI replacement. Advance the
         // merge baseline from the same bytes as the CAS, never dirty memory.
         let mut disk = Self::open_read(&self.path)?;
         if disk.loaded_hash.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let rollback = self.decision_rollback();
         let checks = self.update_checks.clone();
@@ -327,21 +350,24 @@ impl Queue {
         body: &RunRequest,
         dry: &DryRun,
         published: &mut bool,
-    ) -> Result<bool, QueueError> {
-        self.merge_loaded_state(disk)?;
+    ) -> Result<Option<(DiskRows, DiskRows)>, QueueError> {
+        self.merge_loaded_state(disk, true)?;
+        // The overlay base: rows as the merge left them, so
+        // the before/after diff is the act alone.
+        let before = DiskRows::of(self);
         if matches!(action, RunAction::Retry(_))
             && (!disk.retry_eligible(action, body) || !self.retry_eligible(action, body))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(persisted) = disk
             .loaded_entries
             .get(&(body.package.clone(), body.instance.clone()))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if persisted.run_request(action).as_ref() != Some(body) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut matches = self
             .entries
@@ -349,16 +375,16 @@ impl Queue {
             .enumerate()
             .filter(|(_, e)| e.matches_identity(&body.package, &body.instance));
         let Some((at, _)) = matches.next() else {
-            return Ok(false);
+            return Ok(None);
         };
         if matches.next().is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         let entry = &mut self.entries[at];
         if entry.spawn_record != persisted.spawn_record
             || entry.run_request(action).as_ref() != Some(body)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let now = now_unix();
         match action {
@@ -368,12 +394,12 @@ impl Queue {
                 let Some((bytes, mtime)) =
                     crate::atomic::read_guarded_bytes(path, None).map_err(QueueError)?
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if Some(mtime) != disk.loaded_mtime
                     || Some(crate::atomic::hash_bytes(&bytes)) != disk.loaded_hash
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if !crate::atomic::sync_parent(path) {
                     return Err(QueueError("run checkpoint directory sync failed".into()));
@@ -384,8 +410,9 @@ impl Queue {
                 self.loaded_entries = std::mem::take(&mut disk.loaded_entries);
                 self.loaded_reviews = std::mem::take(&mut disk.loaded_reviews);
                 self.loaded_pending_cleanups = std::mem::take(&mut disk.loaded_pending_cleanups);
+                self.loaded_update_checks = std::mem::take(&mut disk.loaded_update_checks);
                 *published = true;
-                return Ok(true);
+                return Ok(Some((before, DiskRows::of(self))));
             }
             RunAction::Cancel if entry.cancelling() => {}
             RunAction::Cancel => {
@@ -432,10 +459,14 @@ impl Queue {
         self.loaded_hash = disk.loaded_hash;
         std::mem::swap(&mut self.loaded_entries, &mut disk.loaded_entries);
         *published = true;
-        self.save_run_checkpoint(dry, |queue| {
+        let after = DiskRows::of(self);
+        match self.save_run_checkpoint(dry, |queue| {
             *published = false;
             std::mem::swap(&mut queue.loaded_entries, &mut disk.loaded_entries);
-        })
+        })? {
+            true => Ok(Some((before, after))),
+            false => Ok(None),
+        }
     }
 
     pub(crate) fn save_kill_progress(

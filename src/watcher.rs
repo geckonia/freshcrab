@@ -251,6 +251,38 @@ pub struct WatchCoverage {
 }
 
 impl WatchCoverage {
+    /// The sweep as bounded operator health for the published
+    /// state: verdict, evidence lists, and warnings capped so
+    /// the banner and the state DTO stay small whatever the
+    /// sweep hit.
+    pub fn health(&self, at: u64) -> crate::api_dto::CoverageHealthDto {
+        let (verdict, lost, undetermined, deliberate_skips) = match &self.verdict {
+            CoverageVerdict::Complete => ("complete", Vec::new(), Vec::new(), Vec::new()),
+            CoverageVerdict::CompleteExceptDeliberate(skips) => (
+                "complete-except-deliberate",
+                Vec::new(),
+                Vec::new(),
+                skips.clone(),
+            ),
+            CoverageVerdict::Partial { lost, undetermined } => {
+                ("partial", lost.clone(), undetermined.clone(), Vec::new())
+            }
+        };
+        crate::api_dto::CoverageHealthDto {
+            verdict: verdict.to_string(),
+            checked: self.checked,
+            lost,
+            undetermined,
+            failed: self.failed.clone(),
+            deliberate_skips,
+            warnings: self.warnings.clone(),
+            at,
+        }
+        .bounded()
+    }
+}
+
+impl WatchCoverage {
     /// Merge failed git-maintainership reads into the coverage:
     /// one warning per failure, the git-maintainership source
     /// named lost, and the verdict degraded to Partial with the

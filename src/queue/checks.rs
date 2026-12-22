@@ -2,7 +2,7 @@ use super::{GuardedSave, Queue, QueueError};
 use crate::{config::Config, dry_run::DryRun, target::Target};
 use serde::{Deserialize, Serialize};
 
-const LIMIT: usize = 32;
+pub(crate) const LIMIT: usize = 32;
 const COOLDOWN: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +81,34 @@ pub(crate) fn valid(package: &str) -> bool {
     package.len() <= 255 && geectl::obs_name::valid_obs_name(package)
 }
 
+/// The first expendable check at the cap: completed and past
+/// its cooldown, oldest first. Pending and cooling-down
+/// checks are never pruned, at admission or at merge.
+fn prunable_index(checks: &[Check], now: u64) -> Option<usize> {
+    checks
+        .iter()
+        .position(|c| c.outcome != Outcome::Pending && !c.cooling_down(now))
+}
+
+/// Prune expendable checks until the list honours the cap;
+/// true when anything went. The merge runs this after
+/// adopting a writer's new check beside a pruned check the
+/// daemon moved in memory. With nothing expendable (every
+/// check pending or cooling down) the list stays past the
+/// cap until a later merge or admission after cooldown:
+/// pruning a cooling check would break Limited semantics.
+pub(crate) fn prune_to_cap(checks: &mut Vec<Check>, now: u64) -> bool {
+    let mut pruned = false;
+    while checks.len() > LIMIT {
+        let Some(index) = prunable_index(checks, now) else {
+            break;
+        };
+        checks.remove(index);
+        pruned = true;
+    }
+    pruned
+}
+
 pub(crate) enum Admission {
     Queued(u64),
     Pending(u64),
@@ -89,6 +117,16 @@ pub(crate) enum Admission {
 }
 
 impl Queue {
+    /// Adopt the disk check list whole: the merge oracle
+    /// advances with it, or a check adopted here and pruned
+    /// before the next save resurrects at the merge (absent
+    /// from the oracle, it reads as a writer addition) and
+    /// evicts a different expendable check at the cap.
+    fn adopt_disk_checks(&mut self, checks: Vec<Check>) {
+        self.loaded_update_checks = checks.clone();
+        self.update_checks = checks;
+    }
+
     pub(crate) fn request_check(
         &mut self,
         instance: &str,
@@ -104,18 +142,30 @@ impl Queue {
             .find(|c| c.instance == instance && c.package == package)
         {
             if last.outcome == Outcome::Pending {
-                return Ok(Admission::Pending(last.id));
+                let id = last.id;
+                // Refresh the caller's copy from disk like the
+                // queued arm: the snapshot overlay diffs before
+                // against after, and a pending check another
+                // writer queued must read back during the cycle.
+                self.adopt_disk_checks(disk.update_checks);
+                return Ok(Admission::Pending(id));
             }
             if last.cooling_down(now) {
-                return Ok(Admission::Limited(Some(last.id)));
+                let id = last.id;
+                self.adopt_disk_checks(disk.update_checks);
+                return Ok(Admission::Limited(Some(id)));
             }
         }
-        let id = checks.last().map_or(1, |c| c.id.saturating_add(1));
+        // Max, not last: a store whose checks are not id-sorted
+        // (hand edit, older writer) must not reissue a live id —
+        // the merge and the snapshot overlay key checks by id.
+        let id = checks
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .map_or(1, |id| id.saturating_add(1));
         if checks.len() >= LIMIT {
-            let Some(index) = checks
-                .iter()
-                .position(|c| c.outcome != Outcome::Pending && !c.cooling_down(now))
-            else {
+            let Some(index) = prunable_index(checks, now) else {
                 return Ok(Admission::Limited(None));
             };
             checks.remove(index);
@@ -131,7 +181,7 @@ impl Queue {
         match disk.save_if_unmodified(&DryRun::new(false))? {
             GuardedSave::Changed => Ok(Admission::Changed),
             GuardedSave::Written => {
-                self.update_checks = disk.update_checks;
+                self.adopt_disk_checks(disk.update_checks);
                 Ok(Admission::Queued(id))
             }
         }
@@ -186,6 +236,168 @@ mod tests {
         assert_eq!(daemon.update_checks[0].outcome, Outcome::Current);
         assert_eq!(daemon.update_checks[0].completed_at, Some(20));
         assert_eq!(daemon.update_checks[2].outcome, Outcome::Pending);
+    }
+
+    #[test]
+    fn update_check_pruned_on_disk_is_not_resurrected_by_daemon_merge() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let live = DryRun::new(false);
+        let mut daemon = Queue::open(path).unwrap();
+        for id in 1..=32u64 {
+            daemon.update_checks.push(Check {
+                id,
+                instance: INSTANCE.to_owned(),
+                package: format!("pkg{id}"),
+                requested_at: 10,
+                completed_at: Some(20),
+                outcome: Outcome::Current,
+            });
+        }
+        daemon.save(&live).unwrap();
+        // A coordinated writer at the cap prunes the oldest
+        // completed check to admit a new request.
+        let mut writer = Queue::open_read(path).unwrap();
+        assert!(matches!(
+            writer
+                .request_check(INSTANCE, "newpkg".into(), 1_000)
+                .unwrap(),
+            Admission::Queued(33)
+        ));
+        assert_eq!(Queue::open_read(path).unwrap().update_checks.len(), 32);
+        // The daemon merge must adopt the prune, not resurrect
+        // the pruned check past the cap on its next save.
+        daemon.save(&live).unwrap();
+        let ids: Vec<u64> = daemon.update_checks.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), 32, "{ids:?}");
+        assert!(!ids.contains(&1), "{ids:?}");
+        assert!(ids.contains(&33), "{ids:?}");
+        let disk_ids: Vec<u64> = Queue::open_read(path)
+            .unwrap()
+            .update_checks
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(disk_ids, ids);
+    }
+
+    #[test]
+    fn adopted_disk_check_pruned_before_save_stays_pruned() {
+        // The daemon adopts a writer's check through the
+        // pending arm; the adoption advances the merge oracle,
+        // so pruning that check before the next save is a
+        // removal the merge honours instead of resurrecting
+        // the check and evicting another at the cap.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let live = DryRun::new(false);
+        let mut daemon = Queue::open(path).unwrap();
+        for id in 1..=32u64 {
+            daemon.update_checks.push(Check {
+                id,
+                instance: INSTANCE.to_owned(),
+                package: format!("pkg{id}"),
+                requested_at: 10,
+                completed_at: Some(20),
+                outcome: Outcome::Current,
+            });
+        }
+        daemon.save(&live).unwrap();
+        let mut writer = Queue::open_read(path).unwrap();
+        assert!(matches!(
+            writer
+                .request_check(INSTANCE, "newpkg".into(), 1_000)
+                .unwrap(),
+            Admission::Queued(33)
+        ));
+        // Pending arm: the daemon adopts the disk list whole.
+        assert!(matches!(
+            daemon
+                .request_check(INSTANCE, "newpkg".into(), 1_001)
+                .unwrap(),
+            Admission::Pending(33)
+        ));
+        daemon.update_checks.retain(|check| check.id != 33);
+        daemon.save(&live).unwrap();
+        let ids: Vec<u64> = daemon.update_checks.iter().map(|c| c.id).collect();
+        assert!(!ids.contains(&33), "adopted check resurrected: {ids:?}");
+        assert_eq!(ids.len(), 31, "{ids:?}");
+    }
+
+    #[test]
+    fn update_check_merge_honours_cap_when_daemon_moved_pruned_check() {
+        // The writer prunes the oldest completed check at the
+        // cap; the daemon completed that same check in memory
+        // since its load. The merge must still honour the cap:
+        // the fresh completion and the writer's new check both
+        // survive, the next-oldest expendable check goes.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let live = DryRun::new(false);
+        let mut daemon = Queue::open(path).unwrap();
+        for id in 1..=32u64 {
+            daemon.update_checks.push(Check {
+                id,
+                instance: INSTANCE.to_owned(),
+                package: format!("pkg{id}"),
+                requested_at: 10,
+                completed_at: Some(20),
+                outcome: Outcome::Current,
+            });
+        }
+        daemon.save(&live).unwrap();
+        let mut writer = Queue::open_read(path).unwrap();
+        assert!(matches!(
+            writer
+                .request_check(INSTANCE, "newpkg".into(), 1_000)
+                .unwrap(),
+            Admission::Queued(33)
+        ));
+        // The daemon moves the pruned check in memory: a fresh
+        // completion, still cooling down at merge time.
+        let moved = daemon
+            .update_checks
+            .iter_mut()
+            .find(|check| check.id == 1)
+            .unwrap();
+        moved.outcome = Outcome::Failed;
+        moved.completed_at = Some(crate::queue::now_unix());
+        daemon.save(&live).unwrap();
+        let ids: Vec<u64> = daemon.update_checks.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), 32, "{ids:?}");
+        assert!(ids.contains(&1), "{ids:?}");
+        assert!(ids.contains(&33), "{ids:?}");
+        assert!(!ids.contains(&2), "{ids:?}");
+    }
+
+    #[test]
+    fn update_check_id_is_max_plus_one_not_last_plus_one() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let live = DryRun::new(false);
+        let mut daemon = Queue::open(path).unwrap();
+        for id in [5u64, 2] {
+            daemon.update_checks.push(Check {
+                id,
+                instance: INSTANCE.to_owned(),
+                package: format!("pkg{id}"),
+                requested_at: 10,
+                completed_at: Some(20),
+                outcome: Outcome::Current,
+            });
+        }
+        daemon.save(&live).unwrap();
+        let mut writer = Queue::open_read(path).unwrap();
+        assert!(matches!(
+            writer
+                .request_check(INSTANCE, "newpkg".into(), 1_000)
+                .unwrap(),
+            Admission::Queued(6)
+        ));
     }
 
     #[test]

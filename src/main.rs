@@ -31,8 +31,9 @@ use freshcrab::obs_gateway::{
 };
 use freshcrab::observer::{Observer, TokenSplit};
 use freshcrab::queue::{
-    ExternalEvent, GuardedSave, HEARTBEAT_SAVE_ATTEMPTS, HEARTBEAT_SAVE_RETRY_DELAY,
-    HandoffDecision, HandoffProgress, Queue, now_unix, testing_graduation_fingerprint_for,
+    CoordinatedError, ExternalEvent, GuardedSave, HEARTBEAT_SAVE_ATTEMPTS,
+    HEARTBEAT_SAVE_RETRY_DELAY, HandoffDecision, HandoffProgress, Queue, coordinated_disk_action,
+    now_unix, testing_graduation_fingerprint_for,
 };
 use freshcrab::review_queue::{
     Instance, InstanceScan, PendingGrade, ReviewQueue, VerdictFinding, enumerate_instances,
@@ -288,78 +289,30 @@ fn run_review_queue_action<F, T>(
 where
     F: FnMut(&mut ReviewQueue) -> Result<(T, bool), freshcrab::review_queue::ReviewQueueError>,
 {
-    let mut store = match Queue::open_read(queue_path) {
-        Ok(store) => store,
-        Err(e) => {
+    // The view borrows the store, so it lives only inside one
+    // attempt: a Changed save drops it with its unlanded mutation
+    // and the next attempt rebuilds it over a freshly reloaded
+    // store. The store carries no notifier on this path, as before.
+    match coordinated_disk_action(queue_path, dry_run, Notifier::disabled(), |store| {
+        let mut queue = ReviewQueue::new(store);
+        let result = act(&mut queue)?;
+        queue.write_back();
+        Ok::<(T, bool), freshcrab::review_queue::ReviewQueueError>(result)
+    }) {
+        Ok((value, _, _)) => Ok(value),
+        Err(CoordinatedError::Act(e)) => {
             eprintln!("{e}");
-            return Err(ExitCode::from(1));
+            Err(ExitCode::from(1))
         }
-    };
-    for attempt in 1..=HEARTBEAT_SAVE_ATTEMPTS {
-        {
-            let mut queue = ReviewQueue::new(&mut store);
-            let notifier = queue.notifier().clone();
-            match act(&mut queue) {
-                Ok((value, changed)) => {
-                    if !changed {
-                        return Ok(value);
-                    }
-                    match queue.save_if_unmodified(dry_run) {
-                        Ok(GuardedSave::Written) => {
-                            notifier.flush(dry_run);
-                            // A flush that delivered a pending
-                            // notification must persist the delivery
-                            // marker before the CLI exits, or the
-                            // marker stays pending and the next run
-                            // re-sends it. The promotion save is
-                            // best-effort: the delivery already
-                            // landed, so a failed save only risks
-                            // one duplicate, never a loss.
-                            if queue.promote_delivered_notifications()
-                                && let Err(e) = queue.save_if_unmodified(dry_run)
-                            {
-                                eprintln!(
-                                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
-                                );
-                            }
-                            return Ok(value);
-                        }
-                        Ok(GuardedSave::Changed) => {
-                            notifier.discard_pending();
-                        }
-                        Err(e) => {
-                            notifier.discard_pending();
-                            eprintln!("{e}");
-                            return Err(ExitCode::from(1));
-                        }
-                    }
-                }
-                Err(e) => {
-                    notifier.discard_pending();
-                    eprintln!("{e}");
-                    return Err(ExitCode::from(1));
-                }
-            }
+        Err(CoordinatedError::Store(e)) => {
+            eprintln!("{e}");
+            Err(ExitCode::from(1))
         }
-        // The view dropped with its unlanded mutation; reload and
-        // re-apply the act. Only a Changed save reaches here — every
-        // other outcome returned above.
-        if attempt == HEARTBEAT_SAVE_ATTEMPTS {
-            break;
-        }
-        std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
-        match Queue::open_read(queue_path) {
-            Ok(reloaded) => {
-                store = reloaded;
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                return Err(ExitCode::from(1));
-            }
+        Err(CoordinatedError::ChangedExhausted) => {
+            eprintln!("queue {queue_path}: changed concurrently, retries exhausted");
+            Err(ExitCode::from(1))
         }
     }
-    eprintln!("queue {queue_path}: changed concurrently, retries exhausted");
-    Err(ExitCode::from(1))
 }
 
 /// Run a review-record operator action: act on the review queue
@@ -422,79 +375,22 @@ fn run_queue_action<F, T>(
     queue_path: &str,
     dry_run: &freshcrab::dry_run::DryRun,
     notifier: Notifier,
-    mut act: F,
+    act: F,
 ) -> Result<T, ExitCode>
 where
     F: FnMut(&mut Queue) -> Result<(T, bool), freshcrab::queue::QueueError>,
 {
-    let mut queue = match Queue::open_read(queue_path) {
-        Ok(queue) => queue,
-        Err(e) => {
+    match coordinated_disk_action(queue_path, dry_run, notifier, act) {
+        Ok((value, _, _)) => Ok(value),
+        Err(CoordinatedError::Act(e) | CoordinatedError::Store(e)) => {
             eprintln!("{e}");
-            return Err(ExitCode::from(1));
+            Err(ExitCode::from(1))
         }
-    };
-    queue.set_notifier(notifier.clone());
-    for attempt in 1..=HEARTBEAT_SAVE_ATTEMPTS {
-        match act(&mut queue) {
-            Ok((value, changed)) => {
-                if !changed {
-                    return Ok(value);
-                }
-                match queue.save_if_unmodified(dry_run) {
-                    Ok(GuardedSave::Written) => {
-                        notifier.flush(dry_run);
-                        // A flush that delivered a pending
-                        // notification must persist the delivery
-                        // marker before the CLI exits, or the
-                        // marker stays pending and the next run
-                        // re-sends it. The promotion save is
-                        // best-effort: the delivery already
-                        // landed, so a failed save only risks
-                        // one duplicate, never a loss.
-                        if queue.promote_delivered_notifications()
-                            && let Err(e) = queue.save_if_unmodified(dry_run)
-                        {
-                            eprintln!(
-                                "could not persist delivered-notification markers ({e}): the next run may re-send once"
-                            );
-                        }
-                        return Ok(value);
-                    }
-                    Ok(GuardedSave::Changed) => {
-                        notifier.discard_pending();
-                        if attempt == HEARTBEAT_SAVE_ATTEMPTS {
-                            break;
-                        }
-                        std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
-                        match Queue::open_read(queue_path) {
-                            Ok(reloaded) => {
-                                queue = reloaded;
-                                queue.set_notifier(notifier.clone());
-                            }
-                            Err(e) => {
-                                eprintln!("{e}");
-                                return Err(ExitCode::from(1));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        notifier.discard_pending();
-                        eprintln!("{e}");
-                        return Err(ExitCode::from(1));
-                    }
-                }
-            }
-            Err(e) => {
-                notifier.discard_pending();
-                eprintln!("{e}");
-                return Err(ExitCode::from(1));
-            }
+        Err(CoordinatedError::ChangedExhausted) => {
+            eprintln!("queue {queue_path}: changed concurrently, retries exhausted");
+            Err(ExitCode::from(1))
         }
     }
-    notifier.discard_pending();
-    eprintln!("queue {queue_path}: changed concurrently, retries exhausted");
-    Err(ExitCode::from(1))
 }
 
 fn main() -> ExitCode {

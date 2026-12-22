@@ -414,6 +414,7 @@ fn impact(
                 entry.action_intent,
                 entry.escalation_reason,
                 entry.handoff.as_ref().map(|h| &h.fingerprint),
+                entry.handoff.as_ref().map(|h| &h.decision_revision),
                 entry.cancellation.as_ref().map(|c| {
                     json!([
                         c.run_id,
@@ -545,6 +546,7 @@ fn impact(
                 record.cooldown_until,
                 record.submitter_retry_after,
                 record.human_decision,
+                record.escalation_revision,
                 record.self_filed,
                 record.hotfix,
                 record.attempts
@@ -592,6 +594,7 @@ fn impact(
             record.tier,
             record.cooldown_until,
             record.attempts,
+            record.escalation_revision,
             record
                 .lock
                 .as_ref()
@@ -667,6 +670,18 @@ fn unknown_status_refusal(unknown: UnknownEntryStatus) -> Response {
     Response::service_unavailable(true, &message)
 }
 
+/// The configured UI base for the disk queue's notifier, like
+/// every other handler passes: never a defaulted config. The
+/// authoritative config read still happens under the guards
+/// in `change`; this read only wires the notifier, and an
+/// unreadable config answers unavailable there either way.
+fn configured_ui_base(path: &Path) -> Option<String> {
+    read(path)
+        .ok()
+        .and_then(|text| load_config_text(&text).ok())
+        .and_then(|config| config.ui_base_url)
+}
+
 fn read(path: &Path) -> Result<String, Response> {
     crate::config::read_editable_config(path).map_err(|_| unavailable())
 }
@@ -675,6 +690,8 @@ fn change(
     request: &HttpRequest,
     path: &Path,
     queue: &Mutex<Queue>,
+    queue_path: &str,
+    published: &ArcSwap<PublishedState>,
     replaced: &mut bool,
 ) -> Result<Response, Response> {
     let applying = request.path == "/api/scope/apply";
@@ -706,8 +723,15 @@ fn change(
         )
     };
     let ScopePreviewRequest { revision, edit } = proposal;
-    // Queue saves take the mutex before the writer guard. Keep both through rename.
-    let queue = lock_queue_or_503(queue, "scope")?;
+    // Queue saves take the mutex before the writer guard. Keep
+    // both through rename when the live queue is free; during a
+    // cycle the merged view comes from the coordinated disk
+    // queue instead of refusing for the cycle's whole length.
+    // The config replacement still holds the writer guards
+    // through the rename, and the running cycle finishes on
+    // the config it started with: the new scope applies from
+    // the next cycle.
+    let queue = operator_queue(queue, queue_path, configured_ui_base(path))?;
     let _queue_guard = applying
         .then(|| crate::atomic::guard_lock(Path::new(queue.path())))
         .transpose()
@@ -728,7 +752,18 @@ fn change(
     let mut new = ForwardScope::new(&after, &before);
     let shared = old.split_shared(&mut new);
     let persisted = impact(&disk, &old, &new, &shared).map_err(unknown_status_refusal)?;
-    let merged = queue.merged_scope_view(&disk).map_err(|_| unavailable())?;
+    // During a cycle the disk queue predates the daemon's
+    // in-memory work: seed the merged view from the published
+    // snapshot so the confirmation binds the impact on entries
+    // and records the cycle created or moved, not only the rows
+    // already on disk.
+    let snapshot = published.load().snapshot.clone();
+    let merged = match (&snapshot, queue.is_live()) {
+        (Some(snapshot), false) => queue
+            .merged_scope_view_from_snapshot(&snapshot.entries, &snapshot.reviews, &disk)
+            .map_err(|_| unavailable())?,
+        _ => queue.merged_scope_view(&disk).map_err(|_| unavailable())?,
+    };
     let (rows, identities, graduations) =
         impact(&merged, &old, &new, &shared).map_err(unknown_status_refusal)?;
     let mut preview = ScopePreviewDto {
@@ -797,10 +832,13 @@ pub(super) fn handles(path: &str) -> bool {
     crate::api::SCOPE_ROUTES.contains(&path)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle(
     request: &HttpRequest,
     path: &str,
     queue: &Mutex<Queue>,
+    queue_path: &str,
+    published: &ArcSwap<PublishedState>,
     remote: Option<SocketAddr>,
     replaced: &mut bool,
     scope_protocol: bool,
@@ -810,6 +848,8 @@ pub(super) fn handle(
         request,
         path,
         queue,
+        queue_path,
+        published,
         remote,
         replaced,
         scope_protocol,
@@ -834,10 +874,13 @@ pub(super) fn handle(
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_inner(
     request: &HttpRequest,
     path: &str,
     queue: &Mutex<Queue>,
+    queue_path: &str,
+    published: &ArcSwap<PublishedState>,
     remote: Option<SocketAddr>,
     replaced: &mut bool,
     scope_protocol: bool,
@@ -892,7 +935,7 @@ fn handle_inner(
     if !is_json_content_type(request.content_type.as_deref()) {
         Response::unsupported_media_type(true)
     } else {
-        change(request, path, queue, replaced).unwrap_or_else(|error| error)
+        change(request, path, queue, queue_path, published, replaced).unwrap_or_else(|error| error)
     }
 }
 

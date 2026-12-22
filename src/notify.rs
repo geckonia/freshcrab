@@ -1392,6 +1392,11 @@ impl Notifier {
         *lock_or_recover(&self.ui_base_url) = base;
     }
 
+    #[cfg(test)]
+    pub(crate) fn ui_base_url(&self) -> Option<String> {
+        lock_or_recover(&self.ui_base_url).clone()
+    }
+
     // Other notifier handles may flush while discovery is still uncommitted.
     pub(crate) fn staging(&self) -> Self {
         Self {
@@ -1538,10 +1543,24 @@ impl Notifier {
         self.flush_at(dry_run, Instant::now());
     }
 
+    /// Send only the events recorded into this sink's pending
+    /// set, leaving due retries queued: the operator-mutation
+    /// flush, on both the live and disk paths, so a decide
+    /// click never drains the daemon's retry queue inline and
+    /// notification timing does not depend on lock state.
+    /// Failed sends re-queue as retries like `flush`.
+    pub(crate) fn flush_recorded(&self, dry_run: &DryRun) {
+        self.flush_inner(dry_run, Instant::now(), false);
+    }
+
     /// `flush` at a named instant: the retry clock (backoff,
     /// age) reads `now`, so tests advance time instead of
     /// sleeping through the backoff.
     fn flush_at(&self, dry_run: &DryRun, now: Instant) {
+        self.flush_inner(dry_run, now, true);
+    }
+
+    fn flush_inner(&self, dry_run: &DryRun, now: Instant, drain_retries: bool) {
         if !self.enabled() {
             return;
         }
@@ -1563,7 +1582,7 @@ impl Notifier {
         // queued, and one past the age bound drops loudly
         // instead of posting stale.
         let mut attempts: Vec<Attempt> = Vec::new();
-        if !dry_run.enabled() {
+        if drain_retries && !dry_run.enabled() {
             let mut retries = lock_or_recover(&self.retries);
             let mut retained = Vec::new();
             for retry in std::mem::take(&mut *retries) {

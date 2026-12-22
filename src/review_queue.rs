@@ -3679,7 +3679,9 @@ impl<'a> ReviewQueue<'a> {
         self.position(instance, reference).map(|i| &self.records[i])
     }
 
-    fn write_back(&mut self) {
+    /// Copy the view's records back into the store without saving:
+    /// the coordinated operator-action path saves the store itself.
+    pub fn write_back(&mut self) {
         self.store.learn_fix_pins(&self.learned_fix_pins);
         *self.store.reviews_mut() = self.records.clone();
     }

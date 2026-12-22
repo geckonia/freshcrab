@@ -58,6 +58,7 @@ fn route_test_with_budget(
             &mut ScanCache::default(),
             "config.yaml",
             &queue,
+            path.to_str().unwrap(),
             &published,
             None,
             None,
@@ -108,6 +109,7 @@ fn route_decide_published_test(
             budget: published.budget,
             cycle: published.cycle,
             poll: published.poll,
+            coverage: published.coverage,
             tool_metrics: published.tool_metrics,
             efficiency_metrics: published.efficiency_metrics,
         })
@@ -122,6 +124,7 @@ fn route_decide_published_test(
         &mut ScanCache::default(),
         "config.yaml",
         &state.queue,
+        &state.queue_path,
         &state.published,
         dry_run_override,
         state.testing_override,
@@ -662,6 +665,7 @@ fn dashboard_for(snapshot: &QueueSnapshot, budget: &BudgetTake) -> DashboardSnap
         budget: Arc::new(budget.clone()),
         cycle: CycleStatus::default(),
         poll: None,
+        coverage: None,
         tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
         efficiency_metrics: freshcrab::api_dto::EfficiencyMetricsDto::default(),
     }
@@ -843,6 +847,7 @@ fn seed_state(queue: Mutex<Queue>, path: &std::path::Path) -> Arc<ApiState> {
         observer,
         published: ArcSwap::from_pointee(PublishedState::default()),
         config_path: "config.yaml".to_string(),
+        queue_path: path.to_str().unwrap().to_string(),
         dry_run_override: None,
         testing_override: None,
         mode_boundary: freshcrab::config::SharedModeBoundary::default(),
@@ -1011,6 +1016,7 @@ fn cycle_tab_renders_tool_metrics() {
             ]),
         },
         true,
+        "",
     );
     assert!(html.contains("<div id=\"tool-metrics\"><h2>Tool metrics</h2>"));
     assert!(html.contains("<div id=\"efficiency-metrics\"><h2>Efficiency metrics</h2>"));
@@ -1051,6 +1057,7 @@ fn cycle_tab_renders_tool_metrics() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     assert!(html.contains("rpmcrab</th><td>no metrics reported yet</td>"));
 }
@@ -1073,6 +1080,7 @@ fn expired_cooldown_renders_expired_not_a_dash() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     assert!(
         html.contains("<dt>Cooldown</dt><dd>expired</dd>"),
@@ -1112,6 +1120,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
             &freshcrab::api_dto::ToolMetricsDto::default(),
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
+            "",
         );
         assert!(html.contains(text), "missing {text}");
         assert!(html.contains("Store-read snapshot:"));
@@ -1201,6 +1210,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     let age_of = |handle: &str| -> String {
         let row = html
@@ -1477,6 +1487,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     assert!(
         html.contains("instance scan unavailable, orphaned state unknown"),
@@ -1500,11 +1511,73 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     assert!(
         html.contains("orphaned instance gone: 2 record(s)"),
         "got: {html}"
     );
+}
+
+#[test]
+fn cycle_tab_does_not_duplicate_banner_cycle_and_poll_lines() {
+    // The cycle tab renders its own cycle/poll section, so the
+    // operator banner omits its cycle-in-progress and
+    // last-poll lines there; other pages keep them.
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let dashboard = dashboard_for(&snapshot, &canned_budget());
+    let mut state = state_dto(
+        &dashboard,
+        &config,
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    state.cycle.in_progress = true;
+    state.cycle.started_at = Some(now_unix());
+    state.poll = Some(PollState::from_attempt(PollAttempt::Failed {
+        at: now_unix(),
+        reason: "forge unreachable",
+    }));
+    let cycle = freshcrab_ui::webui::route_html(&get("/?tab=cycle"), &state, None, None, true);
+    assert_eq!(cycle.status, 200);
+    assert!(
+        cycle.body.contains("Cycle in progress since"),
+        "{}",
+        cycle.body
+    );
+    assert!(cycle.body.contains("Latest poll failed"), "{}", cycle.body);
+    assert!(
+        !cycle
+            .body
+            .contains("Decisions and controls record during the cycle"),
+        "banner cycle line duplicated on the cycle tab: {}",
+        cycle.body
+    );
+    assert!(
+        !cycle.body.contains("Last forge poll failed"),
+        "banner poll line duplicated on the cycle tab: {}",
+        cycle.body
+    );
+    for path in ["/", "/budget", "/activity", "/scope"] {
+        let response = freshcrab_ui::webui::route_html(&get(path), &state, None, None, true);
+        assert_eq!(response.status, 200, "{path}");
+        assert!(
+            response
+                .body
+                .contains("Decisions and controls record during the cycle"),
+            "{path} lost the banner cycle line: {}",
+            response.body
+        );
+        assert!(
+            response.body.contains("Last forge poll failed"),
+            "{path} lost the banner poll line: {}",
+            response.body
+        );
+    }
 }
 
 #[test]
@@ -1517,6 +1590,19 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         &config,
         Some("config unreadable: no such file"),
     );
+    let banner = freshcrab_ui::webui::operator_banner(
+        config.kill_switch,
+        Some("config unreadable: no such file"),
+        panel.degraded.as_deref(),
+        None,
+        None,
+        &CycleStatus::default(),
+        snapshot.snapshot_at,
+        config.planner.poll_interval_seconds,
+        None,
+        snapshot.snapshot_at,
+        true,
+    );
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
         &panel,
@@ -1528,6 +1614,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        &banner,
     );
     // The banner names the last good config and the live
     // pause, not an unknown kill-switch state on defaults.
@@ -1549,6 +1636,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     assert!(!html.contains("Kill switch"), "got: {html}");
 }
@@ -1558,6 +1646,19 @@ fn dashboard_shows_kill_switch_banner() {
     let snapshot = canned_snapshot();
     let mut config = canned_config();
     config.kill_switch = true;
+    let banner = freshcrab_ui::webui::operator_banner(
+        true,
+        None,
+        None,
+        None,
+        None,
+        &CycleStatus::default(),
+        snapshot.snapshot_at,
+        config.planner.poll_interval_seconds,
+        None,
+        snapshot.snapshot_at,
+        true,
+    );
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
         &canned_panel(&snapshot, &config),
@@ -1572,6 +1673,7 @@ fn dashboard_shows_kill_switch_banner() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        &banner,
     );
     assert!(html.contains("Kill switch is ON"), "got: {html}");
     assert!(
@@ -1597,6 +1699,7 @@ fn dashboard_escapes_store_values() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
     assert!(!html.contains("<b>evil</b>"), "got: {html}");
@@ -1713,6 +1816,7 @@ fn dashboard_browser() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     std::fs::write(dir.path().join("index.html"), html).unwrap();
     let mut paged = canned_snapshot();
@@ -1775,6 +1879,7 @@ fn dashboard_browser() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     std::fs::write(dir.path().join("cycle.html"), cycle_html).unwrap();
     let capture = |name| {
@@ -2004,6 +2109,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     // The client refresh matches the server fallback for a
     // failed/skipped poll without a reason.
@@ -2042,6 +2148,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress"), "got: {html}");
@@ -2065,6 +2172,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress since"), "got: {html}");
@@ -2084,6 +2192,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("No cycle completed yet."), "got: {html}");
@@ -2128,6 +2237,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             &freshcrab::api_dto::ToolMetricsDto::default(),
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
+            "",
         );
         let html = html.split("<script>").next().unwrap();
         assert!(html.contains(label), "outcome label: {html}");
@@ -2170,6 +2280,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             &freshcrab::api_dto::ToolMetricsDto::default(),
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
+            "",
         );
         let html = html.split("<script>").next().unwrap();
         assert!(html.contains(label), "outcome label: {html}");
@@ -2424,6 +2535,7 @@ fn huge_page_number_does_not_panic_and_renders_empty() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
+        "",
     );
     assert!(
         html.contains("Page 99 is past the end of the list"),
@@ -3703,6 +3815,7 @@ fn remote_dashboard_disables_loopback_only_controls() {
             &freshcrab::api_dto::ToolMetricsDto::default(),
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             loopback_caller,
+            "",
         )
     };
     let remote = render(false);
@@ -3811,5 +3924,76 @@ fn remote_dashboard_disables_loopback_only_controls() {
     assert!(
         !local_item.contains("data.error || (response.status === 409"),
         "{local_item}"
+    );
+}
+
+#[test]
+fn operator_banner_shows_every_health_line_on_every_page() {
+    let snapshot = canned_snapshot();
+    let mut config = canned_config();
+    config.kill_switch = true;
+    let dashboard = dashboard_for(&snapshot, &canned_budget());
+    let mut state = state_dto(
+        &dashboard,
+        &config,
+        Some("config <b>broken</b> at line 3"),
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    state.coverage = Some(freshcrab::api_dto::CoverageHealthDto {
+        verdict: "partial".to_string(),
+        checked: 7,
+        lost: vec!["repology".to_string()],
+        undetermined: vec!["curl".to_string()],
+        failed: vec!["wget".to_string()],
+        deliberate_skips: vec!["pinned-pkg".to_string()],
+        warnings: vec!["WARNING: source <repology> lost".to_string()],
+        at: now_unix() - 3_600,
+    });
+    state.cycle.in_progress = true;
+    state.instances.warning = Some("instance scan unavailable".to_string());
+    for path in ["/", "/budget", "/activity", "/scope"] {
+        let response = freshcrab_ui::webui::route_html(&get(path), &state, None, None, true);
+        assert_eq!(response.status, 200, "{path}");
+        for needle in [
+            "Kill switch is ON",
+            "Config unreadable",
+            "config &lt;b&gt;broken&lt;/b&gt; at line 3",
+            "Discovery coverage partial: checked 7 package(s), sweep 1h old",
+            "lost source(s): repology",
+            "undetermined: curl",
+            "failed: wget",
+            "deliberate skips: pinned-pkg",
+            "WARNING: source &lt;repology&gt; lost",
+            "Instance scan unavailable",
+            "Cycle in progress",
+            "Decisions and controls record during the cycle",
+        ] {
+            assert!(
+                response.body.contains(needle),
+                "{path} missing {needle:?}: {}",
+                response.body
+            );
+        }
+    }
+    // Healthy state: no banner at all.
+    let mut fresh = snapshot.clone();
+    fresh.snapshot_at = now_unix();
+    let healthy = state_dto(
+        &dashboard_for(&fresh, &canned_budget()),
+        &canned_config(),
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    let response = freshcrab_ui::webui::route_html(&get("/"), &healthy, None, None, true);
+    assert!(
+        !response.body.contains("Operator warnings"),
+        "{}",
+        response.body
     );
 }

@@ -104,9 +104,169 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
         }),
         cycle: state.cycle.clone(),
         poll: state.poll.clone(),
+        coverage: state.coverage.clone(),
         tool_metrics: state.tool_metrics.clone(),
         efficiency_metrics: state.efficiency_metrics.clone(),
     }
+}
+
+/// The one operator-health banner every page carries: kill
+/// switch, config error (with its detail), partial discovery
+/// coverage, latest poll failure/skip, budget degradation,
+/// instance-scan failure, and cycle/snapshot age. Each warning
+/// is its own line — none hides behind another — and every
+/// interpolated value is escaped. Empty when healthy. The
+/// dashboard cycle tab renders its own cycle/poll section, so
+/// it passes `include_cycle_poll` false and the banner omits
+/// those two lines there instead of stating each fact twice.
+#[allow(clippy::too_many_arguments)]
+pub fn operator_banner(
+    kill_switch: bool,
+    config_error: Option<&str>,
+    degraded: Option<&str>,
+    coverage: Option<&freshcrab_api::CoverageHealthDto>,
+    poll: Option<&PollState>,
+    cycle: &CycleStatus,
+    snapshot_at: u64,
+    poll_interval_seconds: u64,
+    instance_warning: Option<&str>,
+    now: u64,
+    include_cycle_poll: bool,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if kill_switch {
+        lines.push(
+            "Kill switch is ON &mdash; the daemon is paused (kill_switch in config.yaml)."
+                .to_string(),
+        );
+    }
+    if let Some(error) = config_error {
+        lines.push(format!(
+            "Config unreadable &mdash; showing last good config, live stages paused: {}",
+            escape_html(error)
+        ));
+    }
+    if let Some(coverage) = coverage.filter(|coverage| coverage.degraded()) {
+        // The sweep age rides the line: coverage is retained
+        // across cycles that ran no sweep, so a partial verdict
+        // from an hour ago must not read as this minute's.
+        let age = if coverage.at > 0 {
+            format!(
+                ", sweep {} old",
+                duration_text(now.saturating_sub(coverage.at))
+            )
+        } else {
+            String::new()
+        };
+        let mut line = format!(
+            "Discovery coverage {}: checked {} package(s){age}",
+            escape_html(&coverage.verdict),
+            coverage.checked
+        );
+        if !coverage.lost.is_empty() {
+            line.push_str(&format!(
+                "; lost source(s): {}",
+                escape_html(&coverage.lost.join(", "))
+            ));
+        }
+        if !coverage.undetermined.is_empty() {
+            line.push_str(&format!(
+                "; undetermined: {}",
+                escape_html(&coverage.undetermined.join(", "))
+            ));
+        }
+        if !coverage.failed.is_empty() {
+            line.push_str(&format!(
+                "; failed: {}",
+                escape_html(&coverage.failed.join(", "))
+            ));
+        }
+        if !coverage.deliberate_skips.is_empty() {
+            line.push_str(&format!(
+                "; deliberate skips: {}",
+                escape_html(&coverage.deliberate_skips.join(", "))
+            ));
+        }
+        line.push('.');
+        lines.push(line);
+        for warning in &coverage.warnings {
+            lines.push(escape_html(warning));
+        }
+    }
+    if include_cycle_poll && let Some(poll) = poll {
+        let reason = poll
+            .latest
+            .reason
+            .as_deref()
+            .map(|reason| format!(": {}", escape_html(reason)))
+            .unwrap_or_default();
+        match poll.latest.outcome {
+            PollLatestOutcome::Failed => {
+                lines.push(format!("Last forge poll failed{reason}."));
+            }
+            PollLatestOutcome::Skipped => {
+                lines.push(format!("Last forge poll skipped{reason}."));
+            }
+            PollLatestOutcome::Succeeded => {}
+        }
+    }
+    if let Some(degraded) = degraded {
+        lines.push(format!(
+            "Budget observer degraded. Usage is unverified: {}",
+            escape_html(degraded)
+        ));
+    }
+    if let Some(warning) = instance_warning {
+        lines.push(format!(
+            "Instance scan unavailable: {}",
+            escape_html(warning)
+        ));
+    }
+    let age = now.saturating_sub(snapshot_at);
+    if include_cycle_poll && cycle.in_progress {
+        lines.push(format!(
+            "Cycle in progress; snapshot is {} old. Decisions and controls record during the cycle and take effect from the next cycle or collect.",
+            duration_text(age)
+        ));
+    } else if !cycle.in_progress
+        && poll_interval_seconds > 0
+        && age > poll_interval_seconds.saturating_mul(2)
+    {
+        lines.push(format!(
+            "Snapshot is {} old (poll interval {}); the daemon may be stopped or stuck.",
+            duration_text(age),
+            duration_text(poll_interval_seconds)
+        ));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<section aria-label=\"Operator warnings\">\n");
+    for line in lines {
+        out.push_str(&format!("<p><mark>Warning</mark> {line}</p>\n"));
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+/// Insert the operator banner after the page's `<main ...>`
+/// opening tag, so every HTML page carries it in the same
+/// place. A page without a main tag gets the banner first.
+fn with_operator_banner(html: String, banner: &str) -> String {
+    if banner.is_empty() {
+        return html;
+    }
+    if let Some(main) = html.find("<main")
+        && let Some(end) = html[main..].find('>')
+    {
+        let at = main + end + 1;
+        let mut out = String::with_capacity(html.len() + banner.len());
+        out.push_str(&html[..at]);
+        out.push_str(banner);
+        out.push_str(&html[at..]);
+        return out;
+    }
+    format!("{banner}{html}")
 }
 
 /// Route one HTML page request from the daemon state:
@@ -130,6 +290,20 @@ pub fn route_html(
         state.config_view.config_error.as_deref(),
     );
     let snapshot = &dashboard.snapshot;
+    let banner = operator_banner(
+        config.kill_switch,
+        state.config_view.config_error.as_deref(),
+        panel.degraded.as_deref(),
+        dashboard.coverage.as_ref(),
+        dashboard.poll.as_ref(),
+        &dashboard.cycle,
+        snapshot.snapshot_at,
+        config.planner.poll_interval_seconds,
+        state.instances.warning.as_deref(),
+        now_unix(),
+        // The cycle tab's own section states cycle and poll.
+        !(request.path == "/" && ListQuery::from_dashboard(&request.query).tab == Some("cycle")),
+    );
     if !matches!(
         freshcrab::api::route_class(&request.path),
         Some(freshcrab::api::RouteClass::PageRead | freshcrab::api::RouteClass::LoopbackOnlyRead)
@@ -143,13 +317,16 @@ pub fn route_html(
     match request.path.as_str() {
         "/scope" => Response::ok(
             "text/html; charset=utf-8",
-            include_str!("scope.html")
-                .replacen("/*__THEME__*/", freshcrab::api::theme::THEME_CSS, 1)
-                .replacen(
-                    "<!--__THEME_COLOR__-->",
-                    &freshcrab::api::theme::theme_color_meta(),
-                    1,
-                ),
+            with_operator_banner(
+                include_str!("scope.html")
+                    .replacen("/*__THEME__*/", freshcrab::api::theme::THEME_CSS, 1)
+                    .replacen(
+                        "<!--__THEME_COLOR__-->",
+                        &freshcrab::api::theme::theme_color_meta(),
+                        1,
+                    ),
+                &banner,
+            ),
         ),
         "/" => {
             let present = state
@@ -170,26 +347,30 @@ pub fn route_html(
                     &dashboard.tool_metrics,
                     &dashboard.efficiency_metrics,
                     loopback_caller,
+                    &banner,
                 ),
             )
         }
         "/budget" => Response::ok(
             "text/html; charset=utf-8",
-            spend::render(&panel, &request.query),
+            with_operator_banner(spend::render(&panel, &request.query), &banner),
         ),
         "/activity" => {
             let query = ActivityQuery::from_query(&request.query);
             Response::ok(
                 "text/html; charset=utf-8",
-                match &state.activity {
-                    Some(stats) => activity_page(snapshot, &query, stats, true),
-                    None => {
-                        let now = snapshot.snapshot_at;
-                        let (from, to) = resolve_activity_range(&query, now);
-                        let stats = activity_stats(snapshot, from, to, now, query.page);
-                        activity_page(snapshot, &query, &stats, false)
-                    }
-                },
+                with_operator_banner(
+                    match &state.activity {
+                        Some(stats) => activity_page(snapshot, &query, stats, true),
+                        None => {
+                            let now = snapshot.snapshot_at;
+                            let (from, to) = resolve_activity_range(&query, now);
+                            let stats = activity_stats(snapshot, from, to, now, query.page);
+                            activity_page(snapshot, &query, &stats, false)
+                        }
+                    },
+                    &banner,
+                ),
             )
         }
         "/item" => match item_from_query(snapshot, &request.query) {
@@ -200,13 +381,16 @@ pub fn route_html(
                 };
                 Response::ok(
                     "text/html; charset=utf-8",
-                    render_item(
-                        snapshot,
-                        &config,
-                        item,
-                        entry_view,
-                        worker_log,
-                        loopback_caller,
+                    with_operator_banner(
+                        render_item(
+                            snapshot,
+                            &config,
+                            item,
+                            entry_view,
+                            worker_log,
+                            loopback_caller,
+                        ),
+                        &banner,
                     ),
                 )
             }
@@ -336,6 +520,7 @@ pub fn render_dashboard(
     tool_metrics: &ToolMetricsDto,
     efficiency_metrics: &EfficiencyMetricsDto,
     loopback_caller: bool,
+    banner: &str,
 ) -> String {
     let tab = query.tab.unwrap_or("queue");
     let mut out = page_start(tab);
@@ -365,24 +550,16 @@ pub fn render_dashboard(
         grouped_tokens(spent),
         format_cap_with(cap, grouped_tokens)
     ));
-    if panel.degraded.is_some() {
-        out.push_str("<br><mark>Warning</mark> Budget observer degraded. Usage is unverified.");
-    } else if let Some(max) = cap.filter(|&n| n > 0) {
+    if panel.degraded.is_none()
+        && let Some(max) = cap.filter(|&n| n > 0)
+    {
         out.push_str(&format!(
             "<progress aria-label=\"Monthly tokens used\" value=\"{}\" max=\"{max}\"></progress>",
             spent.min(max)
         ));
     }
     out.push_str("</p>");
-    if config.kill_switch {
-        out.push_str("<p><mark>Warning</mark> Kill switch is ON &mdash; the daemon is paused (kill_switch in config.yaml).</p>\n");
-    } else if panel.config_warning.is_some() {
-        // The config did not load: the values shown are the last
-        // good config's and the daemon's live stages are paused
-        // until it loads again. Say so where the kill-switch
-        // banner would be, instead of silently hiding it.
-        out.push_str("<p><mark>Warning</mark> Config unreadable &mdash; showing last good config, live stages paused (kill_switch in config.yaml).</p>\n");
-    }
+    out.push_str(banner);
     if tab == "queue" {
         out.push_str(&format!(
             "<section id=\"queue\" aria-label=\"Queue\" data-page-size=\"{PAGE_SIZE}\">"
