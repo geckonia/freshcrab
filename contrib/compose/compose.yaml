@@ -182,14 +182,16 @@ services:
   freshcrab-ui:
     <<: [*freshcrab-image, *hardening]
     profiles: [core]
-    # Fail closed on an image without UI password auth: a
-    # non-loopback bind there would serve the dashboard
-    # unauthenticated. The check is the --hash-password flag the
-    # auth build adds; an older image refuses to start instead.
+    # Fail closed on an image without loopback-peer
+    # discovery: the entrypoint passes
+    # --discover-loopback-peers, and an image that predates
+    # it (password auth alone is not enough) refuses to
+    # start instead of serving without the attestation
+    # shape this file wires.
     # The published port is host-loopback only, but the peer
     # the UI sees for it is the bridge hairpin (rootless
     # podman: this container's own address; docker: the
-    # bridge gateway), never 127.0.0.1. Discover both at
+    # bridge gateway), never 127.0.0.1. Discover all at
     # start and attest them as loopback-publish sources so
     # the host-loopback dashboard is passwordless while
     # every other peer (caddy included: its own address,
@@ -203,7 +205,7 @@ services:
       - -ec
       - |
         freshcrab-ui --help | grep -q -- --discover-loopback-peers || {
-          echo "freshcrab-ui: image has no UI password auth; set FRESHCRAB_VERSION to a release that includes it" >&2
+          echo "freshcrab-ui: image has no loopback-peer discovery (--discover-loopback-peers); set FRESHCRAB_VERSION to a release that includes it" >&2
           exit 78
         }
         exec freshcrab-ui --bind 0.0.0.0 --port 8080 --daemon-url http://freshcrab:8081 --discover-loopback-peers
@@ -222,6 +224,7 @@ services:
       # unset in the container, which is how the binary
       # tells disable from discover.
       - FRESHCRAB_UI_LOOPBACK_PEERS
+      - FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK
       # - FRESHCRAB_UI_USER=freshcrab   # default username
     secrets:
       - ui_password_hash
@@ -412,9 +415,18 @@ networks:
   # Daemon + UI.
   freshcrab:
     driver: bridge
+    # Pinned to the subnet discovery attests silently,
+    # so the loopback dashboard works
+    # by default on docker and podman compose alike.
+    ipam:
+      config:
+        - subnet: 172.31.89.0/24
   # UI + caddy.
   dashboard:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.90.0/24
   # Bugwarden alone; its MCP clients join freshcrab_bugwarden.
   bugwarden:
     driver: bridge

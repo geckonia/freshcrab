@@ -194,16 +194,17 @@ pub fn validate_bind(bind: IpAddr, auth: Option<&UiAuth>) -> Result<(), String> 
 /// address under rootless hairpin forwarding). Listing a
 /// peer attests the published port is reachable from the
 /// host loopback only; widening the publish to a network
-/// voids the attestation and the variable must go. Unset
-/// or blank means only a literal loopback peer attests
-/// (blank is the explicit disable for the compose
-/// discovery). A malformed or oversized list refuses
-/// startup.
-/// The operator-listed peers, or `None` when the variable
-/// is unset (discovery may run). Set-but-blank is the
-/// explicit disable and reads as an empty list.
+/// voids the attestation and the variable must go. The
+/// tri-state is load-bearing: unset lets discovery run,
+/// set-but-blank is the explicit disable (only a literal
+/// loopback peer attests), a list pins the peers. A
+/// malformed or oversized list refuses startup.
 pub fn loopback_peers_from_env() -> Result<Option<Vec<IpAddr>>, String> {
-    let Some(raw) = env_string("FRESHCRAB_UI_LOOPBACK_PEERS")? else {
+    loopback_peers_from_value(env_string("FRESHCRAB_UI_LOOPBACK_PEERS")?.as_deref())
+}
+
+fn loopback_peers_from_value(raw: Option<&str>) -> Result<Option<Vec<IpAddr>>, String> {
+    let Some(raw) = raw else {
         return Ok(None);
     };
     if raw.trim().is_empty() {
@@ -228,47 +229,71 @@ pub fn loopback_peers_from_env() -> Result<Option<Vec<IpAddr>>, String> {
 
 /// Discover the loopback-publish hairpin peers for a
 /// container whose published port is host-loopback only:
-/// the default-route gateway (docker bridge shape) and
-/// this process's own address on that route (rootless
-/// hairpin shape), per address family. Only the default
-/// route counts — attesting every interface address and
-/// every gateway would also attest peers on networks the
-/// published port never arrives on. Each source logs what
-/// it found; finding nothing logs that the dashboard will
-/// require the password, instead of silently disabling
-/// attestation. An operator-set
+/// every bridge-shaped default route's gateway and this
+/// process's own address on it, per address family, capped
+/// at 16 peers. Each source logs what it found; finding
+/// nothing logs that the dashboard will require the
+/// password. An operator-set
 /// `FRESHCRAB_UI_LOOPBACK_PEERS` (empty included) wins
 /// over discovery in the caller and never reaches here.
 pub fn discover_loopback_peers() -> Vec<IpAddr> {
+    let ack = match env_string("FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK") {
+        Ok(value) => value.is_some_and(|value| value.trim() == "1"),
+        Err(e) => {
+            eprintln!("freshcrab-ui: ignoring FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK: {e}");
+            false
+        }
+    };
     let mut peers: Vec<IpAddr> = Vec::new();
-    let mut add = |peer: IpAddr, source: &str| {
+    let mut add = |peer: IpAddr, source: &str, iface: &str, metric: u32| -> bool {
         let peer = freshcrab::api::canonical_ip(peer);
         if freshcrab::api::ip_is_loopback(peer) {
-            return;
+            return false;
         }
-        eprintln!("freshcrab-ui: loopback-publish peer {peer} discovered ({source})");
-        if !peers.contains(&peer) {
-            peers.push(peer);
+        if peers.contains(&peer) {
+            return true;
         }
+        if !discovery_candidate(peer, ack) {
+            eprintln!(
+                "freshcrab-ui: refusing discovered peer {peer} ({source}, interface {iface}, metric {metric}): not a container-bridge-shaped address; a host LAN gateway is never attested silently (set FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK=1 only for a host-loopback published port, or pin FRESHCRAB_UI_LOOPBACK_PEERS)"
+            );
+            return false;
+        }
+        if peers.len() >= 16 {
+            eprintln!(
+                "freshcrab-ui: loopback discovery truncated at 16 peers; {peer} ({source}, interface {iface}, metric {metric}) not attested"
+            );
+            return false;
+        }
+        eprintln!(
+            "freshcrab-ui: loopback-publish peer {peer} discovered ({source}, interface {iface}, metric {metric})"
+        );
+        peers.push(peer);
+        true
     };
     match std::fs::read_to_string("/proc/net/route") {
         Ok(routes) => {
-            for gateway in default_gateways_v4(&routes) {
-                add(IpAddr::V4(gateway), "IPv4 default gateway");
-                if let Some(own) = own_address_toward(IpAddr::V4(gateway)) {
-                    add(own, "own IPv4 address on the default route");
-                }
+            for (gateway, iface, metric) in routes_by_metric(default_gateways_v4(&routes)) {
+                let accepted = add(IpAddr::V4(gateway), "IPv4 default gateway", &iface, metric);
+                let own_accepted = own_address_toward(IpAddr::V4(gateway)).is_some_and(|own| {
+                    add(own, "own IPv4 address on the default route", &iface, metric)
+                });
+                // Attest every bridge-shaped default route:
+                // the published port may arrive on either
+                // compose network endpoint.
+                let _ = (accepted, own_accepted);
             }
         }
         Err(e) => eprintln!("freshcrab-ui: cannot read /proc/net/route for peer discovery: {e}"),
     }
     match std::fs::read_to_string("/proc/net/ipv6_route") {
         Ok(routes) => {
-            for gateway in default_gateways_v6(&routes) {
-                add(IpAddr::V6(gateway), "IPv6 default gateway");
-                if let Some(own) = own_address_toward(IpAddr::V6(gateway)) {
-                    add(own, "own IPv6 address on the default route");
-                }
+            for (gateway, iface, metric) in routes_by_metric(default_gateways_v6(&routes)) {
+                let accepted = add(IpAddr::V6(gateway), "IPv6 default gateway", &iface, metric);
+                let own_accepted = own_address_toward(IpAddr::V6(gateway)).is_some_and(|own| {
+                    add(own, "own IPv6 address on the default route", &iface, metric)
+                });
+                let _ = (accepted, own_accepted);
             }
         }
         Err(e) => {
@@ -283,9 +308,52 @@ pub fn discover_loopback_peers() -> Vec<IpAddr> {
     peers
 }
 
+/// Default routes in metric order, for the discovery log:
+/// every bridge-shaped route attests (gateway + own
+/// address), the published port may arrive on either
+/// compose network endpoint.
+fn routes_by_metric<T>(mut gateways: Vec<(T, String, u32)>) -> Vec<(T, String, u32)> {
+    gateways.sort_by_key(|(_, _, metric)| *metric);
+    gateways
+}
+
+/// A discovered peer attests only when it is container-
+/// bridge-shaped: private or link-local, excluding the
+/// typical host-LAN 192.168.0.0/16 gateway range, which
+/// needs the explicit discovery ack. Public addresses
+/// never attest, ack or not. Non-bridge shapes refuse
+/// without the ack, VPN/backup defaults included.
+fn discovery_candidate(peer: IpAddr, ack: bool) -> bool {
+    match peer {
+        IpAddr::V4(addr) => {
+            if !(addr.is_private() || addr.is_link_local()) {
+                return false;
+            }
+            // Container-bridge shapes attest silently: the
+            // docker default bridge 172.17.0.0/16, the podman
+            // default 10.88.0.0/16, and the shipped compose
+            // pins 172.31.89.0/24 + 172.31.90.0/24. Every other private or
+            // link-local shape (192.168/16, 10/8 LANs,
+            // 169.254/16) is a plausible host LAN gateway
+            // and needs the explicit ack.
+            let [a, b, ..] = addr.octets();
+            ack || (a == 172 && b == 17)
+                || (a == 10 && b == 88)
+                || (a == 172 && b == 31 && matches!(addr.octets()[2], 89 | 90))
+        }
+        IpAddr::V6(addr) => {
+            // ULA is the container shape; link-local is
+            // also every LAN's gateway shape, so it needs
+            // the ack. Public/documentation never attest.
+            ack && (addr.is_unique_local() || addr.is_unicast_link_local())
+        }
+    }
+}
+
 /// Default-route gateways from `/proc/net/route` text:
-/// destination and mask both zero, gateway nonzero.
-fn default_gateways_v4(routes: &str) -> Vec<std::net::Ipv4Addr> {
+/// destination and mask both zero, gateway nonzero, with
+/// the interface and metric for the discovery log.
+fn default_gateways_v4(routes: &str) -> Vec<(std::net::Ipv4Addr, String, u32)> {
     let mut gateways = Vec::new();
     for line in routes.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -296,8 +364,13 @@ fn default_gateways_v4(routes: &str) -> Vec<std::net::Ipv4Addr> {
             && raw != 0
         {
             let gateway = std::net::Ipv4Addr::from(raw.to_le_bytes());
-            if !gateways.contains(&gateway) {
-                gateways.push(gateway);
+            let metric = fields[6].parse().unwrap_or(u32::MAX);
+            match gateways.iter_mut().find(|(seen, _, _)| *seen == gateway) {
+                Some(entry) if metric < entry.2 => {
+                    *entry = (gateway, fields[0].to_string(), metric)
+                }
+                Some(_) => {}
+                None => gateways.push((gateway, fields[0].to_string(), metric)),
             }
         }
     }
@@ -309,13 +382,13 @@ fn default_gateways_v4(routes: &str) -> Vec<std::net::Ipv4Addr> {
 /// nonzero. Link-local gateways count: a bridge gateway
 /// is commonly `fe80::1`, and the peer address the socket
 /// reports for it is that same link-local address.
-fn default_gateways_v6(routes: &str) -> Vec<std::net::Ipv6Addr> {
+fn default_gateways_v6(routes: &str) -> Vec<(std::net::Ipv6Addr, String, u32)> {
     let mut gateways = Vec::new();
     for line in routes.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 5
+        if fields.len() < 10
             || fields[4].len() != 32
-            || fields[0].trim_start_matches('0') != ""
+            || !fields[0].trim_start_matches('0').is_empty()
             || fields[1] != "00"
         {
             continue;
@@ -329,8 +402,15 @@ fn default_gateways_v6(routes: &str) -> Vec<std::net::Ipv6Addr> {
         let mut octets = [0u8; 16];
         octets.copy_from_slice(&bytes);
         let gateway = std::net::Ipv6Addr::from(octets);
-        if !gateway.is_unspecified() && !gateways.contains(&gateway) {
-            gateways.push(gateway);
+        let metric = u32::from_str_radix(fields[5], 16).unwrap_or(u32::MAX);
+        if !gateway.is_unspecified() {
+            match gateways.iter_mut().find(|(seen, _, _)| *seen == gateway) {
+                Some(entry) if metric < entry.2 => {
+                    *entry = (gateway, fields[9].to_string(), metric)
+                }
+                Some(_) => {}
+                None => gateways.push((gateway, fields[9].to_string(), metric)),
+            }
         }
     }
     gateways
@@ -1214,6 +1294,43 @@ mod tests {
     }
 
     #[test]
+    fn loopback_peers_value_is_a_tri_state() {
+        let ip = |value: &str| value.parse::<IpAddr>().unwrap();
+        // Unset: discovery may run. Blank: explicit disable,
+        // never discovery. List: pinned, deduplicated,
+        // canonicalized.
+        assert_eq!(loopback_peers_from_value(None).unwrap(), None);
+        assert_eq!(loopback_peers_from_value(Some("")).unwrap(), Some(vec![]));
+        assert_eq!(loopback_peers_from_value(Some("  ")).unwrap(), Some(vec![]));
+        assert_eq!(
+            loopback_peers_from_value(Some("172.31.89.1, ::ffff:172.31.89.1, 10.88.0.1")).unwrap(),
+            Some(vec![ip("172.31.89.1"), ip("10.88.0.1")])
+        );
+        assert!(loopback_peers_from_value(Some("not-an-ip")).is_err());
+        assert!(loopback_peers_from_value(Some("172.31.89.1,,10.88.0.1")).is_err());
+        let oversized = (1..=17)
+            .map(|n| format!("10.88.0.{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(loopback_peers_from_value(Some(&oversized)).is_err());
+    }
+
+    #[test]
+    fn csrf_tokens_do_not_cross_purposes() {
+        // Login and loopback tokens share the signing key;
+        // the purpose in the MAC keeps each from verifying
+        // as the other.
+        let mut state = AuthState::new(test_auth());
+        let now = SystemTime::now();
+        let login = state.issue_login_csrf(now).unwrap();
+        let loopback = state.issue_loopback_csrf(now).unwrap();
+        assert!(state.verify_login_csrf(&login, now));
+        assert!(state.verify_loopback_csrf(&loopback, now));
+        assert!(!state.verify_loopback_csrf(&login, now));
+        assert!(!state.verify_login_csrf(&loopback, now));
+    }
+
+    #[test]
     fn session_caps_never_evict_other_peers() {
         let now = Instant::now();
         // Global cap: minting refuses, existing sessions live.
@@ -1338,7 +1455,11 @@ mod tests {
             eth2\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n";
         assert_eq!(
             default_gateways_v4(routes),
-            [std::net::Ipv4Addr::new(172, 17, 0, 1)]
+            [(
+                std::net::Ipv4Addr::new(172, 17, 0, 1),
+                "eth0".to_string(),
+                0
+            )]
         );
         // /proc/net/ipv6_route: a default route via fe80::1
         // and a non-default route that must not attest.
@@ -1346,10 +1467,32 @@ mod tests {
             fe800000000000000000000000000000 40 00000000000000000000000000000000 00 fe800000000000000000000000000002 00000100 00000000 00000000 00000001 eth0\n";
         assert_eq!(
             default_gateways_v6(v6),
-            ["fe80::1".parse::<std::net::Ipv6Addr>().unwrap()]
+            [(
+                "fe80::1".parse::<std::net::Ipv6Addr>().unwrap(),
+                "eth0".to_string(),
+                1024
+            )]
         );
         assert!(default_gateways_v6("garbage\n").is_empty());
         assert!(default_gateways_v4("garbage\n").is_empty());
+    }
+
+    #[test]
+    fn discovery_candidate_refuses_lan_and_public() {
+        let ip = |value: &str| value.parse::<IpAddr>().unwrap();
+        assert!(discovery_candidate(ip("172.17.0.1"), false));
+        assert!(discovery_candidate(ip("10.88.0.1"), false));
+        assert!(discovery_candidate(ip("172.31.89.1"), false));
+        assert!(discovery_candidate(ip("172.31.90.1"), false));
+        assert!(!discovery_candidate(ip("172.31.91.1"), false));
+        assert!(!discovery_candidate(ip("172.18.0.1"), false));
+        assert!(!discovery_candidate(ip("10.0.0.1"), false));
+        assert!(!discovery_candidate(ip("fe80::1"), false));
+        assert!(discovery_candidate(ip("fe80::1"), true));
+        assert!(!discovery_candidate(ip("192.168.1.1"), false));
+        assert!(discovery_candidate(ip("192.168.1.1"), true));
+        assert!(!discovery_candidate(ip("8.8.8.8"), true));
+        assert!(!discovery_candidate(ip("2001:db8::1"), true));
     }
 
     #[test]

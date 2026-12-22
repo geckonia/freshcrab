@@ -374,8 +374,10 @@ ships no Podman and no runtime endpoint is provided — so a live
 compose deployment uses a handover backend (`muse` or
 `external`); report-only and dry-run are unaffected. The UI
 requires a
-release with UI password auth and refuses to start on an older
-image rather than serving unauthenticated on the bridge.
+release with UI password auth and loopback-peer discovery
+(`--discover-loopback-peers`) and refuses to start on an
+older image rather than serving without the attestation
+shape the compose file wires.
 `contrib/compose/README.md` is the step-by-step setup.
 
 **Quadlet** (`contrib/quadlet/`) is the rootless systemd

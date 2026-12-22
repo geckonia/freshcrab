@@ -34,9 +34,12 @@ pub(super) fn handle(
         mutation_token,
         checks::current_instance,
     );
-    eprintln!(
-        "freshcrab-api: update check from {remote:?}: {}",
-        response.status
+    crate::api::audit_log_outcome(
+        format!(
+            "freshcrab-api: update check from {remote:?}: {}",
+            response.status
+        ),
+        response.status,
     );
     response
 }
@@ -56,11 +59,12 @@ fn post(
     // the UI attesting its validated loopback caller with
     // the server-side token plus the protocol header.
     if let Some(refusal) = loopback_only_attestation_refusal(
-        remote,
+        crate::api::attested_peer(request, remote),
         request.authorization.as_deref(),
         mutation_token,
         request.update_check_v1,
         UPDATE_CHECK_PROTOCOL_MESSAGE,
+        request.method == "POST",
     ) {
         return refusal;
     }
@@ -133,14 +137,17 @@ fn post(
         ),
         Ok(Admission::Changed) => reply(409, "Conflict", None, "Queue changed: retry the check"),
         Err(e) => {
-            eprintln!("freshcrab-api: update check save failed: {e}");
+            audit_log(format!("freshcrab-api: update check save failed: {e}"));
             Response::service_unavailable(true, "Could not save the check")
         }
     };
-    eprintln!(
-        "freshcrab-api: {} factory {package}: {}",
-        sanitize_for_log(&body.instance),
-        response.body
+    crate::api::audit_log_outcome(
+        format!(
+            "freshcrab-api: {} factory {package}: {}",
+            sanitize_for_log(&body.instance),
+            response.body
+        ),
+        response.status,
     );
     response
 }
@@ -153,14 +160,14 @@ mod tests {
         r#"{"instance":"obs/https/api.opensuse.org","target":"factory","package":"foo"}"#;
 
     #[test]
-    fn ambiguous_update_checks_are_audited() {
+    fn parser_does_not_audit_ambiguous_update_checks() {
         let output = crate::test_support::run_child_test(
             "api::update_check::tests::update_check_rejects_foreign_or_ambiguous_origins",
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             stderr.matches("refused cross-origin update check").count(),
-            6,
+            0,
             "{stderr}"
         );
         assert!(!stderr.contains("other.example"));
@@ -238,7 +245,7 @@ mod tests {
             "protocol header",
             "protocol header",
             "cross-origin",
-            "does not accept a browser credential",
+            "server token mismatch",
         ];
         for (headers, named) in [
             "",
@@ -292,9 +299,7 @@ mod tests {
         );
         assert_eq!(credentialed_remote.status, 403);
         assert!(
-            credentialed_remote
-                .body
-                .contains("does not accept a browser credential"),
+            credentialed_remote.body.contains("server token mismatch"),
             "credentialed 403 must name the credential, got {}",
             credentialed_remote.body
         );
@@ -471,6 +476,7 @@ mod attestation_tests {
             content_type: Some("application/json".into()),
             body: BODY_FOR_TEST.as_bytes().to_vec(),
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         };
         let send = |request: &HttpRequest| {

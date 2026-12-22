@@ -77,10 +77,13 @@ pub(super) fn handle(
             )
         }
     };
-    eprintln!(
-        "freshcrab-api: {} {action:?}{identity} peer={remote:?} status={}",
-        sanitize_for_log(&request.path),
-        response.status
+    crate::api::audit_log_outcome(
+        format!(
+            "freshcrab-api: {} {action:?}{identity} peer={remote:?} status={}",
+            sanitize_for_log(&request.path),
+            response.status
+        ),
+        response.status,
     );
     response
 }
@@ -97,11 +100,12 @@ fn validate(
     // Topology and credential refusals outrank the method
     // advice.
     if let Some(refusal) = loopback_only_attestation_refusal(
-        remote,
+        crate::api::attested_peer(request, remote),
         request.authorization.as_deref(),
         mutation_token,
         request.worker_protocol,
         WORKER_CONTROL_PROTOCOL_MESSAGE,
+        request.method == "POST",
     ) {
         return Err(refusal);
     }
@@ -168,10 +172,10 @@ fn apply(
             || "stale or ineligible run".into(),
         ),
         Err(e) => {
-            eprintln!(
+            audit_log(format!(
                 "freshcrab-api: {action:?} failed: {}",
                 sanitize_for_log(&e.to_string())
-            );
+            ));
             Response::internal_error(true)
         }
     }
@@ -196,6 +200,7 @@ mod tests {
             body: br#"{"instance":"obs","package":"foo","expected_run_id":"run-1","expected_generation":1}"#
                 .to_vec(),
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         }
     }

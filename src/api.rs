@@ -199,17 +199,106 @@ impl AuditLogLimiter {
     }
 }
 
+thread_local! {
+    static AUDITED_THIS_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AUDIT_REQUEST_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reset the per-request audit marker at the connection
+/// layer; the connection refusal line prints only when no
+/// handler detail line already audited this request.
+pub fn audit_request_reset() {
+    AUDITED_THIS_REQUEST.with(|flag| flag.set(false));
+    AUDIT_REQUEST_ARMED.with(|flag| flag.set(true));
+}
+
+pub fn audit_request_end() {
+    AUDIT_REQUEST_ARMED.with(|flag| flag.set(false));
+}
+
+pub fn audit_request_seen() -> bool {
+    AUDITED_THIS_REQUEST.with(|flag| flag.get())
+}
+
+/// Which rate budget an audit line draws on. Refusals an
+/// unauthenticated caller can trigger, operator successes,
+/// and background failures (config reload, scan, panic)
+/// each get their own, so a flood in one class cannot
+/// suppress the others.
+#[derive(Clone, Copy)]
+enum AuditBudget {
+    Refusal,
+    Success,
+    Background,
+}
+
 /// Print one audit line through the shared rate bound.
 /// Callers pass a fully built line carrying only static
 /// outcomes, canonical peers and recognized route names —
 /// never a presented credential, token, or raw target.
+/// Non-request audit lines (config reload, scan, panic):
+/// bounded on the background budget, but they neither mark
+/// nor are suppressed by the per-request audit owner.
+pub fn audit_log_background(line: String) {
+    let seen = AUDITED_THIS_REQUEST.with(|flag| flag.get());
+    AUDITED_THIS_REQUEST.with(|flag| flag.set(false));
+    audit_log_bounded(line, AuditBudget::Background);
+    AUDITED_THIS_REQUEST.with(|flag| flag.set(seen));
+}
+
 pub fn audit_log(line: String) {
+    audit_log_bounded(line, AuditBudget::Refusal);
+}
+
+/// Success/operator audit lines share a separate budget so
+/// an unauthenticated refusal flood cannot suppress them.
+pub fn audit_log_outcome(line: String, status: u16) {
+    audit_log_bounded(
+        line,
+        if status < 400 {
+            AuditBudget::Success
+        } else {
+            AuditBudget::Refusal
+        },
+    );
+}
+
+pub fn audit_log_success(line: String) {
+    audit_log_bounded(line, AuditBudget::Success);
+}
+
+fn audit_log_bounded(line: String, budget: AuditBudget) {
+    // One audit line per request: the first (detail) line
+    // owns it, later detail/outcome/status lines for the
+    // same request are suppressed at this shared layer.
+    if AUDIT_REQUEST_ARMED.with(|flag| flag.get())
+        && AUDITED_THIS_REQUEST.with(|flag| flag.replace(true))
+    {
+        return;
+    }
     static LIMITER: std::sync::Mutex<AuditLogLimiter> = std::sync::Mutex::new(AuditLogLimiter {
         window_start: None,
         printed: 0,
         suppressed: 0,
     });
-    let (admit, suppressed) = LIMITER
+    static SUCCESS_LIMITER: std::sync::Mutex<AuditLogLimiter> =
+        std::sync::Mutex::new(AuditLogLimiter {
+            window_start: None,
+            printed: 0,
+            suppressed: 0,
+        });
+    static BACKGROUND_LIMITER: std::sync::Mutex<AuditLogLimiter> =
+        std::sync::Mutex::new(AuditLogLimiter {
+            window_start: None,
+            printed: 0,
+            suppressed: 0,
+        });
+    let limiter = match budget {
+        AuditBudget::Refusal => &LIMITER,
+        AuditBudget::Success => &SUCCESS_LIMITER,
+        AuditBudget::Background => &BACKGROUND_LIMITER,
+    };
+    let (admit, suppressed) = limiter
         .lock()
         .map(|mut limiter| limiter.admit(Instant::now()))
         .unwrap_or((true, 0));
@@ -611,10 +700,10 @@ impl ConfigCache {
             Err(e) => {
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
-                    eprintln!(
+                    audit_log_background(format!(
                         "freshcrab-api: config reload failed: {}, keeping the last good config",
                         sanitize_for_log(&message)
-                    );
+                    ));
                 }
                 self.config_error = Some(message);
             }
@@ -671,10 +760,10 @@ impl ScanCache {
             Err(e) => {
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
-                    eprintln!(
+                    audit_log_background(format!(
                         "freshcrab-api: instance scan failed: {}",
                         sanitize_for_log(&message)
-                    );
+                    ));
                 }
             }
         }
@@ -719,9 +808,9 @@ fn lock_queue_or_503<'a>(
     match try_lock_queue(queue) {
         Some(guard) => Ok(guard),
         None => {
-            eprintln!(
+            audit_log(format!(
                 "freshcrab-api: {target_desc} refused: queue locked by a cycle, retry after the cycle"
-            );
+            ));
             Err(Response::service_unavailable(
                 true,
                 "queue locked by a cycle, retry after the cycle",
@@ -953,6 +1042,11 @@ pub struct HttpRequest {
     /// the UI boundary only; the daemon parse always leaves
     /// it false, and forwarded headers never create it.
     pub loopback_trusted: bool,
+    /// A forwarded/proxy identity header was present: at
+    /// the daemon hop this voids raw-loopback attestation
+    /// (a same-host proxy is distinguishable), exactly as
+    /// at the UI edge. The UI proxy sends none.
+    pub forwarded_present: bool,
     /// The browser sent `Origin: null` (webview / sandboxed
     /// frame). The parser admits it only where a CSRF proof
     /// or a read-only route decides; handlers that take a
@@ -987,6 +1081,7 @@ impl std::fmt::Debug for HttpRequest {
             )
             .field("forwarded_proto", &self.forwarded_proto)
             .field("loopback_trusted", &self.loopback_trusted)
+            .field("forwarded_present", &self.forwarded_present)
             .field("origin_null", &self.origin_null)
             .finish()
     }
@@ -1055,6 +1150,102 @@ impl Read for DeadlineReader<'_> {
         self.inner.set_read_timeout(Some(remaining))?;
         self.inner.read(buf)
     }
+}
+
+/// The bounded request-line prefix both connection layers
+/// read before parsing: bytes up to the first space (the
+/// method token, at most 64 bytes), however fragmented the
+/// arrival (`HE` then `AD ...` included), plus whether the
+/// parsed method is HEAD. Parse refusals therefore strip
+/// the body exactly like parsed HEAD responses, derived
+/// from the method token itself, never a fixed-size peek
+/// that a fragmented arrival defeats. The prefix bytes are
+/// chained back in front of the stream for the parser.
+pub struct MethodPrefix {
+    bytes: Vec<u8>,
+    pub head_only: bool,
+}
+
+impl MethodPrefix {
+    pub fn chain<'a>(
+        self,
+        stream: &'a mut TcpStream,
+        deadline: Instant,
+    ) -> std::io::Chain<std::io::Cursor<Vec<u8>>, DeadlineReader<'a>> {
+        std::io::Cursor::new(self.bytes).chain(DeadlineReader::new(stream, deadline))
+    }
+}
+
+/// After answering, half-close and drain any unread client
+/// bytes briefly so closing the socket does not reset the
+/// connection and destroy the refusal just written (the
+/// oversized/truncated shapes). Bounded in time and bytes.
+pub fn drain_after_response(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut sink = [0u8; 4096];
+    let mut drained = 0usize;
+    let drain_deadline = Instant::now() + Duration::from_millis(300);
+    while drained <= MAX_REQUEST_BYTES && Instant::now() < drain_deadline {
+        match stream.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
+}
+
+pub fn read_method_prefix(stream: &mut TcpStream, deadline: Instant) -> MethodPrefix {
+    let mut reader = DeadlineReader::new(stream, deadline);
+    read_method_prefix_from(&mut reader, deadline)
+}
+
+fn read_method_prefix_from<R: Read>(reader: &mut R, deadline: Instant) -> MethodPrefix {
+    // Bounded: at most two leading empty lines (RFC-tolerated
+    // before the request line, stripped so the parser sees
+    // the request) plus a 64-byte method token. A flood of
+    // CR bytes hits the same bound, never grows unbounded.
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut method_start = None;
+    loop {
+        if bytes.len() > 72 || Instant::now() >= deadline {
+            break;
+        }
+        match read_chunk(reader, &mut byte, deadline, None) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if method_start.is_none() {
+                    if byte[0] == b'\n' {
+                        bytes.push(b'\n');
+                        continue;
+                    }
+                    if byte[0] == b'\r' {
+                        bytes.push(b'\r');
+                        continue;
+                    }
+                    // Strip the tolerated leading empty lines
+                    // so the parser sees the request line.
+                    bytes.clear();
+                    method_start = Some(bytes.len());
+                }
+                bytes.push(byte[0]);
+                if byte[0] == b' ' || byte[0] == b'\t' || byte[0] == b'\n' {
+                    break;
+                }
+            }
+        }
+    }
+    // The method token ends at the first separator, line
+    // ending, or EOF: a bare `HEAD` line (no target) is
+    // still HEAD, so its parse refusal strips the body.
+    let head_only = method_start.is_some_and(|start| {
+        let mut method = &bytes[start..];
+        while matches!(method.last(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            method = &method[..method.len() - 1];
+        }
+        method == b"HEAD"
+    });
+    MethodPrefix { bytes, head_only }
 }
 
 /// One read with the stall mapping: a timed-out or would-block
@@ -1161,24 +1352,7 @@ fn read_request_boundary<R: Read>(
     boundary: RequestBoundary,
     loopback_peers: &[IpAddr],
 ) -> Result<HttpRequest, ParseError> {
-    let result = read_request_at(reader, deadline, boundary, peer, loopback_peers)
-        .map(|(request, _)| request);
-    // The refused-mutation audit line is the UI edge's: the
-    // daemon names its own refusals in its handlers.
-    if boundary != RequestBoundary::Daemon
-        && let Err(
-            ParseError::Malformed(Some(target))
-            | ParseError::Oversized(Some(target))
-            | ParseError::Forbidden(_, Some(target)),
-        ) = &result
-        && let Some(path) = target
-            .split('?')
-            .next()
-            .filter(|path| is_mutation_path(path))
-    {
-        audit_log(format!("freshcrab-ui: refused mutation {path}"));
-    }
-    result
+    read_request_at(reader, deadline, boundary, peer, loopback_peers).map(|(request, _)| request)
 }
 
 fn partial_scope_target(head: &[u8]) -> Option<String> {
@@ -1198,7 +1372,7 @@ fn partial_scope_target(head: &[u8]) -> Option<String> {
         return None;
     }
     let path = target.split('?').next()?;
-    (method == "POST" && scope::handles(path)).then(|| path.to_owned())
+    (method == "POST" && route_class(path).is_some()).then(|| path.to_owned())
 }
 
 fn read_request_at<R: Read>(
@@ -1244,6 +1418,7 @@ fn read_request_at<R: Read>(
         csrf_token,
         forwarded_proto,
         loopback_trusted,
+        forwarded_present,
         origin_null,
     } = parse_head(&head[..head_end], boundary, peer, loopback_peers)?;
 
@@ -1284,6 +1459,7 @@ fn read_request_at<R: Read>(
             csrf_token,
             forwarded_proto,
             loopback_trusted,
+            forwarded_present,
             origin_null,
         },
         scope_protocol,
@@ -1303,6 +1479,7 @@ struct RequestHead {
     csrf_token: Option<String>,
     forwarded_proto: Option<String>,
     loopback_trusted: bool,
+    forwarded_present: bool,
     origin_null: bool,
 }
 
@@ -1336,9 +1513,15 @@ fn local_host(host: Option<&str>) -> bool {
     let lower = host.to_ascii_lowercase();
     host.parse::<SocketAddr>()
         .is_ok_and(|addr| ip_is_loopback(addr.ip()))
-        || matches!(lower.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        || host.parse::<std::net::IpAddr>().is_ok_and(ip_is_loopback)
+        || lower
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|addr| addr.parse::<std::net::IpAddr>().is_ok_and(ip_is_loopback))
+        || matches!(lower.as_str(), "localhost" | "localhost.")
         || lower
             .strip_prefix("localhost:")
+            .or_else(|| lower.strip_prefix("localhost.:"))
             .is_some_and(|port| port.parse::<u16>().is_ok())
 }
 
@@ -1468,20 +1651,95 @@ fn same_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> 
 /// reads (scope) and mutations are not here: those need a
 /// CSRF proof or the loopback caller, never a null origin
 /// alone.
+/// The one route classification table both routers and
+/// every origin/auth gate read, so a new route is classified
+/// once and every set derived from it (Origin-null reads,
+/// mutations, loopback-only) includes it by construction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RouteClass {
+    PageRead,
+    ApiRead,
+    Mutation,
+    LoopbackOnlyRead,
+    LoopbackOnlyMutation,
+    Auth,
+}
+
+pub const PAGE_READ_ROUTES: &[&str] = &["/", "/budget", "/item", "/activity"];
+pub const API_READ_ROUTES: &[&str] = &[
+    "/api/state",
+    "/api/queue",
+    "/api/item",
+    "/api/item/log",
+    "/api/budget",
+    "/api/activity",
+    "/api/entry-view",
+    "/api/worker-log",
+    "/api/metrics",
+];
+pub const GENERIC_MUTATION_ROUTES: &[&str] =
+    &["/api/priority", "/api/decide", "/api/review-decide"];
+pub const LOOPBACK_ONLY_READ_ROUTES: &[&str] = &["/scope", "/api/scope"];
+pub const SCOPE_ROUTES: &[&str] = &["/api/scope", "/api/scope/preview", "/api/scope/apply"];
+pub const LOOPBACK_ONLY_MUTATION_ROUTES: &[&str] = &[
+    "/api/scope/preview",
+    "/api/scope/apply",
+    "/api/update-check",
+];
+
+/// Every loopback-only route that carries a protocol
+/// header, with the header the UI proxy adds when it
+/// attests a loopback caller to the daemon. One table:
+/// the route-table test asserts every loopback-only
+/// mutation (and the scope read) appears here, so a new
+/// loopback-only route cannot ship without its protocol.
+pub const PROTOCOL_ROUTES: &[(&str, &str, &str)] = &[
+    ("/api/scope", "X-Freshcrab-Scope", "1"),
+    ("/api/scope/preview", "X-Freshcrab-Scope", "1"),
+    ("/api/scope/apply", "X-Freshcrab-Scope", "1"),
+    (update_check::PATH, "Freshcrab-Update-Check", "v1"),
+    (
+        run_controls::CANCEL,
+        crate::api_dto::WORKER_CONTROL_HEADER,
+        crate::api_dto::WORKER_CONTROL_PROTOCOL,
+    ),
+    (
+        run_controls::RETRY,
+        crate::api_dto::WORKER_CONTROL_HEADER,
+        crate::api_dto::WORKER_CONTROL_PROTOCOL,
+    ),
+];
+
+pub fn protocol_header_for_route(path: &str) -> Option<(&'static str, &'static str)> {
+    PROTOCOL_ROUTES
+        .iter()
+        .find(|(route, _, _)| *route == path)
+        .map(|(_, header, value)| (*header, *value))
+}
+pub const AUTH_ROUTES: &[&str] = &["/login", "/login/basic", "/logout"];
+
+pub fn route_class(path: &str) -> Option<RouteClass> {
+    if PAGE_READ_ROUTES.contains(&path) {
+        Some(RouteClass::PageRead)
+    } else if API_READ_ROUTES.contains(&path) {
+        Some(RouteClass::ApiRead)
+    } else if GENERIC_MUTATION_ROUTES.contains(&path) {
+        Some(RouteClass::Mutation)
+    } else if LOOPBACK_ONLY_READ_ROUTES.contains(&path) {
+        Some(RouteClass::LoopbackOnlyRead)
+    } else if LOOPBACK_ONLY_MUTATION_ROUTES.contains(&path) || is_worker_control(path) {
+        Some(RouteClass::LoopbackOnlyMutation)
+    } else if AUTH_ROUTES.contains(&path) {
+        Some(RouteClass::Auth)
+    } else {
+        None
+    }
+}
+
 fn origin_null_read_path(path: &str) -> bool {
     matches!(
-        path,
-        "/" | "/budget"
-            | "/item"
-            | "/activity"
-            | "/api/state"
-            | "/api/queue"
-            | "/api/item"
-            | "/api/budget"
-            | "/api/activity"
-            | "/api/entry-view"
-            | "/api/worker-log"
-            | "/api/metrics"
+        route_class(path),
+        Some(RouteClass::PageRead | RouteClass::ApiRead)
     )
 }
 
@@ -1508,14 +1766,9 @@ fn read_origin_allowed(
 /// UI proxy edge, and the audit lines all name.
 pub fn is_mutation_path(path: &str) -> bool {
     matches!(
-        path,
-        "/api/priority"
-            | "/api/decide"
-            | "/api/review-decide"
-            | "/api/scope/preview"
-            | "/api/scope/apply"
-            | update_check::PATH
-    ) || is_worker_control(path)
+        route_class(path),
+        Some(RouteClass::Mutation | RouteClass::LoopbackOnlyMutation)
+    )
 }
 
 /// The loopback-only mutation paths: update-check, worker
@@ -1524,10 +1777,7 @@ pub fn is_mutation_path(path: &str) -> bool {
 /// server-side token. The one set both the UI edge check
 /// and its forwarding exclusion read, so the two cannot drift.
 pub fn is_loopback_only_mutation_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/scope/preview" | "/api/scope/apply" | update_check::PATH
-    ) || is_worker_control(path)
+    route_class(path) == Some(RouteClass::LoopbackOnlyMutation)
 }
 
 /// Every loopback-only route, any method: the scope page
@@ -1536,7 +1786,10 @@ pub fn is_loopback_only_mutation_path(path: &str) -> bool {
 /// UI auth guard and the UI proxy edge all name, so the
 /// naming cannot drift per route or per hop.
 pub fn is_loopback_only_route(path: &str) -> bool {
-    matches!(path, "/scope" | "/api/scope") || is_loopback_only_mutation_path(path)
+    matches!(
+        route_class(path),
+        Some(RouteClass::LoopbackOnlyRead | RouteClass::LoopbackOnlyMutation)
+    )
 }
 
 /// The named loopback-only refusal for this peer and
@@ -1593,6 +1846,106 @@ pub fn loopback_only_refusal_message(
         .flatten()
 }
 
+/// Well-known proxy identity headers, named for the
+/// matrix test and documentation. The list is not the
+/// rule: attestation fails closed on any header outside
+/// the known-safe set in [`is_forwarded_identity_header`],
+/// so a vendor identity shape nobody has named yet voids
+/// exactly like a listed one.
+pub const FORWARDED_IDENTITY_HEADERS: &[&str] = &[
+    "forwarded",
+    "via",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "true-client-ip",
+    "x-true-client-ip",
+    "x-client-ip",
+    "fly-client-ip",
+    "x-original-forwarded-for",
+    "x-envoy-external-address",
+    "fastly-client-ip",
+    "x-cluster-client-ip",
+    "x-azure-clientip",
+    "x-forwarded",
+    "forwarded-for",
+    "x-original-host",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "client-ip",
+    "x-remote-ip",
+    "x-remote-addr",
+    "x-originating-ip",
+    "cloudfront-viewer-address",
+    "x-nf-client-connection-ip",
+    "x-proxyuser-ip",
+    "proxy-connection",
+    "x-real-host",
+    "x-original-url",
+    "cf-visitor",
+    "x-amz-cf-id",
+    "x-envoy-original-path",
+    "real-ip",
+    "x-source-ip",
+    "x-forwarding-for",
+];
+
+/// Whether a header voids loopback attestation. The rule
+/// is inverted: only known-safe headers attest — the
+/// browser/client set a direct loopback caller sends, the
+/// credential and CSRF headers this UI itself uses, and
+/// the daemon protocol headers. Every other header voids,
+/// listed proxy-identity shapes and unknown vendor shapes
+/// alike: no enumeration of identity headers can be
+/// complete, and a header this process does not recognize
+/// is exactly the shape a same-host proxy adds. The cost
+/// is fail-closed: a client or extension sending a custom
+/// header faces the password (or the loopback-only
+/// refusal) instead of the passwordless dashboard.
+pub fn is_forwarded_identity_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const SAFE: &[&str] = &[
+        "host",
+        "connection",
+        "user-agent",
+        "accept",
+        "accept-language",
+        "accept-encoding",
+        "accept-charset",
+        "cache-control",
+        "pragma",
+        "dnt",
+        "sec-gpc",
+        "upgrade-insecure-requests",
+        "referer",
+        "origin",
+        "cookie",
+        "authorization",
+        "content-type",
+        "content-length",
+        "x-csrf-token",
+        "x-requested-with",
+        "priority",
+        "te",
+        "expect",
+        "date",
+        "range",
+        // Daemon protocol headers the UI proxy adds when it
+        // attests its validated loopback caller.
+        "x-freshcrab-scope",
+        "freshcrab-worker-control",
+        "freshcrab-update-check",
+    ];
+    !(SAFE.contains(&lower.as_str())
+        || lower.starts_with("sec-fetch-")
+        || lower.starts_with("sec-ch-")
+        || lower.starts_with("access-control-request-")
+        || lower.starts_with("if-"))
+}
+
 /// Parse the request line and the headers of one head (including
 /// its trailing blank line): the method, the target, the
 /// Content-Length (0 when absent), and the `Content-Type` header
@@ -1630,7 +1983,10 @@ fn parse_head(
     let target = parts.next().ok_or(ParseError::Malformed(None))?;
     let update_check = target.split('?').next() == Some(update_check::PATH);
     let scope_read = matches!(method, "GET" | "HEAD")
-        && matches!(target.split('?').next(), Some("/api/scope" | "/scope"));
+        && target
+            .split('?')
+            .next()
+            .is_some_and(|path| route_class(path) == Some(RouteClass::LoopbackOnlyRead));
 
     let version = parts
         .next()
@@ -1690,8 +2046,7 @@ fn parse_head(
     // take the same-origin gate below. Only the UI parser
     // enables browser_auth; the daemon never serves these
     // routes and its parse is unchanged.
-    let auth_post =
-        browser_auth && method == "POST" && matches!(path, "/login" | "/login/basic" | "/logout");
+    let auth_post = browser_auth && method == "POST" && route_class(path) == Some(RouteClass::Auth);
     // At the UI edge every route captures
     // Host/Origin/Sec-Fetch-Site: with browser auth the
     // Authorization gate below applies to reads and unknown
@@ -1737,22 +2092,7 @@ fn parse_head(
         // daemon parse and the no-password UI ignore them
         // entirely, duplicates included, as before browser
         // auth existed.
-        if name.eq_ignore_ascii_case("forwarded")
-            || name.eq_ignore_ascii_case("via")
-            || name.eq_ignore_ascii_case("x-real-ip")
-            || name.eq_ignore_ascii_case("cf-connecting-ip")
-            || name.eq_ignore_ascii_case("true-client-ip")
-            || name.eq_ignore_ascii_case("x-client-ip")
-            || name.eq_ignore_ascii_case("x-original-forwarded-for")
-            || name.eq_ignore_ascii_case("x-envoy-external-address")
-            || name.eq_ignore_ascii_case("fastly-client-ip")
-            || name.eq_ignore_ascii_case("x-cluster-client-ip")
-            || name.eq_ignore_ascii_case("x-azure-clientip")
-            || name.eq_ignore_ascii_case("x-forwarded")
-            || name.eq_ignore_ascii_case("forwarded-for")
-            || name.eq_ignore_ascii_case("x-original-host")
-            || name.to_ascii_lowercase().starts_with("x-forwarded-")
-        {
+        if is_forwarded_identity_header(name) {
             forwarded_present = true;
         }
         if name.eq_ignore_ascii_case("content-length") {
@@ -1819,14 +2159,24 @@ fn parse_head(
             };
             if slot.replace(value.trim()).is_some() {
                 if update_check {
-                    if deferred.is_none() {
+                    if deferred.is_none()
+                        || matches!(
+                            &deferred,
+                            Some(ParseError::Forbidden(m, _)) if m.contains("protocol")
+                        )
+                    {
                         deferred = Some(ParseError::Forbidden(
                             CROSS_ORIGIN_UPDATE_CHECK_MESSAGE,
                             Some(target.to_string()),
                         ));
                     }
                 } else if loopback_only_route {
-                    if deferred.is_none() {
+                    if deferred.is_none()
+                        || matches!(
+                            &deferred,
+                            Some(ParseError::Forbidden(m, _)) if m.contains("protocol")
+                        )
+                    {
                         deferred = Some(ParseError::Malformed(Some(target.to_string())));
                     }
                 } else {
@@ -1844,8 +2194,9 @@ fn parse_head(
     // attests; a non-local Host is the DNS-rebinding shape.
     // A headerless same-host proxy is indistinguishable from
     // a local client by construction: such a proxy must set
-    // forwarded headers (docs/runbook.md) or the attestation
-    // must be disabled.
+    // forwarded headers (docs/runbook.md) or not connect via
+    // 127.0.0.1/::1 — empty peers disables only the listed
+    // and discovered peers, literal loopback still attests.
     let loopback_trusted = boundary != RequestBoundary::Daemon
         && !forwarded_present
         && local_host(host)
@@ -1984,7 +2335,13 @@ fn parse_head(
         || authorization.is_none()
         || same_origin(host, origin, site)
         || (origin_null
-            && (auth_post || (read && origin_null_read_path(path)))
+            && (auth_post
+                || (read && origin_null_read_path(path))
+                // Session mutation with ambient cached Basic:
+                // the CSRF proof the handler verifies is what
+                // a cross-site form cannot forge, so the
+                // ambient credential does not refuse it here.
+                || (mutation && csrf_token.is_some()))
             && site.is_none_or(|value| matches!(value, "same-origin" | "none")));
     // No password at the UI edge: a local Host on every
     // route, headerless requests included. The peer alone
@@ -1995,7 +2352,11 @@ fn parse_head(
     // daemon's own name on the UI proxy hop.
     let host_allowed = boundary != RequestBoundary::UiNoPassword || local_host(host);
     if (!scheme_allowed || !origin_allowed || !authorization_allowed || !host_allowed)
-        && deferred.is_none()
+        && (deferred.is_none()
+            || matches!(
+                &deferred,
+                Some(ParseError::Forbidden(message, _)) if message.contains("protocol")
+            ))
     {
         deferred = Some(if update_check {
             ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE, Some(target.to_string()))
@@ -2024,14 +2385,21 @@ fn parse_head(
         {
             return Err(ParseError::Forbidden(message, Some(target.to_string())));
         }
-        if matches!(
+        // Method advice outranks protocol advice at the
+        // parser too: a wrong-method loopback-only request
+        // parses so the handler answers 405.
+        let method_ok = match route_class(path) {
+            Some(RouteClass::LoopbackOnlyRead) => matches!(method, "GET" | "HEAD"),
+            Some(RouteClass::LoopbackOnlyMutation) => method == "POST",
+            _ => true,
+        };
+        let protocol_refusal = matches!(
             &refusal,
-            ParseError::Forbidden(message, _)
-                if *message == CROSS_ORIGIN_UPDATE_CHECK_MESSAGE
-        ) {
-            audit_log("refused cross-origin update check".to_string());
+            ParseError::Forbidden(message, _) if message.contains("protocol")
+        );
+        if method_ok || !protocol_refusal {
+            return Err(refusal);
         }
-        return Err(refusal);
     }
     Ok(RequestHead {
         method: method.to_string(),
@@ -2046,15 +2414,17 @@ fn parse_head(
         csrf_token,
         forwarded_proto,
         loopback_trusted,
+        forwarded_present,
         origin_null,
     })
 }
 
-/// The first offset of `needle` in `haystack`, if any.
+/// Whether `path` is a worker-control route.
 pub fn is_worker_control(path: &str) -> bool {
     matches!(path, run_controls::CANCEL | run_controls::RETRY)
 }
 
+/// The first offset of `needle` in `haystack`, if any.
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -2543,9 +2913,9 @@ pub const LOOPBACK_ONLY_MESSAGE: &str = "loopback only: this endpoint requires a
 /// server-side token the daemon does not validate: a
 /// configuration mismatch, not a topology refusal, so it
 /// never borrows the loopback-only wording.
-pub const MUTATION_TOKEN_CONFIG_MESSAGE: &str = "mutation token mismatch: the daemon does not advertise token validation; set FRESHCRAB_API_TOKEN in both the daemon and UI processes or neither";
+pub const MUTATION_TOKEN_CONFIG_MESSAGE: &str = "server token mismatch: the daemon does not advertise token validation for the UI server token; set FRESHCRAB_API_TOKEN to the same value in both the daemon and UI processes or neither";
 
-pub const LOOPBACK_TOKEN_CONFIG_MESSAGE: &str = "loopback only: this endpoint needs the daemon token configured in both the daemon and UI processes to attest the loopback caller across the container bridge";
+pub const LOOPBACK_TOKEN_CONFIG_MESSAGE: &str = "server token mismatch: this loopback-only endpoint needs the same FRESHCRAB_API_TOKEN value in both the daemon and UI processes to attest the loopback caller across the container bridge";
 
 /// The credential-presented loopback-only 403 body, shared
 /// by the daemon handlers and the UI proxy edge.
@@ -2609,6 +2979,16 @@ pub fn is_loopback_peer(remote: Option<SocketAddr>) -> bool {
 /// presented header, a loopback peer authorizes and every
 /// other peer (unknown included) is refused. Fail-closed on
 /// every other shape.
+/// The peer daemon authorization may attest: forwarded
+/// headers void the raw-loopback shape at this hop too.
+pub fn attested_peer(request: &HttpRequest, remote: Option<SocketAddr>) -> Option<SocketAddr> {
+    if request.forwarded_present {
+        None
+    } else {
+        remote
+    }
+}
+
 pub fn mutation_authorized(
     remote: Option<SocketAddr>,
     authorization: Option<&str>,
@@ -2620,6 +3000,23 @@ pub fn mutation_authorized(
         return token_matches(presented, configured).then_some(MutationAuth::Token);
     }
     is_loopback_peer(remote).then_some(MutationAuth::Loopback)
+}
+
+/// The generic-mutation refusal at the daemon: a presented
+/// bearer that does not validate is a server-token mismatch
+/// and is named as such; no credential from a non-loopback
+/// peer keeps the plain forbidden.
+pub fn mutation_refusal(authorization: Option<&str>, configured_token: Option<&str>) -> Response {
+    if authorization.is_some_and(|value| bearer_token(Some(value)).is_some())
+        && !matches!(
+            mutation_authorized(None, authorization, configured_token),
+            Some(MutationAuth::Token)
+        )
+    {
+        Response::forbidden_message(true, MUTATION_TOKEN_CONFIG_MESSAGE)
+    } else {
+        Response::forbidden(true)
+    }
 }
 
 /// Whether a loopback-only daemon route may proceed: a
@@ -2660,6 +3057,7 @@ pub fn loopback_only_attestation_refusal(
     configured_token: Option<&str>,
     protocol_ok: bool,
     protocol_message: &'static str,
+    method_ok: bool,
 ) -> Option<Response> {
     if loopback_only_attested(remote, authorization, configured_token, protocol_ok) {
         return None;
@@ -2670,7 +3068,20 @@ pub fn loopback_only_attestation_refusal(
             Some(MutationAuth::Token)
         )
     {
-        return Some(Response::forbidden_message(true, protocol_message));
+        // Method advice outranks protocol advice: a
+        // wrong-method request hears 405 from the handler.
+        return method_ok.then(|| Response::forbidden_message(true, protocol_message));
+    }
+    // A presented bearer that is not the configured server
+    // token (or any bearer when none is configured) is a
+    // server-token mismatch, named as such at this refusal
+    // layer instead of borrowing the topology wording. A
+    // non-bearer credential keeps the credential refusal.
+    if authorization.is_some_and(|value| bearer_token(Some(value)).is_some()) {
+        return Some(Response::forbidden_message(
+            true,
+            LOOPBACK_TOKEN_CONFIG_MESSAGE,
+        ));
     }
     Response::loopback_only_refusal(remote, authorization, false)
 }
@@ -2772,17 +3183,20 @@ fn handle_priority(
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
-    else {
-        eprintln!(
+    let Some(auth) = mutation_authorized(
+        attested_peer(request, remote),
+        request.authorization.as_deref(),
+        mutation_token,
+    ) else {
+        audit_log(format!(
             "freshcrab-api: refused priority mutation from {remote_str} (mutation not authorized)"
-        );
-        return Response::forbidden(true);
+        ));
+        return mutation_refusal(request.authorization.as_deref(), mutation_token);
     };
     if !is_json_content_type(request.content_type.as_deref()) {
-        eprintln!(
+        audit_log(format!(
             "freshcrab-api: refused priority mutation from {remote_str} (content type is not application/json)"
-        );
+        ));
         return Response::unsupported_media_type(true);
     }
     let Some((handle, word)) = parse_priority_body(&request.body) else {
@@ -2826,18 +3240,18 @@ fn handle_priority(
     let stored = match set_priority_override(std::path::Path::new(config_path), &handle, priority) {
         Ok(stored) => stored,
         Err(e) => {
-            eprintln!(
+            audit_log(format!(
                 "freshcrab-api: priority update failed for {}: {}",
                 sanitize_for_log(&handle),
                 sanitize_for_log(&e.to_string())
-            );
+            ));
             return Response::internal_error(true);
         }
     };
     // The override wins, so the read-back confirmation inside
     // `set_priority_override` is the effective confirmation:
     // the handle now dispatches as the stored priority.
-    eprintln!(
+    audit_log_success(format!(
         "freshcrab-api: priority {}: {old} -> {} from {remote_str} via {}{}",
         sanitize_for_log(&handle),
         stored.as_str(),
@@ -2847,7 +3261,7 @@ fn handle_priority(
         } else {
             ""
         }
-    );
+    ));
     let body = PriorityResponse {
         handle,
         priority: stored.as_str().to_string(),
@@ -3078,17 +3492,20 @@ fn handle_decide(
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
-    else {
-        eprintln!(
+    let Some(auth) = mutation_authorized(
+        attested_peer(request, remote),
+        request.authorization.as_deref(),
+        mutation_token,
+    ) else {
+        audit_log(format!(
             "freshcrab-api: refused decide mutation from {remote_str} (mutation not authorized)"
-        );
-        return Response::forbidden(true);
+        ));
+        return mutation_refusal(request.authorization.as_deref(), mutation_token);
     };
     if !is_json_content_type(request.content_type.as_deref()) {
-        eprintln!(
+        audit_log(format!(
             "freshcrab-api: refused decide mutation from {remote_str} (content type is not application/json)"
-        );
+        ));
         return Response::unsupported_media_type(true);
     }
     let Some(DecideBody {
@@ -3204,11 +3621,11 @@ fn handle_decide(
                 }
             }
             Err(e) => {
-                eprintln!(
+                audit_log(format!(
                     "freshcrab-api: decide failed for {}: {}",
                     sanitize_for_log(&package),
                     sanitize_for_log(&e.to_string())
-                );
+                ));
                 return Response::bad_request(true);
             }
         }
@@ -3227,11 +3644,11 @@ fn handle_decide(
                 }
             }
             Err(e) => {
-                eprintln!(
+                audit_log(format!(
                     "freshcrab-api: decide failed for {}: {}",
                     sanitize_for_log(&package),
                     sanitize_for_log(&e.to_string())
-                );
+                ));
                 return Response::bad_request(true);
             }
         }
@@ -3243,11 +3660,11 @@ fn handle_decide(
         if let Some(rollback) = rollback {
             rollback(&mut locked);
         }
-        eprintln!(
+        audit_log(format!(
             "freshcrab-api: decide save failed for {}: {}",
             sanitize_for_log(&package),
             sanitize_for_log(&e.to_string())
-        );
+        ));
         return Response::internal_error(true);
     }
     // The save landed: refresh the published snapshot so the
@@ -3258,7 +3675,7 @@ fn handle_decide(
         refresh_published_snapshot(published, &locked);
     }
     let recorded = !dry_run.enabled();
-    eprintln!(
+    audit_log_success(format!(
         "freshcrab-api: decide {}: {} ({outcome}) from {remote_str} via {}{}",
         sanitize_for_log(&package),
         sanitize_for_log(&decision),
@@ -3268,7 +3685,7 @@ fn handle_decide(
         } else {
             " (dry-run: not recorded)"
         }
-    );
+    ));
     // Echo the binding the caller presented, never the raw
     // fingerprint a revision-bound decide resolved to.
     let (fingerprint, decision_revision) = if revision_bound {
@@ -3350,17 +3767,20 @@ fn handle_review_decide(
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
-    else {
-        eprintln!(
+    let Some(auth) = mutation_authorized(
+        attested_peer(request, remote),
+        request.authorization.as_deref(),
+        mutation_token,
+    ) else {
+        audit_log(format!(
             "freshcrab-api: refused review-decide mutation from {remote_str} (mutation not authorized)"
-        );
-        return Response::forbidden(true);
+        ));
+        return mutation_refusal(request.authorization.as_deref(), mutation_token);
     };
     if !is_json_content_type(request.content_type.as_deref()) {
-        eprintln!(
+        audit_log(format!(
             "freshcrab-api: refused review-decide mutation from {remote_str} (content type is not application/json)"
-        );
+        ));
         return Response::unsupported_media_type(true);
     }
     let Some((instance, reference, decision, binding_revision)) =
@@ -3402,13 +3822,13 @@ fn handle_review_decide(
         // must exist — a would-do for a missing record errors
         // like the live path.
         if !HUMAN_DECISIONS.contains(&decision.as_str()) {
-            eprintln!(
+            audit_log(format!(
                 "freshcrab-api: review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&decision),
                 HUMAN_DECISIONS.join(", ")
-            );
+            ));
             return Response::bad_request(true);
         }
         let exists = ReviewQueue::new(&mut locked)
@@ -3417,13 +3837,13 @@ fn handle_review_decide(
         if !exists {
             return Response::not_found(true);
         }
-        eprintln!(
+        audit_log_success(format!(
             "freshcrab-api: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str} via {}",
             sanitize_for_log(&reference),
             sanitize_for_log(&instance),
             sanitize_for_log(&decision),
             auth.label()
-        );
+        ));
         return Response::json(&ReviewDecideResponse {
             instance,
             reference,
@@ -3446,22 +3866,22 @@ fn handle_review_decide(
             drop(records);
             if let Err(e) = saved {
                 rollback(&mut locked);
-                eprintln!(
+                audit_log(format!(
                     "freshcrab-api: review-decide save failed for {} on {}: {}",
                     sanitize_for_log(&reference),
                     sanitize_for_log(&instance),
                     sanitize_for_log(&e.to_string())
-                );
+                ));
                 return Response::internal_error(true);
             }
             refresh_published_snapshot(published, &locked);
-            eprintln!(
+            audit_log_success(format!(
                 "freshcrab-api: review-decide {} on {}: {} (recorded) from {remote_str} via {}",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&decision),
                 auth.label()
-            );
+            ));
             Response::json(&ReviewDecideResponse {
                 instance,
                 reference,
@@ -3474,12 +3894,12 @@ fn handle_review_decide(
         }
         Ok(false) => Response::not_found(true),
         Err(e) => {
-            eprintln!(
+            audit_log(format!(
                 "freshcrab-api: review-decide failed for {} on {}: {}",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&e.to_string())
-            );
+            ));
             Response::bad_request(true)
         }
     }
@@ -4997,8 +5417,9 @@ pub(crate) fn spawn_api_server(
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| serve(listener, state, initial)));
             if result.is_err() {
-                eprintln!(
+                audit_log_background(
                     "freshcrab-api: server thread panicked, listener down (daemon continues)"
+                        .to_string(),
                 );
             }
         })?;
@@ -5047,7 +5468,7 @@ fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config) {
             )
         }));
         if result.is_err() {
-            eprintln!("freshcrab-api: handler panic, connection dropped");
+            audit_log_background("freshcrab-api: handler panic, connection dropped".to_string());
         }
     }
 }
@@ -5061,12 +5482,16 @@ pub fn audit_scope_request(
 ) {
     let Some(path) = target
         .and_then(|s| s.split('?').next())
-        .filter(|s| scope::handles(s))
+        .filter(|s| route_class(s).is_some_and(|class| class != RouteClass::Auth))
     else {
         return;
     };
     let peer = remote.map_or_else(|| "unknown".into(), |addr| addr.to_string());
-    audit_log(format!("{boundary}: {path} from {peer}: {status}"));
+    if status < 400 {
+        audit_log_success(format!("{boundary}: {path} from {peer}: {status}"));
+    } else {
+        audit_log(format!("{boundary}: {path} from {peer}: {status}"));
+    }
 }
 
 /// One connection: read the request, snapshot the queue, reload
@@ -5084,16 +5509,18 @@ fn handle_connection(
     config_cache: &mut ConfigCache,
     scan_cache: &mut ScanCache,
 ) {
+    audit_request_reset();
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let peer = stream.peer_addr().ok();
     // HEAD is GET without a body, on parse refusals too:
-    // peek the request line before parsing consumes it,
-    // route the parsed request as GET, and strip the body
-    // at the one respond() below.
-    let mut peek = [0u8; 5];
-    let mut head_only = stream.peek(&mut peek).is_ok_and(|n| &peek[..n] == b"HEAD ");
+    // read the bounded method prefix before parsing, route
+    // the parsed request as GET, and strip the body at the
+    // one respond() below.
+    let prefix = read_method_prefix(stream, deadline);
+    let mut head_only = prefix.head_only;
+    let audit_path: Option<String>;
     let response = match read_request_at(
-        &mut DeadlineReader::new(stream, deadline),
+        &mut prefix.chain(stream, deadline),
         deadline,
         RequestBoundary::Daemon,
         peer,
@@ -5116,7 +5543,8 @@ fn handle_connection(
                 scope_protocol,
                 state.mutation_token.as_deref(),
             );
-            if request.method == "POST" || response.status >= 400 {
+            audit_path = Some(request.path.clone());
+            if request.method == "POST" && response.status < 400 {
                 audit_scope_request(
                     "freshcrab-api",
                     Some(&request.path),
@@ -5138,6 +5566,7 @@ fn handle_connection(
             // Per-request stage timing: parsed request to routed
             // response, recorded quietly — the aggregates on the
             // cycle tab carry it, not a log line per request.
+            audit_path = Some(request.path.clone());
             let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
             route_connection(
                 stream,
@@ -5151,12 +5580,9 @@ fn handle_connection(
         }
 
         Err(ParseError::Forbidden(message, target)) => {
-            audit_scope_request(
-                "freshcrab-api",
-                target.as_deref(),
-                stream.peer_addr().ok(),
-                403,
-            );
+            audit_path = target
+                .as_deref()
+                .map(|t| t.split('?').next().unwrap_or_default().to_string());
             Some(refused_request(
                 stream,
                 target.as_deref(),
@@ -5164,12 +5590,9 @@ fn handle_connection(
             ))
         }
         Err(ParseError::Oversized(target)) => {
-            audit_scope_request(
-                "freshcrab-api",
-                target.as_deref(),
-                stream.peer_addr().ok(),
-                413,
-            );
+            audit_path = target
+                .as_deref()
+                .map(|t| t.split('?').next().unwrap_or_default().to_string());
             Some(refused_request(
                 stream,
                 target.as_deref(),
@@ -5177,12 +5600,9 @@ fn handle_connection(
             ))
         }
         Err(ParseError::Malformed(target) | ParseError::Incomplete(target)) => {
-            audit_scope_request(
-                "freshcrab-api",
-                target.as_deref(),
-                stream.peer_addr().ok(),
-                400,
-            );
+            audit_path = target
+                .as_deref()
+                .map(|t| t.split('?').next().unwrap_or_default().to_string());
             Some(refused_request(
                 stream,
                 target.as_deref(),
@@ -5191,7 +5611,25 @@ fn handle_connection(
         }
     };
     if let Some(response) = response {
+        // Every daemon refusal routes through the bounded
+        // audit log at this construction layer, recognized
+        // routes only, never the raw target.
+        if response.status >= 400 && !audit_request_seen() {
+            let path = audit_path
+                .as_deref()
+                .filter(|path| route_class(path).is_some())
+                .unwrap_or("<unrecognized>");
+            audit_log(format!(
+                "freshcrab-api: {path} from {}: {}",
+                peer.map_or_else(|| "unknown".to_string(), |addr| addr.to_string()),
+                response.status
+            ));
+        }
         respond(stream, &response, head_only);
+        if audit_path.as_deref() != Some("/api/item/log") || response.status >= 400 {
+            drain_after_response(stream);
+        }
+        audit_request_end();
     }
 }
 
@@ -5270,18 +5708,9 @@ fn route_connection(
     ))
 }
 
-fn refused_request(stream: &TcpStream, target: Option<&str>, response: Response) -> Response {
-    let Some(path) = target
-        .and_then(|t| t.split('?').next())
-        .filter(|path| is_mutation_path(path))
-    else {
-        return response;
-    };
-    audit_log(format!(
-        "freshcrab-api: refused mutation {path} peer={:?} status={}",
-        stream.peer_addr().ok(),
-        response.status
-    ));
+fn refused_request(_stream: &TcpStream, _target: Option<&str>, response: Response) -> Response {
+    // The connection layer audits the refusal once, through
+    // the bounded audit log, with the recognized route.
     response
 }
 
@@ -5546,19 +5975,8 @@ pub fn route_api(
         );
     }
     if !matches!(
-        request.path.as_str(),
-        "/api/state"
-            | "/api/metrics"
-            | "/api/entry-view"
-            | "/api/worker-log"
-            | "/api/queue"
-            | "/api/budget"
-            | "/api/item"
-            | "/api/item/log"
-            | "/api/activity"
-            | "/api/priority"
-            | "/api/decide"
-            | "/api/review-decide"
+        route_class(&request.path),
+        Some(RouteClass::ApiRead | RouteClass::Mutation)
     ) {
         return Response::not_found_route(true);
     }
@@ -6068,6 +6486,7 @@ mod tests {
             body: Vec::new(),
             content_type: None,
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         }
     }
@@ -6089,6 +6508,7 @@ mod tests {
             body: body.as_bytes().to_vec(),
             content_type: Some("application/json".to_string()),
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         }
     }
@@ -6109,6 +6529,7 @@ mod tests {
             body: body.as_bytes().to_vec(),
             content_type: content_type.map(str::to_string),
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         }
     }
@@ -7235,19 +7656,381 @@ mod tests {
     }
 
     #[test]
-    fn origin_null_read_set_excludes_loopback_only_and_mutations() {
-        for path in ["/", "/item", "/api/state", "/api/metrics"] {
-            assert!(origin_null_read_path(path), "{path}");
+    fn route_table_classification_is_complete() {
+        // Every route in the table classifies, and the
+        // derived sets include each by construction:
+        // Origin-null reads are exactly page/API reads
+        // (/api/item/log included), mutations and
+        // loopback-only routes never read as Origin-null.
+        let all: Vec<&str> = PAGE_READ_ROUTES
+            .iter()
+            .chain(API_READ_ROUTES)
+            .chain(GENERIC_MUTATION_ROUTES)
+            .chain(LOOPBACK_ONLY_READ_ROUTES)
+            .chain(AUTH_ROUTES)
+            .copied()
+            .chain([
+                "/api/scope/preview",
+                "/api/scope/apply",
+                update_check::PATH,
+                run_controls::CANCEL,
+                run_controls::RETRY,
+            ])
+            .collect();
+        for path in &all {
+            let class = route_class(path).unwrap_or_else(|| panic!("unclassified {path}"));
+            assert_eq!(
+                origin_null_read_path(path),
+                matches!(class, RouteClass::PageRead | RouteClass::ApiRead),
+                "{path}"
+            );
+            assert_eq!(
+                is_mutation_path(path),
+                matches!(
+                    class,
+                    RouteClass::Mutation | RouteClass::LoopbackOnlyMutation
+                ),
+                "{path}"
+            );
+            assert_eq!(
+                is_loopback_only_route(path),
+                matches!(
+                    class,
+                    RouteClass::LoopbackOnlyRead | RouteClass::LoopbackOnlyMutation
+                ),
+                "{path}"
+            );
         }
-        for path in [
-            "/scope",
-            "/api/scope",
-            "/api/priority",
-            "/api/update-check",
-            "/login",
-            "/logout",
+        assert!(origin_null_read_path("/api/item/log"));
+        assert_eq!(route_class("/nope"), None);
+        // Every loopback-only mutation and the scope read
+        // carries a protocol header from the one table;
+        // no other route does.
+        for path in &all {
+            let needs_protocol = route_class(path) == Some(RouteClass::LoopbackOnlyMutation)
+                || *path == "/api/scope";
+            assert_eq!(
+                protocol_header_for_route(path).is_some(),
+                needs_protocol,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn method_prefix_survives_fragmented_head() {
+        struct Fragmented<'a> {
+            chunks: std::collections::VecDeque<&'a [u8]>,
+        }
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(chunk) = self.chunks.pop_front() else {
+                    return Ok(0);
+                };
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    self.chunks.push_front(&chunk[n..]);
+                }
+                Ok(n)
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut reader = Fragmented {
+            chunks: [b"HE".as_slice(), b"AD /api/state HTTP/1.1\r\n".as_slice()]
+                .into_iter()
+                .collect(),
+        };
+        let prefix = read_method_prefix_from(&mut reader, deadline);
+        assert!(prefix.head_only);
+        assert_eq!(prefix.bytes, b"HEAD ");
+        let mut reader = Fragmented {
+            chunks: [b"GET / HTTP/1.1\r\n".as_slice()].into_iter().collect(),
+        };
+        assert!(!read_method_prefix_from(&mut reader, deadline).head_only);
+        // Bare HEAD (no target): the parse refusal still
+        // strips the body, however the line ends.
+        for bare in [
+            b"HEAD\r\n".as_slice(),
+            b"HEAD\n".as_slice(),
+            b"HEAD\r".as_slice(),
+            b"HEAD".as_slice(),
+            b"HEAD\t".as_slice(),
         ] {
-            assert!(!origin_null_read_path(path), "{path}");
+            let mut reader = Fragmented {
+                chunks: [bare].into_iter().collect(),
+            };
+            assert!(
+                read_method_prefix_from(&mut reader, deadline).head_only,
+                "{bare:?}"
+            );
+        }
+        let mut reader = Fragmented {
+            chunks: [b"HE".as_slice(), b"AD".as_slice()].into_iter().collect(),
+        };
+        assert!(read_method_prefix_from(&mut reader, deadline).head_only);
+        for other in [b"GET\r\n".as_slice(), b"HEADX\r\n".as_slice()] {
+            let mut reader = Fragmented {
+                chunks: [other].into_iter().collect(),
+            };
+            assert!(
+                !read_method_prefix_from(&mut reader, deadline).head_only,
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_identity_matrix_covers_the_list() {
+        for header in FORWARDED_IDENTITY_HEADERS {
+            assert!(is_forwarded_identity_header(header), "{header}");
+            assert!(
+                is_forwarded_identity_header(&header.to_ascii_uppercase()),
+                "{header}"
+            );
+        }
+        for variant in [
+            "x-vercel-forwarded-for",
+            "cf-connecting-ipv6",
+            "fly-client-ip",
+            "x-custom-forwarded-thing",
+            // Separator-less / renamed vendor shapes.
+            "x-remoteip",
+            "x-realip",
+            "x-azure-socketip",
+            "x-remote-host",
+            "x-remote-user",
+            "x-forward-for",
+            "x-via",
+            "x-original-ip",
+            // Token variants of the same identity shapes.
+            "x-bluecoat-via",
+            "x-client-address",
+            "x-client-host",
+            "x-originating-host",
+            "source-ip",
+            "real-user",
+            "x-cf-visitor",
+            // Identity-noun and vendor shapes.
+            "x-auth-request-user",
+            "x-auth-request-email",
+            "cf-access-authenticated-user-email",
+            "cf-ray",
+            "x-goog-authenticated-user-email",
+            "x-goog-authenticated-user-id",
+            "x-amzn-oidc-identity",
+            "tailscale-user-login",
+            "x-user-ip",
+            "x-origin-ip",
+            "x-true-ip",
+            "x-peer-ip",
+            "x-actual-ip",
+            "x-external-ip",
+            "end-user-ip",
+            // Auth-proxy identity shapes.
+            "x-authentik-username",
+            "x-authentik-uid",
+            "x-authentik-jwt",
+            "x-pomerium-jwt-assertion",
+            "x-pomerium-claim-sub",
+            "shib-session-id",
+            "shib-authentication-instant",
+            "x-ms-token-aad-id-token",
+            "x-username",
+            "username",
+            "x-login",
+            "x-account-id",
+            "x-principal-id",
+            "x-subject",
+            "x-uid",
+            "x-groups",
+            "x-roles",
+            "x-tenant-id",
+            "x-sso-username",
+            "x-jwt-assertion",
+            "x-access-token",
+            "x-iap-jwt-assertion",
+            "x-vercel-proxied-for",
+            "x-proxied-for",
+            "cloudfront-viewer-country",
+            "x-group",
+            "x-role",
+            "x-sub",
+            "x-display-name",
+            "x-org-id",
+            "x-session-id",
+            "x-permissions",
+            "x-scopes",
+            "x-saml-attributes",
+            "x-oauth-token",
+            "x-vouch-token",
+            "mellon-name-id",
+            "x-spiffe-id",
+            "x-cert-serial",
+            "x-ssl-issuer",
+            "x-serverless-authorization",
+            "eppn",
+            "affiliation",
+            "entitlement",
+            "mail",
+            "displayname",
+            "x-ipaddr",
+            "x-addr",
+            "givenname",
+            "x-fullname",
+            "nameid",
+            "persistent-id",
+            "x-id-token",
+            "x-bearer-token",
+            "x-authorization",
+            "x-employee-id",
+            "x-member-of",
+            "x-company-id",
+            "x-team-id",
+            "x-department",
+            "x-privileges",
+            "x-authorities",
+            "orgid",
+            "x-clusterip",
+            "cfipcountry",
+            "x-geoip-country",
+            "x-country-code",
+            "x-vercel-id",
+            "x-nf-geo",
+            "x-azure-fdid",
+            "x-ms-token-facebook-id-token",
+            "x-akamai-edgescape",
+            "akamai-origin-hop",
+            "x-origin-host",
+            "x-istio-attributes",
+            "xfcc",
+            "xmail",
+            "xemail",
+            "xuser",
+            "xauth",
+            "xsource",
+            "xconnecting",
+            "xip",
+            "xcf",
+            // Unknown headers void: no enumeration can name
+            // every vendor identity shape.
+            "x-whatever-identity",
+            "x-custom-header",
+            "x-request-id",
+        ] {
+            assert!(is_forwarded_identity_header(variant), "{variant}");
+        }
+        // Every listed header and every variant above also
+        // voids with its separators dropped, underscored,
+        // or dotted.
+        for header in FORWARDED_IDENTITY_HEADERS.iter().copied().chain([
+            "x-remoteip",
+            "x-bluecoat-via",
+            "x-auth-request-user",
+            "cf-ray",
+            "tailscale-user-login",
+            "x-authentik-username",
+            "x-login",
+            "x-account-id",
+            "x-uid",
+            "x-groups",
+            "x-roles",
+            "x-sso-id",
+            "x-jwt",
+            "x-claim-sub",
+            "x-ms-token-aad-id-token",
+            "x-proxied-for",
+            "x-session-id",
+            "x-oauth-token",
+        ]) {
+            for variant in [
+                header.replace('-', ""),
+                header.replace('-', "_"),
+                header.replace('-', "."),
+            ] {
+                assert!(is_forwarded_identity_header(&variant), "{variant}");
+            }
+        }
+        for plain in [
+            "host",
+            "origin",
+            "content-type",
+            "accept",
+            "user-agent",
+            "access-control-request-method",
+            "access-control-request-headers",
+            "sec-fetch-site",
+            "sec-fetch-user",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "authorization",
+            "x-csrf-token",
+            "x-freshcrab-scope",
+            "freshcrab-worker-control",
+            "freshcrab-update-check",
+            // Known-safe browser / client / protocol set.
+            "accept-language",
+            "accept-encoding",
+            "connection",
+            "cache-control",
+            "upgrade-insecure-requests",
+            "referer",
+            "cookie",
+            "content-type",
+            "content-length",
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "x-requested-with",
+            "priority",
+            "if-none-match",
+            "if-modified-since",
+            "accept-charset",
+            "pragma",
+            "dnt",
+            "sec-gpc",
+            "te",
+            "expect",
+            "date",
+            "range",
+        ] {
+            assert!(!is_forwarded_identity_header(plain), "{plain}");
+        }
+    }
+
+    #[test]
+    fn api_handlers_log_through_the_bounded_audit_log() {
+        // Grep gate: handler refusals and panic lines must
+        // not bypass the audit rate bound with a direct
+        // eprintln. Startup and accept lines are the
+        // allowlist (accept is rate-limited separately).
+        for (name, source) in [
+            ("api.rs", include_str!("api.rs")),
+            ("run_controls.rs", include_str!("api/run_controls.rs")),
+            ("scope.rs", include_str!("api/scope.rs")),
+            ("update_check.rs", include_str!("api/update_check.rs")),
+        ] {
+            for (index, line) in source.lines().enumerate() {
+                if line.contains("eprintln!(")
+                    && !line.contains("contains(")
+                    && !line.contains("audit log suppressed")
+                    && !line.contains("eprintln!(\"{line}\")")
+                {
+                    let context: String = source
+                        .lines()
+                        .skip(index)
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    assert!(
+                        context.contains("listening")
+                            || context.contains("accept failed")
+                            || context.contains("WARNING"),
+                        "{name}:{} bypasses audit_log: {line}",
+                        index + 1
+                    );
+                }
+            }
         }
     }
 
@@ -8276,6 +9059,7 @@ mod tests {
             body: body.as_bytes().to_vec(),
             content_type: Some("application/json".to_string()),
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         }
     }
@@ -8296,6 +9080,7 @@ mod tests {
             body: body.as_bytes().to_vec(),
             content_type: content_type.map(str::to_string),
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         }
     }
@@ -8497,7 +9282,7 @@ mod tests {
                 ("localhost", true),
                 ("[::1]", true),
                 ("127.0.0.2:8080", true),
-                ("127.0.0.2", false),
+                ("127.0.0.2", true),
                 ("::1", false),
                 ("example.org", false),
             ] {
@@ -8694,7 +9479,7 @@ mod tests {
     }
 
     #[test]
-    fn proxy_audits_worker_control_parse_refusals() {
+    fn parser_does_not_audit_worker_control_parse_refusals() {
         let output = crate::test_support::run_child_test(
             "api::tests::worker_controls_refuse_cross_origin_browser_posts",
         );
@@ -8706,7 +9491,7 @@ mod tests {
                         "freshcrab-ui: refused mutation /api/item/{action}"
                     ))
                     .count(),
-                7,
+                0,
                 "{stderr}"
             );
         }
@@ -9962,6 +10747,7 @@ mod tests {
                 body: Vec::new(),
                 content_type: None,
                 loopback_trusted: false,
+                forwarded_present: false,
                 origin_null: false,
             },
             &state,
@@ -10015,6 +10801,7 @@ mod tests {
                 body: Vec::new(),
                 content_type: None,
                 loopback_trusted: false,
+                forwarded_present: false,
                 origin_null: false,
             },
             &state,
@@ -10245,6 +11032,7 @@ mod tests {
                 body: Vec::new(),
                 content_type: None,
                 loopback_trusted: false,
+                forwarded_present: false,
                 origin_null: false,
             },
             &state,
@@ -10318,6 +11106,7 @@ mod tests {
                 body: Vec::new(),
                 content_type: None,
                 loopback_trusted: false,
+                forwarded_present: false,
                 origin_null: false,
             },
             &state,

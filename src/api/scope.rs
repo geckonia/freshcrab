@@ -650,7 +650,7 @@ fn unknown_status_refusal(unknown: UnknownEntryStatus) -> Response {
         bounded_for_refusal(&unknown.instance),
         bounded_for_refusal(&unknown.status),
     );
-    eprintln!("freshcrab-api: {message}");
+    audit_log(format!("freshcrab-api: {message}"));
     Response::service_unavailable(true, &message)
 }
 
@@ -741,12 +741,12 @@ fn change(
         })?;
         // A failed readback cannot undo the rename.
         *replaced = true;
-        eprintln!(
+        crate::api::audit_log_success(format!(
             "freshcrab-api: scope {} -> {:?}: {}",
             revision,
             preview.after.revision,
             serde_json::to_string(&preview.edit).expect("scope edit serializes")
-        );
+        ));
         #[cfg(test)]
         let read = tests::READBACK.take().unwrap_or(read);
         let stored = read(path).map_err(|_| {
@@ -768,10 +768,7 @@ fn change(
 }
 
 pub(super) fn handles(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/scope" | "/api/scope/preview" | "/api/scope/apply"
-    )
+    crate::api::SCOPE_ROUTES.contains(&path)
 }
 
 pub(super) fn handle(
@@ -790,19 +787,18 @@ pub(super) fn handle(
     // header. Topology and credential refusals outrank the
     // protocol-header advice, which cannot fix either.
     if let Some(refusal) = loopback_only_attestation_refusal(
-        remote,
+        crate::api::attested_peer(request, remote),
         request.authorization.as_deref(),
         mutation_token,
         scope_protocol,
         SCOPE_PROTOCOL_MESSAGE,
+        if request.path == "/api/scope" {
+            request.method == "GET"
+        } else {
+            request.method == "POST"
+        },
     ) {
         return refusal;
-    }
-    // A legacy UI proxy forwards JSON from a loopback peer
-    // but cannot send the protocol header: name the
-    // upgrade, not the topology rule already satisfied.
-    if request.method == "POST" && !scope_protocol {
-        return Response::forbidden_message(true, SCOPE_PROTOCOL_MESSAGE);
     }
     if request.path == "/api/scope" {
         if request.method != "GET" {
@@ -821,6 +817,14 @@ pub(super) fn handle(
     }
     if request.method != "POST" {
         return Response::method_not_allowed_post(true);
+    }
+    // Method advice first, protocol second (the worker-
+    // control order): a legacy UI proxy forwards JSON from
+    // a loopback peer but cannot send the protocol header,
+    // so name the upgrade, not the topology rule already
+    // satisfied — but only once the method is right.
+    if !scope_protocol {
+        return Response::forbidden_message(true, SCOPE_PROTOCOL_MESSAGE);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
         Response::unsupported_media_type(true)

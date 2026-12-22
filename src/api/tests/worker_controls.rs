@@ -270,7 +270,7 @@ fn worker_control_parse_refusals_are_audited_once_per_connection() {
     );
     let audit: Vec<_> = stderr
         .lines()
-        .filter(|l| l.contains("peer=") && l.contains("status="))
+        .filter(|l| l.starts_with("freshcrab-api: /api/item/"))
         .collect();
     assert_eq!(audit.len(), 14, "{stderr}");
     for (group, action) in audit
@@ -280,13 +280,12 @@ fn worker_control_parse_refusals_are_audited_once_per_connection() {
         .zip(["/api/item/cancel", "/api/item/retry"])
     {
         for (index, line) in group[..6].iter().enumerate() {
-            let status = if index < 3 {
-                "status=403"
-            } else {
-                "status=400"
-            };
+            let code = if index < 3 { "403" } else { "400" };
             assert!(
-                line.contains(action) && line.ends_with(status) && !line.contains("package="),
+                line.contains(action)
+                    && (line.ends_with(&format!(": {code}"))
+                        || line.ends_with(&format!("status={code}")))
+                    && !line.contains("package="),
                 "{line}"
             );
         }

@@ -429,8 +429,9 @@ pub struct UiArgs {
     /// password in; it is never taken from the command line.
     #[arg(long, conflicts_with_all = ["daemon_url", "bind", "port", "discover_loopback_peers"])]
     pub hash_password: bool,
-    /// Discover the loopback-publish hairpin peers (default
-    /// gateway and own address on that route) and attest
+    /// Discover the loopback-publish hairpin peers (every
+    /// bridge-shaped default route's gateway and own
+    /// address) and attest
     /// them passwordless, for a container whose published
     /// port is host-loopback only. An operator-set
     /// FRESHCRAB_UI_LOOPBACK_PEERS, empty included, wins

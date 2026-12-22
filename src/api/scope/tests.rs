@@ -37,6 +37,7 @@ impl Fixture {
             content_type: Some("application/json".into()),
             body: serde_json::to_vec(&body).unwrap(),
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         };
         let mut replaced = false;
@@ -252,12 +253,14 @@ fn refused_scope_posts_are_audited_once() {
     let expected: Vec<_> = stdout
         .lines()
         .filter_map(|line| line.split_once("expected: ").map(|(_, audit)| audit))
+        // Apply success audits its detail line only.
+        .filter(|audit| !audit.contains("/api/scope/apply") || !audit.ends_with(": 200"))
         .collect();
     let audits: Vec<_> = stderr
         .lines()
         .filter(|line| line.starts_with("freshcrab-api: /api/scope"))
         .collect();
-    assert_eq!(expected.len(), 36);
+    assert_eq!(expected.len(), 35);
     assert_eq!(audits, expected);
     assert!(!stderr.contains("secret"));
 }
@@ -310,8 +313,12 @@ fn legacy_proxy_cannot_preview_or_apply_even_with_valid_json() {
         ("/preview", &apply["proposal"]),
         ("/apply", &apply),
     ] {
-        post(action, b"", body, 403);
-        post(action, b"X-Freshcrab-Scope: 0\r\n", body, 403);
+        // Method advice before protocol: POST on the read
+        // route is 405, preview/apply without the protocol
+        // header are the legacy-proxy 403.
+        let legacy = if action.is_empty() { 405 } else { 403 };
+        post(action, b"", body, legacy);
+        post(action, b"X-Freshcrab-Scope: 0\r\n", body, legacy);
         post(
             action,
             b"X-Freshcrab-Scope: 1\r\nOrigin: http://secret.invalid\r\n",
@@ -387,7 +394,7 @@ thread_local! {
 }
 
 #[test]
-fn readback_failure_audits_the_replacement_and_status_once() {
+fn readback_failure_audits_the_replacement_once() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -413,9 +420,9 @@ fn readback_failure_audits_the_replacement_and_status_once() {
         .lines()
         .filter(|line| line.starts_with("freshcrab-api: /api/scope/apply from "))
         .collect();
-    assert_eq!(statuses.len(), 1);
-    assert!(statuses[0].ends_with(": 503"));
-    assert!(stderr.find(changes[0]) < stderr.find(statuses[0]));
+    // Audit once: the replacement detail line owns this
+    // request; no second status line follows it.
+    assert_eq!(statuses.len(), 0, "{stderr}");
 }
 
 #[test]
@@ -608,6 +615,7 @@ fn scope_bodies_reject_unknown_and_duplicate_fields() {
             content_type: Some("application/json".into()),
             body: body.into_bytes(),
             loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
         };
         let mut replaced = false;
@@ -1421,6 +1429,7 @@ fn graduation_without_a_filing_invalidates_forward_confirmation() {
                     content_type: Some("application/json".into()),
                     body: serde_json::to_vec(&json!({"package":"alias", "fingerprint":key, "decision":"approve", "decided_by":"secret-reviewer"})).unwrap(),
                     loopback_trusted: false,
+            forwarded_present: false,
             origin_null: false,
                 };
                 let response = handle_decide(
@@ -1578,6 +1587,7 @@ fn large_scope_preview_shares_forward_candidates() {
         content_type: Some("application/json".into()),
         body: serde_json::to_vec(&proposal).unwrap(),
         loopback_trusted: false,
+        forwarded_present: false,
         origin_null: false,
     };
     let start = Instant::now();
@@ -1742,16 +1752,8 @@ fn scope_protocol_refusal_yields_to_topology_and_credential() {
         for (peer, authorization, named) in [
             (remote, None, "host-loopback published container port"),
             (None, None, "host-loopback published container port"),
-            (
-                loopback,
-                Some("Bearer x"),
-                "does not accept a browser credential",
-            ),
-            (
-                remote,
-                Some("Bearer x"),
-                "does not accept a browser credential",
-            ),
+            (loopback, Some("Bearer x"), "server token mismatch"),
+            (remote, Some("Bearer x"), "server token mismatch"),
             (loopback, None, "protocol header"),
         ] {
             let request = HttpRequest {
@@ -1767,9 +1769,17 @@ fn scope_protocol_refusal_yields_to_topology_and_credential() {
                 csrf_token: None,
                 forwarded_proto: None,
                 loopback_trusted: false,
+                forwarded_present: false,
                 origin_null: false,
             };
             let response = handle(&request, &f.path, &f.queue, peer, &mut false, false, None);
+            // Method before protocol: POST on the read route
+            // from the loopback legacy proxy is 405; every
+            // topology/credential refusal still outranks it.
+            if action.is_empty() && named == "protocol header" {
+                assert_eq!(response.status, 405, "{action} {peer:?}");
+                continue;
+            }
             assert_eq!(response.status, 403, "{action} {peer:?} {authorization:?}");
             assert!(
                 response.body.contains(named),
@@ -2301,6 +2311,7 @@ fn scope_read_refuses_duplicate_query_keys() {
         content_type: None,
         body: Vec::new(),
         loopback_trusted: false,
+        forwarded_present: false,
         origin_null: false,
     };
     let mut replaced = false;
@@ -2334,6 +2345,7 @@ fn scope_attested_ui_token_opens_remote_peer() {
         content_type: None,
         body: Vec::new(),
         loopback_trusted: false,
+        forwarded_present: false,
         origin_null: false,
     };
     let token = "test-token-0123456789abcdef0123456789";
