@@ -76,7 +76,7 @@ jobs:
         run: python3 scripts/check-image-paths-test.py
       - name: Check the image path lists stay aligned
         run: python3 scripts/check-image-paths.py
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -93,7 +93,7 @@ jobs:
       # mask the policy result.
       - name: rust-deny
         if: ${{ !cancelled() }}
-        uses: geckonia/shared-ci-actions/rust-deny@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+        uses: geckonia/shared-ci-actions/rust-deny@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
       # The man pages and shell completions are checked in under
       # {man,completions}; regenerate them from the clap Command and
       # fail if the committed assets drifted. Matches geectl's
@@ -102,13 +102,13 @@ jobs:
       # read-rust-version step, which also exports RUSTUP_TOOLCHAIN so
       # the derived version outranks the `stable` channel in
       # rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         if: ${{ !cancelled() }}
         id: toolchain
       # The generator tests only exist behind `--features gen`, and no
       # other job enables it: run them here, and lint the bin, so the
       # generator stays covered in CI.
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           RUSTFLAGS: -D warnings
@@ -123,7 +123,7 @@ jobs:
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin freshcrab-gen` and commit the result.
-      - uses: geckonia/shared-ci-actions/assets-drift@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/assets-drift@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           RUSTFLAGS: -D warnings
@@ -144,7 +144,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           toolchain: beta
           components: rustfmt, clippy
@@ -163,14 +163,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/read-rust-version@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         id: msrv
       # cargo check, not build, over --all-targets: an MSRV break in test
       # code or a dev-dependency otherwise passes here and only bites a
       # contributor. --locked is intentional: the check runs against the
       # exact locked dependency set, so a failure is a real MSRV break
       # (the lockfile is version 4, readable by cargo 1.100.1).
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           toolchain: ${{ steps.msrv.outputs.value }}
           checks: check
@@ -178,17 +178,49 @@ jobs:
   # Platform spread: the CLI must build and pass its tests on macOS too.
   # The macOS leg lints as well: Linux clippy cannot see cfg-gated code
   # that only warns on another platform, so Linux clippy does not cover it.
+  # Continue-on-error: a runner that never acquires the job cancels it
+  # before any step runs, and that cancellation must not fail the
+  # workflow. The checks outcome travels to the rust-macos-verdict job,
+  # which fails when the checks ran and failed and warns when they did
+  # not run. The distinct display name keeps this raw leg out of the
+  # required rust-macos status context, which the verdict job carries.
   rust-macos:
+    name: rust-macos-leg
     runs-on: macos-latest
     timeout-minutes: 30
+    continue-on-error: true
+    outputs:
+      outcome: ${{ steps.outcome.outputs.value }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        id: checks
         with:
           toolchain: stable
           components: rustfmt, clippy
           cache: "true"
           checks: clippy,test
           test-args: --workspace --locked
+      - id: outcome
+        if: always()
+        env:
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+        run: echo "value=$CHECKS_OUTCOME" >> "$GITHUB_OUTPUT"
+
+  # The macOS verdict carries the required status check for the
+  # macOS leg under the existing rust-macos context: a checks
+  # failure fails it, a runner cancellation warns and passes.
+  rust-macos-verdict:
+    name: rust-macos
+    needs: rust-macos
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: geckonia/shared-ci-actions/gate@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        with:
+          results: success
+          infra-results: >-
+            rust-macos=${{ needs.rust-macos.result }}:${{ needs.rust-macos.outputs.outcome }}
