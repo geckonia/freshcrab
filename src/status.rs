@@ -53,6 +53,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::config::{Config, load_config};
+use crate::credential_policy::SshPullRequestClient;
 use crate::discovery::{
     SourceHead, SourceListing, StaleState, StatusOpts, StatusRow, StatusView, is_decline,
     select_status_summaries, status_view, unchecked_stale_reason,
@@ -73,8 +74,8 @@ use crate::sources::redmine::{RedmineSource, redmine_api_key};
 use crate::sources::{ForgeKind, SourceHealth};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
-    PullRequestBackend, PullRequestClient, PullRequestSearch, PullRequestSearchResult,
-    PullRequestStatus, PullRequestSummary,
+    PullRequestBackend, PullRequestSearch, PullRequestSearchResult, PullRequestStatus,
+    PullRequestSummary,
 };
 
 /// Source-head reads for an instance with no OBS arm: every read
@@ -499,7 +500,7 @@ type ActingLoginCache = Arc<Mutex<HashMap<(usize, &'static str, u64), String>>>;
 /// abandons a leg past it as `search deadline reached`, warning
 /// in the view exactly like any other failed leg.
 ///
-/// The search is one opaque blocking call (`PullRequestClient::search`
+/// The search is one opaque blocking call (`SshPullRequestClient::search_result`
 /// paginates and reads each item back, and geectl bounds each HTTP
 /// request, not the leg), so the deadline needs a thread. The
 /// client travels as an `Arc` because the thread needs owned data
@@ -528,10 +529,7 @@ fn spawn_search_leg(
     // to a leg error and the view warns instead of dying.
     if let Err(e) = std::thread::Builder::new().spawn(move || {
         let clients = instance_clients(&*http, &instance);
-        let client = PullRequestClient::new(
-            clients.obs.as_ref().map(|obs| obs.as_obs()),
-            clients.gitea.as_ref(),
-        );
+        let client = SshPullRequestClient::new(clients.obs.as_ref(), clients.gitea.as_ref());
         // Creator-scope to the acting login, resolved inside the
         // deadline (the Gitea `whoami` is a server read): an
         // unscoped search reads every creator's open and
@@ -568,7 +566,7 @@ fn spawn_search_leg(
             creator: Some(creator),
             ..PullRequestSearch::default()
         };
-        let _ = tx.send(client.search(&query));
+        let _ = tx.send(client.search_result(&query));
     }) {
         return Err(GeectlError::new(
             ErrorKind::InternalError,
@@ -1215,10 +1213,7 @@ fn run_status_on_to(
             let spawned = std::thread::Builder::new().spawn(move || {
                 let clients = instance_clients(&*http, &thread_instance);
                 let obs = &clients.obs;
-                let client = PullRequestClient::new(
-                    obs.as_ref().map(|obs| obs.as_obs()),
-                    clients.gitea.as_ref(),
-                );
+                let client = SshPullRequestClient::new(obs.as_ref(), clients.gitea.as_ref());
                 let no_heads = NoHeads;
                 let heads: &dyn SourceHead = match obs {
                     Some(obs) => obs,

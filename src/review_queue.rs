@@ -265,7 +265,7 @@
 //! failed re-check leaves the record as it is.
 
 use crate::config::{Config, PreparedWatchScope, Priority};
-use crate::credential_policy::SshObsClient;
+use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::discovery::{
     GroupDirectory, GroupMembershipCache, TeamMembershipCache, expand_maintainer_logins,
 };
@@ -6808,7 +6808,7 @@ pub fn enumerate_instances_with(
 
 /// The pull-request reads discovery and the signal readers need, as
 /// a trait so tests inject a fake. Production passes
-/// `PullRequestClient`, whose every method runs under the auth
+/// `SshPullRequestClient`, whose every method runs under the auth
 /// guard: refused without presenting once a rejection is noted
 /// this cycle, and an `AuthFailed` answer noted at the site —
 /// so a refresh snapshot or an acting sequence stops presenting
@@ -7023,10 +7023,11 @@ fn search_summaries(
     ))
 }
 
-impl<'a> PullRequestSource for PullRequestClient<'a> {
+impl<'a> PullRequestSource for SshPullRequestClient<'a> {
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
-        crate::error::guarded_geectl(|| search_summaries(PullRequestClient::search(self, query)?))
+        crate::error::guarded_geectl(|| {
+            search_summaries(PullRequestClient::search(self.inner(), query)?)
+        })
     }
 
     fn search_with_reviewer_groups(
@@ -7034,10 +7035,9 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         query: &PullRequestSearch,
         reviewer_groups: &[String],
     ) -> Result<Vec<PullRequestSummary>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             search_summaries(PullRequestClient::search_with_reviewer_groups(
-                self,
+                self.inner(),
                 query,
                 reviewer_groups,
             )?)
@@ -7045,17 +7045,14 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
-        crate::error::guarded_geectl(|| PullRequestClient::show(self, reference))
+        crate::error::guarded_geectl(|| PullRequestClient::show(self.inner(), reference))
     }
 
     fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
-        crate::error::guarded_geectl(|| PullRequestClient::diff(self, reference, false))
+        crate::error::guarded_geectl(|| PullRequestClient::diff(self.inner(), reference, false))
     }
 
     fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7075,7 +7072,6 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7088,7 +7084,6 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7106,15 +7101,13 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         body: &str,
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewComment>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
-            PullRequestClient::comment(self, reference, body, None, dry_run)
+            PullRequestClient::comment(self.inner(), reference, body, None, dry_run)
         })
     }
 
     fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
-        crate::error::guarded_geectl(|| PullRequestClient::comments(self, reference))
+        crate::error::guarded_geectl(|| PullRequestClient::comments(self.inner(), reference))
     }
 
     fn request_changes(
@@ -7124,14 +7117,19 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         commit: Option<&str>,
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewOpinion>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
-            PullRequestClient::request_changes(self, reference, None, message, commit, dry_run)
+            PullRequestClient::request_changes(
+                self.inner(),
+                reference,
+                None,
+                message,
+                commit,
+                dry_run,
+            )
         })
     }
 
     fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7149,7 +7147,6 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         package: &str,
         rev: Option<&str>,
     ) -> Result<DirectoryListing, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7170,7 +7167,6 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         rev: Option<&str>,
         max_bytes: usize,
     ) -> Result<String, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7189,7 +7185,6 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         package: &str,
         rev: Option<&str>,
     ) -> Result<ExpandedLink, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7231,7 +7226,6 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -7244,7 +7238,6 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
     }
 
     fn group_list(&self) -> Result<Vec<String>, GeectlError> {
-        crate::credential_policy::require_signature_pull_request(self)?;
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
                 GeectlError::new(
@@ -8852,7 +8845,7 @@ pub(crate) struct InstanceClients<'a> {
 }
 
 /// One arm's built forge client: the OBS or the Gitea client.
-/// Owned, so the caller can hold it while the `PullRequestClient`
+/// Owned, so the caller can hold it while the `SshPullRequestClient`
 /// borrowing it runs the arm's work.
 enum ArmClient<'a> {
     Obs(SshObsClient<'a>),
@@ -8981,7 +8974,7 @@ where
             };
             let mut instance_report = match build_arm_client(http, instance, backend) {
                 Ok(Some(ArmClient::Obs(obs))) => {
-                    let client = PullRequestClient::new(Some(&obs), None);
+                    let client = SshPullRequestClient::new(Some(&obs), None);
                     work(
                         &client,
                         backend,
@@ -8993,7 +8986,7 @@ where
                     )
                 }
                 Ok(Some(ArmClient::Gitea(gitea))) => {
-                    let client = PullRequestClient::new(None, Some(&gitea));
+                    let client = SshPullRequestClient::new(None, Some(&gitea));
                     work(
                         &client,
                         backend,
@@ -15311,15 +15304,15 @@ fn verify_canary_on_scan(
             budget.mark_arm_unverifiable(alias, PullRequestBackend::Gitea.as_str());
         }
     }
-    let mut clients: Vec<PullRequestClient<'_>> = Vec::new();
+    let mut clients: Vec<SshPullRequestClient<'_>> = Vec::new();
     let mut arm_backends: Vec<(PullRequestBackend, usize)> = Vec::new();
     for (index, store) in stores.iter().enumerate() {
         if let Some(obs) = &store.obs {
-            clients.push(PullRequestClient::new(Some(obs), None));
+            clients.push(SshPullRequestClient::new(Some(obs), None));
             arm_backends.push((PullRequestBackend::Obs, index));
         }
         if let Some(gitea) = &store.gitea {
-            clients.push(PullRequestClient::new(None, Some(gitea)));
+            clients.push(SshPullRequestClient::new(None, Some(gitea)));
             arm_backends.push((PullRequestBackend::Gitea, index));
         }
     }
@@ -32514,7 +32507,7 @@ mod tests {
             },
         )
         .unwrap();
-        let client = PullRequestClient::new(None, Some(&gitea));
+        let client = SshPullRequestClient::new(None, Some(&gitea));
         let query = PullRequestSearch {
             backend: Some(PullRequestBackend::Gitea),
             states: vec![PullRequestStatus::Open],

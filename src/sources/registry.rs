@@ -31,6 +31,7 @@
 //! this cycle, skipped like any other down forge.
 
 use crate::config::{Config, ForgeEntry};
+use crate::credential_policy::SshPullRequestClient;
 use crate::error::map_search_error;
 use crate::http::HttpClient;
 use crate::metrics::Metrics;
@@ -49,8 +50,8 @@ use crate::sources::{
 use crate::target::MaintenanceRoute;
 use geectl::error::ErrorKind;
 use geectl::pull_request::{
-    PullRequestBackend, PullRequestClient, PullRequestRef, PullRequestSearch,
-    PullRequestSearchResult, PullRequestStatus, PullRequestSummary,
+    PullRequestBackend, PullRequestRef, PullRequestSearch, PullRequestSearchResult,
+    PullRequestStatus, PullRequestSummary,
 };
 use std::collections::HashSet;
 
@@ -331,7 +332,7 @@ fn gitea_search_scope(repo: &Option<(String, String)>) -> String {
 
 /// The OBS source: open submit requests via geectl's library.
 pub struct ObsSource<'a> {
-    client: &'a PullRequestClient<'a>,
+    client: &'a SshPullRequestClient<'a>,
     instance: String,
 }
 
@@ -339,7 +340,7 @@ impl<'a> ObsSource<'a> {
     /// An OBS source polling through `client`. `instance` is the
     /// instance label the daemon core owns (config alias or base
     /// URL); the queue handle keys on it.
-    pub fn new(client: &'a PullRequestClient<'a>, instance: &str) -> Self {
+    pub fn new(client: &'a SshPullRequestClient<'a>, instance: &str) -> Self {
         ObsSource {
             client,
             instance: instance.to_string(),
@@ -365,12 +366,10 @@ impl ForgeSource for ObsSource<'_> {
     }
 
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
-        // The OBS arm is judged on the SSH-only policy before
-        // any search presents it: this source polls through
-        // geectl's unified client directly, so the gate lives
-        // here, not only in the review queue's source impl.
-        crate::credential_policy::require_signature_pull_request(self.client)
-            .map_err(|e| SourceError::NotConfigured(e.to_string()))?;
+        // The client type carries the SSH-only proof, and its
+        // search runs under the auth guard: a refused form
+        // cannot be constructed, and a credential already
+        // rejected this cycle is not presented again.
         let queries = obs_poll_queries(scope);
         if queries.is_empty() {
             return Ok(PollPage::empty());
@@ -386,7 +385,10 @@ impl ForgeSource for ObsSource<'_> {
                 }
             },
             |query| {
-                let result = self.client.search(&query).map_err(map_search_error)?;
+                let result = self
+                    .client
+                    .search_result(&query)
+                    .map_err(map_search_error)?;
                 check_search_result(&result, PullRequestBackend::Obs, "OBS")?;
                 Ok(result.summaries)
             },
@@ -428,7 +430,7 @@ fn obs_poll_queries(scope: &PollScope) -> Vec<PullRequestSearch> {
 
 /// The Gitea source: open pull requests via geectl's library.
 pub struct GiteaSource<'a> {
-    client: &'a PullRequestClient<'a>,
+    client: &'a SshPullRequestClient<'a>,
     instance: String,
 }
 
@@ -436,7 +438,7 @@ impl<'a> GiteaSource<'a> {
     /// A Gitea source polling through `client`. `instance` is the
     /// instance label the daemon core owns; the queue handle keys
     /// on it.
-    pub fn new(client: &'a PullRequestClient<'a>, instance: &str) -> Self {
+    pub fn new(client: &'a SshPullRequestClient<'a>, instance: &str) -> Self {
         GiteaSource {
             client,
             instance: instance.to_string(),
@@ -492,7 +494,10 @@ impl ForgeSource for GiteaSource<'_> {
                     repo,
                     ..Default::default()
                 };
-                let result = self.client.search(&query).map_err(map_search_error)?;
+                let result = self
+                    .client
+                    .search_result(&query)
+                    .map_err(map_search_error)?;
                 check_search_result(&result, PullRequestBackend::Gitea, "Gitea")?;
                 Ok(result.summaries)
             })?;
@@ -872,8 +877,8 @@ impl<'a> SourceRegistry<'a> {
 #[allow(clippy::too_many_arguments)]
 pub fn build_registry<'a>(
     config: &Config,
-    obs: &[(&str, &'a PullRequestClient<'a>)],
-    gitea: &[(&str, &'a PullRequestClient<'a>)],
+    obs: &[(&str, &'a SshPullRequestClient<'a>)],
+    gitea: &[(&str, &'a SshPullRequestClient<'a>)],
     http: &'a dyn HttpClient,
     bugzilla_api_key: Option<String>,
     github_tokens: &HostTokens,
@@ -886,7 +891,7 @@ pub fn build_registry<'a>(
     // Two entries naming one instance under different labels
     // resolve to the same client, so the second registration would
     // poll that instance twice.
-    let mut seen: HashSet<(ForgeKind, *const PullRequestClient<'a>)> = HashSet::new();
+    let mut seen: HashSet<(ForgeKind, *const SshPullRequestClient<'a>)> = HashSet::new();
     // The hosts the direct sources already resolved: two entries
     // naming one host under different labels poll it once, the
     // same as the client dedupe above.
@@ -901,7 +906,7 @@ pub fn build_registry<'a>(
         match kind {
             ForgeKind::Obs => match client_for(obs, &entry.instance) {
                 Some(client) => {
-                    if !seen.insert((ForgeKind::Obs, client as *const PullRequestClient<'a>)) {
+                    if !seen.insert((ForgeKind::Obs, client as *const SshPullRequestClient<'a>)) {
                         continue;
                     }
                     sources.push(Box::new(ObsSource::new(client, &entry.instance)));
@@ -914,7 +919,7 @@ pub fn build_registry<'a>(
             },
             ForgeKind::Gitea => match client_for(gitea, &entry.instance) {
                 Some(client) => {
-                    if !seen.insert((ForgeKind::Gitea, client as *const PullRequestClient<'a>)) {
+                    if !seen.insert((ForgeKind::Gitea, client as *const SshPullRequestClient<'a>)) {
                         continue;
                     }
                     sources.push(Box::new(GiteaSource::new(client, &entry.instance)));
@@ -994,9 +999,9 @@ pub fn build_registry<'a>(
 /// The client for `instance` in a per-instance client list, or
 /// None when the core built no client for that label.
 fn client_for<'a>(
-    clients: &[(&str, &'a PullRequestClient<'a>)],
+    clients: &[(&str, &'a SshPullRequestClient<'a>)],
     instance: &str,
-) -> Option<&'a PullRequestClient<'a>> {
+) -> Option<&'a SshPullRequestClient<'a>> {
     clients
         .iter()
         .find(|(label, _)| *label == instance)
@@ -2014,7 +2019,7 @@ mod tests {
         // No Gitea client behind the source: a search that ran
         // would error, so an Ok empty page proves no search
         // ran, and an Err proves the repo-scoped search did.
-        let client = PullRequestClient::new(None, None);
+        let client = SshPullRequestClient::new(None, None);
         let source = GiteaSource::new(&client, "default");
         let obs_only = PollScope {
             repositories: vec!["devel:foo/foo".to_string()],
@@ -2103,7 +2108,7 @@ mod tests {
         assert!(obs_poll_queries(&bare).is_empty());
         // The poll itself: no OBS client behind the source,
         // so an Ok empty page proves no search ran.
-        let client = PullRequestClient::new(None, None);
+        let client = SshPullRequestClient::new(None, None);
         let source = ObsSource::new(&client, "default");
         let page = source.poll(&bare).unwrap();
         assert!(page.items.is_empty());
@@ -2113,11 +2118,10 @@ mod tests {
 
     #[test]
     fn obs_poll_refuses_a_refused_obs_credential() {
-        // The OBS source polls through geectl's unified
-        // client directly: a Basic, Bearer, or blank-Signature
-        // OBS arm refuses on the SSH-only policy before any
-        // search presents it, naming the refusal as the
-        // not-configured reason and echoing no secret.
+        // The OBS source polls through the wrapped unified
+        // client: a Basic, Bearer, or blank-Signature OBS arm
+        // refuses on the SSH-only policy at wrap time, before
+        // any search presents it, echoing no secret.
         for credentials in [
             geectl::auth::Credentials::Basic {
                 username: "alice".to_string(),
@@ -2133,16 +2137,41 @@ mod tests {
         ] {
             let http = FakeHttpClient::new();
             let obs = geectl::obs::ObsClient::with_credentials(&http, credentials).unwrap();
-            let client = PullRequestClient::new(Some(&obs), None);
-            let source = ObsSource::new(&client, "default");
-            let err = source.poll(&PollScope::default()).unwrap_err();
-            assert!(matches!(err, SourceError::NotConfigured(_)), "{err:?}");
-            assert!(format!("{err:?}").contains("SSH"), "{err:?}");
-            assert!(!format!("{err:?}").contains("probe-secret"), "{err:?}");
+            let raw = geectl::pull_request::PullRequestClient::new(Some(&obs), None);
+            let err = match SshPullRequestClient::from_raw(raw) {
+                Ok(_) => panic!("refused OBS arm wrapped"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("SSH"), "{err}");
+            assert!(!err.to_string().contains("probe-secret"), "{err}");
             assert!(http.gets().is_empty(), "presented: {:?}", http.gets());
             assert!(http.authed_gets().is_empty());
             assert!(http.bearer_gets().is_empty());
         }
+    }
+
+    #[test]
+    fn obs_poll_does_not_re_present_a_rejected_credential() {
+        // A rejection noted earlier this cycle: the poll search
+        // must refuse without presenting, like every guarded
+        // credential-presenting call, not search anyway.
+        let http = FakeHttpClient::new();
+        let obs = crate::credential_policy::SshObsClient::with_credentials(
+            &http,
+            geectl::auth::Credentials::Signature {
+                username: "alice".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+        )
+        .unwrap();
+        let client = SshPullRequestClient::new(Some(&obs), None);
+        let source = ObsSource::new(&client, "default");
+        crate::error::note_auth_rejection("authentication rejected: probe".to_string());
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        let _ = crate::error::take_auth_rejection();
+        assert!(matches!(err, SourceError::AuthRejected(_)), "{err:?}");
+        assert!(http.gets().is_empty(), "presented: {:?}", http.gets());
+        assert!(http.authed_gets().is_empty());
     }
 
     #[test]
@@ -2379,7 +2408,7 @@ mod tests {
         // once per label.
         let config = load_config_text("forges:\n  - obs\n  - obs:api.opensuse.org\n").unwrap();
         let http = FakeHttpClient::new();
-        let client = PullRequestClient::new(None, None);
+        let client = SshPullRequestClient::new(None, None);
         let registry = build_registry(
             &config,
             &[("obs", &client), ("api.opensuse.org", &client)],
@@ -2405,8 +2434,8 @@ mod tests {
             load_config_text("forges:\n  - obs:api.opensuse.org\n  - obs:staging.opensuse.org\n")
                 .unwrap();
         let http = FakeHttpClient::new();
-        let first = PullRequestClient::new(None, None);
-        let second = PullRequestClient::new(None, None);
+        let first = SshPullRequestClient::new(None, None);
+        let second = SshPullRequestClient::new(None, None);
         let registry = build_registry(
             &config,
             &[

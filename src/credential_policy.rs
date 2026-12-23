@@ -26,10 +26,12 @@
 //! daemon-side execution path for worker OBS operations;
 //! workers receive no OBS credential) still refuse first, so
 //! a refused form is named where it resolves and never
-//! forwarded. Geectl's unified pull-request client is the
-//! one presenting sibling freshcrab does not own: its OBS
-//! arm is judged through [`require_signature_pull_request`]
-//! at freshcrab's presenting methods over it. The Gitea arm
+//! forwarded. Geectl's unified pull-request client is
+//! wrapped the same way: [`SshPullRequestClient`] is the
+//! only unified client type freshcrab's presenting surfaces
+//! accept, and its OBS arm can only be a proven
+//! [`SshObsClient`] (or a raw client judged once by
+//! [`SshPullRequestClient::from_raw`]). The Gitea arm
 //! is unaffected: a Gitea token is that API's credential
 //! form, and its acting identity is proven by `whoami` at
 //! use. The anonymous public read presents no credential
@@ -37,8 +39,11 @@
 
 use geectl::auth::{CredentialForm, Credentials, ResolvedCredential};
 use geectl::error::{ErrorKind, GeectlError};
+use geectl::gitea::GiteaClient;
 use geectl::obs::ObsClient;
-use geectl::pull_request::PullRequestClient;
+use geectl::pull_request::{
+    MaintenanceTarget, PullRequestClient, PullRequestSearch, PullRequestSearchResult, Submitted,
+};
 
 /// Why `credentials` must not be presented to OBS, or `None`
 /// when they may: only a Signature credential with a
@@ -95,10 +100,9 @@ fn refusal(form: &str) -> String {
 /// Signature, and no credential all refuse at construction,
 /// before anything is presented. Deref exposes geectl's
 /// presenting methods on the proven Signature credential;
-/// `as_obs` hands the inner client to geectl surfaces that
-/// take it directly (the unified pull-request client,
-/// `SrFiling`), which is safe for the same reason: the
-/// credential inside is already proven.
+/// the crate-private `as_obs` hands the inner client to
+/// the in-crate geectl surfaces that take it directly,
+/// which guard the presentation themselves.
 pub struct SshObsClient<'a> {
     inner: ObsClient<'a>,
 }
@@ -152,8 +156,12 @@ impl<'a> SshObsClient<'a> {
 
     /// The inner geectl client, for geectl surfaces that take
     /// it directly. Its credential is the proven Signature
-    /// form, so presenting through it cannot break policy.
-    pub fn as_obs(&self) -> &ObsClient<'a> {
+    /// form, so presenting through it cannot break the
+    /// credential policy, but it bypasses the auth guard, so
+    /// it stays crate-private like
+    /// [`SshPullRequestClient::inner`]: only in-crate call
+    /// sites that guard the presentation may take it.
+    pub(crate) fn as_obs(&self) -> &ObsClient<'a> {
         &self.inner
     }
 }
@@ -166,13 +174,89 @@ impl<'a> std::ops::Deref for SshObsClient<'a> {
     }
 }
 
+/// The SSH-only unified pull-request client: geectl's
+/// `PullRequestClient` behind the credential-policy gate.
+/// The OBS arm can only be a proven [`SshObsClient`], so no
+/// presenting method over this type re-judges the credential
+/// form, and the presenting methods freshcrab calls directly
+/// (`search_result`, `submit_maintenance`) run under the
+/// auth guard: a credential already rejected this cycle is
+/// refused without presenting, and an `AuthFailed` answer is
+/// noted at the site. There is no `Deref` to the raw client:
+/// presenting through it would bypass both gates.
+pub struct SshPullRequestClient<'a> {
+    inner: PullRequestClient<'a>,
+}
+
+impl<'a> SshPullRequestClient<'a> {
+    /// Build from the proven OBS arm and the Gitea arm.
+    /// Either arm may be absent; a unified call that needs
+    /// the absent arm refuses inside geectl.
+    pub fn new(obs: Option<&'a SshObsClient<'a>>, gitea: Option<&'a GiteaClient<'a>>) -> Self {
+        SshPullRequestClient {
+            inner: PullRequestClient::new(obs.map(|obs| obs.as_obs()), gitea),
+        }
+    }
+
+    /// Wrap a raw geectl client, refusing a refused OBS
+    /// credential form. The client is dropped unpresented
+    /// on refusal.
+    pub fn from_raw(inner: PullRequestClient<'a>) -> Result<Self, GeectlError> {
+        require_signature_pull_request(&inner)?;
+        Ok(SshPullRequestClient { inner })
+    }
+
+    /// The inner geectl client, for the `PullRequestSource`
+    /// implementation that presents through it under the
+    /// auth guard. Crate-private: handing it out would
+    /// reopen the unguarded presenting path.
+    pub(crate) fn inner(&self) -> &PullRequestClient<'a> {
+        &self.inner
+    }
+
+    /// The OBS arm, when present. Its credential is the
+    /// proven Signature form. Crate-private like
+    /// [`Self::inner`]: presenting through the raw arm would
+    /// bypass the auth guard.
+    pub(crate) fn obs(&self) -> Option<&ObsClient<'a>> {
+        self.inner.obs()
+    }
+
+    /// The Gitea arm, when present. Crate-private like
+    /// [`Self::inner`]: presenting through the raw arm would
+    /// bypass the auth guard.
+    pub(crate) fn gitea(&self) -> Option<&GiteaClient<'a>> {
+        self.inner.gitea()
+    }
+
+    /// Search through geectl's unified client under the
+    /// auth guard, returning the full result (summaries,
+    /// skipped arms, skipped items) for the callers that
+    /// judge completeness themselves.
+    pub fn search_result(
+        &self,
+        query: &PullRequestSearch,
+    ) -> Result<PullRequestSearchResult, GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.search(query))
+    }
+
+    /// File a maintenance submission through geectl's
+    /// unified client under the auth guard.
+    pub fn submit_maintenance(
+        &self,
+        target: &MaintenanceTarget,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<Submitted>, GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.submit_maintenance(target, dry_run))
+    }
+}
+
 /// Refuse a raw geectl OBS client whose credential the
 /// policy refuses: the shared presentation gate for the
-/// surfaces that still see the raw type (the pull-request
-/// client's OBS arm, defense-in-depth re-checks at
-/// presenting entries). Only a Signature credential with a
-/// non-blank username passes; the refusal names the form,
-/// never the secret.
+/// surfaces that still see the raw type (wrapping it in
+/// [`SshObsClient`] or [`SshPullRequestClient`]). Only a
+/// Signature credential with a non-blank username passes;
+/// the refusal names the form, never the secret.
 pub fn require_signature_obs(obs: &ObsClient) -> Result<(), GeectlError> {
     match obs_credential_refusal(obs.credentials()) {
         None => Ok(()),
@@ -314,11 +398,11 @@ mod tests {
 
     #[test]
     fn pull_request_gate_judges_the_obs_arm_only() {
-        // The unified client is geectl's type: freshcrab's
-        // presenting methods over it gate the OBS arm through
-        // the shared helper. A Gitea-only client passes (its
-        // token is that API's own form); a mixed client with
-        // a refused OBS arm refuses.
+        // The unified client wraps once: a raw client with a
+        // refused OBS arm refuses at `from_raw`, before any
+        // presenting method can run. A Gitea-only client
+        // passes (its token is that API's own form); a mixed
+        // client with a refused OBS arm refuses.
         let http = crate::http::FakeHttpClient::new();
         for credentials in [
             Credentials::Basic {
@@ -335,7 +419,10 @@ mod tests {
         ] {
             let obs = ObsClient::with_credentials(&http, credentials).unwrap();
             let client = PullRequestClient::new(Some(&obs), None);
-            let err = require_signature_pull_request(&client).unwrap_err();
+            let err = match SshPullRequestClient::from_raw(client) {
+                Ok(_) => panic!("refused OBS arm wrapped"),
+                Err(err) => err,
+            };
             assert_eq!(err.kind(), ErrorKind::ConfigError);
             assert!(err.to_string().contains("SSH"), "{err}");
             assert!(!err.to_string().contains("probe-secret"), "{err}");
@@ -348,8 +435,9 @@ mod tests {
             },
         )
         .unwrap();
-        let client = PullRequestClient::new(None, Some(&gitea));
-        assert!(require_signature_pull_request(&client).is_ok());
+        let client = SshPullRequestClient::new(None, Some(&gitea));
+        assert!(client.obs().is_none());
+        assert!(client.gitea().is_some());
         let obs = SshObsClient::with_credentials(
             &http,
             Credentials::Signature {
@@ -358,8 +446,11 @@ mod tests {
             },
         )
         .unwrap();
-        let client = PullRequestClient::new(Some(obs.as_obs()), Some(&gitea));
-        assert!(require_signature_pull_request(&client).is_ok());
+        let client = SshPullRequestClient::new(Some(&obs), Some(&gitea));
+        assert_eq!(
+            client.obs().unwrap().credentials().username(),
+            Some("alice")
+        );
         assert!(http.gets().is_empty());
         assert!(http.authed_gets().is_empty());
         assert!(http.bearer_gets().is_empty());

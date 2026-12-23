@@ -9,7 +9,7 @@
 //! (URLs, bodies) — geectl's behaviour is tested in geectl, and
 //! freshcrab tests only its own logic.
 
-use crate::credential_policy::SshObsClient;
+use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
 use crate::forward::ReviewerRole;
 use geectl::error::{ErrorKind, GeectlError};
@@ -22,7 +22,7 @@ use geectl::obs::{
     HistoryEntry, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole,
     Owner, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec, SrFiling, SrPayload,
 };
-use geectl::pull_request::{MaintenanceTarget, PullRequestClient, Submitted};
+use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::BTreeMap;
 
 // Forge reads carry no freshcrab-side retry layer: geectl's
@@ -1984,7 +1984,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 self.gitea.ok_or_else(missing_gitea_arm)?;
             }
             let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-            let filing = PullRequestClient::new(Some(self.obs), self.gitea);
+            let filing = SshPullRequestClient::new(Some(self.obs), self.gitea);
             let result = filing.submit_maintenance(target, &geectl_dry);
             dry_run.merge_plan(&geectl_dry.plan());
             result

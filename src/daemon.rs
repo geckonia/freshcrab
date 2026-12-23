@@ -48,7 +48,7 @@ use crate::cleanup::{
     plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason,
 };
 use crate::config::{Config, ForgeScope, SharedModeBoundary, load_config};
-use crate::credential_policy::SshObsClient;
+use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
@@ -72,7 +72,6 @@ use crate::watcher::Watcher;
 use geectl::auth::ResolvedCredential;
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
-use geectl::pull_request::PullRequestClient;
 use serde::{Deserialize, Serialize};
 
 /// How long a tripped auth breaker waits before a single probe
@@ -2116,19 +2115,19 @@ fn poll_and_ingest_with_tokens(
             .or_insert_with(|| label.clone());
         label_to_alias.entry((kind, label.clone())).or_insert(label);
     }
-    let obs_clients: Vec<PullRequestClient> = obs_backends
+    let obs_clients: Vec<SshPullRequestClient> = obs_backends
         .iter()
-        .map(|obs| PullRequestClient::new(Some(obs), None))
+        .map(|obs| SshPullRequestClient::new(Some(obs), None))
         .collect();
-    let gitea_clients: Vec<PullRequestClient> = gitea_backends
+    let gitea_clients: Vec<SshPullRequestClient> = gitea_backends
         .iter()
-        .map(|gitea| PullRequestClient::new(None, Some(gitea)))
+        .map(|gitea| SshPullRequestClient::new(None, Some(gitea)))
         .collect();
-    let obs_pairs: Vec<(&str, &PullRequestClient)> = obs_labels
+    let obs_pairs: Vec<(&str, &SshPullRequestClient)> = obs_labels
         .iter()
         .map(|(label, i)| (label.as_str(), &obs_clients[*i]))
         .collect();
-    let gitea_pairs: Vec<(&str, &PullRequestClient)> = gitea_labels
+    let gitea_pairs: Vec<(&str, &SshPullRequestClient)> = gitea_labels
         .iter()
         .map(|(label, i)| (label.as_str(), &gitea_clients[*i]))
         .collect();
