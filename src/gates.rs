@@ -257,6 +257,11 @@ pub enum GateCheck {
     /// binary name the candidate produces for a colliding arch
     /// (see `crate::duplicated_binaries`).
     DuplicatedBinaries,
+    /// The merged-repo installcheck is clean: no unresolved
+    /// requirement and no co-installable file conflict the
+    /// candidate introduces into the target repository
+    /// ([`crate::installcheck`]).
+    Installcheck,
     /// The parse surface: a note with unknown provenance,
     /// never red and never proof. The daemon runs no parse
     /// scan over every spec in the listing; the parse evidence
@@ -293,6 +298,7 @@ impl GateCheck {
             GateCheck::Ownership => "ownership",
             GateCheck::SonameAbi => "soname-abi",
             GateCheck::DuplicatedBinaries => "duplicated-binaries",
+            GateCheck::Installcheck => "installcheck",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
@@ -343,6 +349,7 @@ impl GateCheck {
             GateCheck::Ownership,
             GateCheck::SonameAbi,
             GateCheck::DuplicatedBinaries,
+            GateCheck::Installcheck,
         ]
     }
 }
@@ -1364,6 +1371,12 @@ pub struct DaemonGateEvidence<'a> {
     /// listing the worker read, or Unknown when either read
     /// failed).
     pub duplicated_binaries: CheckOutcome,
+    /// The merged-repo installcheck outcome the daemon
+    /// computed from the candidate and target repository
+    /// metadata ([`crate::installcheck::installcheck_outcome`],
+    /// or Unknown when that metadata was not read — an
+    /// unread merged repo is never a Pass).
+    pub installcheck: CheckOutcome,
 }
 
 /// Whether `name` ends with `suffix`, ASCII case-insensitively,
@@ -2968,6 +2981,10 @@ pub fn daemon_gate_outcomes(
             GateCheck::DuplicatedBinaries,
             guard_siblings(evidence.duplicated_binaries),
         ),
+        GateOutcome::proven(
+            GateCheck::Installcheck,
+            guard_siblings(evidence.installcheck),
+        ),
     ]
 }
 
@@ -3301,6 +3318,7 @@ mod tests {
             soname_abi: CheckOutcome::Pass,
             downgrade_overrides: &[],
             duplicated_binaries: CheckOutcome::Pass,
+            installcheck: CheckOutcome::Pass,
         }
     }
 
@@ -3427,6 +3445,49 @@ mod tests {
                 .any(|record| record.check == "parse-surface"),
             "the stamp carries no parse-surface provenance claim"
         );
+    }
+
+    #[test]
+    fn daemon_gate_installcheck_unknown_and_fail_bind_the_verdict() {
+        // The installcheck leg is red-able daemon evidence:
+        // Unknown (unread merged repo) leaves the run
+        // NOT-PROVEN naming it, Fail reddens it, and a
+        // sibling filing guards its Pass to Unknown.
+        let (listing, local) = clean_listing_and_snapshot();
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.installcheck = CheckOutcome::Unknown {
+            reason: "merged-repo metadata was not read".to_string(),
+        };
+        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        assert_eq!(run.unproven_checks(), vec!["installcheck"], "{run:?}");
+
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.installcheck = CheckOutcome::Fail {
+            reason: "installcheck: unresolved".to_string(),
+        };
+        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        assert_eq!(run.failed_checks(), vec!["installcheck"], "{run:?}");
+
+        let siblings = vec!["bar".to_string()];
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.sibling_packages = &siblings;
+        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        assert!(run.unproven_checks().contains(&"installcheck"), "{run:?}");
     }
 
     #[test]

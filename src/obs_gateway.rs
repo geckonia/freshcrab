@@ -608,6 +608,22 @@ pub trait ObsGateway {
         repository: &str,
         binary: &str,
     ) -> Result<(Vec<PublishedBinaryRow>, bool), GeectlError>;
+    /// The merged-repo installcheck snapshot for one
+    /// submission: per judged cell, the candidate binaries
+    /// built in `candidate_project` and the target
+    /// repository binaries in `target_project` they land
+    /// among, with provides/requires/conflicts/obsoletes
+    /// and owned files ([`crate::installcheck::RepoCell`]).
+    /// `Ok(None)` is the unread case — no typed geectl leaf
+    /// carries merged repository metadata yet — and the
+    /// gate leg reads Unknown, never Pass. A failed read
+    /// is an error; the caller fails closed the same way.
+    fn merged_repo_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -2444,6 +2460,22 @@ impl ObsGateway for GeectlObsGateway<'_> {
         dropped_per_project: &[Vec<String>],
     ) -> Result<CheckOutcome, GeectlError> {
         crate::rdeps::dropped_names_outcome(self.obs, projects, submitted, dropped_per_project)
+    }
+
+    fn merged_repo_cells(
+        &self,
+        _candidate_project: &str,
+        _package: &str,
+        _target_project: &str,
+    ) -> Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError> {
+        // No geectl typed leaf reads merged repository
+        // metadata (candidate + target binaries with
+        // provides/requires/files) yet, and freshcrab does
+        // not fetch repository metadata raw. The unread
+        // case is explicit: the installcheck leg reads
+        // Unknown and the gate stays NOT-PROVEN until the
+        // geectl leaf lands and this delegates to it.
+        Ok(None)
     }
 
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
