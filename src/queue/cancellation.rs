@@ -568,6 +568,10 @@ impl Queue {
             && crate::worker_broker::in_flight(&spawn.run_id)
             && !crate::worker_broker::abandon(&spawn.run_id)
         {
+            // The exit is confirmed; egress cuts even though
+            // the cancellation stays retryable for the
+            // quiesce.
+            crate::worker_egress::abandon(&spawn.run_id);
             eprintln!(
                 "cancel: {}: broker operation for run {} still in flight; cancellation stays retryable",
                 item.package, spawn.run_id

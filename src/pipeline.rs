@@ -1500,7 +1500,11 @@ fn collect_runs(
         };
         // Filing can stay cap-held after Podman has confirmed the worker stopped.
         if dry_run.live() && !queue.is_shadow() {
-            if !crate::worker_broker::abandon(&spawn.run_id) {
+            let broker_quiesced = crate::worker_broker::abandon(&spawn.run_id);
+            // The container stop is confirmed, so egress cuts
+            // either way: it never waits on the broker quiesce.
+            crate::worker_egress::abandon(&spawn.run_id);
+            if !broker_quiesced {
                 // Unconfirmed: a broker mutation is still
                 // executing beside the stopped container.
                 // Park with the spawn record standing and
@@ -1511,7 +1515,6 @@ fn collect_runs(
                 cleared_any |= park_broker_busy(queue, entry, &mut report, now, dry_run);
                 continue;
             }
-            crate::worker_egress::abandon(&spawn.run_id);
             crate::worker_log::stopped(&spawn.run_id);
         }
         if let Some(reason) = crash_reason {
@@ -25419,6 +25422,17 @@ pub(crate) mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let egress_tmp = crate::test_support::test_tempdir().unwrap();
+        let egress = crate::worker_egress::serve(
+            egress_tmp.path(),
+            busy_run,
+            crate::worker_egress::parse_allowlist(&["api.example.com".to_string()]).unwrap(),
+            "token".to_string(),
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        crate::worker_egress::register(busy_run, &egress);
+        assert!(crate::worker_egress::registered(busy_run));
         let gateway = leap_gateway();
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let inspector = FakeInspector::new();
@@ -25435,6 +25449,10 @@ pub(crate) mod tests {
             crate::live_gate::LiveGate::Live,
         )
         .expect("busy broker cancellation must defer, not abort collect");
+        assert!(
+            !crate::worker_egress::registered(busy_run),
+            "egress not cut on busy-broker cancellation deferral"
+        );
         let foo = queue.find("foo").unwrap();
         assert!(foo.cancelling(), "cancellation stays retryable: {foo:?}");
         assert!(foo.spawn_record.is_some(), "busy entry spawn stands");
@@ -25465,6 +25483,7 @@ pub(crate) mod tests {
         );
         assert!(crate::worker_broker::abandon(busy_run));
         handle.stop();
+        egress.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -25510,6 +25529,17 @@ pub(crate) mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            let egress_tmp = crate::test_support::test_tempdir().unwrap();
+            let egress = crate::worker_egress::serve(
+                egress_tmp.path(),
+                tag,
+                crate::worker_egress::parse_allowlist(&["api.example.com".to_string()]).unwrap(),
+                "token".to_string(),
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+            crate::worker_egress::register(tag, &egress);
+            assert!(crate::worker_egress::registered(tag));
             let gateway = leap_gateway();
             let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
             let inspector = FakeInspector::new();
@@ -25538,6 +25568,10 @@ pub(crate) mod tests {
                 stored.pending_filing.is_none(),
                 "{tag}: routed beside busy broker"
             );
+            assert!(
+                !crate::worker_egress::registered(tag),
+                "{tag}: egress not cut on busy-broker collect park"
+            );
             release.store(true, std::sync::atomic::Ordering::SeqCst);
             assert!(caller.join().unwrap().is_ok());
             collect_finished_runs(
@@ -25559,6 +25593,7 @@ pub(crate) mod tests {
             assert!(stored.pending_filing.is_some(), "{tag}: filing recorded");
             assert!(crate::worker_broker::abandon(tag));
             handle.stop();
+            egress.stop();
             let _ = std::fs::remove_dir_all(dir);
         }
     }
