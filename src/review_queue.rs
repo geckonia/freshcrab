@@ -2255,21 +2255,32 @@ fn check_validator_content_count(
     Ok(())
 }
 
+/// Whether one listing entry's content is read into the
+/// validator view: every spec/changes file, plus the source
+/// side's `_service` definition, whose modes the
+/// source-policy judge reads. The target side's `_service`
+/// feeds no rule and is not read.
+fn validator_content_name(side: &str, name: &str) -> bool {
+    is_text_file(name) || (side == "source" && name == "_service")
+}
+
 /// The effective package of one side of a submission: the
 /// listing's files resolved — expanded through the link when
 /// the listing carries one — with `.spec`/`.changes` contents
-/// read at the revision the listing pins. Every other file is
+/// (and the source side's `_service`) read at the revision
+/// the listing pins. Every other file is
 /// present by name only with empty content, which is all the
 /// file-reference checks need; a source tarball is never read
 /// over the API. `.spec`/`.changes` contents are read through
 /// the 1 MiB-capped read; an oversized file or a side naming
 /// more than `MAX_DIFF_FILES` content files fails closed to
 /// unknown — the count is checked before any read on the
-/// side. A
-/// spec-less source side returns the names with empty
-/// contents before the count check instead: the registry run
-/// is skipped downstream on `has_spec`, so its contents
-/// would only be read to be thrown away. The target side is
+/// side. A spec-less source side naming no `_service` or
+/// generated files returns the names with empty contents
+/// before the count check instead: the registry run is
+/// skipped downstream on `has_spec` and the policy judge has
+/// no service rules to judge, so its contents would only be
+/// read to be thrown away. The target side is
 /// never skipped this way — its `.changes` contents feed the
 /// diff validators even when it carries no `.spec` file. The
 /// validator content reads for one submission share a 16 MiB
@@ -2314,17 +2325,21 @@ fn read_effective_package(
                 return Err(format!("validator: link expansion failed: {e}"));
             }
         };
-        // A spec-less source side has nothing to validate:
-        // the registry run is skipped downstream on
-        // `has_spec`, so every content read here would be
-        // thrown away. Return the expanded names with empty
-        // contents before the count check and before any
-        // content read. The target side
-        // is never skipped this way: its `.changes` contents
-        // feed the diff validators even when it carries no
-        // `.spec` file.
+        // A spec-less source side has no registry run
+        // downstream, but its service rules still judge: a
+        // side naming `_service` or generated files falls
+        // through to the content reads so the policy judge
+        // sees them. With neither, return the expanded names
+        // with empty contents before the count check. The
+        // target side is never skipped this way: its
+        // `.changes` contents feed the diff validators even
+        // when it carries no `.spec` file.
         if side == "source"
             && !names_have_spec(expanded.files.iter().map(|entry| entry.name.as_str()))
+            && !expanded
+                .files
+                .iter()
+                .any(|entry| entry.name == "_service" || entry.name.starts_with("_service:"))
         {
             return Ok(EffectivePackage::new(
                 expanded
@@ -2341,13 +2356,13 @@ fn read_effective_package(
             expanded
                 .files
                 .iter()
-                .filter(|entry| is_text_file(&entry.name))
+                .filter(|entry| validator_content_name(side, &entry.name))
                 .count(),
             side,
             read_errors,
         )?;
         for entry in &expanded.files {
-            let text = if is_text_file(&entry.name) {
+            let text = if validator_content_name(side, &entry.name) {
                 let Some((level_project, level_package, level_rev)) =
                     expansion_provider(&expanded, &entry.name, entry.md5.as_deref())
                 else {
@@ -2387,13 +2402,18 @@ fn read_effective_package(
             files.push((entry.name.clone(), text));
         }
     } else {
-        // A spec-less source side has nothing to validate:
-        // the registry run is skipped downstream on
-        // `has_spec`, so every content read here would be
-        // thrown away. Return the names with empty contents
-        // before the count check and before any content read.
+        // A spec-less source side has no registry run
+        // downstream, but its service rules still judge: a
+        // side naming `_service` or generated files falls
+        // through to the content reads so the policy judge
+        // sees them. With neither, return the names with
+        // empty contents before the count check.
         if side == "source"
             && !names_have_spec(listing.entries.iter().map(|entry| entry.name.as_str()))
+            && !listing
+                .entries
+                .iter()
+                .any(|entry| entry.name == "_service" || entry.name.starts_with("_service:"))
         {
             return Ok(EffectivePackage::new(
                 listing
@@ -2410,13 +2430,13 @@ fn read_effective_package(
             listing
                 .entries
                 .iter()
-                .filter(|entry| is_text_file(&entry.name))
+                .filter(|entry| validator_content_name(side, &entry.name))
                 .count(),
             side,
             read_errors,
         )?;
         for entry in &listing.entries {
-            let text = if is_text_file(&entry.name) {
+            let text = if validator_content_name(side, &entry.name) {
                 read_validator_content(
                     source,
                     project,
@@ -2551,18 +2571,45 @@ fn read_validator_signal(
         }
     };
     if !source_view.has_spec() {
-        // The filing check skips the same way: a spec-less
-        // package has nothing to validate, and the skip is
-        // recorded so a clean pass never hides a check that
-        // never ran.
-        return ValidatorSignal::from_findings(
-            Vec::new(),
-            vec![format!(
-                "skipped: source-vs-base validators: no .spec file in {source_project}/{source_package}"
-            )],
-            source_srcmd5,
-            None,
+        // The registry run skips a spec-less package, and the
+        // skip is recorded so a clean pass never hides a check
+        // that never ran. The source policy still judges: a
+        // kiwi/Dockerfile/mkosi submission with a server-side
+        // service mode or a stray generated file is a finding,
+        // never clean-with-skip.
+        let policy = crate::source_policy::judge_source_policy(
+            Some(target_package),
+            crate::source_policy::ListingKind::Obs,
+            &source_view
+                .names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            &source_view
+                .files()
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeMap<_, _>>(),
         );
+        let findings = policy
+            .findings
+            .iter()
+            .map(|finding| ValidatorFinding {
+                rule: finding.rule.to_string(),
+                severity: "error".to_string(),
+                message: finding.message.clone(),
+            })
+            .collect();
+        let mut skipped = vec![format!(
+            "skipped: source-vs-base validators: no .spec file in {source_project}/{source_package}"
+        )];
+        skipped.extend(
+            policy
+                .unknowns
+                .iter()
+                .map(|unknown| format!("skipped: source-policy: {unknown}")),
+        );
+        return ValidatorSignal::from_findings(findings, skipped, source_srcmd5, None);
     }
     let target_listing = match target_listing {
         Ok(listing) => Some(listing),
@@ -2645,11 +2692,40 @@ fn read_validator_signal(
             );
         }
     };
+    // The source-policy judge beside the registry: `_service`
+    // modes, stray generated files, and the Name/spec/target
+    // match, over the same source view. Its findings are
+    // errors; a rule the view cannot judge is a recorded skip,
+    // never a silent pass. The URL enforce comparison stays
+    // the registry's recorded no-downloader skip here: review
+    // grading fetches nothing, and the gate and filing legs
+    // judge the download.
+    let policy = crate::source_policy::judge_source_policy(
+        Some(target_package),
+        crate::source_policy::ListingKind::Obs,
+        &source_view
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        &source_view
+            .files()
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    );
+    let mut skipped = skipped;
+    skipped.extend(
+        policy
+            .unknowns
+            .iter()
+            .map(|reason| format!("skipped: source-policy: {reason}")),
+    );
     // The status derivation is the partition — errors dominate
     // warnings, warnings dominate clean — performed by
     // `from_findings`; the findings stay in registry order for
     // the `rules` list, so no separate partition call reorders
-    // them.
+    // them. The policy findings follow the registry's.
     ValidatorSignal::from_findings(
         findings
             .into_iter()
@@ -2658,6 +2734,11 @@ fn read_validator_signal(
                 severity: finding.severity.as_str().to_string(),
                 message: finding.message,
             })
+            .chain(policy.findings.into_iter().map(|finding| ValidatorFinding {
+                rule: finding.rule.to_string(),
+                severity: "error".to_string(),
+                message: finding.message,
+            }))
             .collect(),
         skipped,
         source_srcmd5,
@@ -38651,6 +38732,106 @@ mod tests {
             vec!["skipped: source-vs-base validators: no .spec file in home:alice/foo".to_string()]
         );
         assert_eq!(snapshot.validator.target_srcmd5, None);
+    }
+
+    #[test]
+    fn read_signals_validator_source_policy_refuses_server_side_mode() {
+        // The policy judge beside the registry: a server-side
+        // `_service` mode grades error, never clean.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("_service", &"b".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some(&"a".repeat(32)),
+            Ok(validator_spec("1.2", "foo-1.2.tar.gz", false)),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes("1.2")),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok("<services><service name=\"tar_scm\"/></services>".to_string()),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.spec",
+            Some(&"d".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", false)),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "errors");
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "service-mode-not-allowed"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_spec_less_source_policy_refuses() {
+        // A spec-less submission's service rules still judge:
+        // clean-with-skip never hides a server-side mode.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("config.kiwi", &"e".repeat(32)),
+                    ("_service", &"b".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok("<services><service name=\"tar_scm\"/></services>".to_string()),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "errors");
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "service-mode-not-allowed"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
     }
 
     #[test]
