@@ -562,6 +562,11 @@ pub struct ApiState {
     /// both, so the API never serves live after the daemon
     /// has seen safe (see `SharedModeBoundary`).
     pub mode_boundary: SharedModeBoundary,
+    /// The daemon-shared broker gate/latch state: a safe
+    /// flip this API observes on reload publishes here, so
+    /// running worker brokers refuse mutating operations
+    /// before the daemon's next cycle.
+    pub broker_state: Arc<crate::worker_broker::BrokerState>,
     /// The daemon's metrics store, shared with the cycle: the
     /// publish path reads the retained rpmcrab sum from it.
     pub metrics: Arc<Metrics>,
@@ -881,6 +886,9 @@ pub(crate) struct ConfigCache {
     /// outlives this cache: resetting the cache (scope apply)
     /// keeps the same ratchet.
     mode_boundary: SharedModeBoundary,
+    /// The daemon-shared broker state the ratcheted gate
+    /// publishes to on every reload check.
+    broker_state: Arc<crate::worker_broker::BrokerState>,
 }
 
 impl Default for ConfigCache {
@@ -893,10 +901,18 @@ impl ConfigCache {
     /// A cache clamping reloads to `mode_boundary`, the
     /// ratchet shared with the daemon loop.
     pub(crate) fn with_boundary(mode_boundary: SharedModeBoundary) -> Self {
+        Self::with_boundary_and_state(mode_boundary, Arc::default())
+    }
+
+    pub(crate) fn with_boundary_and_state(
+        mode_boundary: SharedModeBoundary,
+        broker_state: Arc<crate::worker_broker::BrokerState>,
+    ) -> Self {
         ConfigCache {
             gate: ReloadGate::default(),
             config_error: None,
             mode_boundary,
+            broker_state,
         }
     }
 
@@ -917,11 +933,16 @@ impl ConfigCache {
             self.gate.note_unchanged();
             self.config_error = None;
             self.mode_boundary.enforce(config);
+            self.broker_state.set_gate(self.mode_boundary.gate());
             return;
         }
         match load_config(path) {
             Ok(mut reloaded) => {
                 self.mode_boundary.clamp_reload(&mut reloaded);
+                // Publish the ratcheted gate: a safe flip
+                // observed here binds running brokers now,
+                // not at the daemon's next reload.
+                self.broker_state.set_gate(self.mode_boundary.gate());
                 *config = reloaded;
                 self.gate.note_success(stamp);
                 self.config_error = None;
@@ -931,6 +952,7 @@ impl ConfigCache {
                 // the boundary the daemon may have ratcheted
                 // since it loaded.
                 self.mode_boundary.enforce(config);
+                self.broker_state.set_gate(self.mode_boundary.gate());
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
                     audit_log_background(format!(
@@ -6555,7 +6577,10 @@ fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config) {
     let mut fallback = FallbackCache::default();
     let mut config = initial;
     let mut last_accept_log: Option<Instant> = None;
-    let mut config_cache = ConfigCache::with_boundary(state.mode_boundary.clone());
+    let mut config_cache = ConfigCache::with_boundary_and_state(
+        state.mode_boundary.clone(),
+        state.broker_state.clone(),
+    );
     let mut scan_cache = ScanCache::default();
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -8489,6 +8514,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });
@@ -13297,6 +13323,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });
@@ -14091,6 +14118,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         };
@@ -15943,6 +15971,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         };
@@ -16093,6 +16122,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         };
@@ -16196,6 +16226,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -16263,6 +16294,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });
@@ -16347,6 +16379,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });
@@ -16864,6 +16897,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -16950,6 +16984,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -17029,6 +17064,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -17086,6 +17122,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -17134,6 +17171,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,

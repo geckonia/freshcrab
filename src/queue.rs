@@ -1663,6 +1663,13 @@ pub struct DispatchIntent {
     /// for its own window. `None` until a revoke parks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<String>,
+    /// The operating mode stamped at dispatch (see
+    /// `crate::live_gate`): a same-run union keeps the more
+    /// restrictive stamp, so compaction or a duplicate merge
+    /// never upgrades the run toward live. Records written
+    /// before the field existed load with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::live_gate::LiveGate>,
 }
 
 /// The backend a dispatch-intent record written before the
@@ -1712,7 +1719,14 @@ impl DispatchIntent {
             extra_container_targets: Vec::new(),
             extra_handover_paths: Vec::new(),
             revoked_at: None,
+            mode: None,
         }
+    }
+
+    /// Stamp the dispatch mode on the intent.
+    pub fn with_mode(mut self, mode: Option<crate::live_gate::LiveGate>) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// Name the backend the dispatch selected for this run
@@ -1749,6 +1763,7 @@ impl DispatchIntent {
             _ => a.to_string(),
         };
         self.backend = union_intent_backend(self.backend, other.backend);
+        self.mode = crate::live_gate::LiveGate::union(self.mode, other.mode);
         self.recorded_at = earlier(&self.recorded_at, &other.recorded_at);
         self.revoked_at = match (&self.revoked_at, &other.revoked_at) {
             (Some(a), Some(b)) => Some(earlier(a, b)),
@@ -1775,6 +1790,7 @@ impl DispatchIntent {
             extra_container_targets: spawn.extra_container_targets.clone(),
             extra_handover_paths: spawn.extra_handover_paths.clone(),
             revoked_at: None,
+            mode: spawn.mode,
         };
         intent.union_spawn_identity(spawn);
         intent
@@ -1803,6 +1819,7 @@ impl DispatchIntent {
                 .push(derived_container_marker(&self.run_id));
         }
         self.backend = union_intent_backend(self.backend, Some(spawn.backend));
+        self.mode = crate::live_gate::LiveGate::union(self.mode, spawn.mode);
     }
 
     /// Whether this intent may name a live container only a
@@ -2169,9 +2186,16 @@ impl SpawnRecord {
     /// identity while another recorded identity still runs
     /// would clear the record beside the live container.
     pub fn container(&self) -> Option<&str> {
+        // An empty recorded id names nothing: it must not
+        // shadow a recorded name, nor read as a container.
         self.container_id
             .as_deref()
-            .or(self.container_name.as_deref())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.container_name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+            })
     }
 
     /// Whether this spawn may have a live container only a
@@ -2289,6 +2313,7 @@ impl SpawnRecord {
             self.extra_container_targets
                 .push(derived_container_marker(&self.run_id));
         }
+        self.mode = crate::live_gate::LiveGate::union(self.mode, intent.mode);
     }
 
     /// Union another same-run spawn record's identity into
@@ -2315,6 +2340,11 @@ impl SpawnRecord {
             self.extra_container_targets
                 .push(derived_container_marker(&self.run_id));
         }
+        self.mode = crate::live_gate::LiveGate::union(self.mode, other.mode);
+        // A finished half proves the worker finished; an
+        // unfinished half beside it is still unresolved, so
+        // the union is finished only when both halves are.
+        self.finished = self.finished && other.finished;
     }
 }
 
@@ -4503,6 +4533,41 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
 /// is first-wins; dispatch-intent orphan runs all carry (see
 /// below), because distinct runs are distinct possible orphans.
 fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
+    // Mode state unions toward safe, never toward live: a
+    // testing mark on either duplicate holds the kept entry,
+    // graduation stands only when both duplicates graduated
+    // (one half's exemption must not release the other's
+    // hold), and the streak keeps the smaller count.
+    kept.testing |= dropped.testing;
+    kept.testing_graduated = kept.testing_graduated && dropped.testing_graduated;
+    kept.testing_graduation_streak = kept
+        .testing_graduation_streak
+        .min(dropped.testing_graduation_streak);
+    if kept.graduation_decision.is_none() {
+        kept.graduation_decision = dropped.graduation_decision.clone();
+    }
+    // A cancellation on the dropped duplicate stands: carry
+    // it when the kept entry has none, and let a cancelling
+    // dropped half win over a settled kept phase, so
+    // compaction never resurrects a run being cancelled.
+    match (&kept.cancellation, &dropped.cancellation) {
+        (None, Some(_)) => {
+            kept.cancellation = dropped.cancellation.clone();
+            kept.run_generation = kept.run_generation.max(dropped.run_generation);
+        }
+        (Some(kept_cancel), Some(dropped_cancel))
+            if dropped.cancelling()
+                && !matches!(
+                    kept_cancel.phase,
+                    CancelPhase::Requested | CancelPhase::Uncertain | CancelPhase::NeedsReview
+                ) =>
+        {
+            let _ = dropped_cancel;
+            kept.cancellation = dropped.cancellation.clone();
+            kept.run_generation = kept.run_generation.max(dropped.run_generation);
+        }
+        _ => {}
+    }
     // Every distinct orphan run survives compaction: each
     // intent names its own container/handover, so first-wins
     // would discard a possibly-live worker's only record.
@@ -4535,24 +4600,35 @@ fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     // either duplicate) unions into the spawn and clears as
     // its duplicate; a distinct orphan intent stands.
     kept.clear_dispatch_intent_duplicate_of_spawn();
-    if kept.action_intent.is_some() {
-        return;
-    }
-    if kept
-        .lock
-        .as_ref()
-        .is_some_and(|lock| lock.action_intent.is_some())
-    {
-        return;
-    }
-    if let Some(intent) = dropped.action_intent.clone().or_else(|| {
+    let dropped_intent = dropped.action_intent.clone().or_else(|| {
         dropped
             .lock
             .as_ref()
             .and_then(|lock| lock.action_intent.clone())
-    }) {
-        kept.action_intent = Some(intent);
+    });
+    let Some(dropped_intent) = dropped_intent else {
+        return;
+    };
+    // A second distinct action intent is not discarded as a
+    // duplicate: both writes may have landed unreconciled, so
+    // the kept record names both for reconciliation.
+    if let Some(standing) = &mut kept.action_intent {
+        if standing != &dropped_intent && !standing.contains(&dropped_intent) {
+            standing.push_str("; also unreconciled: ");
+            standing.push_str(&dropped_intent);
+        }
+        return;
     }
+    if let Some(lock) = &mut kept.lock
+        && let Some(standing) = &mut lock.action_intent
+    {
+        if standing != &dropped_intent && !standing.contains(&dropped_intent) {
+            standing.push_str("; also unreconciled: ");
+            standing.push_str(&dropped_intent);
+        }
+        return;
+    }
+    kept.action_intent = Some(dropped_intent);
 }
 
 /// One dispatcher decision: the outcome
@@ -11572,6 +11648,27 @@ impl Queue {
         if entry.cancelling() {
             return Err(QueueError("cancellation pending".into()));
         }
+        // Quiesce before taking the record: a broker mutation
+        // still executing must land (or report unconfirmed)
+        // before the spawn record clears, never beside the
+        // clear. Unconfirmed keeps the record for the next
+        // cycle's retry.
+        if dry_run.live()
+            && !self.shadow
+            && let Some(spawn) = &entry.spawn_record
+            && crate::worker_broker::in_flight(&spawn.run_id)
+            && !crate::worker_broker::abandon(&spawn.run_id)
+        {
+            return Err(QueueError(format!(
+                "broker operation for run {} still in flight; keeping the spawn record",
+                spawn.run_id
+            )));
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         let Some(mut spawn) = entry.spawn_record.take() else {
             return Ok(None);
         };
@@ -11584,7 +11681,12 @@ impl Queue {
         // the preview spawn and stops nothing, or previewing a
         // reclaim would kill the live run's broker and socket.
         if dry_run.live() && !self.shadow {
-            crate::worker_broker::abandon(&spawn.run_id);
+            if !crate::worker_broker::abandon(&spawn.run_id) {
+                eprintln!(
+                    "broker operation for run {} still in flight after the spawn clear; the mutation may still land",
+                    spawn.run_id
+                );
+            }
             crate::worker_egress::abandon(&spawn.run_id);
         }
         // The taken spawn carries the matching intent's
@@ -13764,7 +13866,17 @@ impl Queue {
             .iter()
             .filter(|e| e.status == "in_progress")
             .filter(|e| e.spawn_record.is_none())
-            .filter(|e| e.lock.as_ref().is_none_or(|lock| lock.is_stale(now)))
+            // An unresolved action or dispatch intent is not
+            // stranded work to reset: resetting drops the lock
+            // and requeues beside a write that may have landed
+            // or a worker that may still run. Reclaim and the
+            // dispatch guard resolve the intent first.
+            .filter(|e| e.action_intent.is_none() && !e.has_dispatch_intent())
+            .filter(|e| {
+                e.lock
+                    .as_ref()
+                    .is_none_or(|lock| lock.action_intent.is_none() && lock.is_stale(now))
+            })
             .map(|e| (e.package.clone(), e.instance.clone()))
             .collect();
         let count = stranded.len();
@@ -14926,6 +15038,26 @@ impl Queue {
         backend: Option<crate::config::AgentBackend>,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.record_dispatch_intent_with_backend_and_mode_for(
+            package, instance, run_id, now, backend, None, dry_run,
+        )
+    }
+
+    /// `record_dispatch_intent_with_backend_for` stamping the
+    /// dispatch mode on the intent: the broker scope and every
+    /// same-run union read it, so the mode survives compaction
+    /// and duplicate merges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dispatch_intent_with_backend_and_mode_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        now: u64,
+        backend: Option<crate::config::AgentBackend>,
+        mode: Option<crate::live_gate::LiveGate>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !self.state_allowed(
             dry_run,
             &format!("record dispatch intent for {package} (run {run_id})"),
@@ -14962,8 +15094,11 @@ impl Queue {
                 spawn.run_id
             )));
         }
-        entry.dispatch_intent =
-            Some(DispatchIntent::new(run_id, &now.to_string()).with_backend(backend));
+        entry.dispatch_intent = Some(
+            DispatchIntent::new(run_id, &now.to_string())
+                .with_backend(backend)
+                .with_mode(mode),
+        );
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -15024,6 +15159,27 @@ impl Queue {
         run_id: &str,
         dry_run: &DryRun,
     ) {
+        // Quiesce first when this clear would drop the run's
+        // last record: an in-flight broker mutation reports
+        // unconfirmed and the intent stands for the retry,
+        // instead of clearing beside the landing mutation.
+        let spawn_stands = self.find_for(package, instance).is_some_and(|entry| {
+            entry
+                .spawn_record
+                .as_ref()
+                .is_some_and(|spawn| spawn.run_id == run_id)
+        });
+        if !spawn_stands
+            && dry_run.live()
+            && !self.shadow
+            && crate::worker_broker::in_flight(run_id)
+            && !crate::worker_broker::abandon(run_id)
+        {
+            eprintln!(
+                "broker operation for run {run_id} still in flight; keeping its dispatch intent"
+            );
+            return;
+        }
         self.clear_dispatch_intent_run_for(package, instance, run_id);
         let stands = self.find_for(package, instance).is_some_and(|entry| {
             entry
@@ -15038,7 +15194,11 @@ impl Queue {
         // The broker/log abandon is a live external action: a
         // shadow clear updates only the preview record.
         if !stands && dry_run.live() && !self.shadow {
-            crate::worker_broker::abandon(run_id);
+            if !crate::worker_broker::abandon(run_id) {
+                eprintln!(
+                    "broker operation for run {run_id} still in flight after the intent clear; the mutation may still land"
+                );
+            }
             crate::worker_egress::abandon(run_id);
             crate::worker_log::abandon(run_id);
         }
@@ -16453,9 +16613,44 @@ impl Queue {
     }
 
     /// Count SRs filed today (current UTC day). The dispatcher uses this
-    /// for the daily SR cap.
+    /// for the daily SR cap. A future-dated filing counts as
+    /// today's, like an unparsable timestamp: a corrupt or
+    /// clock-skewed `filed_at` must not escape the cap.
     pub fn srs_filed_today(&self) -> usize {
-        self.srs_filed_on_day(today_day())
+        let today = today_day();
+        let mut ids: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let counts = |ts: &str| ts.parse::<u64>().map_or(true, |t| day_of_epoch(t) >= today);
+        for entry in &self.entries {
+            if let Some(id) = &entry.sr_id
+                && let Some(filed_at) = &entry.filed_at
+                && is_obs_sr_id(id)
+                && counts(filed_at)
+            {
+                ids.insert((instance_key(&entry.instance).to_string(), id.clone()));
+            }
+        }
+        for record in &self.reviews {
+            if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at)
+                && is_obs_sr_id(id)
+                && counts(at)
+            {
+                ids.insert((instance_key(&record.instance).to_string(), id.clone()));
+            }
+        }
+        for decision in &self.decisions {
+            if decision.decision == "filed"
+                && let Some(id) = &decision.landed_id
+                && is_obs_sr_id(id)
+                && counts(&decision.at)
+            {
+                if decision.instance.is_empty() && ids.iter().any(|(_, filed_id)| filed_id == id) {
+                    continue;
+                }
+                ids.insert((instance_key(&decision.instance).to_string(), id.clone()));
+            }
+        }
+        ids.len()
     }
 }
 
@@ -22606,6 +22801,7 @@ mod tests {
             instance_alias_configured: false,
             instance_is_default: true,
             obs_url: "https://api.opensuse.org".to_string(),
+            mode: Some(crate::live_gate::LiveGate::Live),
         };
         let handle = crate::worker_broker::serve(
             &workdir,
@@ -30476,6 +30672,7 @@ third"
             instance_alias_configured: false,
             instance_is_default: true,
             obs_url: "https://api.opensuse.org".to_string(),
+            mode: Some(crate::live_gate::LiveGate::Live),
         };
         let handle = crate::worker_broker::serve(
             &workdir,
@@ -30576,6 +30773,7 @@ third"
                 instance_alias_configured: false,
                 instance_is_default: true,
                 obs_url: "https://api.opensuse.org".to_string(),
+                mode: Some(crate::live_gate::LiveGate::Live),
             };
             let handle = crate::worker_broker::serve(
                 &workdir,

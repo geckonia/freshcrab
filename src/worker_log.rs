@@ -434,7 +434,11 @@ pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
     // funnels, so its broker stops here — a cleared run
     // authorizes no further OBS operation.
     for id in before.keys() {
-        crate::worker_broker::abandon(id);
+        if !crate::worker_broker::abandon(id) {
+            eprintln!(
+                "broker operation for cleared run {id} still in flight; the mutation may still land"
+            );
+        }
         crate::worker_egress::abandon(id);
     }
     if !before.is_empty()

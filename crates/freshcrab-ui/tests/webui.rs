@@ -898,6 +898,7 @@ fn seed_state(queue: Mutex<Queue>, path: &std::path::Path) -> Arc<ApiState> {
         dry_run_override: None,
         testing_override: None,
         mode_boundary: freshcrab::config::SharedModeBoundary::default(),
+        broker_state: std::sync::Arc::default(),
         metrics: Arc::new(freshcrab::metrics::Metrics::new()),
         mutation_token: None,
     });

@@ -1701,7 +1701,25 @@ impl<'a> Dispatcher<'a> {
         entry: &QueueEntry,
         skip: Skip<'_>,
     ) -> Result<(), QueueError> {
-        queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
+        // The one preserve rule for every skip arm: beside an
+        // unresolved action intent or dispatch orphan, the
+        // pending filing is reconciliation evidence and stands
+        // (the LandedStop arm's protection, centralized here
+        // so sibling arms cannot clear it). The submitter
+        // judges the standing intent before filing.
+        let preserve = queue
+            .find_for(&entry.package, &entry.instance)
+            .is_some_and(|standing| {
+                standing.action_intent.is_some()
+                    || standing
+                        .lock
+                        .as_ref()
+                        .is_some_and(|lock| lock.action_intent.is_some())
+                    || standing.has_dispatch_intent()
+            });
+        if !preserve {
+            queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
+        }
         report.count_skipped(skip.forge, skip.instance);
         report.outcomes.push(DispatchEntryOutcome {
             package: entry.package.clone(),
@@ -1842,15 +1860,24 @@ impl<'a> Dispatcher<'a> {
         } else {
             1
         };
+        // An unfinished spawn or a distinct dispatch orphan
+        // on a non-pending entry (escalated, blocked, done)
+        // is still an unresolved worker holding its slot: it
+        // was invisible here while only `in_progress` counted.
+        // A pending entry's residue stays uncounted: the
+        // dispatch guard must evaluate it to resolve it, and
+        // counting it would starve the guard at the bound.
+        // One entry counts once however many records stand.
         let live_parked = queue
             .entries()
             .iter()
             .filter(|entry| {
-                entry
-                    .spawn_record
-                    .as_ref()
-                    .is_some_and(|spawn| !spawn.finished)
-                    && entry.status == "in_progress"
+                entry.status != "pending"
+                    && (entry
+                        .spawn_record
+                        .as_ref()
+                        .is_some_and(|spawn| !spawn.finished)
+                        || !entry.distinct_orphan_intents().is_empty())
             })
             .count() as u32;
         let live_slots = live_parked.saturating_mul(slots_per_entry);
@@ -2991,12 +3018,13 @@ impl<'a> Dispatcher<'a> {
                     continue;
                 }
                 let run_id = crate::handover::new_run_id();
-                if let Err(e) = queue.record_dispatch_intent_with_backend_for(
+                if let Err(e) = queue.record_dispatch_intent_with_backend_and_mode_for(
                     &entry.package,
                     &entry.instance,
                     &run_id,
                     dispatched_at,
                     self.worker.spawn_backend(),
+                    Some(gate),
                     self.dry_run,
                 ) {
                     release_reservation(&mut observer, reservation);
@@ -12278,6 +12306,7 @@ pub(crate) mod tests {
                     cves: Vec::new(),
                     cve_regression_test: None,
                     dispatch_run_id: None,
+                    mode: None,
                 },
                 filing: Box::new(PendingFiling {
                     kind: "submit".to_string(),
@@ -14231,6 +14260,7 @@ pub(crate) mod tests {
             cves: Vec::new(),
             cve_regression_test: None,
             dispatch_run_id: None,
+            mode: None,
         }
     }
 

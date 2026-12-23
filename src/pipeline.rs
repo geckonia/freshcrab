@@ -1473,7 +1473,12 @@ fn collect_runs(
         };
         // Filing can stay cap-held after Podman has confirmed the worker stopped.
         if dry_run.live() && !queue.is_shadow() {
-            crate::worker_broker::abandon(&spawn.run_id);
+            if !crate::worker_broker::abandon(&spawn.run_id) {
+                eprintln!(
+                    "collect: broker operation for run {} still in flight after the container stopped; the mutation may still land",
+                    spawn.run_id
+                );
+            }
             crate::worker_egress::abandon(&spawn.run_id);
             crate::worker_log::stopped(&spawn.run_id);
         }
@@ -3392,11 +3397,22 @@ fn handover_grader_names_run(grader: &str, run_id: &str) -> bool {
 /// returns an error instead of an executor: the pipeline refuses
 /// this dispatch and the daemon continues next cycle, instead of
 /// the daemon unwinding out of the dispatch (see `Queue::data_dir`).
+#[cfg(test)]
 fn executor_for_dispatch(
     config: &Config,
     queue: &Queue,
     dry_run: &DryRun,
     now: u64,
+) -> Result<Box<dyn UpdateExecutor>, String> {
+    executor_for_dispatch_with_state(config, queue, dry_run, now, &std::sync::Arc::default())
+}
+
+fn executor_for_dispatch_with_state(
+    config: &Config,
+    queue: &Queue,
+    dry_run: &DryRun,
+    now: u64,
+    broker_state: &std::sync::Arc<crate::worker_broker::BrokerState>,
 ) -> Result<Box<dyn UpdateExecutor>, String> {
     let Some(agent) = &config.agent else {
         return Ok(Box::new(DryRunExecutor));
@@ -3415,7 +3431,7 @@ fn executor_for_dispatch(
     };
     let opencode_down = queue.llm_backend_outage().is_some();
     match agent.backend {
-        AgentBackend::Opencode => Ok(opencode_executor(agent)),
+        AgentBackend::Opencode => Ok(opencode_executor_with_state(agent, broker_state)),
         AgentBackend::Muse => {
             if !handover_down(AgentBackend::Muse) {
                 Ok(Box::new(
@@ -3429,7 +3445,7 @@ fn executor_for_dispatch(
                     .with_shadow_store(queue.is_shadow()),
                 ))
             } else if agent.opencode_configured() && !opencode_down {
-                Ok(opencode_executor(agent))
+                Ok(opencode_executor_with_state(agent, broker_state))
             } else {
                 Ok(Box::new(DryRunExecutor))
             }
@@ -3454,14 +3470,14 @@ fn executor_for_dispatch(
                     .with_shadow_store(queue.is_shadow()),
                 ))
             } else if agent.opencode_configured() && !opencode_down {
-                Ok(opencode_executor(agent))
+                Ok(opencode_executor_with_state(agent, broker_state))
             } else {
                 Ok(Box::new(DryRunExecutor))
             }
         }
         AgentBackend::Auto => {
             if !opencode_down {
-                Ok(opencode_executor(agent))
+                Ok(opencode_executor_with_state(agent, broker_state))
             } else if !handover_down(AgentBackend::Muse) {
                 Ok(Box::new(
                     HandoverExecutor::new(
@@ -3486,10 +3502,13 @@ fn executor_for_dispatch(
 /// configured one — `auto` (or a `muse` fallback) resolves to
 /// opencode here, and the clone carries Opencode. For a
 /// configured `opencode` the clone is identical.
-fn opencode_executor(agent: &AgentSettings) -> Box<dyn UpdateExecutor> {
+fn opencode_executor_with_state(
+    agent: &AgentSettings,
+    broker_state: &std::sync::Arc<crate::worker_broker::BrokerState>,
+) -> Box<dyn UpdateExecutor> {
     let mut agent = agent.clone();
     agent.backend = AgentBackend::Opencode;
-    Box::new(LiveExecutor::with_podman(Some(agent)))
+    Box::new(LiveExecutor::with_podman(Some(agent)).with_broker_state(broker_state.clone()))
 }
 
 /// Run one full pipeline pass over `queue` with `config`.
@@ -3898,7 +3917,57 @@ fn poll_or_reconcile<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
+    geectl_http: &geectl::http::UreqClient,
+    http: &dyn crate::http::HttpClient,
+    obs: &crate::credential_policy::SshObsClient,
+    factory: &FactoryClient,
+    watcher: &Watcher,
+    config: &Config,
+    queue: &mut Queue,
+    packages: Option<&[String]>,
+    review_ruleset_path: &str,
+    dry_run: &DryRun,
+    testing: &Testing,
+    observer: Option<&mut Observer>,
+    sweep: Sweep,
+    down_set: DownSet,
+    metrics: &Metrics,
+    scope_git_failures: &[crate::hygiene::GitScopeFailure],
+) -> Result<PipelineReport, String> {
+    // One-shot runs share no daemon state: an isolated broker
+    // state seeded from this run's gate.
+    let broker_state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+        crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()),
+    ));
+    run_pipeline_once_with_state(
+        geectl_http,
+        http,
+        obs,
+        factory,
+        watcher,
+        config,
+        queue,
+        packages,
+        review_ruleset_path,
+        dry_run,
+        testing,
+        observer,
+        sweep,
+        down_set,
+        metrics,
+        scope_git_failures,
+        &broker_state,
+    )
+}
+
+/// `run_pipeline_once` sharing the daemon's broker state: a
+/// safe flip the API or daemon reload publishes mid-cycle
+/// binds the review acting stages, the dispatcher and the
+/// submitter at their boundaries, not only the next cycle.
+#[allow(clippy::too_many_arguments)]
+pub fn run_pipeline_once_with_state(
     geectl_http: &geectl::http::UreqClient,
     http: &dyn crate::http::HttpClient,
     obs: &crate::credential_policy::SshObsClient,
@@ -3920,7 +3989,27 @@ pub fn run_pipeline_once(
     // Merged into the coverage after the sweep, with the poll
     // scope's own failures.
     scope_git_failures: &[crate::hygiene::GitScopeFailure],
+    broker_state: &std::sync::Arc<crate::worker_broker::BrokerState>,
 ) -> Result<PipelineReport, String> {
+    // A mid-cycle safe flip: the shared gate no longer
+    // mutates while this cycle's config snapshot still does.
+    // Acting stages judge by a report-only clone, dispatch
+    // and filing by a kill-switch clone, so the flip binds
+    // at each stage boundary through the same machinery a
+    // startup safe mode uses.
+    let flipped_safe = |config: &Config| {
+        crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()).may_mutate()
+            && !broker_state.gate().may_mutate()
+    };
+    fn acting_config<'a>(config: &'a Config, flipped_safe: bool) -> std::borrow::Cow<'a, Config> {
+        if flipped_safe {
+            let mut flipped = config.clone();
+            flipped.report_only = true;
+            std::borrow::Cow::Owned(flipped)
+        } else {
+            std::borrow::Cow::Borrowed(config)
+        }
+    }
     // The Gitea client for the maintenance Gitea arm is built
     // here, before the maintained resolution and discovery: the
     // maintained scope reads `_maintainership.json` through it,
@@ -4427,7 +4516,7 @@ pub fn run_pipeline_once(
     // the other reviewer writes: a handover wakes a review agent,
     // so it is a dispatch, not a record. A failure is logged
     // loudly and the run continues, like the other review stages.
-    if config.report_only {
+    if config.report_only || flipped_safe(config) {
         eprintln!(
             "review queue: review handover dispatch skipped: report_only suppresses reviewer dispatch"
         );
@@ -4736,7 +4825,7 @@ pub fn run_pipeline_once(
     // it acts, `dry_run` gates whether it writes, and
     // `report_only` stops it from posting at all. A failure is
     // logged loudly and the run continues.
-    if config.report_only && config.review_comment_stage {
+    if (config.report_only || flipped_safe(config)) && config.review_comment_stage {
         eprintln!("review queue: comment stage skipped: report_only suppresses reviewer writes");
     }
     // The timer exists only when the stage is ready: a suppressed
@@ -4745,7 +4834,7 @@ pub fn run_pipeline_once(
         .unwrap_or(false)
         .then(|| metrics.timer(STAGE_REVIEW_COMMENT));
     match post_comments(
-        config,
+        acting_config(config, flipped_safe(config)).as_ref(),
         &own_filings,
         geectl_http,
         &mut *queue,
@@ -4813,7 +4902,7 @@ pub fn run_pipeline_once(
     // in `request_changes` below instead of logging a skip it
     // never took. The comment stage needs no such gate: its
     // readiness can never Err (`earlier_on` is hardcoded true).
-    if config.report_only
+    if (config.report_only || flipped_safe(config))
         && config.review_request_changes_stage
         && review_stage_ready(config, ReviewStage::RequestChanges).is_ok()
     {
@@ -4826,7 +4915,7 @@ pub fn run_pipeline_once(
             .unwrap_or(false)
             .then(|| metrics.timer(STAGE_REVIEW_REQUEST_CHANGES));
     match request_changes(
-        config,
+        acting_config(config, flipped_safe(config)).as_ref(),
         &own_filings,
         geectl_http,
         &mut *queue,
@@ -4893,7 +4982,7 @@ pub fn run_pipeline_once(
     // `report_only` check, so a misordered stage errors in
     // `act_accept_trivial` below instead of logging a skip it
     // never took.
-    if config.report_only
+    if (config.report_only || flipped_safe(config))
         && config.review_accept_stage
         && review_stage_ready(config, ReviewStage::Accept).is_ok()
     {
@@ -4926,7 +5015,7 @@ pub fn run_pipeline_once(
         Ok(crate::review_queue::AcceptReport::default())
     } else {
         act_accept_trivial(
-            config,
+            acting_config(config, flipped_safe(config)).as_ref(),
             &own_filings,
             geectl_http,
             &mut *queue,
@@ -4992,7 +5081,7 @@ pub fn run_pipeline_once(
     // ordering check runs before the `report_only` check, so a
     // misordered stage errors in `act_follow_up` below instead
     // of logging a skip it never took.
-    if config.report_only
+    if (config.report_only || flipped_safe(config))
         && config.review_follow_up_stage
         && review_stage_ready(config, ReviewStage::FollowUp).is_ok()
     {
@@ -5022,7 +5111,7 @@ pub fn run_pipeline_once(
         Ok(crate::review_queue::FollowUpReport::default())
     } else {
         act_follow_up(
-            config,
+            acting_config(config, flipped_safe(config)).as_ref(),
             &own_filings,
             geectl_http,
             &mut *queue,
@@ -5159,7 +5248,26 @@ pub fn run_pipeline_once(
     // mode without an `agent:` section, or with both backends down,
     // the entries refuse and escalate instead of filing (see
     // `executor_for_dispatch`).
-    let executor = match executor_for_dispatch(config, queue, dry_run, now) {
+    // Boundary recheck before dispatch: a safe flip during
+    // discovery/collect/review binds dispatch and filing
+    // through a kill-switch clone (gated skips preserve
+    // intents; the submitter drain-holds), never the stale
+    // live snapshot.
+    let dispatch_config;
+    let config = if flipped_safe(config) {
+        eprintln!(
+            "mode flipped safe mid-cycle ({}): dispatch and filing held this cycle",
+            broker_state.gate().as_str()
+        );
+        let mut flipped = config.clone();
+        flipped.kill_switch = true;
+        dispatch_config = flipped;
+        &dispatch_config
+    } else {
+        config
+    };
+    let executor =
+        match executor_for_dispatch_with_state(config, queue, dry_run, now, broker_state) {
         Ok(executor) => executor,
         Err(e) => {
             if let Some(reason) = crate::error::take_auth_rejection() {
@@ -5253,10 +5361,23 @@ pub fn run_pipeline_once(
     // The submitter fails the run loudly on an auth failure or
     // a failed queue save: a partial report must not fold into an
     // Ok pipeline report with a green exit.
+    let submitter_config;
+    let submitter_config_ref = if flipped_safe(config) {
+        eprintln!(
+            "mode flipped safe mid-cycle ({}): filing held this cycle",
+            broker_state.gate().as_str()
+        );
+        let mut flipped = config.clone();
+        flipped.kill_switch = true;
+        submitter_config = flipped;
+        &submitter_config
+    } else {
+        config
+    };
     let submitter_report = crate::submitter::run_submitter_in_scope(
         &mut *queue,
         &gateway,
-        config,
+        submitter_config_ref,
         submitter_filing_instance.as_deref(),
         dry_run,
         crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()),
@@ -23544,6 +23665,7 @@ pub(crate) mod tests {
             cves: Vec::new(),
             cve_regression_test: None,
             dispatch_run_id: None,
+            mode: None,
         }
     }
 

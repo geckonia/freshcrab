@@ -1443,9 +1443,12 @@ pub(crate) struct InFlightEntry {
 /// worker may be running beside the entry). A live lock is work
 /// in progress even on a pending entry — a filing the submitter
 /// holds the lock for is being filed, not idle — so the lock leg
-/// never reads the phase. The spawn leg stays `in_progress`-only:
-/// a pending entry with a spawn record but no lock is stranded
-/// work, not work in flight. The orphan leg reads every phase:
+/// never reads the phase. The spawn leg reads every phase
+/// too: an escalated entry with an unfinished spawn is an
+/// unresolved worker a restart must not run beside, and only
+/// a proven-finished spawn (cap-stopped, settlement
+/// deferred) is filing evidence, not work in flight. The
+/// orphan leg reads every phase:
 /// an unresolved intent stands whatever the entry status until
 /// reclaim resolves it, and a restart beside a possible orphan
 /// worker is exactly what the gate exists to prevent — except
@@ -1473,8 +1476,8 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
                     since: lock.locked_at.parse::<u64>().unwrap_or(0),
                 });
             }
-        } else if entry.status == "in_progress"
-            && let Some(spawn) = &entry.spawn_record
+        } else if let Some(spawn) = &entry.spawn_record
+            && !spawn.finished
         {
             out.push(InFlightEntry {
                 package: entry.package.clone(),
