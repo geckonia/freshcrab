@@ -910,13 +910,29 @@ fn format_message_slack(event: &NotifyEvent) -> String {
 /// rest — a forge title carrying an escape sequence must not
 /// reach an operator terminal) plus the Unicode separators
 /// U+2028 and U+2029, which Discord/Slack clients also render
-/// as line breaks. A forge-controlled field must not inject
+/// as line breaks, plus the bidi controls (marks U+200E,
+/// U+200F, U+061C; embeddings and overrides U+202A..=U+202E;
+/// isolates U+2066..=U+2069), which reorder rendered text
+/// without being control characters. A forge-controlled
+/// field must not inject
 /// extra lines into the one-line head (or forge a
 /// freshcrab-styled line in the operator channel). The status view
 /// reuses this strip for its rows and warnings.
 pub(crate) fn strip_newlines(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control() && *c != '\u{2028}' && *c != '\u{2029}')
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{61c}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
         .collect()
 }
 
@@ -3306,6 +3322,15 @@ pub(crate) mod tests {
         );
         // A tab is a control as well — it does not survive the strip.
         assert_eq!(strip_newlines("a\tb"), "ab");
+        // Bidi controls are format characters, not controls:
+        // marks, embeddings, overrides, and isolates must not
+        // reorder a forge-controlled field in the operator view.
+        assert_eq!(
+            strip_newlines(
+                "a\u{200e}b\u{200f}c\u{61c}d\u{202a}e\u{202b}f\u{202c}g\u{202d}h\u{202e}i\u{2066}j\u{2067}k\u{2068}l\u{2069}m"
+            ),
+            "abcdefghijklm"
+        );
     }
 
     #[test]
