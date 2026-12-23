@@ -171,6 +171,18 @@ pub trait WorkerRunner {
     /// dispatch logic must never shell the host's podman to
     /// learn that.
     fn stop_spawn(&self, spawn: &SpawnRecord) -> bool;
+
+    /// The backend a dispatch through this runner may spawn
+    /// under, named on the dispatch intent before the
+    /// worker runs (see `UpdateExecutor::spawn_backend`).
+    ///
+    /// Required, never defaulted: a spawning runner that
+    /// omitted the override would record a no-spawn
+    /// intent whose crash orphan resolves by revoke alone
+    /// with the container never stopped. A runner that
+    /// spawns nothing states `None` explicitly; a wrapper
+    /// forwards the wrapped runner's backend.
+    fn spawn_backend(&self) -> Option<crate::config::AgentBackend>;
 }
 
 impl WorkerRunner for Worker<'_> {
@@ -180,6 +192,10 @@ impl WorkerRunner for Worker<'_> {
 
     fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
         Worker::stop_spawn(self, spawn)
+    }
+
+    fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+        Worker::spawn_backend(self)
     }
 }
 
@@ -1080,6 +1096,13 @@ struct OrphanRun<'a> {
     package: &'a str,
     instance: &'a str,
     run_id: &'a str,
+    /// Whether this run may have a live container only a
+    /// container stop can resolve (an opencode dispatch, or
+    /// a recorded container identity): a handover or
+    /// no-spawn run with no recorded identity resolves by
+    /// revoke alone, never on a podman inspect of a
+    /// container that cannot exist.
+    container_bearing: bool,
     container_id: Option<&'a str>,
     container_name: Option<&'a str>,
     handover_path: Option<&'a str>,
@@ -1296,19 +1319,27 @@ impl<'a> Dispatcher<'a> {
     /// The one orphan-resolution authority for the dispatcher:
     /// resolve exactly `run_id` — stop its derived container
     /// (plus the recorded container id and name) through the worker's
-    /// backend-agnostic stop, and revoke its handover file
+    /// backend-agnostic stop when the run may have a
+    /// container, and revoke its handover file
     /// (recorded path and derived path, whichever stand) for
-    /// that run. Confirmed only when both legs confirm: a
-    /// failed kill, a failed revoke, an invalid run id, or a
-    /// handover path that cannot be derived (unresolvable
-    /// data dir, no recorded path) is unresolved and the
-    /// caller keeps that run's record. Both legs are always
-    /// attempted, so a failed kill still signals the watcher.
+    /// that run. A handover or no-spawn run with no recorded
+    /// container identity has no container leg: confirming
+    /// it through podman would park every intent of a
+    /// deployment without podman (the shipped image, a
+    /// handover-only daemon) on a container that cannot
+    /// exist. Confirmed only when every leg the run carries
+    /// confirms: a failed kill, a failed revoke, an invalid
+    /// run id, or a handover path that cannot be derived
+    /// (unresolvable data dir, no recorded path) is
+    /// unresolved and the caller keeps that run's record.
+    /// Both legs are always attempted, so a failed kill
+    /// still signals the watcher.
     fn resolve_orphan_run(&self, queue: &Queue, orphan: OrphanRun<'_>, reason: &str) -> bool {
         let OrphanRun {
             package,
             instance,
             run_id,
+            container_bearing,
             container_id,
             container_name,
             handover_path: recorded_handover_path,
@@ -1349,7 +1380,28 @@ impl<'a> Dispatcher<'a> {
                 stop_record.union_intent_identity(&intent);
             }
         }
-        let stopped = self.worker.stop_spawn(&stop_record);
+        // The union decides the container leg, not the
+        // caller's half alone: a same-run record carrying a
+        // container identity (or an opencode intent beside
+        // a handover spawn) makes the run bearing even when
+        // the caller's record names none. The stop record
+        // itself is no evidence — it is synthesized with the
+        // derived name whatever the run's backend.
+        let container_bearing = container_bearing
+            || container_id.is_some_and(|id| !id.is_empty())
+            || container_name.is_some_and(|name| !name.is_empty())
+            || !extra_container_targets.is_empty()
+            || queue.find_for(package, instance).is_some_and(|entry| {
+                entry
+                    .spawn_record
+                    .as_ref()
+                    .is_some_and(|spawn| spawn.run_id == run_id && spawn.container_bearing())
+                    || entry
+                        .dispatch_intents()
+                        .iter()
+                        .any(|intent| intent.run_id == run_id && intent.container_bearing())
+            });
+        let stopped = !container_bearing || self.worker.stop_spawn(&stop_record);
         // Every path the run may hold its request at:
         // recorded (entry records plus the caller's refused
         // spawn/intent identity) and derived — the same path
@@ -1408,6 +1460,7 @@ impl<'a> Dispatcher<'a> {
                 package: &entry.package,
                 instance: &entry.instance,
                 run_id: &spawn.run_id,
+                container_bearing: spawn.container_bearing(),
                 container_id: spawn.container_id.as_deref(),
                 container_name: spawn.container_name.as_deref(),
                 handover_path: spawn.handover_path.as_deref(),
@@ -2692,6 +2745,7 @@ impl<'a> Dispatcher<'a> {
                                 package: &entry.package,
                                 instance: &entry.instance,
                                 run_id: &run.run_id,
+                                container_bearing: run.container_bearing(),
                                 container_id: run.container_id.as_deref(),
                                 container_name: run.container_name.as_deref(),
                                 handover_path: run.handover_path.as_deref(),
@@ -2764,11 +2818,12 @@ impl<'a> Dispatcher<'a> {
                     continue;
                 }
                 let run_id = crate::handover::new_run_id();
-                if let Err(e) = queue.record_dispatch_intent_for(
+                if let Err(e) = queue.record_dispatch_intent_with_backend_for(
                     &entry.package,
                     &entry.instance,
                     &run_id,
                     dispatched_at,
+                    self.worker.spawn_backend(),
                     self.dry_run,
                 ) {
                     release_reservation(&mut observer, reservation);
@@ -2887,6 +2942,7 @@ impl<'a> Dispatcher<'a> {
                             package: &entry.package,
                             instance: &entry.instance,
                             run_id: &intent.run_id,
+                            container_bearing: intent.container_bearing(),
                             container_id: intent.container_id.as_deref(),
                             container_name: intent.container_name.as_deref(),
                             handover_path: intent.handover_path.as_deref(),
@@ -3340,6 +3396,7 @@ impl<'a> Dispatcher<'a> {
                                 package: &entry.package,
                                 instance: &entry.instance,
                                 run_id: &spawn.run_id,
+                                container_bearing: spawn.container_bearing(),
                                 container_id: spawn.container_id.as_deref(),
                                 container_name: spawn.container_name.as_deref(),
                                 handover_path: spawn.handover_path.as_deref(),
@@ -3378,6 +3435,7 @@ impl<'a> Dispatcher<'a> {
                                 package: &entry.package,
                                 instance: &entry.instance,
                                 run_id: &intent.run_id,
+                                container_bearing: intent.container_bearing(),
                                 container_id: intent.container_id.as_deref(),
                                 container_name: intent.container_name.as_deref(),
                                 handover_path: intent.handover_path.as_deref(),
@@ -3934,6 +3992,11 @@ pub(crate) mod tests {
             // so no orphan stands — never shell host podman.
             true
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
     }
 
     fn config(concurrency: u32, daily_sr_cap: Option<u32>) -> Config {
@@ -4058,6 +4121,11 @@ pub(crate) mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
 
@@ -5289,6 +5357,11 @@ pub(crate) mod tests {
             // Fake confirmer: this runner spawns no container,
             // so no orphan stands — never shell host podman.
             true
+        }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
         }
     }
 
@@ -9376,6 +9449,11 @@ pub(crate) mod tests {
             // stands — never shell host podman.
             true
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
     }
 
     /// A worker that hands the entry to the opencode backend:
@@ -9418,6 +9496,11 @@ pub(crate) mod tests {
                 // stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let report = Dispatcher::new(
@@ -9458,6 +9541,11 @@ pub(crate) mod tests {
             // outcome but spawns no container, so no orphan
             // stands — never shell host podman.
             true
+        }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
         }
     }
 
@@ -9504,6 +9592,11 @@ pub(crate) mod tests {
                 .extend(spawn.container_targets().unwrap_or_default());
             true
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
     }
 
     #[test]
@@ -9535,6 +9628,11 @@ pub(crate) mod tests {
                 // Fake confirmer: this runner spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let path = tmp_path();
@@ -9590,6 +9688,10 @@ pub(crate) mod tests {
         fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
             self.inner.stop_spawn(spawn)
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            self.inner.spawn_backend()
+        }
     }
 
     #[test]
@@ -9609,6 +9711,11 @@ pub(crate) mod tests {
                     .borrow_mut()
                     .extend(spawn.container_targets().unwrap_or_default());
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let path = tmp_path();
@@ -9657,6 +9764,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dispatch_guard_handover_intent_resolves_without_a_container_stop() {
+        // Crash residue from a handover dispatch: the intent
+        // names the muse backend and no container identity,
+        // so no container can stand under the run. The guard
+        // resolves it by revoke alone — a deployment without
+        // podman (the shipped image, a handover-only daemon)
+        // must not park the intent on an inspect that cannot
+        // run. The stop seam fails if called, so a container
+        // leg would keep the intent standing.
+        struct NoContainerWorker {
+            stopped: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl WorkerRunner for NoContainerWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("worker must not run over a standing dispatch intent");
+            }
+            fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+                self.stopped
+                    .borrow_mut()
+                    .extend(spawn.container_targets().unwrap_or_default());
+                false
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
+        }
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .lock_entry_for("foo", "", "crashed-daemon", 1000, &live)
+            .unwrap();
+        queue
+            .record_dispatch_intent_with_backend_for(
+                "foo",
+                "",
+                "orphan-run",
+                1000,
+                Some(crate::config::AgentBackend::Muse),
+                &live,
+            )
+            .unwrap();
+        queue.unlock_entry_for("foo", "", &live).unwrap();
+        queue.save(&live).unwrap();
+        let stopped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = NoContainerWorker {
+            stopped: stopped.clone(),
+        };
+        let report = Dispatcher::new(&worker, &config(1, None), &live, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.dispatched, 0);
+        assert!(
+            stopped.borrow().is_empty(),
+            "handover intent resolved through a container stop: {:?}",
+            stopped.borrow()
+        );
+        assert!(
+            queue.find("foo").unwrap().dispatch_intent.is_none(),
+            "handover orphan revoked: the intent record clears"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn dispatch_guard_failed_stop_keeps_the_dispatch_intent() {
         // The guard's kill is unconfirmed: clearing the intent
         // would orphan a possibly-live worker with no record.
@@ -9668,6 +9851,11 @@ pub(crate) mod tests {
             }
             fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
                 false
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let path = tmp_path();
@@ -9724,6 +9912,11 @@ pub(crate) mod tests {
                     .borrow_mut()
                     .extend(spawn.container_targets().unwrap_or_default());
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dir = crate::test_support::test_tempdir().unwrap();
@@ -9794,6 +9987,11 @@ pub(crate) mod tests {
             fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
@@ -9861,6 +10059,11 @@ pub(crate) mod tests {
                     .borrow_mut()
                     .extend(spawn.container_targets().unwrap_or_default());
                 self.stop_ok
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // The outcome may follow a partial opencode
+                // spawn, so the intent names that backend.
+                Some(crate::config::AgentBackend::Opencode)
             }
         }
         for (planned, stop_ok) in [(false, true), (true, true), (false, false)] {
@@ -9932,6 +10135,11 @@ pub(crate) mod tests {
             fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
                 false
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let path = tmp_path();
         let backup = std::path::Path::new(&path).with_extension("backup");
@@ -9986,6 +10194,9 @@ pub(crate) mod tests {
             }
             fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
                 false
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                Some(crate::config::AgentBackend::Opencode)
             }
         }
         let path = tmp_path();
@@ -10071,6 +10282,11 @@ pub(crate) mod tests {
                     .extend(spawn.container_targets().unwrap_or_default());
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -10129,6 +10345,11 @@ pub(crate) mod tests {
             }
             fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
                 self.0
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         for stop_ok in [true, false] {
@@ -10209,6 +10430,11 @@ pub(crate) mod tests {
                     .borrow_mut()
                     .extend(spawn.container_targets().unwrap_or_default());
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let pair = |queue: &mut Queue, live: &DryRun| {
@@ -10325,6 +10551,11 @@ pub(crate) mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -10377,6 +10608,9 @@ pub(crate) mod tests {
                     .borrow_mut()
                     .extend(spawn.container_targets().unwrap_or_default());
                 true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                Some(crate::config::AgentBackend::Opencode)
             }
         }
         let path = tmp_path();
@@ -10436,6 +10670,11 @@ pub(crate) mod tests {
                 // Fake confirmer: this runner spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let path = tmp_path();
@@ -10526,6 +10765,11 @@ pub(crate) mod tests {
                 // Fake confirmer: this runner spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         for (kind, status, filing) in [
@@ -10675,6 +10919,11 @@ pub(crate) mod tests {
                 // outcome but spawns no container, so no orphan
                 // stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dir = observer_dir();
@@ -11030,6 +11279,11 @@ pub(crate) mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
 
         struct WatchingGate<'a>(&'a crate::api::ApiState);
@@ -11094,6 +11348,11 @@ pub(crate) mod tests {
                 // outcome but spawns no container, so no orphan
                 // stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         // A Started outcome parks the entry in_progress with its
@@ -11369,6 +11628,11 @@ pub(crate) mod tests {
             // Fake confirmer: this stub spawns no container,
             // so no orphan stands — never shell host podman.
             true
+        }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
         }
     }
 
@@ -11676,6 +11940,11 @@ pub(crate) mod tests {
             // so no orphan stands — never shell host podman.
             true
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
     }
 
     #[test]
@@ -11837,6 +12106,11 @@ pub(crate) mod tests {
             // so no orphan stands — never shell host podman.
             true
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
     }
 
     /// A worker that spends the cap slot while it runs: the
@@ -11859,6 +12133,11 @@ pub(crate) mod tests {
             // Fake confirmer: this runner spawns no container,
             // so no orphan stands — never shell host podman.
             true
+        }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
         }
     }
 
@@ -12731,6 +13010,11 @@ pub(crate) mod tests {
             // so no orphan stands — never shell host podman.
             true
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
     }
 
     #[test]
@@ -13173,6 +13457,11 @@ pub(crate) mod tests {
             // Fake confirmer: this runner spawns no container,
             // so no orphan stands — never shell host podman.
             true
+        }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
         }
     }
 

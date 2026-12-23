@@ -1603,6 +1603,25 @@ pub trait UpdateExecutor {
     /// there is no orphan, and dispatch logic must never shell
     /// the host's podman to learn that.
     fn stop_spawn(&self, spawn: &SpawnRecord) -> bool;
+
+    /// The backend a dispatch through this executor may
+    /// spawn under, named on the dispatch intent before the
+    /// worker runs: the intent's resolution stops a
+    /// container only for a run that may have one (see
+    /// `DispatchIntent::backend`).
+    ///
+    /// Required, never defaulted, like `stop_spawn`: a
+    /// spawning executor that omitted the override would
+    /// record a no-spawn intent, and its crash orphan
+    /// would resolve by revoke alone with the container
+    /// never stopped. The spawning executors name their
+    /// resolved backend; an executor that spawns nothing
+    /// (the dry-run fallback, a test stub) states `None`
+    /// explicitly, so its intents resolve by handover
+    /// revoke alone and never need podman to confirm a
+    /// container that cannot exist. A wrapper forwards the
+    /// wrapped executor's backend.
+    fn spawn_backend(&self) -> Option<crate::config::AgentBackend>;
 }
 
 /// The release project a maintenance target's baseline builds
@@ -1999,6 +2018,13 @@ impl UpdateExecutor for DryRunExecutor {
         Ok(Execution::Planned)
     }
 
+    fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+        // The dry-run fallback spawns nothing (live mode
+        // refuses in `execute`): its intent names no
+        // backend and resolves by revoke alone.
+        None
+    }
+
     /// Backend-agnostic orphan stop (see
     /// `UpdateExecutor::stop_spawn`): selection can
     /// fall back to this executor after a crash under
@@ -2224,6 +2250,13 @@ impl<'a> Worker<'a> {
     /// `UpdateExecutor::stop_spawn`).
     pub(crate) fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
         self.executor.stop_spawn(spawn)
+    }
+
+    /// The backend a dispatch through this worker may spawn
+    /// under (see `UpdateExecutor::spawn_backend`): named
+    /// on the dispatch intent before the worker runs.
+    pub(crate) fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+        self.executor.spawn_backend()
     }
 
     /// Escalate with the handoff record for the step that stopped:
@@ -6475,6 +6508,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -6556,6 +6594,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -6631,6 +6674,11 @@ mod tests {
             // Fake confirmer: this stub spawns no container,
             // so no orphan stands — never shell host podman.
             true
+        }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
         }
     }
 
@@ -7284,6 +7332,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7321,6 +7374,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -7400,6 +7458,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         // A completed executor in dry-run mode: the worker takes the
@@ -7612,6 +7675,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7704,6 +7772,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7790,6 +7863,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7848,6 +7926,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -7955,6 +8038,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -8056,6 +8144,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -8378,6 +8471,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -8798,6 +8896,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_foo();
@@ -8897,6 +9000,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -9004,6 +9112,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -9319,6 +9432,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
@@ -9469,6 +9587,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
@@ -9556,6 +9679,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
@@ -9628,6 +9756,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
@@ -9668,6 +9801,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -9712,6 +9850,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -9768,6 +9911,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);
@@ -10106,6 +10254,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         // A completed executor in dry-run mode: the worker takes the
         // Completed arm, the gateway files nothing (Ok(None)), and the
@@ -10201,6 +10354,11 @@ mod tests {
             // Fake confirmer: this stub spawns no container,
             // so no orphan stands — never shell host podman.
             true
+        }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
         }
     }
 
@@ -12770,6 +12928,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
@@ -12915,6 +13078,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let seen = std::rc::Rc::new(std::cell::RefCell::new((None, None)));
         let executor = CapturingExecutor { seen: seen.clone() };
@@ -12975,6 +13143,11 @@ mod tests {
                 // Fake confirmer: this stub spawns no container,
                 // so no orphan stands — never shell host podman.
                 true
+            }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
             }
         }
         let dry = DryRun::new(false);

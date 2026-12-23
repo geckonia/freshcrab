@@ -8059,6 +8059,11 @@ mod tests {
                 // so no orphan stands — never shell host podman.
                 true
             }
+
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                // Spawns nothing: the intent names no backend.
+                None
+            }
         }
         let dry = live();
         let mut queue = test_queue();

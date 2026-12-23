@@ -370,6 +370,21 @@ impl AgentBackend {
     pub fn is_handover(&self) -> bool {
         matches!(self, AgentBackend::Muse | AgentBackend::External)
     }
+
+    /// True for the backends a dispatch may have spawned
+    /// the worker container under: `opencode` itself, and
+    /// `auto`, which may have resolved to it. A record
+    /// naming a container-bearing backend may have the
+    /// derived container standing with no recorded
+    /// identity, so its resolution stops a container;
+    /// handover backends resolve by revoke alone. The one
+    /// bearing classification: record predicates and
+    /// same-run unions read it instead of spelling the
+    /// backend set per site, so a bearing backend can
+    /// never merge down to a revoke-only record.
+    pub fn container_bearing(&self) -> bool {
+        matches!(self, AgentBackend::Opencode | AgentBackend::Auto)
+    }
 }
 
 /// The live-executor agent settings (the `agent:` section of

@@ -1800,6 +1800,19 @@ impl UpdateExecutor for LiveExecutor {
         })
     }
 
+    fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+        // Only a configured opencode agent may spawn the
+        // worker container; an unconfigured or
+        // wrong-backend executor refuses before spawning,
+        // so its intent names no container.
+        match &self.agent {
+            Some(agent) if agent.backend == crate::config::AgentBackend::Opencode => {
+                Some(crate::config::AgentBackend::Opencode)
+            }
+            _ => None,
+        }
+    }
+
     /// Stop the worker container for a spawn that never landed:
     /// with no parked entry tracking it, the detached container
     /// would run to completion uncollected.
@@ -2916,10 +2929,12 @@ mod tests {
 
     #[test]
     fn execute_live_spawn_failure_errors() {
-        // ShortWorkdir, like the other live-spawn tests: the
-        // broker socket binds in the run workdir, and a long
-        // test-temp path exceeds sockaddr_un on macOS, failing
-        // the spawn before the spawner is ever reached.
+        // ShortWorkdir, like the other execute tests that
+        // reach the broker bind: the broker socket binds
+        // directly in the workdir off Linux, and a
+        // test-tempdir path plus the run id exceeds
+        // sockaddr_un there, failing the spawn before the
+        // spawner runs.
         let dir = crate::test_support::ShortWorkdir::new("exec");
         let agent = opencode_agent(dir.path());
         let executor = test_executor(Some(agent), Box::new(FailingSpawner));
@@ -2936,8 +2951,10 @@ mod tests {
         // The brief and context stay behind: inert files, the
         // dispatcher escalates the item and a later leaf
         // reclaims the workdir.
-        let mut entries =
-            crate::test_support::test_tempdir_unowned_entry_names(dir.path()).unwrap();
+        let mut entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         entries.sort();
         assert_eq!(entries.len(), 1);
         let workdir = dir.path().join(&entries[0]);

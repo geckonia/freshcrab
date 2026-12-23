@@ -2178,6 +2178,14 @@ impl HandoverExecutor {
 }
 
 impl UpdateExecutor for HandoverExecutor {
+    fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+        // A handover dispatch spawns no container; the
+        // intent names the handover backend so its
+        // resolution is the revoke alone. An unconfigured
+        // executor refuses live mode and spawns nothing.
+        self.agent.as_ref().map(|_| self.backend)
+    }
+
     fn execute(
         &self,
         plan: &UpdatePlan,
