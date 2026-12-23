@@ -84,25 +84,21 @@ pub fn validate_https_base(raw: &str) -> Result<String, HttpsBaseError> {
     // (`https://@host`) parses with an empty username, and a
     // backslash is a path separator to the parser — each still
     // fails here).
-    // Trailing slashes are stripped before parsing: the prior
-    // normalization collapsed `https://host//` to the bare host,
-    // and the parsed path check below would reject the untrimmed
-    // `//` path before the trim at the end could normalize it.
-    // A slash before a real segment is not trailing, so
-    // `https://host//jira` still parses with a path and fails.
+    // Trailing slashes are stripped first: the prior
+    // normalization collapsed a doubled trailing slash to
+    // the bare host, and the raw-host check below would
+    // otherwise reject the trailing slashes as a path. A
+    // slash before a real segment is not trailing, so it
+    // still fails that check.
     let normalized = trimmed.trim_end_matches('/');
-    let parsed = url::Url::parse(normalized).map_err(|_| HttpsBaseError::NotBareHost)?;
-    if parsed.scheme() != "https"
-        || parsed.host_str().is_none_or(|host| host.is_empty())
-        || (parsed.path() != "/" && !parsed.path().is_empty())
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(HttpsBaseError::NotBareHost);
-    }
+    // The prefix check above fixes the scheme; the parse
+    // rejects an empty or invalid host, port, or bracket; the
+    // raw-host check below rejects the path, query, fragment,
+    // userinfo, whitespace, and backslash spellings the parser
+    // normalizes away.
+    url::Url::parse(normalized).map_err(|_| HttpsBaseError::NotBareHost)?;
     let host = &normalized["https://".len()..];
-    if host.is_empty()
-        || host.contains('_')
+    if host.contains('_')
         || host.contains('@')
         || host.contains(char::is_whitespace)
         || host.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#'))
@@ -151,23 +147,16 @@ pub fn is_http_base(url: &str) -> bool {
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return false;
     }
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
+    // The prefix check above fixes the scheme; the parse
+    // rejects an empty or invalid host or port. Userinfo
+    // always carries an at-sign in the raw authority, and a
+    // query or fragment marker falls to the final
+    // character check.
+    if url::Url::parse(url).is_err() {
         return false;
     }
     let authority = raw_authority(url);
-    if authority.is_empty()
-        || authority.contains('@')
-        || parsed.host_str().is_none_or(|host| host.is_empty())
-    {
-        return false;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
+    if authority.is_empty() || authority.contains('@') {
         return false;
     }
     !url.chars()
@@ -353,6 +342,12 @@ mod tests {
             validate_https_base("https://example.atlassian.net#frag"),
             Err(HttpsBaseError::NotBareHost)
         );
+        // A tab is stripped by the parser, so only the raw
+        // whitespace check rejects it.
+        assert_eq!(
+            validate_https_base("https://example	atlassian.net"),
+            Err(HttpsBaseError::NotBareHost)
+        );
     }
 
     #[test]
@@ -384,7 +379,9 @@ mod tests {
         assert!(!is_http_base("https://"));
         assert!(!is_http_base("ftp://api.example.com"));
         assert!(!is_http_base("https://user@api.example.com"));
+        assert!(!is_http_base("https://:pass@api.example.com"));
         assert!(!is_http_base("https://api.example.com?a=b"));
+        assert!(!is_http_base("https://api.example.com#frag"));
         assert!(!is_http_base("https://api.example.com/a b"));
         assert!(!is_http_base("api.example.com"));
         assert!(!is_http_base("https:///evil"));

@@ -63,10 +63,10 @@ pub fn split_repository(forge: ForgeKind, repository: &str) -> Option<(&str, &st
             {
                 return None;
             }
+            // The guard above rejects a leading or trailing
+            // slash, so both sides of the last slash are
+            // non-empty here.
             let (project, package) = repository.rsplit_once('/')?;
-            if project.is_empty() || package.is_empty() {
-                return None;
-            }
             Some((project, package))
         }
         _ => {
