@@ -6409,6 +6409,156 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dispatch_guard_behind_classification_skipped_fresh_keeps_cursor_on_prefix() {
+        // Gated a, b fill the refill bound (concurrency 2
+        // beside the residue worker: batch 1, fresh
+        // candidates 2), fresh c is classification-skipped
+        // unevaluated, and the cancelling Routine residue
+        // behind c evaluates through the guard. The guard
+        // evaluation must not jump the cursor over c: the
+        // cursor stays on the evaluated prefix end b, so the
+        // next scan rotates c in instead of re-gating a, b
+        // and the residue with c unattempted forever.
+        struct StopFreshGate;
+        impl GateSource for StopFreshGate {
+            fn gate_input(
+                &self,
+                _queue: &Queue,
+                package: &str,
+                _entry: &QueueEntry,
+            ) -> Result<GateInput, GateError> {
+                if package == "held" {
+                    Ok(proceed_input(package))
+                } else {
+                    Ok(GateInput {
+                        outgoing: vec!["obs:1".to_string()],
+                        ..proceed_input(package)
+                    })
+                }
+            }
+
+            fn build_results(
+                &self,
+                _entry: &QueueEntry,
+            ) -> Result<(BuildMatrix, String), GeectlError> {
+                Ok((empty_results(), "foo".to_string()))
+            }
+        }
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        for pkg in ["a", "b", "c"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        let mut held = entry("held", UpdateKind::Routine);
+        held.cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-0".to_string(),
+            generation: 999,
+            phase: crate::queue::CancelPhase::Cancelled,
+            requested_at: 1,
+            reconciled_at: Some(2),
+            updated_at: 2,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(2, None);
+        let dispatcher =
+            Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &StopFreshGate);
+        let first = dispatcher.dispatch(&mut queue, None).unwrap();
+        let packages = |report: &DispatchReport| {
+            report
+                .outcomes
+                .iter()
+                .map(|outcome| outcome.package.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(packages(&first), vec!["a", "b", "held"]);
+        assert_eq!(queue.find("c").unwrap().attempts, 0);
+        assert_eq!(
+            queue.scan_cursor(),
+            Some("b"),
+            "guard evaluation jumped the cursor over the skipped fresh entry"
+        );
+        // The next scan resumes after b and evaluates c; the
+        // rotation then walks on through b and the residue.
+        let second = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(packages(&second), vec!["c", "held", "a"]);
+        assert_eq!(queue.scan_cursor(), Some("a"));
+        let third = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(packages(&third), vec!["b", "c", "held"]);
+        assert_eq!(queue.scan_cursor(), Some("held"));
+    }
+
+    #[test]
+    fn dispatch_guard_behind_bound_walked_routine_keeps_cursor_before_gap() {
+        // 24 scope-rejected Security entries spend the whole
+        // evaluated bound (concurrency 2 beside the residue
+        // worker: batch 1, max_evaluated 24), Routine r1 is
+        // walked past unevaluated, and the cancelling Routine
+        // residue behind it evaluates beside the bound. No
+        // Routine prefix evaluated, so the completed-scan
+        // save has no prefix end to reset to: the guard
+        // evaluation itself must not advance the cursor over
+        // r1.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut cfg = config(2, None);
+        for i in 1..=24 {
+            let pkg = format!("s{i}");
+            cfg.exclusions.push(pkg.clone());
+            queue
+                .add(
+                    entry(&pkg, UpdateKind::Security),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue
+            .add(entry("r1", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-0".to_string(),
+            generation: 999,
+            phase: crate::queue::CancelPhase::Cancelled,
+            requested_at: 1,
+            reconciled_at: Some(2),
+            updated_at: 2,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        for _ in 0..2 {
+            let report = dispatcher.dispatch(&mut queue, None).unwrap();
+            assert_eq!(report.outcomes.len(), 1);
+            assert_eq!(report.outcomes[0].package, "held");
+            assert_eq!(report.outcomes[0].outcome, "skipped");
+            assert_eq!(queue.find("r1").unwrap().attempts, 0);
+            assert_eq!(queue.find("r1").unwrap().status, "pending");
+            assert_eq!(
+                queue.scan_cursor(),
+                None,
+                "guard evaluation jumped the cursor over the bound-walked Routine entry"
+            );
+        }
+    }
+
+    #[test]
     fn dispatch_guard_evaluates_residue_when_no_fresh_slots_free() {
         // A full batch still evaluates one residue entry
         // guard-only: concurrency 1 beside one unfinished
