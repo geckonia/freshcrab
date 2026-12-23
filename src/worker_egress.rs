@@ -48,7 +48,15 @@ pub const EGRESS_LISTEN: &str = "127.0.0.1:18080";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// How long a connection may take to present its headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long one upstream connect attempt may take.
+/// How long resolving one upstream name may take. The
+/// resolver runs on a detached counted thread
+/// (`crate::bounded_net`): past this bound (or the run
+/// deadline, or abandon) the handler fails closed and
+/// releases its connection slot even if getaddrinfo lingers.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The total budget for connecting to a resolved upstream,
+/// shared across every resolved address: each attempt gets
+/// only the time left, never a fresh per-address timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A tunnel with no bytes in either direction for this long is
 /// closed: a stalled peer cannot hold a connection slot for
@@ -68,7 +76,8 @@ const PUMP_POLL: Duration = Duration::from_millis(500);
 const MAX_PROXY_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// One `agent.egress_allowlist` entry: a host (exact,
-/// `*.suffix` wildcard, or public IP literal) and the one
+/// `*.suffix` single-label wildcard, or public IP literal)
+/// and the one
 /// port it may be reached on. An entry naming no port allows
 /// port 443 only; reaching an `http://` upstream takes an
 /// explicit entry such as `host:80`.
@@ -201,9 +210,15 @@ impl EgressAllowEntry {
         }
         match (&self.host, host) {
             (AllowHost::Exact(name), NormalizedHost::Name(candidate)) => name == candidate,
+            // TLS wildcard semantics: exactly one label in
+            // front of the suffix. `*.example.com` matches
+            // `www.example.com`, never the apex and never
+            // `a.b.example.com`; a deeper host needs its own
+            // entry (exact, or `*.b.example.com`).
             (AllowHost::Wildcard(suffix), NormalizedHost::Name(candidate)) => candidate
                 .strip_suffix(suffix.as_str())
-                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.')),
+                .and_then(|prefix| prefix.strip_suffix('.'))
+                .is_some_and(|label| !label.is_empty() && !label.contains('.')),
             (AllowHost::Ip(ip), NormalizedHost::Ip(candidate)) => ip == candidate,
             _ => false,
         }
@@ -397,7 +412,8 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 
 /// Judge one target against the allowlist: the host must be
 /// listed for exactly this port (a `*.suffix` entry matches
-/// subdomains, never the apex), a special-use name is denied
+/// exactly one label in front of the suffix, never the apex
+/// and never a deeper subdomain), a special-use name is denied
 /// even if listed, and an IP literal must be public and
 /// listed exactly.
 pub fn judge(allowlist: &[EgressAllowEntry], host: &str, port: u16) -> Result<(), String> {
@@ -1611,13 +1627,25 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
         respond(&mut stream, 403, "Forbidden", &[]);
         return;
     }
-    let resolved = match (ctx.resolver)(&host, port) {
-        Ok(resolved) => resolved,
-        Err(_) => {
-            respond(&mut stream, 502, "Bad Gateway", &[]);
-            return;
-        }
-    };
+    // Resolution is bounded by the sooner of the resolver
+    // bound and the run deadline, and abandon (the stop flag)
+    // releases the wait promptly: a hung getaddrinfo cannot
+    // hold this connection slot past either. The detached
+    // resolver thread may linger, counted against the
+    // process-wide cap in `crate::bounded_net`.
+    let resolve_deadline = (Instant::now() + RESOLVE_TIMEOUT).min(ctx.deadline);
+    let resolver = Arc::clone(&ctx.resolver);
+    let resolve_host = host.clone();
+    let resolved =
+        match crate::bounded_net::resolve_bounded(&host, resolve_deadline, &ctx.stop, move || {
+            resolver(&resolve_host, port)
+        }) {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                respond(&mut stream, 502, "Bad Gateway", &[]);
+                return;
+            }
+        };
     let addrs = match judge_resolved(&ctx.allowlist, &host, port, resolved) {
         Ok(addrs) => addrs,
         Err(_) => {
@@ -1629,18 +1657,18 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
         respond(&mut stream, 403, "Forbidden", &[]);
         return;
     }
-    let mut upstream = None;
-    for addr in addrs {
-        let timeout = CONNECT_TIMEOUT.min(ctx.remaining());
-        if timeout.is_zero() {
-            break;
-        }
-        if let Ok(connected) = (ctx.connector)(addr, timeout) {
-            upstream = Some(connected);
-            break;
-        }
-    }
-    let Some(mut upstream) = upstream else {
+    // One total connect budget across every resolved
+    // address, capped by the run deadline; the stop flag is
+    // re-checked between attempts.
+    let connect_deadline = (Instant::now() + CONNECT_TIMEOUT).min(ctx.deadline);
+    let connector = Arc::clone(&ctx.connector);
+    let upstream = crate::bounded_net::connect_bounded(
+        &addrs,
+        connect_deadline,
+        &ctx.stop,
+        move |addr, timeout| connector(addr, timeout),
+    );
+    let Ok(mut upstream) = upstream else {
         respond(&mut stream, 502, "Bad Gateway", &[]);
         return;
     };
@@ -2081,9 +2109,11 @@ mod tests {
         // The port is pinned: no entry, no other port.
         assert!(judge(&list, "api.anthropic.com", 80).is_err());
         assert!(judge(&list, "api.anthropic.com", 8443).is_err());
-        // Wildcard matches subdomains at any depth, never the apex.
+        // Wildcard matches exactly one label (TLS semantics),
+        // never the apex and never a deeper subdomain.
         assert!(judge(&list, "www.example.com", 443).is_ok());
-        assert!(judge(&list, "a.b.example.com", 443).is_ok());
+        assert!(judge(&list, "a.b.example.com", 443).is_err());
+        assert!(judge(&list, "a.b.c.example.com", 443).is_err());
         assert!(judge(&list, "example.com", 443).is_err());
         assert!(judge(&list, "badexample.com", 443).is_err());
         assert!(judge(&list, "example.com.evil.com", 443).is_err());
@@ -3133,5 +3163,124 @@ mod proxy_tests {
             .is_err()
         );
         assert!(run_forwarder(&socket, "127.0.0.1:0".parse().unwrap(), TOKEN, &[]).is_err());
+    }
+
+    #[test]
+    fn hanging_resolver_is_cut_at_deadline_and_on_abandon() {
+        // A resolver that hangs must not hold the connection
+        // slot past the run deadline or an abandon: the handler
+        // answers (fail-closed) promptly either way.
+        for abandon_first in [false, true] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let upstream = upstream_echo();
+            let resolver: Resolver = Arc::new(|_, _| {
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(vec![public_ip()])
+            });
+            let connector: Connector =
+                Arc::new(move |_, timeout| TcpStream::connect_timeout(&upstream.addr, timeout));
+            let deadline = if abandon_first {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(400)
+            };
+            let handle = serve_with(
+                dir.path(),
+                "egress-hang-test",
+                parse_allowlist(&["api.example.com".to_string()]).unwrap(),
+                TOKEN.to_string(),
+                deadline,
+                resolver,
+                connector,
+            )
+            .unwrap();
+            let run_id = format!("egress-hang-{}-{abandon_first}", std::process::id());
+            register(&run_id, &handle);
+            let mut client = proxy_client(dir.path());
+            let started = Instant::now();
+            client
+                .write_all(
+                    format!(
+                        "CONNECT api.example.com:443 HTTP/1.1\r\nProxy-Authorization: Bearer {TOKEN}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            if abandon_first {
+                std::thread::sleep(Duration::from_millis(200));
+                abandon(&run_id);
+            }
+            let response = read_until(&mut client, "\r\n\r\n");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "hanging resolver held the slot for {elapsed:?} (abandon_first={abandon_first})"
+            );
+            // Fail closed: never a tunnel.
+            assert!(
+                response.contains(" 403 ") || response.contains(" 502 "),
+                "unexpected status"
+            );
+            abandon(&run_id);
+            handle.stop();
+        }
+    }
+
+    #[test]
+    fn connect_attempts_share_one_total_budget() {
+        // Sequential attempts draw down one total connect
+        // budget: each later attempt gets strictly less time
+        // than the one before, never a fresh full timeout.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let resolved: Vec<IpAddr> = [
+            "93.184.216.34",
+            "93.184.216.35",
+            "93.184.216.36",
+            "93.184.216.37",
+        ]
+        .iter()
+        .map(|ip| ip.parse().unwrap())
+        .collect();
+        let resolver: Resolver = Arc::new(move |_, _| Ok(resolved.clone()));
+        let timeouts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&timeouts);
+        let connector: Connector = Arc::new(move |_, timeout| {
+            recorded.lock().unwrap().push(timeout);
+            std::thread::sleep(Duration::from_millis(120));
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            ))
+        });
+        let handle = serve_with(
+            dir.path(),
+            "egress-connect-budget-test",
+            parse_allowlist(&["api.example.com".to_string()]).unwrap(),
+            TOKEN.to_string(),
+            Duration::from_secs(30),
+            resolver,
+            connector,
+        )
+        .unwrap();
+        let mut client = proxy_client(dir.path());
+        client
+            .write_all(
+                format!(
+                    "CONNECT api.example.com:443 HTTP/1.1\r\nProxy-Authorization: Bearer {TOKEN}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        assert_status(&read_until(&mut client, "\r\n\r\n"), 502);
+        let timeouts = timeouts.lock().unwrap().clone();
+        assert_eq!(timeouts.len(), 4, "every resolved address is tried");
+        assert!(timeouts[0] <= CONNECT_TIMEOUT);
+        for pair in timeouts.windows(2) {
+            assert!(
+                pair[1] + Duration::from_millis(50) < pair[0],
+                "attempt timeouts must draw down one budget: {timeouts:?}"
+            );
+        }
+        handle.stop();
     }
 }
