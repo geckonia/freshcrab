@@ -42,6 +42,7 @@ pub mod forward;
 pub mod forward_check;
 pub mod gate_identity;
 pub(crate) mod gates;
+pub mod grader;
 pub mod handover;
 pub mod http;
 pub mod hygiene;

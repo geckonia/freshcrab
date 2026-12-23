@@ -2507,6 +2507,8 @@ fn held_gate_verdict(entry: &QueueEntry, filing: &PendingFiling) -> String {
         // reads as proven on the operator surface.
         VerdictProof::CleanGo => format!("GREEN/{}", entry.evidence_provenance().label()),
         VerdictProof::GoWithNits => "WAIT-NITS".to_string(),
+        VerdictProof::AttestedGo { .. } => "ATTESTED-GO".to_string(),
+        VerdictProof::UnboundDaemonGo { .. } => "UNBOUND-GO".to_string(),
         VerdictProof::NoGo => "NO-GO".to_string(),
         VerdictProof::NoVerdict | VerdictProof::WrongTree | VerdictProof::UnknownProvenance => {
             "STALE".to_string()
@@ -4643,8 +4645,8 @@ mod tests {
         );
         assert!(entry.record_gate_review_stamped(
             &tree[..12],
-            &"0123456789abcdef".repeat(4),
-            crate::provenance::EvidenceProvenance::Attested
+            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+            crate::provenance::EvidenceProvenance::Proven
         ));
         entry
     }
@@ -4657,22 +4659,6 @@ mod tests {
             "2026-12-09T17:30:00Z".to_string(),
         )
         .expect("grader names the OCR run")
-    }
-
-    fn go_with_nits_verdict(tree: &str) -> OcrVerdict {
-        OcrVerdict::go_with_nits(
-            tree.to_string(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-            vec![OcrFinding {
-                file: "src/status.rs".to_string(),
-                line: 470,
-                evidence: "display-only nit".to_string(),
-                grade: OcrGrade::Nit,
-            }],
-        )
-        .expect("a GO with one nit validates")
     }
 
     fn nogo_verdict(tree: &str) -> OcrVerdict {
@@ -4741,8 +4727,15 @@ mod tests {
         let entry = stamped_entry();
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         let tree = add_held(&mut queue, entry, submit_filing(tree));
+        let entry = queue.find("foo").unwrap().clone();
         queue
-            .record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+            .record_daemon_ocr_verdict(
+                "foo",
+                "",
+                crate::test_support::daemon_go_verdict(&entry),
+                &tree,
+                &live(),
+            )
             .unwrap();
         queue.save(&live()).unwrap();
         drop(queue);
@@ -6557,11 +6550,12 @@ mod tests {
         .into_iter()
         .collect();
         let nits_tree = add_held(&mut queue, nits_entry, nits_filing);
+        let entry = queue.find("bar").unwrap().clone();
         queue
-            .record_ocr_verdict(
+            .record_daemon_ocr_verdict(
                 "bar",
                 "",
-                go_with_nits_verdict(&nits_tree),
+                crate::test_support::daemon_nits_verdict(&entry),
                 &nits_tree,
                 &live(),
             )

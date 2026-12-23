@@ -400,14 +400,17 @@ The same snapshot data is available as `ocr` alongside `item`:
 curl -sS 'http://127.0.0.1:8080/api/item?kind=updater&package=foo' | jq .ocr
 ```
 
-For example, **GO · attested · outstanding nits** on `foo.spec` line 42 means the
-fix loop still has work. **BLOCK** is a NO-GO. Compare the reviewed tree
+For example, **GO · proven · outstanding nits** on `foo.spec` line 42 means the
+fix loop still has work, and **GO · attested · daemon grader required** means
+only a grader-reported verdict is recorded. **BLOCK** is a NO-GO. Compare
+the reviewed tree
 with the pending filing: mismatched findings describe another tree.
 **Unproved · recorded GO** means the stored GO does not establish a
 current review for this filing. Even a matching stored review
 does not authorize filing: the dashboard never rechecks the live tree.
-A bound GO is labelled with its provenance (`GO · attested` for a
-grader-reported verdict); held filings in `status` read
+A bound GO is labelled with its provenance (`GO · proven` for a
+daemon-grader verdict, `GO · attested · daemon grader required` for a
+grader-reported one); held filings in `status` read
 `GREEN/attested` the same way. `attested` means the executor or
 grader reported the evidence and the daemon recorded it without
 independently verifying it; only evidence the daemon verified

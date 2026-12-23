@@ -32,7 +32,8 @@ use crate::discovery::{
 };
 use crate::dispatcher::GateSource;
 use crate::dispatcher::{
-    CollectRouter, DispatchEntryOutcome, DispatchReport, Dispatcher, record_dispatch_outcome,
+    CollectRouter, DispatchEntryOutcome, DispatchReport, Dispatcher, drain_grader_spends,
+    record_dispatch_outcome, reserve_grader_budget,
 };
 use crate::dry_run::DryRun;
 use crate::factory::FACTORY_PROJECT;
@@ -1524,7 +1525,12 @@ fn collect_runs(
                 continue;
             }
         };
+        reserve_grader_budget(worker, observer);
         let outcome = worker.collect(entry, queue, &completion);
+        // Meter the grader spend before routing can abort:
+        // the spend already happened, and the batch-end drain
+        // an abort never reaches would drop it unmetered.
+        drain_grader_spends(worker, observer, dry_run);
         if route_collected_outcome(
             queue,
             &router,
@@ -1555,6 +1561,7 @@ fn collect_runs(
             .map_err(|e| format!("collect: queue save failed: {e}"))?;
         if cleanup && !durable {
             report.save_failed = true;
+            drain_grader_spends(worker, observer, dry_run);
             return Ok(report);
         }
     }
@@ -1577,6 +1584,7 @@ fn collect_runs(
             queue.save(dry_run).map_err(|e| e.to_string())?;
         }
     }
+    drain_grader_spends(worker, observer, dry_run);
     Ok(report)
 }
 
@@ -2300,6 +2308,7 @@ fn collect_handover_entry(
             // let Worker::collect record the verdict and build the
             // ocr-review handoff, exactly like the opencode NO-GO.
             let converted = convert_handover_completion(&completion, verdict, spawn.backend)?;
+            reserve_grader_budget(worker, observer);
             (worker.collect(entry, queue, &converted), Some(converted))
         }
         MuseVerdictMerge::Escalated {
@@ -2327,9 +2336,13 @@ fn collect_handover_entry(
         }
         MuseVerdictMerge::ReadyToFile { verdict } => {
             let converted = convert_handover_completion(&completion, verdict, spawn.backend)?;
+            reserve_grader_budget(worker, observer);
             (worker.collect(entry, queue, &converted), Some(converted))
         }
     };
+    // Meter the grader spend before routing can abort, like
+    // the opencode collect path.
+    drain_grader_spends(worker, observer, dry_run);
     let tokens = (spawn.backend == AgentBackend::External && completion.has_tokens())
         .then(|| completion.to_token_split());
     route_collected_outcome(
@@ -3730,6 +3743,37 @@ pub(crate) fn reconcile_cancellations_only(
     )
 }
 
+/// The daemon grader for this deployment: the configured
+/// agent in a separate worker-image container when the agent
+/// section configures one, unavailable otherwise — a
+/// muse/external-only deployment without container config
+/// refuses live filing instead of falling back to the
+/// worker-attested GO. Test builds grade with the clean
+/// double, like the spec-cleaner seam.
+fn daemon_grader_for(config: &Config) -> Box<dyn crate::grader::DaemonGrader> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let _ = config;
+        Box::new(crate::test_support::CleanGrader)
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        match &config.agent {
+            Some(agent) if agent.grader_configured() => {
+                Box::new(crate::grader::ContainerGrader::new(agent.clone()))
+            }
+            Some(_) => Box::new(crate::grader::UnavailableGrader {
+                reason: "daemon grader unavailable: the agent section configures no opencode worker container (command, model, container_image, workdir_root, egress_allowlist), so no daemon grader can run"
+                    .into(),
+            }),
+            None => Box::new(crate::grader::UnavailableGrader {
+                reason: "daemon grader unavailable: no agent section configures a worker container, so no daemon grader can run"
+                    .into(),
+            }),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_only(
     geectl_http: &geectl::http::UreqClient,
@@ -3780,9 +3824,12 @@ fn collect_only(
         alias,
         None,
     );
+    let grader = daemon_grader_for(config);
     let worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry)
         .with_metrics(metrics)
-        .with_build_cycle_allowlist(config.build_cycle_allowlist.clone());
+        .with_build_cycle_allowlist(config.build_cycle_allowlist.clone())
+        .with_daemon_grader(grader.as_ref())
+        .with_daemon_grader_enabled(gate.may_act());
     queue.reset_sr_reservations();
     let _timer = metrics.timer(STAGE_COLLECT);
     let report = collect_runs(
@@ -3947,9 +3994,13 @@ pub fn run_pipeline_once(
         )
         .with_obs_url(filing_url.clone())
     };
+    let grader = daemon_grader_for(config);
+    let collect_gate = crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled());
     let collect_worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run)
         .with_metrics(metrics)
-        .with_build_cycle_allowlist(config.build_cycle_allowlist.clone());
+        .with_build_cycle_allowlist(config.build_cycle_allowlist.clone())
+        .with_daemon_grader(grader.as_ref())
+        .with_daemon_grader_enabled(collect_gate.may_act());
     queue.retry_scope.clear();
     // The sweep is the caller's, never inferred from the
     // observer: both paths carry a budget observer now, and a
@@ -5056,7 +5107,9 @@ pub fn run_pipeline_once(
     // through the same views.
     let worker = Worker::new(&gateway, executor.as_ref(), &config.home_project, dry_run)
         .with_metrics(metrics)
-        .with_build_cycle_allowlist(config.build_cycle_allowlist.clone());
+        .with_build_cycle_allowlist(config.build_cycle_allowlist.clone())
+        .with_daemon_grader(grader.as_ref())
+        .with_daemon_grader_enabled(collect_gate.may_act());
     // The dispatch gate reads the
     // store's review records plus live OBS reads. The reviewer
     // record is this run's fresh one when discovery produced
@@ -12610,6 +12663,7 @@ mod delta_watch_tests {
             Ok(Execution::Completed(
                 CompletedSteps::all(),
                 go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
+                crate::worker::CompletedEvidence::clean(),
             ))
         }
 
@@ -12695,6 +12749,26 @@ mod delta_watch_tests {
                 format!("{package}.changes"),
             ),
             changelog_target_changes(),
+        );
+        // The devel base listing, keyed apart from the branch
+        // listing: the grader verifies the target snapshot
+        // against it.
+        gateway.source_files_by_key.insert(
+            ("devel:languages:python".to_string(), package.to_string()),
+            std::collections::BTreeMap::from([
+                (
+                    format!("{package}.spec"),
+                    crate::worker::obs_content_md5(&changelog_spec(package, "1.9")),
+                ),
+                (
+                    format!("{package}.changes"),
+                    crate::worker::obs_content_md5(&changelog_target_changes()),
+                ),
+                (
+                    format!("{package}-1.9.tar.gz"),
+                    crate::worker::obs_content_md5("tarball"),
+                ),
+            ]),
         );
     }
 
@@ -24313,7 +24387,11 @@ pub(crate) mod tests {
             _handoff: Option<&HandoffRecord>,
             _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
-            Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            Ok(Execution::Completed(
+                CompletedSteps::all(),
+                test_verdict(),
+                crate::worker::CompletedEvidence::clean(),
+            ))
         }
 
         fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -24400,6 +24478,26 @@ pub(crate) mod tests {
             ),
             changelog_target_changes(),
         );
+        // The update project's listing, keyed apart from the
+        // branch listing: the grader verifies the target
+        // snapshot against it.
+        gateway.source_files_by_key.insert(
+            ("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()),
+            std::collections::BTreeMap::from([
+                (
+                    "foo.spec".to_string(),
+                    crate::worker::obs_content_md5(&changelog_spec("1.9")),
+                ),
+                (
+                    "foo.changes".to_string(),
+                    crate::worker::obs_content_md5(&changelog_target_changes()),
+                ),
+                (
+                    "foo-1.9.tar.gz".to_string(),
+                    crate::worker::obs_content_md5("tarball"),
+                ),
+            ]),
+        );
     }
 
     fn leap_gateway() -> FakeObsGateway {
@@ -24431,7 +24529,8 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
-            rpmcrab_metrics: None,
+            rpmcrab_metrics: Some(crate::test_support::clean_rpmcrab_metrics()),
+            rpmcrab_tool: Some("rpmcrab 0.4.7".to_string()),
             log_tail: vec![],
         }
     }
@@ -25337,7 +25436,8 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model,
-            rpmcrab_metrics: None,
+            rpmcrab_metrics: Some(crate::test_support::clean_rpmcrab_metrics()),
+            rpmcrab_tool: Some("rpmcrab 0.4.7".to_string()),
             log_tail: vec![],
         };
         (dir, queue, dry, workdir, completion, verdict)
@@ -26115,16 +26215,43 @@ pub(crate) mod tests {
         drop(queue);
         settings.action_unit_estimate_input_tokens = 200;
         settings.model_prices.clear();
+        // The daemon grader model stays priced (config
+        // requires it of a configured grader): the fresh
+        // grade reserves and commits the 200-token estimate.
+        settings.model_prices.insert(
+            "test/model".into(),
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 0,
+            },
+        );
         for _ in 0..2 {
             let mut queue = Queue::open(store).unwrap();
             let mut observer = Observer::load(&settings, store, &dry).unwrap();
             muse_collect(&mut queue, &dry, &mut Some(&mut observer));
+            // The metered 150 plus the daemon grader's
+            // committed 200-token estimate, exactly once
+            // across both collects.
             assert_eq!(
                 observer.spent_in_current_month(),
-                (150, 150),
+                (350, 350),
                 "{interruption}"
             );
-            assert_eq!(observer.snapshot().attribution_today[0].input, 150);
+            let rows = observer.snapshot().attribution_today;
+            assert_eq!(
+                rows.iter()
+                    .find(|row| row.step != "daemon-grader")
+                    .expect("worker attribution row")
+                    .input,
+                150
+            );
+            assert_eq!(
+                rows.iter()
+                    .find(|row| row.step == "daemon-grader")
+                    .expect("grader attribution row")
+                    .input,
+                200
+            );
             if interruption == "one-shot" {
                 assert!(queue.find("foo").unwrap().pending_filing.is_some());
             }
@@ -26857,6 +26984,15 @@ pub(crate) mod tests {
                 output_per_million_micros: 5000,
             },
         );
+        // The test grader model, priced like production
+        // config requires of a configured grader.
+        settings.model_prices.insert(
+            "test/model".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
         settings
     }
 
@@ -27098,7 +27234,8 @@ pub(crate) mod tests {
         );
         let reported = crate::api_dto::RpmcrabMetricsDto {
             checks_run: 7,
-            findings_warning: 3,
+            packages_parsed: 1,
+            specfiles_parsed: 1,
             ..Default::default()
         };
         completion.rpmcrab_metrics = Some(reported.clone());
@@ -29232,6 +29369,7 @@ pub(crate) mod tests {
             finished_at: 2000,
             model: None,
             rpmcrab_metrics: None,
+            rpmcrab_tool: None,
             log_tail: vec![],
             verdict: Some(
                 OcrVerdict::no_go(
@@ -29764,6 +29902,7 @@ pub(crate) mod tests {
                 findings_error: 1,
                 ..Default::default()
             }),
+            rpmcrab_tool: Some("rpmcrab 0.4.7".to_string()),
             log_tail: vec![],
         };
         let err = route_and_clear_spawn(
@@ -30041,6 +30180,7 @@ pub(crate) mod tests {
                 checks_run: 1,
                 ..Default::default()
             }),
+            rpmcrab_tool: Some("rpmcrab 0.4.7".to_string()),
             log_tail: vec![],
         };
         let err = route_and_clear_spawn(
@@ -30104,6 +30244,7 @@ pub(crate) mod tests {
             finished_at: 1000,
             model: None,
             rpmcrab_metrics: None,
+            rpmcrab_tool: None,
             log_tail: vec![],
         };
         record_collected_run(Some(&metrics), &completion, &leap_entry(), 3000);
@@ -30151,6 +30292,7 @@ pub(crate) mod tests {
             finished_at: 2000,
             model: None,
             rpmcrab_metrics: None,
+            rpmcrab_tool: None,
             log_tail: vec![],
         };
         record_collected_run(Some(&metrics), &completion, &leap_entry(), 3000);
@@ -32554,7 +32696,8 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
-            rpmcrab_metrics: None,
+            rpmcrab_metrics: Some(crate::test_support::clean_rpmcrab_metrics()),
+            rpmcrab_tool: Some("rpmcrab 0.4.7".to_string()),
             log_tail: vec![],
         };
         write_completion(&workdir2, &completion2);
@@ -32621,6 +32764,289 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(err.contains("routing failed"), "unexpected error: {err}");
         assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Observer settings pricing the test grader model at a
+    /// 100-input / 50-output action-unit estimate (200 micros
+    /// at the test price), optionally token-capped.
+    fn grader_observer_settings(token_cap: Option<u64>) -> ObserverSettings {
+        let mut settings = ObserverSettings {
+            token_cap,
+            action_unit_model: "test/model".to_string(),
+            action_unit_estimate_input_tokens: 100,
+            action_unit_estimate_output_tokens: 50,
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            "test/model".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        settings
+    }
+
+    #[test]
+    fn collect_exhausted_grader_budget_never_launches_the_grader() {
+        // Collect reserves the grader estimate before a fresh
+        // grade, like dispatch: an exhausted budget denies the
+        // fresh grader, the spawner never runs, and nothing
+        // spends or stays reserved. The claim change forces a
+        // fresh grade (the recorded verdict no longer binds
+        // the evidence), so reuse cannot mask the denial.
+        struct CountingGrader {
+            calls: std::cell::Cell<usize>,
+        }
+        impl crate::grader::DaemonGrader for CountingGrader {
+            fn grade(
+                &self,
+                _request: &crate::grader::GraderRequest<'_>,
+            ) -> crate::grader::GradeOutcome {
+                self.calls.set(self.calls.get() + 1);
+                crate::grader::GradeOutcome::not_spawned("counting grader must not run".to_string())
+            }
+            fn model(&self) -> Option<&str> {
+                Some("test/model")
+            }
+        }
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("grader-budget");
+        completion
+            .pending_filing
+            .as_mut()
+            .expect("filing")
+            .description = "Update foo to 2.0, revised claim.".to_string();
+        write_completion(&workdir, &completion);
+        let queue_path = dir.join("queue.json");
+        let settings = grader_observer_settings(Some(10));
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let gateway = leap_gateway();
+        let grader = CountingGrader {
+            calls: std::cell::Cell::new(0),
+        };
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry)
+            .with_daemon_grader(&grader);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
+        )
+        .unwrap();
+        assert_eq!(
+            grader.calls.get(),
+            0,
+            "exhausted budget launched the grader"
+        );
+        assert_eq!(observer.spent_in_current_month(), (0, 0));
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(report.filed, 0);
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_none(),
+            "denied grader still filed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_pre_spawn_grader_failure_releases_the_reservation() {
+        // A fresh grader that fails before spawning (staging,
+        // spawn failure) releases its reservation unspent:
+        // no estimate lands and no hold leaks.
+        struct PreSpawnGrader {
+            calls: std::cell::Cell<usize>,
+        }
+        impl crate::grader::DaemonGrader for PreSpawnGrader {
+            fn grade(
+                &self,
+                _request: &crate::grader::GraderRequest<'_>,
+            ) -> crate::grader::GradeOutcome {
+                self.calls.set(self.calls.get() + 1);
+                crate::grader::GradeOutcome::not_spawned(
+                    "daemon grader container cannot start: podman run failed".to_string(),
+                )
+            }
+            fn model(&self) -> Option<&str> {
+                Some("test/model")
+            }
+        }
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("grader-prespawn");
+        completion
+            .pending_filing
+            .as_mut()
+            .expect("filing")
+            .description = "Update foo to 2.0, revised claim.".to_string();
+        write_completion(&workdir, &completion);
+        let queue_path = dir.join("queue.json");
+        let settings = grader_observer_settings(None);
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let gateway = leap_gateway();
+        let grader = PreSpawnGrader {
+            calls: std::cell::Cell::new(0),
+        };
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry)
+            .with_daemon_grader(&grader);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
+        )
+        .unwrap();
+        assert_eq!(grader.calls.get(), 1, "fresh grader attempted");
+        assert_eq!(
+            observer.spent_in_current_month(),
+            (0, 0),
+            "pre-spawn failure charged the estimate"
+        );
+        assert_eq!(observer.reserved(), (0, 0), "reservation leaked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_routing_failure_records_exactly_one_grader_estimate() {
+        // Grading starts (a spawned run) but a later entry's
+        // routing aborts the collect: the per-entry drain
+        // commits exactly one grader estimate despite the
+        // early exit, and a second collect records no second
+        // estimate for the collected entry.
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("grader-abort");
+        completion
+            .pending_filing
+            .as_mut()
+            .expect("filing")
+            .description = "Update foo to 2.0, revised claim.".to_string();
+        write_completion(&workdir, &completion);
+        // A second, Factory entry whose devel lookup fails
+        // auth: its collect aborts the loop after the first
+        // entry graded and routed (the routing-failure shape).
+        let workdir2 = dir.join("run-2");
+        std::fs::create_dir_all(&workdir2).unwrap();
+        let mut bar = QueueEntry::new(
+            "bar",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        bar.spawn_record = Some(SpawnRecord::new(
+            "run-2",
+            "c2",
+            "c2",
+            workdir2.to_str().unwrap(),
+        ));
+        queue
+            .add(bar, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let verdict2 = OcrVerdict::go(
+            "tree-bar".to_string(),
+            "ocr-run-2".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let completion2 = CompletionFile {
+            run_id: "run-2".to_string(),
+            package: "bar".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "tree-bar".to_string(),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
+            branch_project: "home:scarabeus_iv:branches:bar".to_string(),
+            pending_filing: Some(PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:bar".to_string(),
+                source_packages: vec!["bar".to_string()],
+                target_project: "devel:foo".to_string(),
+                target_releaseproject: None,
+                description: "Update bar to 2.0.".to_string(),
+                changes_entry: "- Update to 2.0.\n".to_string(),
+                cves: vec![],
+                tree: "tree-bar".to_string(),
+                source_revs: Default::default(),
+                gitea_head_sha: None,
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
+            }),
+            verdict: Some(verdict2),
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            rpmcrab_metrics: Some(crate::test_support::clean_rpmcrab_metrics()),
+            rpmcrab_tool: Some("rpmcrab 0.4.7".to_string()),
+            log_tail: vec![],
+        };
+        write_completion(&workdir2, &completion2);
+        let queue_path = dir.join("queue.json");
+        let settings = grader_observer_settings(None);
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let mut gateway = leap_gateway();
+        gateway.devel_project = Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected"));
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        inspector.state("c2", ContainerState::Exited { exit_code: 0 });
+        let err = collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
+        )
+        .unwrap_err();
+        assert!(err.contains("routing failed"), "unexpected error: {err}");
+        // Exactly one estimate: 100 input + 50 output tokens,
+        // 200 micros at the test price; no reservation held.
+        assert_eq!(observer.spent_in_current_month(), (150, 200));
+        assert_eq!(observer.reserved(), (0, 0));
+        // A second collect re-collects only the aborted entry
+        // and records no second grader estimate.
+        drop(queue);
+        let mut reloaded = Queue::open(queue_path.to_str().unwrap()).unwrap();
+        let err = collect_finished_runs(
+            &mut reloaded,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
+        )
+        .unwrap_err();
+        assert!(err.contains("routing failed"), "unexpected error: {err}");
+        assert_eq!(observer.spent_in_current_month(), (150, 200));
+        assert_eq!(observer.reserved(), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

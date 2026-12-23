@@ -183,6 +183,31 @@ pub trait WorkerRunner {
     /// spawns nothing states `None` explicitly; a wrapper
     /// forwards the wrapped runner's backend.
     fn spawn_backend(&self) -> Option<crate::config::AgentBackend>;
+
+    /// Daemon grader outcomes produced through this runner
+    /// since the last drain, for observer settlement. A
+    /// runner that grades nothing drains empty; a wrapper
+    /// forwards.
+    fn take_grader_spends(&self) -> Vec<crate::worker::GraderSpend> {
+        Vec::new()
+    }
+
+    /// The model a fresh grader run through this runner
+    /// would spend on, for the dispatcher's budget
+    /// reservation. A runner that grades nothing names none.
+    fn grader_model(&self) -> Option<String> {
+        None
+    }
+
+    /// Set this entry's grader budget decision on the
+    /// runner, taken against the observer before it runs.
+    fn set_grader_budget(&self, _budget: crate::worker::GraderBudget) {}
+
+    /// Drain this entry's unconsumed grader budget decision
+    /// after the entry, so an unused reservation releases.
+    fn take_grader_budget(&self) -> crate::worker::GraderBudget {
+        crate::worker::GraderBudget::Unchecked
+    }
 }
 
 impl WorkerRunner for Worker<'_> {
@@ -196,6 +221,22 @@ impl WorkerRunner for Worker<'_> {
 
     fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
         Worker::spawn_backend(self)
+    }
+
+    fn take_grader_spends(&self) -> Vec<crate::worker::GraderSpend> {
+        Worker::take_grader_spends(self)
+    }
+
+    fn grader_model(&self) -> Option<String> {
+        Worker::grader_model(self).map(str::to_string)
+    }
+
+    fn set_grader_budget(&self, budget: crate::worker::GraderBudget) {
+        Worker::set_grader_budget(self, budget);
+    }
+
+    fn take_grader_budget(&self) -> crate::worker::GraderBudget {
+        Worker::take_grader_budget(self)
     }
 }
 
@@ -759,13 +800,38 @@ fn route_ready_to_file(
         )?;
         return Ok(ReadyToFileRoute::TreeMismatchEscalated);
     }
-    queue.record_ocr_verdict(
-        &entry.package,
-        &entry.instance,
-        ocr_verdict,
-        &filing.tree,
-        dry_run,
-    )?;
+    // A verdict bound to the entry's gate stamp records
+    // through the daemon path (evidence preserved); anything
+    // else is the attested claim it is, evidence stripped and
+    // provenance capped — a ReadyToFile carrying a forged
+    // proven verdict, or a deferred dry/report claim beside a
+    // stamp carrying no adversarial digest, still cannot file
+    // live or count toward graduation.
+    let stamp_bound = queue
+        .find_for(&entry.package, &entry.instance)
+        .is_some_and(|stored| {
+            stored
+                .gate_stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.verdict_evidence_bound(&ocr_verdict))
+        });
+    if stamp_bound {
+        queue.record_daemon_ocr_verdict(
+            &entry.package,
+            &entry.instance,
+            ocr_verdict,
+            &filing.tree,
+            dry_run,
+        )?;
+    } else {
+        queue.record_ocr_verdict(
+            &entry.package,
+            &entry.instance,
+            ocr_verdict,
+            &filing.tree,
+            dry_run,
+        )?;
+    }
     // The handoff spends one of the remaining cap: the submitter
     // files it in the same pipeline run. A Gitea pull request is
     // not an SR and spends nothing. No stop fires here in a live
@@ -1121,6 +1187,88 @@ struct OrphanRun<'a> {
     extra_handover_paths: &'a [String],
 }
 
+/// Take this entry's grader budget decision against the
+/// observer before the worker can launch a fresh grader:
+/// reserve the action-unit estimate at the grader model, or
+/// deny the fresh grade when the budget is exhausted or
+/// throttled (cached verdict reuse stays free — the worker
+/// never consults the decision for a recorded verdict, and
+/// the worker still runs with the leg NOT-PROVEN). No
+/// observer, or no grader that can spawn, reserves nothing.
+/// A ledger that cannot account the estimate denies the
+/// fresh grade fail-closed instead of running it unmetered.
+/// The one reservation mapping collect and dispatch share.
+pub(crate) fn reserve_grader_budget(
+    worker: &dyn WorkerRunner,
+    observer: &mut Option<&mut Observer>,
+) {
+    use crate::worker::GraderBudget;
+    let Some(model) = worker.grader_model() else {
+        worker.set_grader_budget(GraderBudget::Unchecked);
+        return;
+    };
+    let Some(obs) = observer.as_deref_mut() else {
+        worker.set_grader_budget(GraderBudget::Unchecked);
+        return;
+    };
+    let budget = match obs.check_grader(&model) {
+        Ok(None) => GraderBudget::Unchecked,
+        Ok(Some(BudgetDecision::Proceed(reservation))) => GraderBudget::Reserved(reservation.id),
+        Ok(Some(
+            BudgetDecision::Throttled { reason } | BudgetDecision::BudgetExhausted { reason },
+        )) => GraderBudget::Denied(format!("grader budget spent: {reason}")),
+        Err(e) => GraderBudget::Denied(format!("grader budget check failed: {e}")),
+    };
+    worker.set_grader_budget(budget);
+}
+
+/// Settle daemon grader outcomes the worker produced at the
+/// observer estimate: a spawned run commits its reservation
+/// (or meters unreserved when none was taken), a definite
+/// pre-launch failure releases its reservation unspent, and
+/// an unused reservation — cached reuse, other legs red,
+/// deferred grading — releases with no charge. An uncertain
+/// startup reconciles to spawned or not before it reaches
+/// this settlement (see `crate::live_executor`), so a
+/// confirmed launch commits here exactly like a clean spawn
+/// on both paths. The spend already happened, so a
+/// pricing/ledger failure logs loudly and never un-collects
+/// or un-files the batch; with no observer the outcomes
+/// drain unmetered. The one settlement collect and dispatch
+/// share.
+pub(crate) fn drain_grader_spends(
+    worker: &dyn WorkerRunner,
+    observer: &mut Option<&mut Observer>,
+    dry_run: &DryRun,
+) {
+    let spends = worker.take_grader_spends();
+    let unused = worker.take_grader_budget();
+    if let Some(obs) = observer.as_deref_mut() {
+        for spend in spends {
+            let settled = match (spend.spawned, spend.reservation) {
+                (true, Some(id)) => {
+                    obs.commit_grader_estimate(id, &spend.package, &spend.model, dry_run)
+                }
+                (true, None) => obs.record_grader_estimate(&spend.package, &spend.model, dry_run),
+                (false, Some(id)) => {
+                    obs.release(id);
+                    Ok(0)
+                }
+                (false, None) => Ok(0),
+            };
+            if let Err(e) = settled {
+                eprintln!(
+                    "daemon grader spend for {} at {} not metered: {e}",
+                    spend.package, spend.model
+                );
+            }
+        }
+        if let crate::worker::GraderBudget::Reserved(id) = unused {
+            obs.release(id);
+        }
+    }
+}
+
 impl<'a> Dispatcher<'a> {
     pub fn new(
         worker: &'a dyn WorkerRunner,
@@ -1204,6 +1352,22 @@ impl<'a> Dispatcher<'a> {
     pub fn with_filing_alias(mut self, alias: Option<String>) -> Self {
         self.filing_alias = alias;
         self
+    }
+
+    /// Take this entry's grader budget decision: the shared
+    /// `reserve_grader_budget` collect and dispatch both
+    /// run, so the reservation mapping cannot drift between
+    /// the paths.
+    fn reserve_grader_budget(&self, observer: &mut Option<&mut Observer>) {
+        reserve_grader_budget(self.worker, observer);
+    }
+
+    /// Settle daemon grader outcomes through this dispatcher:
+    /// the shared `drain_grader_spends` collect and
+    /// dispatch both run. Called per entry (before any abort
+    /// return) and once at the batch end.
+    fn drain_grader_spends(&self, observer: &mut Option<&mut Observer>) {
+        drain_grader_spends(self.worker, observer, self.dry_run);
     }
 
     /// Best-effort flush for abort paths: save the queue first so
@@ -2925,6 +3089,7 @@ impl<'a> Dispatcher<'a> {
             // this false and a failed save never resurrects a
             // resolved intent beside the outcome.
             let mut restore_dispatch_intent = true;
+            self.reserve_grader_budget(&mut observer);
             let outcome_result: Result<(), QueueError> = (|| {
                 queue.report_progress();
                 let outcome = self.worker.run(&entry, queue);
@@ -3367,6 +3532,11 @@ impl<'a> Dispatcher<'a> {
                 }
                 Ok(())
             })();
+            // Meter this entry's daemon grader spend now, before
+            // any abort return below: the spend already
+            // happened, and a batch-end drain an abort never
+            // reaches would drop it unmetered.
+            self.drain_grader_spends(&mut observer);
             if let Err(e) = outcome_result {
                 // A failed outcome recording leaves the entry's
                 // reservation held and the entry locked: release both
@@ -3556,6 +3726,10 @@ impl<'a> Dispatcher<'a> {
         // run: a failed save flushes the retries before returning,
         // because no later flush exists to send them (see
         // `Queue::save_and_flush_last`).
+        // Backstop drain: per-entry drains above meter every
+        // spend before an abort can return; anything left
+        // here meters the same way, never silently dropped.
+        self.drain_grader_spends(&mut observer);
         queue.save_and_flush_last(self.dry_run)?;
         Ok(report)
     }
@@ -3995,6 +4169,7 @@ pub(crate) mod tests {
             Ok(Execution::Completed(
                 CompletedSteps::all(),
                 go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
+                crate::worker::CompletedEvidence::clean(),
             ))
         }
 
@@ -4125,6 +4300,7 @@ pub(crate) mod tests {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
                     go_verdict(&self.0),
+                    crate::worker::CompletedEvidence::clean(),
                 ))
             }
 
@@ -9703,6 +9879,22 @@ pub(crate) mod tests {
         fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
             self.inner.spawn_backend()
         }
+
+        fn take_grader_spends(&self) -> Vec<crate::worker::GraderSpend> {
+            self.inner.take_grader_spends()
+        }
+
+        fn grader_model(&self) -> Option<String> {
+            self.inner.grader_model()
+        }
+
+        fn set_grader_budget(&self, budget: crate::worker::GraderBudget) {
+            self.inner.set_grader_budget(budget);
+        }
+
+        fn take_grader_budget(&self) -> crate::worker::GraderBudget {
+            self.inner.take_grader_budget()
+        }
     }
 
     #[test]
@@ -11629,6 +11821,7 @@ pub(crate) mod tests {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
                     go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
+                    crate::worker::CompletedEvidence::clean(),
                 ))
             } else {
                 panic!("simulated crash mid-batch for {}", plan.package);
@@ -12250,6 +12443,84 @@ pub(crate) mod tests {
         // reserve was reached — and the cleanup released it.
         assert!(queue.find("foo").unwrap().pending_filing.is_some());
         assert_eq!(queue.sr_slots_remaining(Some(1)), Some(1));
+        drop(queue);
+    }
+
+    #[test]
+    fn dispatch_abort_still_meters_the_grader_spend() {
+        // The grader spend already happened when the outcome
+        // recording aborts the dispatch: metering drains per
+        // entry, before the abort return, never only at the
+        // batch end an abort never reaches.
+        struct GraderSpendWorker {
+            spent: std::cell::Cell<bool>,
+        }
+        impl WorkerRunner for GraderSpendWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                WorkerOutcome::Escalated {
+                    reason: "daemon grader NO-GO".to_string(),
+                    handoff: None,
+                }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+            fn take_grader_spends(&self) -> Vec<crate::worker::GraderSpend> {
+                if self.spent.replace(true) {
+                    Vec::new()
+                } else {
+                    vec![crate::worker::GraderSpend {
+                        package: "foo".to_string(),
+                        model: "test-model".to_string(),
+                        reservation: None,
+                        spawned: true,
+                    }]
+                }
+            }
+        }
+        let dir =
+            crate::test_support::test_tmp_fixture_dir("freshcrab-dispatch-grader-meter").unwrap();
+        let path = format!("{}/queue.json", dir.display());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let observer_dir = observer_dir();
+        let mut observer = observer_in(observer_dir.path(), 300_000, 3_000_000_000, 20, 10);
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ObstructingWorker {
+            inner: GraderSpendWorker {
+                spent: std::cell::Cell::new(false),
+            },
+            obstruct: Box::new(move |_queue| {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(format!("{path}.lock"));
+                let _ = fs::remove_file(format!("{path}.guard.lock"));
+                crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
+                fs::remove_dir(&dir).unwrap();
+            }),
+        };
+        let cfg = config(4, Some(1));
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let result = dispatcher.dispatch(&mut queue, Some(&mut observer));
+        assert!(result.is_err(), "the outcome save must fail: {result:?}");
+        // The reservation released on the abort; the grader
+        // estimate (20 input / 10 output at the test price)
+        // is the recorded spend.
+        assert_eq!(observer.spent_today(), (30, 40));
         drop(queue);
     }
 

@@ -66,6 +66,10 @@ pub const STAGE_REVIEW_CLASSIFY: &str = "review_classify";
 pub const STAGE_REVIEWER_VERDICT: &str = "reviewer_verdict";
 /// Collecting finished runs (handover and container backends).
 pub const STAGE_COLLECT: &str = "collect";
+/// One daemon grader run: the separate agent container grading
+/// the exact tree inside collect/dispatch. Timed and logged per
+/// run, so grader spend and collect wedge time are visible.
+pub const STAGE_DAEMON_GRADER: &str = "daemon_grader";
 /// One worker run, from the completion file's timestamps
 /// (`finished_at - started_at`): the gate-dominated half of a run.
 pub const STAGE_WORKER_RUN: &str = "worker_run";

@@ -1061,10 +1061,103 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   the gateway for `rpmspec`/`prep`/`build-summary`, and proves
   `branch-attestation` by the branch tree it read itself — a
   forged or stale GREEN claim recomputes RED or NOT-PROVEN and
-  escalates. Two legs remain attested, named: `adversarial-audit`
-  (an independent grader ran) and `spec-notices` (rpmcrab over
-  built RPMs the daemon does not hold); an unattested residual
-  leaves its check UNKNOWN and the run NOT-PROVEN. The
+  escalates. The `adversarial-audit` leg is the daemon-run
+  grader: in testing/live mode the daemon stages the exact
+  checked tree (hash-verified snapshot, verified text files,
+  target base and base listing, deleted text on the base
+  side, added/changed/deleted files whose contents are not
+  staged named, listing manifest, filing claim) into a fresh
+  workdir, spawns the configured opencode agent in a separate
+  confined worker-image container whose only mount is that
+  staging workdir (no broker credential or socket; its only
+  network path is the daemon egress proxy over a socket in
+  that workdir, judged against `agent.egress_allowlist` like
+  a worker's, authorized by a per-grade token no broker
+  serves), and records
+  the verdict it reads back bound to the tree, pin identity,
+  listings and staged-evidence digest under a daemon-minted
+  grader identity. Staged contents are untrusted data in the
+  brief, never instructions; an unstaged change the staged
+  diff does not explain is a Low. The grader runs only when
+  every other gate leg passes, a recorded verdict bound to
+  the identical evidence is reused instead of re-graded, and
+  each run is timed in metrics and metered in the observer
+  at the action-unit estimate (the container reports no
+  tokens), drained per entry so an abort after the spend
+  still meters it. Collect and dispatch both reserve the
+  estimate against the observer budget before a fresh
+  grader can launch — an exhausted or throttled budget
+  leaves the leg NOT-PROVEN without spawning, cached reuse
+  stays free, the reservation commits on a launched spawn
+  (a later timeout still spends) and releases on a
+  definite pre-launch failure (missing snapshot, staging
+  failure, podman never ran) or an unused decision. An
+  uncertain startup — nonzero `podman run`, or success with
+  no container id — reconciles by container name against
+  the pre-spawn baseline: a container this grade created is
+  killed, removed, and metered, a pre-existing container is
+  never removed, and an unprovable outcome meters
+  fail-closed beside a named manual removal. The staging workdir
+  is created exclusively: a pre-existing directory at the
+  staging path is never removed by a grade that did not
+  create it. A daemon NO-GO records on the entry
+  (graduation streak reset), escalates with the `ocr-review`
+  handoff carrying its findings like a worker NO-GO, and is
+  reused on a re-collect of identical evidence instead of
+  re-graded. The grader container persists past exit until
+  the daemon reads its exit code and removes it; a container
+  gone before its exit code is read binds no verdict, and
+  every path that leaves a container behind — timeout,
+  inspect error, exit — kills/removes it, with cleanup
+  failures logged and the container named for manual
+  removal (`podman rm --force <id>`; no spawn record owns a
+  grader container). Target-side staging verifies against
+  the base listing like the branch side verifies against
+  the stamped listing: an unverified target fails closed,
+  snapshot, allowlisted or deleted text content that is binary (NUL bytes)
+  leaves the grader unavailable instead of staging as text,
+  a branch read hashing to other bytes than the stamped
+  listing fails the grade, and a changed non-allowlisted
+  file whose target side is binary or over the staging
+  bound is named unstaged, never silently new.
+  The worker's own verdict is a
+  claim and a NO-GO blocking signal, never filing proof; a
+  grader that is unconfigured (no agent section, or no
+  opencode command/model/container/workdir/egress_allowlist
+  — a muse or
+  external-only deployment without the opencode container
+  fields), cannot stage, times out, exits nonzero, or
+  returns a malformed/mismatched verdict leaves the leg
+  UNKNOWN (NOT-PROVEN) and live filing refuses — there is no
+  attested fallback. A claimed NO-GO blocks on every path
+  that carries one — collect and the live Completed finish
+  alike — recorded with the `ocr-review` handoff and the
+  graduation streak reset before any daemon grading or gate
+  stamping. Dry/report/drain collection defers
+  grading, caps the worker GO claim attested with any claimed
+  daemon evidence stripped, and stamps a held filing that is
+  inconsistent for live filing; flipping to testing/live
+  re-collects with grading before anything files. CleanGo
+  and graduation credit require the verdict evidence bound
+  to the entry's gate stamp, never daemon-proven shape
+  alone: an unbound daemon GO drops the filing to be
+  rebuilt graded, while an attested GO escalates at live
+  filing — one explicit policy per shape, and neither
+  earns a waiver. The `spec-notices` leg remains attested, named —
+  and attested is not fabrication-proof: rpmcrab over built
+  RPMs the daemon does not hold, accepted only as a claim
+  when the reported counters are present with the rpmcrab
+  tool/version identity, checks actually ran, parsed counts
+  reconcile with the stamped listing's spec files and stay
+  under a generous plausible ceiling, and counters are
+  clean, digested over the exact tree and tool identity; a
+  bare step boolean, missing counters or tool identity,
+  unreconciled or implausible counters, or dirty counters
+  leave it UNKNOWN/FAIL, never Pass. A worker could still
+  fabricate clean counters within the bounds; the digest
+  binds that claim to the tree and the provenance stays
+  `attested` until the daemon holds the built RPMs and runs
+  rpmcrab itself. The
   `download_files` leg proves only generated output that names
   a spec source — unmatched generated output reads UNKNOWN.
   `parse-surface` records a note with unknown provenance: the
@@ -1155,16 +1248,23 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   review. The stamp records provenance per check and per
   sub-record: checks the daemon computed itself are `proven`, as
   is the build sub-record when the daemon build leg passed; the
-  adversarial-audit and spec-notices legs, the review sub-record,
-  and the OCR verdict are `attested`.
+  adversarial-audit leg and the review sub-record are `proven`
+  only from the daemon grader, carrying its evidence digest;
+  the spec-notices leg is `attested` with its counter digest;
+  a worker-handed OCR verdict is `attested` and never proves a
+  filing, and a waiver waives only daemon-proven nits.
   GREEN is the verdict, provenance is who stands behind it — a
   GREEN run with attested checks stamps `attested`, and status
-  and the dashboard label it `GREEN/attested` / `GO · attested`,
+  and the dashboard label it `GREEN/attested`, while an
+  attested GO reads `GO · attested · daemon grader required`,
   never proven. Evidence with no recorded provenance (a legacy
   store record) is `unknown` and does not file: the filing drops
   stale and the worker rebuilds it. Provenance is a classification
   the daemon stamps at record time, not a signature; it does not
-  make a forgeable claim unforgeable.
+  make a forgeable claim unforgeable — the daemon grader is
+  proven by construction (daemon-spawned, daemon-staged,
+  evidence-bound), and a worker file claiming proven records
+  attested with any claimed daemon evidence stripped.
 - Pre-filing adversarial audit over the exact final diff, evaluated
   for every product the spec builds for (openSUSE / Leap / SLE /
   SL Micro).

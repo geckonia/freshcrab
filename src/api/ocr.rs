@@ -223,6 +223,12 @@ impl View {
                     entry.evidence_provenance().label()
                 )
             }
+            Some(VerdictProof::AttestedGo { .. }) => {
+                "GO · attested · daemon grader required".to_string()
+            }
+            Some(VerdictProof::UnboundDaemonGo { .. }) => {
+                "GO · unbound daemon verdict · rebuild graded".to_string()
+            }
             _ if source.kind() == OcrVerdictKind::NoGo => "BLOCK".to_string(),
             _ => "Unproved · recorded GO".to_string(),
         };

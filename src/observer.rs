@@ -2661,6 +2661,96 @@ impl Observer {
         ))
     }
 
+    /// Check whether a fresh daemon grader run may start,
+    /// and reserve the action-unit estimate for it at the
+    /// grader model's price: collect and dispatch both take
+    /// this reservation before the worker can launch a fresh
+    /// grader, so an exhausted or throttled budget never
+    /// starts one. The reservation commits on a launched
+    /// spawn (`commit_grader_estimate`, uncertain startups
+    /// reconciled before settlement) and releases on a
+    /// definite pre-launch failure or an unused decision
+    /// (cached verdict reuse is free). A zero estimate meters
+    /// nothing, so it reserves nothing and blocks nothing:
+    /// `None`, and the grade proceeds unreserved.
+    pub fn check_grader(&mut self, model: &str) -> Result<Option<BudgetDecision>, BudgetError> {
+        let estimate = self.action_unit_estimate();
+        if estimate.input == 0 && estimate.output == 0 {
+            return Ok(None);
+        }
+        self.check(BudgetClient::Obs, model, estimate).map(Some)
+    }
+
+    /// Commit a spawned daemon grader run's reservation at
+    /// the action-unit estimate, attributed to the package
+    /// under the `daemon-grader` step at the grader model:
+    /// the container reports no tokens, so the estimate is
+    /// the recorded spend. The ledger spend lands through
+    /// the reservation commit; the attribution row carries
+    /// the same estimate split with zero overshoot, so the
+    /// estimate records exactly once. A zero estimate
+    /// records no spend and no row, and still releases the
+    /// reservation through the commit.
+    pub fn commit_grader_estimate(
+        &mut self,
+        reservation_id: u64,
+        package: &str,
+        model: &str,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
+        let estimate = self.action_unit_estimate();
+        let cost = self.commit(reservation_id, estimate, dry_run)?;
+        if estimate.input != 0 || estimate.output != 0 {
+            self.record_attributed(
+                package,
+                "daemon-grader",
+                "opencode",
+                model,
+                TokenSplit {
+                    input: estimate.input,
+                    output: estimate.output,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                dry_run,
+            )?;
+        }
+        Ok(cost)
+    }
+
+    /// Meter one daemon grader run at the action-unit
+    /// estimate without a prior reservation (no observer
+    /// reservation was taken for the entry): the grader
+    /// container reports no tokens, so the estimate is the
+    /// recorded spend, attributed to the package under the
+    /// `daemon-grader` step at the grader model. A zero
+    /// estimate records nothing (no price, no row); the
+    /// metrics stage still times the run.
+    pub fn record_grader_estimate(
+        &mut self,
+        package: &str,
+        model: &str,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
+        let estimate = self.action_unit_estimate();
+        if estimate.input == 0 && estimate.output == 0 {
+            return Ok(0);
+        }
+        self.record_external_metered(
+            package,
+            "daemon-grader",
+            "opencode",
+            model,
+            TokenSplit {
+                input: estimate.input,
+                output: estimate.output,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            dry_run,
+        )
+    }
+
     /// None means the guarded write lost a race; retry against a fresh ledger.
     fn save_metered_attempt(
         &mut self,

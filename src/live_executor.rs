@@ -226,6 +226,13 @@ pub struct CompletionFile {
     /// run, verbatim, or `null` when rpmcrab reported none.
     #[serde(default)]
     pub rpmcrab_metrics: Option<RpmcrabMetricsDto>,
+    /// The rpmcrab tool identity from the validate run's JSON
+    /// report (`rpmcrab <version>`, from its `program` and
+    /// `version` fields), or `null` when unreported. The
+    /// spec-notices digest binds it: counters without the
+    /// tool that produced them prove nothing.
+    #[serde(default)]
+    pub rpmcrab_tool: Option<String>,
     /// The last 100 lines of the agent's log, as an array of
     /// strings. Longer tails violate the contract.
     pub log_tail: Vec<String>,
@@ -560,6 +567,11 @@ impl CompletionFile {
                 "completion reports rpmcrab metrics without attesting the rpmcrab step".to_string(),
             );
         }
+        if self.rpmcrab_tool.is_some() && !self.steps.rpmcrab {
+            return Err(
+                "completion reports an rpmcrab tool without attesting the rpmcrab step".to_string(),
+            );
+        }
         Ok(())
     }
 }
@@ -610,9 +622,47 @@ pub fn parse_inspect_format(output: &str) -> Result<ContainerState, String> {
     }
 }
 
+/// One container's verified identity beside its state: the
+/// id podman assigned, which distinguishes a pre-existing
+/// container under a name from a same-named successor this
+/// spawn created after the first was removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerIdentity {
+    pub id: String,
+    pub state: ContainerState,
+}
+
+/// Parse the three-field `podman inspect --format` output:
+/// `<id> <running> <exit-code>`, exactly three fields. A pure
+/// function so the shape is pinned by a unit test.
+pub fn parse_inspect_identity_format(output: &str) -> Result<ContainerIdentity, String> {
+    let mut parts = output.split_whitespace();
+    let id = parts
+        .next()
+        .ok_or_else(|| format!("podman inspect printed nothing to parse: {output:?}"))?;
+    let rest: Vec<&str> = parts.collect();
+    if rest.len() != 2 {
+        return Err(format!(
+            "podman inspect printed no state beside the id: {output:?}"
+        ));
+    }
+    Ok(ContainerIdentity {
+        id: id.to_string(),
+        state: parse_inspect_format(&rest.join(" "))?,
+    })
+}
+
 /// The container-inspection seam: podman
 /// in production, a fake in tests.
 pub trait ContainerInspector {
+    /// Inspect a container's verified identity and state:
+    /// `Ok(None)` is gone, an error is podman unable to
+    /// answer. The default cannot answer, which reads as an
+    /// unproven baseline and a fail-closed reconcile — never
+    /// as a missing container.
+    fn inspect_identity(&self, _container_id: &str) -> Result<Option<ContainerIdentity>, String> {
+        Err("container identity inspection unavailable through this inspector".to_string())
+    }
     /// Inspect the container: its state, or an error when podman
     /// itself cannot answer. A missing container reads `Gone`,
     /// never an error — the caller must not mistake a podman
@@ -628,6 +678,13 @@ pub trait ContainerInspector {
     /// with `podman kill --signal KILL`.
     fn kill_force(&self, container_id: &str) -> Result<(), String> {
         self.kill(container_id)
+    }
+    /// Remove a container that persists past exit (the daemon
+    /// grader's: no `--rm`, so its exit code stays readable
+    /// until the daemon removes it). The default is a no-op
+    /// for inspectors whose containers remove themselves.
+    fn remove(&self, _container_id: &str) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -650,6 +707,30 @@ pub(crate) fn reports_missing_container(stderr: &str) -> bool {
 pub struct PodmanInspector;
 
 impl ContainerInspector for PodmanInspector {
+    fn inspect_identity(&self, container_id: &str) -> Result<Option<ContainerIdentity>, String> {
+        let output = std::process::Command::new("podman")
+            .args([
+                "inspect",
+                "--format",
+                "{{.Id}} {{.State.Running}} {{.State.ExitCode}}",
+                container_id,
+            ])
+            .output()
+            .map_err(|e| format!("cannot run podman inspect (failed to start: {e})"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if reports_missing_container(&stderr) {
+                return Ok(None);
+            }
+            return Err(format!(
+                "podman inspect failed ({}): {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+        parse_inspect_identity_format(&String::from_utf8_lossy(&output.stdout)).map(Some)
+    }
+
     fn inspect(&self, container_id: &str) -> Result<ContainerState, String> {
         let output = std::process::Command::new("podman")
             .args([
@@ -680,6 +761,25 @@ impl ContainerInspector for PodmanInspector {
 
     fn kill_force(&self, container_id: &str) -> Result<(), String> {
         podman_kill(container_id, true)
+    }
+
+    fn remove(&self, container_id: &str) -> Result<(), String> {
+        let output = std::process::Command::new("podman")
+            .args(["rm", "--force", container_id])
+            .output()
+            .map_err(|e| format!("cannot run podman rm (failed to start: {e})"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if reports_missing_container(&stderr) {
+                return Ok(());
+            }
+            return Err(format!(
+                "podman rm failed ({}): {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -806,6 +906,31 @@ impl ContainerInspector for StubInspector {
     }
     fn kill(&self, _container_id: &str) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// A [`ContainerInspector`] over a [`ContainerSpawner`]: the
+/// live executor holds only the spawner seam, and the
+/// baseline/reconcile helpers read the inspector seam, so the
+/// worker spawn reconciles through the same code as the
+/// daemon grader instead of a second copy.
+pub(crate) struct SpawnerInspector<'a>(pub &'a dyn ContainerSpawner);
+
+impl ContainerInspector for SpawnerInspector<'_> {
+    fn inspect_identity(&self, container_id: &str) -> Result<Option<ContainerIdentity>, String> {
+        self.0.inspect_container_identity(container_id)
+    }
+    fn inspect(&self, container_id: &str) -> Result<ContainerState, String> {
+        self.0.inspect_container(container_id)
+    }
+    fn kill(&self, container_id: &str) -> Result<(), String> {
+        self.0.kill_container(container_id)
+    }
+    fn kill_force(&self, container_id: &str) -> Result<(), String> {
+        self.0.kill_container_force(container_id)
+    }
+    fn remove(&self, container_id: &str) -> Result<(), String> {
+        self.0.remove_container(container_id)
     }
 }
 
@@ -977,6 +1102,12 @@ pub struct ContainerSpec {
     pub env_materialized: Vec<(String, String)>,
     /// The agent command inside the container.
     pub command: Vec<String>,
+    /// Remove the container on exit (`--rm`). Worker runs
+    /// remove themselves; the daemon grader does not, so its
+    /// exit code stays readable until the daemon removes it
+    /// — a `--rm` grader that exits nonzero after writing a
+    /// verdict would read Gone with the code lost.
+    pub remove_on_exit: bool,
 }
 
 impl std::fmt::Debug for ContainerSpec {
@@ -997,7 +1128,222 @@ impl std::fmt::Debug for ContainerSpec {
                     .collect::<Vec<_>>(),
             )
             .field("command", &self.command)
+            .field("remove_on_exit", &self.remove_on_exit)
             .finish()
+    }
+}
+
+/// How a detached spawn failed, split by what the caller may
+/// conclude about the container: a definite pre-launch failure
+/// spends and leaks nothing, an uncertain startup must be
+/// reconciled against the container name before any budget
+/// reservation releases or any error claims nothing runs, and
+/// a launch without an id is a confirmed spend whose container
+/// the caller cleans up by its verified name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnError {
+    /// Podman never ran (the exec itself failed): no
+    /// container was created.
+    NotLaunched(String),
+    /// `podman run` exited nonzero: the container may have
+    /// been created, and may even have started, before the
+    /// failure. Reconcile by name (see
+    /// [`reconcile_spawn_error`]).
+    Uncertain(String),
+    /// `podman run` succeeded but printed no usable container
+    /// id: the container launched, its id is simply unknown.
+    /// Reconcile and clean up by name; the spend stands.
+    LaunchedWithoutId(String),
+}
+
+impl SpawnError {
+    /// The failure reason, for the caller's error text.
+    pub fn message(&self) -> &str {
+        match self {
+            SpawnError::NotLaunched(message)
+            | SpawnError::Uncertain(message)
+            | SpawnError::LaunchedWithoutId(message) => message,
+        }
+    }
+
+    /// Whether podman's own success confirms the launch, id
+    /// or no id: such a spawn meters even when the container
+    /// is already gone at reconcile time.
+    pub fn launched_confirmed(&self) -> bool {
+        matches!(self, SpawnError::LaunchedWithoutId(_))
+    }
+}
+
+/// Whether the spawn's container name was taken before the
+/// spawn attempt, and by which container: the baseline that
+/// tells a container this spawn created (absent before, or a
+/// different id after) from a pre-existing container the
+/// spawn never owned (same id after — the name conflict
+/// explains the failure, and the container is never removed)
+/// and from an unanswerable baseline (present after may be
+/// either, so it is left in place and named).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpawnBaseline {
+    Absent,
+    Present(String),
+    Unknown,
+}
+
+/// Take the pre-spawn baseline for `container_name`, with
+/// the standing container's id when one stands there. An
+/// inspect error reads `Unknown`, never absent: the spawn
+/// still proceeds (a returned id is verified identity on its
+/// own), and only the uncertain-failure reconcile treats the
+/// baseline as unproven.
+pub(crate) fn spawn_baseline(
+    inspector: &dyn ContainerInspector,
+    container_name: &str,
+) -> SpawnBaseline {
+    match inspector.inspect_identity(container_name) {
+        Ok(None) => SpawnBaseline::Absent,
+        Ok(Some(identity)) => SpawnBaseline::Present(identity.id),
+        Err(_) => SpawnBaseline::Unknown,
+    }
+}
+
+/// One uncertain spawn reconciled against its container name:
+/// whether a launch stands (the spend commits; a definite
+/// no-launch releases), and the note naming the container's
+/// disposition for the caller's error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReconciledSpawn {
+    pub launched: bool,
+    pub note: String,
+}
+
+/// Kill (when it may still run) and remove a container by id
+/// or verified name. `None` is cleaned up — a successful
+/// `podman rm --force` is the stopped confirmation, so a
+/// kill refusal beside it (podman refuses to kill a
+/// non-running container) is not a cleanup failure. `Some`
+/// names the container and the manual removal, logged here
+/// and carried in the caller's error, since no spawn record
+/// owns these containers and a failed removal must never
+/// read as silent litter.
+pub(crate) fn kill_and_remove_container(
+    inspector: &dyn ContainerInspector,
+    container_name: &str,
+    container_id: &str,
+    kill_first: bool,
+) -> Option<String> {
+    let kill_failure = if kill_first {
+        inspector
+            .kill_force(container_id)
+            .err()
+            .map(|e| format!("kill failed: {e}"))
+    } else {
+        None
+    };
+    match inspector.remove(container_id) {
+        Ok(()) => None,
+        Err(e) => {
+            let mut failures: Vec<String> = kill_failure.into_iter().collect();
+            failures.push(format!("remove failed: {e}"));
+            let note = format!(
+                "container {container_name} ({container_id}) cleanup failed ({}); remove it manually (podman rm --force {container_id})",
+                failures.join("; ")
+            );
+            eprintln!("{note}");
+            Some(note)
+        }
+    }
+}
+
+/// Reconcile an uncertain spawn failure against the container
+/// name and its pre-spawn `baseline` (see [`SpawnBaseline`]):
+/// a container absent before and present after, or present
+/// under a different id than the baseline, is this spawn's —
+/// killed, removed, and metered as launched; the same
+/// pre-existing container is left untouched and the failure
+/// reads not-launched (a launch podman itself confirmed
+/// still meters, but removes nothing it did not create); an
+/// unproven baseline or an inspect error leaves any possible
+/// container in place, names it for manual removal, and
+/// meters fail-closed rather than releasing a reservation
+/// beside a container that may still run.
+pub(crate) fn reconcile_spawn_error(
+    inspector: &dyn ContainerInspector,
+    container_name: &str,
+    baseline: SpawnBaseline,
+    error: &SpawnError,
+) -> ReconciledSpawn {
+    if matches!(error, SpawnError::NotLaunched(_)) {
+        return ReconciledSpawn {
+            launched: false,
+            note: format!("no container {container_name} was launched"),
+        };
+    }
+    match inspector.inspect_identity(container_name) {
+        Ok(Some(identity)) => {
+            let pre_existing = match &baseline {
+                SpawnBaseline::Present(id) => *id == identity.id,
+                SpawnBaseline::Absent => false,
+                SpawnBaseline::Unknown => {
+                    let note = format!(
+                        "container {container_name} may be pre-existing or this spawn; left in place, verify and remove it manually (podman rm --force {container_name})"
+                    );
+                    eprintln!("{note}");
+                    return ReconciledSpawn {
+                        launched: true,
+                        note,
+                    };
+                }
+            };
+            if pre_existing {
+                ReconciledSpawn {
+                    launched: error.launched_confirmed(),
+                    note: format!("pre-existing container {container_name} left untouched"),
+                }
+            } else {
+                let kill_first = identity.state == ContainerState::Running;
+                let note = kill_and_remove_container(
+                    inspector,
+                    container_name,
+                    container_name,
+                    kill_first,
+                )
+                .unwrap_or_else(|| format!("container {container_name} killed and removed"));
+                ReconciledSpawn {
+                    launched: true,
+                    note,
+                }
+            }
+        }
+        Ok(None) => ReconciledSpawn {
+            launched: error.launched_confirmed(),
+            note: if error.launched_confirmed() {
+                format!("container {container_name} already gone")
+            } else {
+                format!("no container {container_name} was created")
+            },
+        },
+        Err(e) => {
+            if matches!(baseline, SpawnBaseline::Present(_)) && !error.launched_confirmed() {
+                // The standing pre-existing container explains
+                // the failure; an unanswerable re-inspect does
+                // not turn it into this spawn's spend, and
+                // nothing is removed on a guess.
+                return ReconciledSpawn {
+                    launched: false,
+                    note: format!(
+                        "pre-existing container {container_name} left untouched (re-inspect failed: {e})"
+                    ),
+                };
+            }
+            let note = format!(
+                "container {container_name} state unknown ({e}); it may still run, remove it manually (podman rm --force {container_name})"
+            );
+            eprintln!("{note}");
+            ReconciledSpawn {
+                launched: true,
+                note,
+            }
+        }
     }
 }
 
@@ -1005,10 +1351,35 @@ impl std::fmt::Debug for ContainerSpec {
 /// to podman; tests substitute a fake that records the spec and
 /// returns a canned container id, so no unit test needs podman.
 pub trait ContainerSpawner {
-    /// Spawn the container detached and return its id. Err when
-    /// the container cannot be started (with the reason) — the
-    /// caller escalates the item, never the run.
-    fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, String>;
+    /// Spawn the container detached and return its id. Err
+    /// classifies the failure (see [`SpawnError`]): the caller
+    /// reconciles an uncertain startup by container name
+    /// before escalating the item, never the run.
+    fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, SpawnError>;
+    /// Inspect a container by id or name through the spawner,
+    /// for the pre-spawn baseline and the uncertain-spawn
+    /// reconcile. The default cannot answer, which reads as
+    /// an unproven baseline and a fail-closed reconcile —
+    /// never as a missing container.
+    fn inspect_container(&self, _container_id: &str) -> Result<ContainerState, String> {
+        Err("container inspection unavailable through this spawner".to_string())
+    }
+    /// Inspect a container's verified identity through the
+    /// spawner, for the baseline/reconcile identity compare.
+    /// The default cannot answer (unproven baseline,
+    /// fail-closed reconcile).
+    fn inspect_container_identity(
+        &self,
+        _container_id: &str,
+    ) -> Result<Option<ContainerIdentity>, String> {
+        Err("container identity inspection unavailable through this spawner".to_string())
+    }
+    /// Remove a container by id or verified name (the
+    /// uncertain-spawn reconcile). Required, never defaulted:
+    /// a spawner that cannot remove must say so in its error,
+    /// so no reconcile reports "killed and removed" over a
+    /// container still standing.
+    fn remove_container(&self, container_id: &str) -> Result<(), String>;
     /// Kill the container by id (the reclaim step kills the
     /// recorded container the same way before reclaiming). Err
     /// when podman cannot kill it — the caller treats a missing
@@ -1028,7 +1399,8 @@ pub trait ContainerSpawner {
 }
 
 /// The `podman run` argv for a spec, as a pure function so the
-/// shape is pinned by a unit test: detached, removed on exit,
+/// shape is pinned by a unit test: detached, removed on exit
+/// when the spec asks (worker runs; the grader persists),
 /// named, confined (read-only root filesystem, tmpfs scratch,
 /// `--network=none` — no route out at all), one read-write
 /// workdir mount (the broker and egress proxy sockets live in
@@ -1036,12 +1408,13 @@ pub trait ContainerSpawner {
 /// assignments, then the image and the agent command. No OBS
 /// credential, geectl config, or agent socket mounts: the
 /// broker is the worker's only OBS path and the daemon egress
-/// proxy its only network path.
+/// proxy the only network path, for worker and grader alike.
 pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
-    let mut argv = vec![
-        "run".to_string(),
-        "-d".to_string(),
-        "--rm".to_string(),
+    let mut argv = vec!["run".to_string(), "-d".to_string()];
+    if spec.remove_on_exit {
+        argv.push("--rm".to_string());
+    }
+    argv.extend([
         "--name".to_string(),
         spec.container_name.clone(),
         // Confined: the worker runs as the workdir
@@ -1065,7 +1438,7 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
         format!("--memory={CONTAINER_MEMORY}"),
         "--read-only".to_string(),
-    ];
+    ]);
     for tmpfs in CONTAINER_TMPFS {
         argv.push(format!("--tmpfs={tmpfs}"));
     }
@@ -1121,24 +1494,58 @@ pub fn podman_kill_force_argv(container_id: &str) -> Vec<String> {
 pub struct PodmanSpawner;
 
 impl ContainerSpawner for PodmanSpawner {
-    fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, String> {
-        let output = std::process::Command::new("podman")
+    fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, SpawnError> {
+        // The exec itself failing is the one definite
+        // pre-launch failure: podman never ran, so no
+        // container exists. A nonzero `podman run` may have
+        // created (or started) the container first, and a
+        // successful run with no usable id launched it: both
+        // reconcile by name at the caller.
+        // `spawn()` is the definite boundary: only its error
+        // proves podman never ran. A wait/pipe error after a
+        // successful spawn may sit beside a detached
+        // container, so it reconciles as uncertain.
+        let child = std::process::Command::new("podman")
             .args(podman_run_argv(spec))
             .envs(spec.env_materialized.iter().cloned())
-            .output()
-            .map_err(|e| format!("cannot run podman (failed to start: {e})"))?;
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                SpawnError::NotLaunched(format!("cannot run podman (failed to start: {e})"))
+            })?;
+        let output = child
+            .wait_with_output()
+            .map_err(|e| SpawnError::Uncertain(format!("cannot wait for podman run: {e}")))?;
         if !output.status.success() {
-            return Err(format!(
+            return Err(SpawnError::Uncertain(format!(
                 "podman run failed ({}): {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            )));
         }
         let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if id.is_empty() {
-            return Err("podman run printed no container id".to_string());
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            return Err(SpawnError::LaunchedWithoutId(
+                "podman run printed no container id".to_string(),
+            ));
         }
         Ok(id)
+    }
+
+    fn inspect_container(&self, container_id: &str) -> Result<ContainerState, String> {
+        PodmanInspector.inspect(container_id)
+    }
+
+    fn inspect_container_identity(
+        &self,
+        container_id: &str,
+    ) -> Result<Option<ContainerIdentity>, String> {
+        PodmanInspector.inspect_identity(container_id)
+    }
+
+    fn remove_container(&self, container_id: &str) -> Result<(), String> {
+        PodmanInspector.remove(container_id)
     }
 
     /// Kill the container by id: `podman kill` (the reclaim
@@ -1303,19 +1710,13 @@ impl LiveExecutor {
     /// (`agent.agent`, design §3); absent, the flag is omitted
     /// and the default agent runs.
     fn agent_command(agent: &AgentSettings, run_id: &str) -> Vec<String> {
-        let mut command = vec![
-            "freshcrab".to_string(),
-            "worker-egress-proxy".to_string(),
-            "--socket".to_string(),
-            format!("{WORK_MOUNT}/{}", crate::worker_egress::EGRESS_SOCKET_FILE),
-            "--listen".to_string(),
-            crate::worker_egress::EGRESS_LISTEN.to_string(),
-            "--".to_string(),
+        let mut command = egress_forwarder_prefix();
+        command.extend([
             agent.command.clone(),
             "run".to_string(),
             "--model".to_string(),
             agent.model.clone(),
-        ];
+        ]);
         if let Some(name) = &agent.agent {
             command.push("--agent".to_string());
             command.push(name.clone());
@@ -1384,8 +1785,92 @@ impl LiveExecutor {
             env_values,
             env_materialized,
             command: Self::agent_command(agent, run_id),
+            remove_on_exit: true,
         })
     }
+}
+
+/// The in-container egress forwarder invocation prefix: the
+/// one spelling worker and grader commands share, so neither
+/// container command can drift from the socket/listen shape
+/// the daemon proxy serves. The child command follows `--`.
+fn egress_forwarder_prefix() -> Vec<String> {
+    vec![
+        "freshcrab".to_string(),
+        "worker-egress-proxy".to_string(),
+        "--socket".to_string(),
+        format!("{WORK_MOUNT}/{}", crate::worker_egress::EGRESS_SOCKET_FILE),
+        "--listen".to_string(),
+        crate::worker_egress::EGRESS_LISTEN.to_string(),
+        "--".to_string(),
+    ]
+}
+
+/// The container spec for one daemon grader run (see
+/// `crate::grader`): the same worker image, confinement and
+/// provider-key selection as a worker run, in a separate
+/// container over the daemon-staged evidence workdir — and
+/// deliberately no broker credential or socket: the grader
+/// grades staged evidence, it operates on nothing. Its only
+/// network path is the daemon egress proxy over the staging
+/// workdir socket, judged against `agent.egress_allowlist`
+/// like a worker's, authorized by a per-grade token minted
+/// for this grade alone: the token travels under the
+/// forwarder's token env name, but no broker serves or
+/// registers it, so it authorizes egress and nothing else.
+/// The configured worker agent persona is not carried over:
+/// the grader runs the default agent under its own brief, so
+/// the identity that wrote the diff never grades it.
+pub(crate) fn prepare_grader_spec(
+    agent: &AgentSettings,
+    run_id: &str,
+    workdir: &Path,
+    egress_token: &str,
+) -> Result<ContainerSpec, String> {
+    let env = WorkerEnv::from_process()?;
+    let (env_passthrough, mut env_materialized) = provider_env_selection(&agent.model, &env)?;
+    let env_passthrough: Vec<String> = env_passthrough
+        .into_iter()
+        .filter(|name| env_value_present_and_nonblank(env.get(name)))
+        .collect();
+    // The per-grade egress token travels as a materialized
+    // secret only, like the worker broker token: in the
+    // podman child's environment, passed by name once.
+    env_materialized.push((
+        crate::worker_broker::BROKER_TOKEN_ENV.to_string(),
+        egress_token.to_string(),
+    ));
+    validate_mount_source("the grader workdir", workdir)?;
+    let mut command = egress_forwarder_prefix();
+    command.extend([
+        agent.command.clone(),
+        "run".to_string(),
+        "--model".to_string(),
+        agent.model.clone(),
+        "--format".to_string(),
+        "json".to_string(),
+        "--archived".to_string(),
+        "--session".to_string(),
+        run_id.to_string(),
+        "--file".to_string(),
+        format!("{WORK_MOUNT}/{BRIEF_FILE}"),
+        "Grade the exact tree described in the attached brief, then write the verdict file as specified.".to_string(),
+        "--auto".to_string(),
+    ]);
+    PreparedSpec {
+        image: agent.container_image.clone(),
+        container_name: format!("freshcrab-grader-{run_id}"),
+        env_passthrough,
+        env_values: Vec::new(),
+        env_materialized,
+        command,
+        // The grader container persists past exit: the daemon
+        // reads its exit code, then removes it. A `--rm`
+        // grader exiting nonzero after writing a verdict
+        // would read Gone with the code lost.
+        remove_on_exit: false,
+    }
+    .into_spec(workdir)
 }
 
 /// The provider-key selection split by origin: passthrough
@@ -1412,7 +1897,14 @@ fn provider_env_selection(model: &str, env: &WorkerEnv) -> Result<EnvSelection, 
         let value = env
             .get(&name)
             .and_then(|value| value.to_str())
-            .ok_or_else(|| format!("{name} is not valid UTF-8"))?;
+            // The refusal never names the credential variable:
+            // the error reaches logs and gate-stamp details, and
+            // a credential name beside them is needless exposure
+            // (the model prefix already tells the operator which
+            // variable to fix).
+            .ok_or_else(|| {
+                "the provider credential value in the environment is not valid UTF-8".to_string()
+            })?;
         if value.trim().is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -1431,6 +1923,7 @@ struct PreparedSpec {
     env_values: Vec<(String, String)>,
     env_materialized: Vec<(String, String)>,
     command: Vec<String>,
+    remove_on_exit: bool,
 }
 
 impl PreparedSpec {
@@ -1450,6 +1943,7 @@ impl PreparedSpec {
             env_values: self.env_values,
             env_materialized: self.env_materialized,
             command: self.command,
+            remove_on_exit: self.remove_on_exit,
         })
     }
 }
@@ -1824,18 +2318,38 @@ impl UpdateExecutor for LiveExecutor {
         }
         // Name the run and the workdir in a spawn failure: the
         // bare podman error omits both, while the neighboring
-        // wrappers name theirs.
-        let container_id = self.spawner.spawn_detached(&spec).map_err(|e| {
-            broker.stop();
-            egress.stop();
-            if reports.is_some() {
-                crate::worker_log::unlink(&workdir);
+        // wrappers name theirs. An uncertain startup
+        // reconciles by container name against the pre-spawn
+        // baseline first: a container this spawn created is
+        // killed and removed instead of running unrecorded
+        // behind stopped broker/egress, and a pre-existing
+        // container is never removed.
+        let baseline = spawn_baseline(
+            &SpawnerInspector(self.spawner.as_ref()),
+            &spec.container_name,
+        );
+        let container_id = match self.spawner.spawn_detached(&spec) {
+            Ok(container_id) => container_id,
+            Err(e) => {
+                let reconciled = reconcile_spawn_error(
+                    &SpawnerInspector(self.spawner.as_ref()),
+                    &spec.container_name,
+                    baseline,
+                    &e,
+                );
+                broker.stop();
+                egress.stop();
+                if reports.is_some() {
+                    crate::worker_log::unlink(&workdir);
+                }
+                return Err(format!(
+                    "cannot spawn worker container for run {run_id} (workdir {}): {}; {}",
+                    workdir.display(),
+                    e.message(),
+                    reconciled.note
+                ));
             }
-            format!(
-                "cannot spawn worker container for run {run_id} (workdir {}): {e}",
-                workdir.display()
-            )
-        })?;
+        };
         crate::worker_broker::register(&run_id, &broker);
         crate::worker_egress::register(&run_id, &egress);
         if let Some(socket) = reports {
@@ -1929,7 +2443,7 @@ mod tests {
     use crate::queue::UpdateKind;
     use crate::target::Target;
     use crate::test_support::FakeObsGateway;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     /// A live executor isolated from the operator environment:
@@ -2032,9 +2546,13 @@ mod tests {
     }
 
     impl ContainerSpawner for FakeSpawner {
-        fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, String> {
+        fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, SpawnError> {
             self.spawned.borrow_mut().push(spec.clone());
             Ok(self.id.clone())
+        }
+
+        fn remove_container(&self, _container_id: &str) -> Result<(), String> {
+            Ok(())
         }
 
         fn kill_container(&self, container_id: &str) -> Result<(), String> {
@@ -2053,8 +2571,28 @@ mod tests {
     struct FailingSpawner;
 
     impl ContainerSpawner for FailingSpawner {
-        fn spawn_detached(&self, _spec: &ContainerSpec) -> Result<String, String> {
-            Err("podman run failed (exit status: 125): no such image".to_string())
+        fn spawn_detached(&self, _spec: &ContainerSpec) -> Result<String, SpawnError> {
+            // A nonzero `podman run` is uncertain until the
+            // reconcile: no container stands under the name,
+            // so this failure reads not-launched.
+            Err(SpawnError::Uncertain(
+                "podman run failed (exit status: 125): no such image".to_string(),
+            ))
+        }
+
+        fn inspect_container(&self, _container_id: &str) -> Result<ContainerState, String> {
+            Ok(ContainerState::Gone)
+        }
+
+        fn inspect_container_identity(
+            &self,
+            _container_id: &str,
+        ) -> Result<Option<ContainerIdentity>, String> {
+            Ok(None)
+        }
+
+        fn remove_container(&self, _container_id: &str) -> Result<(), String> {
+            Ok(())
         }
 
         fn kill_container(&self, _container_id: &str) -> Result<(), String> {
@@ -2084,13 +2622,17 @@ mod tests {
     }
 
     impl ContainerSpawner for KillFailingSpawner {
-        fn spawn_detached(&self, _spec: &ContainerSpec) -> Result<String, String> {
+        fn spawn_detached(&self, _spec: &ContainerSpec) -> Result<String, SpawnError> {
             Ok("fake-id".to_string())
         }
 
         fn kill_container(&self, container_id: &str) -> Result<(), String> {
             self.killed.borrow_mut().push(container_id.to_string());
             Err(self.error.clone())
+        }
+
+        fn remove_container(&self, _container_id: &str) -> Result<(), String> {
+            Ok(())
         }
     }
 
@@ -2199,6 +2741,23 @@ mod tests {
             provider_env_selection("anthropic/claude-opus-4-1", &env).unwrap();
         assert!(passthrough.is_empty(), "{passthrough:?}");
         assert!(materialized.is_empty(), "{materialized:?}");
+        // A non-UTF-8 `.env` provider key refuses without
+        // naming the credential variable: the error reaches
+        // logs and gate-stamp details.
+        use std::os::unix::ffi::OsStringExt;
+        let env = WorkerEnv {
+            vars: vec![(
+                "ANTHROPIC_API_KEY".to_string(),
+                std::ffi::OsString::from_vec(vec![0xff]),
+            )],
+            dotenv_names: vec!["ANTHROPIC_API_KEY".to_string()],
+        };
+        let err = provider_env_selection("anthropic/claude-opus-4-1", &env).unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "refusal names the cause");
+        assert!(
+            !err.contains("ANTHROPIC_API_KEY"),
+            "refusal never names the credential variable"
+        );
     }
 
     #[test]
@@ -2220,6 +2779,7 @@ mod tests {
                 "materialized-secret".to_string(),
             )],
             command: vec!["opencode".to_string(), "run".to_string()],
+            remove_on_exit: true,
         };
         let argv = podman_run_argv(&spec);
         assert!(
@@ -2313,6 +2873,7 @@ mod tests {
                 "--model".to_string(),
                 "anthropic/claude-opus-4-1".to_string(),
             ],
+            remove_on_exit: true,
         };
         assert_eq!(
             podman_run_argv(&spec),
@@ -2348,6 +2909,12 @@ mod tests {
             .map(|s| s.to_string())
             .collect::<Vec<_>>()
         );
+        // The grader spec persists past exit: no `--rm`, so
+        // the exit code stays readable until the daemon
+        // removes the container.
+        let mut grader = spec.clone();
+        grader.remove_on_exit = false;
+        assert!(!podman_run_argv(&grader).iter().any(|arg| arg == "--rm"));
     }
 
     #[test]
@@ -2369,6 +2936,7 @@ mod tests {
             )],
             env_materialized: Vec::new(),
             command: vec!["opencode".to_string(), "run".to_string()],
+            remove_on_exit: true,
         };
         assert_eq!(
             podman_run_argv(&spec),
@@ -3041,6 +3609,99 @@ mod tests {
         assert!(spawned.borrow().is_empty());
     }
 
+    /// A spawner whose `podman run` fails uncertainly with
+    /// the container standing under its name at reconcile
+    /// time (absent at the baseline): the execute arm must
+    /// kill and remove it by name instead of leaving it
+    /// running unrecorded.
+    struct UncertainSpawner {
+        name: Rc<RefCell<Option<String>>>,
+        killed: Rc<RefCell<Vec<String>>>,
+        removed: Rc<RefCell<Vec<String>>>,
+        inspects: Rc<Cell<usize>>,
+    }
+
+    impl ContainerSpawner for UncertainSpawner {
+        fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, SpawnError> {
+            *self.name.borrow_mut() = Some(spec.container_name.clone());
+            Err(SpawnError::LaunchedWithoutId(
+                "podman run printed no container id".to_string(),
+            ))
+        }
+        fn inspect_container(&self, _container_id: &str) -> Result<ContainerState, String> {
+            let call = self.inspects.get();
+            self.inspects.set(call + 1);
+            // Baseline absent, reconcile present.
+            Ok(if call == 0 {
+                ContainerState::Gone
+            } else {
+                ContainerState::Running
+            })
+        }
+        fn inspect_container_identity(
+            &self,
+            _container_id: &str,
+        ) -> Result<Option<ContainerIdentity>, String> {
+            let call = self.inspects.get();
+            self.inspects.set(call + 1);
+            // Baseline absent, reconcile present under a new id.
+            Ok(if call == 0 {
+                None
+            } else {
+                Some(ContainerIdentity {
+                    id: "uncertain-container-id".to_string(),
+                    state: ContainerState::Running,
+                })
+            })
+        }
+        fn kill_container(&self, container_id: &str) -> Result<(), String> {
+            self.killed.borrow_mut().push(container_id.to_string());
+            Ok(())
+        }
+        fn kill_container_force(&self, container_id: &str) -> Result<(), String> {
+            self.killed
+                .borrow_mut()
+                .push(format!("force:{container_id}"));
+            Ok(())
+        }
+        fn remove_container(&self, container_id: &str) -> Result<(), String> {
+            self.removed.borrow_mut().push(container_id.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn execute_live_uncertain_spawn_reconciles_the_container() {
+        let dir = crate::test_support::ShortWorkdir::new("exec");
+        let agent = opencode_agent(dir.path());
+        let name = Rc::new(RefCell::new(None));
+        let killed = Rc::new(RefCell::new(Vec::new()));
+        let removed = Rc::new(RefCell::new(Vec::new()));
+        let executor = test_executor(
+            Some(agent),
+            Box::new(UncertainSpawner {
+                name: name.clone(),
+                killed: killed.clone(),
+                removed: removed.clone(),
+                inspects: Rc::new(Cell::new(0)),
+            }),
+        );
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(
+            err.contains("cannot spawn worker container for run"),
+            "{err}"
+        );
+        assert!(err.contains("no container id"), "{err}");
+        let name = name.borrow().clone().expect("spawn attempted");
+        assert_eq!(*killed.borrow(), [format!("force:{name}")]);
+        assert_eq!(*removed.borrow(), [name]);
+    }
+
     #[test]
     fn execute_live_spawn_failure_errors() {
         // ShortWorkdir, like the other execute tests that
@@ -3168,6 +3829,7 @@ mod tests {
             finished_at: 2000,
             model: Some("anthropic/claude-sonnet".to_string()),
             rpmcrab_metrics: None,
+            rpmcrab_tool: None,
             log_tail: vec!["done".to_string()],
         };
         let text = serde_json::to_string(&completion).unwrap();
@@ -3711,6 +4373,25 @@ mod tests {
             parse_inspect_format("true 0  ").unwrap(),
             ContainerState::Running
         );
+        // Identity beside state: the id distinguishes a
+        // pre-existing container from a same-named successor.
+        assert_eq!(
+            parse_inspect_identity_format("abc123 true 0").unwrap(),
+            ContainerIdentity {
+                id: "abc123".to_string(),
+                state: ContainerState::Running,
+            }
+        );
+        assert_eq!(
+            parse_inspect_identity_format("abc123 false 3")
+                .unwrap()
+                .state,
+            ContainerState::Exited { exit_code: 3 }
+        );
+        assert!(parse_inspect_identity_format("abc123").is_err());
+        assert!(parse_inspect_identity_format("abc123 true").is_err());
+        assert!(parse_inspect_identity_format("abc123 true 0 extra").is_err());
+        assert!(parse_inspect_identity_format("").is_err());
     }
 
     #[test]
@@ -3771,6 +4452,7 @@ mod tests {
             finished_at: 2000,
             model: None,
             rpmcrab_metrics: None,
+            rpmcrab_tool: None,
             log_tail: vec![],
         }
     }

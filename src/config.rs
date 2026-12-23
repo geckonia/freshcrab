@@ -445,8 +445,8 @@ pub struct AgentSettings {
     /// the same rule as `muse_claim_window_secs`, for the
     /// external watcher. Default 20 minutes; must be >= 1.
     pub external_claim_window_secs: u64,
-    /// The hosts the worker container may reach
-    /// (`agent.egress_allowlist`): the container runs with no
+    /// The hosts the worker and daemon-grader containers may
+    /// reach (`agent.egress_allowlist`): the containers run with no
     /// network, and the daemon egress proxy allows only these
     /// host/port pairs. Required non-empty for the
     /// container-bearing backends (`opencode`, `auto`), and
@@ -500,6 +500,24 @@ impl AgentSettings {
         // in the spawner instead of refusing cleanly.
         opencode_fields_configured(&self.model, &self.container_image, &self.workdir_root)
             && !self.egress_allowlist.is_empty()
+    }
+
+    /// Whether the daemon grader can run from this section:
+    /// the opencode container shape (egress allowlist
+    /// included: the grader container has no network, so the
+    /// daemon egress proxy is its only path to the model
+    /// provider) plus the `opencode` command itself. The
+    /// grader spec drives the opencode CLI flags, so a
+    /// handover command (`muse`, an external
+    /// watcher) with model/image fields set must not spawn
+    /// as a grader: it would run the wrong CLI in the
+    /// container and wedge or misgrade. A path ending in
+    /// `opencode` names the same command.
+    pub fn grader_configured(&self) -> bool {
+        self.opencode_configured()
+            && std::path::Path::new(self.command.trim())
+                .file_name()
+                .is_some_and(|name| name == "opencode")
     }
 
     /// The claim window for a handover backend: the per-backend
@@ -2256,7 +2274,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     let ui_base_url = validate_ui_base_url(require_string(map, "ui_base_url")?)?;
     validate_jira_built_jql_len(&jira_search, &jira_projects, &jira_assignees)?;
     let observer = require_observer(map)?;
-    let agent = require_agent(map, &observer.model_prices)?;
+    let agent = require_agent(map, &observer)?;
     let packages = validate_packages(require_list(map, "packages")?)?;
     let exclusions = validate_exclusions(require_list(map, "exclusions")?)?;
     let package_overrides = validate_package_overrides(map, &packages, &exclusions)?;
@@ -3699,8 +3717,9 @@ const AGENT_KEYS: &[&str] = &[
 /// at load, so a misconfigured watcher can never collect.
 fn require_agent(
     map: &serde_yaml::Mapping,
-    model_prices: &BTreeMap<String, ModelPrice>,
+    observer: &ObserverSettings,
 ) -> Result<Option<AgentSettings>, ConfigError> {
+    let model_prices = &observer.model_prices;
     let Some(section) = map.get("agent") else {
         return Ok(None);
     };
@@ -3838,8 +3857,9 @@ fn require_agent(
     // The egress allowlist parses on every backend, so a bad
     // entry fails at load even where the list is ignored; the
     // container-bearing backends require it non-empty, because
-    // the worker container has no network and the daemon proxy
-    // is its only egress. A handover backend whose model,
+    // the worker and daemon-grader containers have no network
+    // and the daemon proxy is their only egress. A handover
+    // backend whose model,
     // image, and workdir would otherwise configure the
     // opencode fallback requires it too: without a list the
     // fallback is unavailable, and that loss is explicit at
@@ -3854,7 +3874,7 @@ fn require_agent(
     if egress_allowlist.is_empty() {
         if backend.container_bearing() {
             return Err(ConfigError(
-                "agent egress_allowlist: required when backend is opencode or auto (the worker container has no network; list the model provider and upstream hosts it may reach)"
+                "agent egress_allowlist: required when backend is opencode or auto (the worker and daemon-grader containers have no network; list the model provider and upstream hosts they may reach)"
                     .to_string(),
             ));
         }
@@ -3862,12 +3882,12 @@ fn require_agent(
             && opencode_fields_configured(&model, &container_image, &workdir_root)
         {
             return Err(ConfigError(format!(
-                "agent egress_allowlist: required when backend is {} and model, container_image, and workdir_root configure the opencode fallback (the worker container has no network; list the model provider and upstream hosts it may reach, or remove the fallback fields for a handover-only setup)",
+                "agent egress_allowlist: required when backend is {} and model, container_image, and workdir_root configure the opencode fallback (the worker and daemon-grader containers have no network; list the model provider and upstream hosts they may reach, or remove the fallback fields for a handover-only setup)",
                 backend.as_str()
             )));
         }
     }
-    Ok(Some(AgentSettings {
+    let settings = AgentSettings {
         command,
         model,
         container_image,
@@ -3879,7 +3899,29 @@ fn require_agent(
         muse_claim_window_secs,
         external_claim_window_secs,
         egress_allowlist,
-    }))
+    };
+    // A configured daemon grader reserves and meters a
+    // nonzero estimate at the agent model's price, whatever
+    // the worker backend: a handover backend with the
+    // opencode container fields set grades with that model,
+    // so an unpriced model fails at load instead of denying
+    // every fresh grade at collect time. Both estimates zero
+    // reserves and records nothing (`check_grader` reads
+    // `None`), so no grader price is required then; the
+    // opencode/auto backend price requirement above stands
+    // either way.
+    let estimate_nonzero = observer.action_unit_estimate_input_tokens > 0
+        || observer.action_unit_estimate_output_tokens > 0;
+    if settings.grader_configured()
+        && estimate_nonzero
+        && !model_prices.contains_key(&settings.model)
+    {
+        return Err(ConfigError(format!(
+            "agent model: no price configured for daemon grader model {:?}",
+            settings.model
+        )));
+    }
+    Ok(Some(settings))
 }
 
 /// One configured forge: the forge name and the instance label
@@ -6971,8 +7013,9 @@ mod tests {
     fn agent_egress_allowlist_required_for_container_backends() {
         let base = "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n";
         // opencode (the default) and auto refuse an absent or
-        // empty allowlist: the worker container has no network
-        // and the proxy is its only egress.
+        // empty allowlist: the worker and daemon-grader
+        // containers have no network and the proxy is their
+        // only egress.
         for text in [
             base.to_string(),
             format!("{base}  egress_allowlist:\n"),
@@ -6981,7 +7024,8 @@ mod tests {
             let err = load_config_text(&text).unwrap_err();
             assert!(err.to_string().contains("agent egress_allowlist: required"));
             assert!(
-                err.to_string().contains("auto (the worker container"),
+                err.to_string()
+                    .contains("auto (the worker and daemon-grader containers"),
                 "single-spaced error: {err}"
             );
         }
@@ -7054,8 +7098,10 @@ mod tests {
                     "{backend}: {err}"
                 );
             }
+            // Priced: the fallback fields also configure the
+            // daemon grader under the default opencode command.
             let cfg = load_config_text(&format!(
-                "agent:\n  backend: {backend}\n{grader}  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
+                "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: {backend}\n{grader}  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
             ))
             .unwrap();
             assert!(cfg.agent.as_ref().unwrap().opencode_configured());
@@ -7154,12 +7200,77 @@ mod tests {
                 "model {model:?} must not select the opencode fallback"
             );
         }
-        // A well-shaped model still selects the fallback.
+        // A well-shaped priced model still selects the fallback.
         let cfg = load_config_text(
-            "agent:\n  backend: muse\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: muse\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
         )
         .unwrap();
         assert!(cfg.agent.as_ref().unwrap().opencode_configured());
+    }
+
+    #[test]
+    fn grader_configured_requires_the_opencode_command() {
+        // The grader spec drives opencode CLI flags on the
+        // configured command: a handover command with the
+        // container fields set must not spawn as a grader.
+        let base = "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: muse\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n";
+        // The grader meters a nonzero estimate at the agent
+        // model's price even under a handover backend; both
+        // estimates zero needs no price (pinned in
+        // `grader_price_required_only_for_a_nonzero_estimate`).
+        let unpriced = "agent:\n  backend: muse\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n";
+        let cfg = load_config_text(unpriced).unwrap();
+        assert!(cfg.agent.as_ref().unwrap().grader_configured());
+        let cfg = load_config_text(base).unwrap();
+        assert!(
+            cfg.agent.as_ref().unwrap().grader_configured(),
+            "default command is opencode"
+        );
+        for command in ["/usr/local/bin/opencode", "opencode"] {
+            let cfg = load_config_text(&format!("{base}  command: {command}\n")).unwrap();
+            assert!(cfg.agent.as_ref().unwrap().grader_configured(), "{command}");
+        }
+        for command in ["muse", "external-watcher", "opencode run"] {
+            let cfg = load_config_text(&format!("{base}  command: '{command}'\n")).unwrap();
+            let agent = cfg.agent.as_ref().unwrap();
+            assert!(agent.opencode_configured(), "{command}");
+            assert!(!agent.grader_configured(), "{command}");
+        }
+    }
+
+    #[test]
+    fn grader_price_required_only_for_a_nonzero_estimate() {
+        // Both action-unit estimates zero: `check_grader`
+        // reserves nothing and recording needs no price, so a
+        // handover config whose grader model is unpriced
+        // loads and the grader still configures.
+        let zero = "agent:\n  backend: muse\n  model: grader-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n";
+        let cfg = load_config_text(zero).unwrap();
+        assert!(cfg.agent.as_ref().unwrap().grader_configured());
+        // A nonzero estimate (either side) reserves and
+        // meters at the grader model's price: unpriced fails
+        // at load even though the action-unit model itself
+        // is priced.
+        for estimate in [
+            "  action_unit_estimate_input_tokens: 10\n",
+            "  action_unit_estimate_output_tokens: 10\n",
+        ] {
+            let nonzero = format!(
+                "observer:\n  prices:\n    - action-model=1.00:2.00\n  action_unit_model: action-model\n{estimate}agent:\n  backend: muse\n  model: grader-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
+            );
+            let err = load_config_text(&nonzero).unwrap_err();
+            assert!(err.to_string().contains("daemon grader model"), "{err}");
+        }
+        // The opencode backend's own price requirement is
+        // independent of the estimate: zero estimates do not
+        // waive it.
+        let opencode = "agent:\n  model: grader-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n";
+        let err = load_config_text(opencode).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no price configured for model \"grader-model\""),
+            "{err}"
+        );
     }
 
     #[test]
