@@ -4,7 +4,12 @@
 //! sources, and the future web handlers read these instead of
 //! restating them; the per-list error messages stay with the
 //! callers. Predicates operate on the value as given — callers
-//! trim first, then check, then keep the trimmed form.
+//! trim first, then check, then keep the trimmed form. The
+//! listing-name classification (service-generated plain names,
+//! `_link`/`_aggregate`/`_service` metadata, prebuilt binary
+//! artifacts) lives here too: config load and the daemon gate
+//! legs must agree on which names are metadata, which are
+//! artifacts, and which allowlist entries can exempt anything.
 
 /// The trimmed value, or `None` when the value is empty or
 /// whitespace-only.
@@ -218,6 +223,290 @@ pub fn is_project_key(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// The plain name a service-generated listing entry carries in
+/// the expanded view: `_service:<service>:<file>` is `<file>`.
+/// `None` for a plain committed name or a malformed service
+/// entry with no generated file part.
+pub(crate) fn generated_plain_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("_service:")?;
+    let (_service, file) = rest.split_once(':')?;
+    (!file.is_empty()).then_some(file)
+}
+
+/// The OBS listing metadata names, classified by the expanded
+/// plain name so a committed entry and its service-generated
+/// namesake (`_service:<service>:_link`) agree: `_link` names
+/// linked sources the plain listing does not carry, `_aggregate`
+/// is binary-aggregation metadata in the package itself, and
+/// `_service` is the service definition. None of them is a
+/// judged source file; only `_link` leaves contents unjudged,
+/// and only the `_service` definition stays in the validator
+/// view so generated-source resolution can see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListingMetadata {
+    Link,
+    Aggregate,
+    Service,
+}
+
+pub(crate) fn listing_metadata(name: &str) -> Option<ListingMetadata> {
+    match generated_plain_name(name).unwrap_or(name) {
+        "_link" => Some(ListingMetadata::Link),
+        "_aggregate" => Some(ListingMetadata::Aggregate),
+        "_service" => Some(ListingMetadata::Service),
+        _ => None,
+    }
+}
+
+/// Prebuilt-binary artifact suffixes: compiled code,
+/// binary packages, disk/filesystem/firmware images, and
+/// debug artifacts by extension. The exhaustive test
+/// iterates this table, so an addition here is covered
+/// without a second list to keep in sync.
+pub(crate) const PREBUILT_BINARY_SUFFIXES: &[&str] = &[
+    ".rpm",
+    ".deb",
+    ".apk",
+    ".msi",
+    ".dmg",
+    ".ko",
+    ".o",
+    ".obj",
+    ".a",
+    ".lib",
+    ".so",
+    ".dll",
+    ".exe",
+    ".com",
+    ".sys",
+    ".dylib",
+    ".class",
+    ".jar",
+    ".war",
+    ".ear",
+    ".aar",
+    ".dex",
+    ".pyc",
+    ".pyo",
+    ".wasm",
+    ".node",
+    ".pyd",
+    ".whl",
+    ".egg",
+    ".gem",
+    ".nupkg",
+    ".rlib",
+    ".efi",
+    ".elf",
+    ".bin",
+    ".appimage",
+    ".pkg",
+    ".aab",
+    ".ipa",
+    ".msix",
+    ".appx",
+    ".pdb",
+    ".snap",
+    ".flatpak",
+    ".xpi",
+    ".crx",
+    ".vsix",
+    ".phar",
+    ".ipk",
+    ".xbps",
+    ".squashfs",
+    ".iso",
+    ".img",
+    ".qcow2",
+    ".vmdk",
+    ".mo",
+    ".elc",
+    ".beam",
+    ".luac",
+    ".odex",
+    ".oat",
+    ".vdex",
+    ".dwo",
+    ".dwp",
+    ".dbg",
+    ".lo",
+    ".bc",
+    ".ocx",
+    ".scr",
+    ".cpl",
+    ".tlb",
+    ".bundle",
+    ".fw",
+    ".rom",
+    ".cap",
+    ".gmo",
+    ".qm",
+    ".rcc",
+    ".dtb",
+    ".dtbo",
+    ".vdi",
+    ".vhd",
+    ".vhdx",
+    ".ova",
+    ".jmod",
+    ".msixbundle",
+    ".appxbundle",
+    ".snupkg",
+    ".conda",
+    ".sfs",
+    ".cramfs",
+    ".erofs",
+    ".pch",
+    ".gch",
+    ".uf2",
+    ".eopkg",
+    ".tcz",
+    ".cab",
+    ".cpio",
+    ".wim",
+    ".esd",
+    ".swm",
+    ".msp",
+    ".mst",
+    ".msm",
+    ".winmd",
+    ".drv",
+    ".msixupload",
+    ".appxupload",
+    ".ddeb",
+    ".udeb",
+    ".mpkg",
+    ".apex",
+    ".apks",
+    ".apkm",
+    ".xapk",
+    ".obb",
+    ".cdex",
+    ".hpkg",
+    ".gpkg",
+    ".box",
+    ".nar",
+    ".pyz",
+    ".par",
+    ".pex",
+    ".asar",
+    ".oxt",
+    ".jpi",
+    ".hpi",
+    ".rmeta",
+    ".cwasm",
+    ".qmlc",
+    ".eln",
+    ".ez",
+    ".jimage",
+    ".cmi",
+    ".cmo",
+    ".cmx",
+    ".cma",
+    ".cmxa",
+    ".hi",
+    ".dfu",
+    ".itb",
+    ".wic",
+    ".swu",
+    ".raucb",
+    ".jffs2",
+    ".ubi",
+    ".ubifs",
+    ".ext4",
+    ".qcow",
+    ".sparseimage",
+];
+
+/// Compression/archive wrapper suffixes stripped while
+/// judging an artifact name, every stage judged (a bare
+/// cab/cpio archive is itself an artifact, so both also
+/// appear in `PREBUILT_BINARY_SUFFIXES`). The exhaustive
+/// test iterates this table like the suffix table.
+pub(crate) const ARTIFACT_WRAPPER_SUFFIXES: &[&str] = &[
+    ".gz",
+    ".xz",
+    ".bz2",
+    ".bz",
+    ".zst",
+    ".zip",
+    ".7z",
+    ".tgz",
+    ".tbz2",
+    ".tbz",
+    ".txz",
+    ".tar",
+    ".tar.zstd",
+    ".tzst",
+    ".rar",
+    ".lzma",
+    ".br",
+    ".zstd",
+    ".lz4",
+    ".z",
+    ".lzo",
+    ".lzop",
+    ".lz",
+    ".sz",
+    ".cpio",
+    ".cab",
+    ".arj",
+    ".taz",
+    ".tlz",
+    ".lha",
+    ".lzh",
+    ".ace",
+    ".zpaq",
+];
+
+/// Whether a listing name is a prebuilt binary artifact: a
+/// compiled-code or binary-package suffix, matched
+/// case-insensitively, plus versioned shared libraries
+/// (`libfoo.so.1`). Bound: mainstream compiled code, binary
+/// packages, disk/filesystem/firmware images, and debug
+/// artifacts by extension. Deliberately excluded as ambiguous
+/// or text: source archives (`.crate`), text descriptors
+/// (`.flatpakref`, `.appinstaller`, `.ovf`), text-encoded
+/// firmware (`.hex`), script installers (`.run`, `.shar`),
+/// signatures, fonts, and media assets. Source archives,
+/// patches, and text are not artifacts; their contents are
+/// not listing evidence.
+pub(crate) fn is_prebuilt_binary_artifact(name: &str) -> bool {
+    // A compressed artifact is still an artifact: strip
+    // wrapper suffixes, judging every stage.
+    let lower = name.to_ascii_lowercase();
+    let mut unwrapped = lower.as_str();
+    loop {
+        if PREBUILT_BINARY_SUFFIXES
+            .iter()
+            .any(|suffix| unwrapped.ends_with(suffix))
+        {
+            return true;
+        }
+        let stripped = ARTIFACT_WRAPPER_SUFFIXES
+            .iter()
+            .find_map(|wrapper| unwrapped.strip_suffix(wrapper));
+        match stripped {
+            Some(inner) => unwrapped = inner,
+            None => break,
+        }
+    }
+    // Versioned shared library: `.so.`/`.dylib.` followed by a
+    // version tail starting with a digit.
+    [".so.", ".dylib."].iter().any(|marker| {
+        unwrapped.rsplit_once(marker).is_some_and(|(_, version)| {
+            // Anchored version tail: digits and dots, optional
+            // single letter (`1a`); `1.bak` is a lookalike.
+            let tail = version
+                .strip_suffix(|c: char| c.is_ascii_alphabetic())
+                .unwrap_or(version);
+            !tail.is_empty()
+                && tail.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+    })
 }
 
 #[cfg(test)]
