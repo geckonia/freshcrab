@@ -57,6 +57,12 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The total budget for connecting to a resolved upstream,
 /// shared across every resolved address: each attempt gets
 /// only the time left, never a fresh per-address timeout.
+/// An attempt already in flight when the run is abandoned
+/// (or its deadline passes) runs to the end of the budget
+/// remaining when it started, so its connection slot frees
+/// at that attempt's end; nothing is delivered after it —
+/// the handler re-checks expiry before writing the CONNECT
+/// 200 or the forwarded head.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A tunnel with no bytes in either direction for this long is
 /// closed: a stalled peer cannot hold a connection slot for
@@ -1234,6 +1240,15 @@ fn pump_both<C: PumpStream, U: PumpStream>(
             return;
         }
     };
+    // Leftover bytes are delivery too: if the stop flag or
+    // the deadline landed before the pump starts, they never
+    // reach the upstream.
+    if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+        upstream_write.shutdown_write();
+        client_read.shutdown_write();
+        let _ = upstream_to_client.join();
+        return;
+    }
     let mut limiter = framing.map(FramedBody::new);
     if !initial.is_empty() {
         upstream_write.set_pump_timeouts();
@@ -1672,6 +1687,18 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
         respond(&mut stream, 502, "Bad Gateway", &[]);
         return;
     };
+    // The attempt in flight when abandon (or the run
+    // deadline) landed can still succeed: re-check expiry
+    // before delivering anything, so neither the CONNECT
+    // 200 nor the forwarded plain-HTTP head — and no
+    // leftover client bytes behind them — reach either side
+    // after abandon. The slot frees here, at the attempt's
+    // end.
+    if ctx.expired() {
+        drop(upstream);
+        respond(&mut stream, 403, "Forbidden", &[]);
+        return;
+    }
     match &forward_head {
         None => {
             let head = "HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -1964,6 +1991,12 @@ fn forward_connection(
         }
     };
     upstream.set_pump_timeouts();
+    // The child may have exited while connecting: deliver
+    // no head (and, through the pump's own guard, no
+    // leftover bytes) after the stop lands.
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
     if upstream.write_all(head.as_bytes()).is_err() {
         respond(&mut client, 502, "Bad Gateway", &[]);
         return;
@@ -3220,6 +3253,114 @@ mod proxy_tests {
             assert!(
                 response.contains(" 403 ") || response.contains(" 502 "),
                 "unexpected status"
+            );
+            abandon(&run_id);
+            handle.stop();
+        }
+    }
+
+    #[test]
+    fn abandon_or_deadline_during_connect_delivers_nothing() {
+        // The connect attempt is still in flight when the run
+        // is abandoned (or its deadline passes) and then
+        // succeeds: the handler must not write the CONNECT 200
+        // or the plain-HTTP head, and no leftover client bytes
+        // may reach the upstream. The in-flight attempt itself
+        // is bounded by the remaining connect budget; delivery
+        // after it is what this pins.
+        for (case, plain_http, abandon_first) in [
+            ("connect-abandon", false, true),
+            ("http-abandon", true, true),
+            ("connect-deadline", false, false),
+        ] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let upstream_addr = listener.local_addr().unwrap();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&received);
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => {
+                                recorded.lock().unwrap().extend_from_slice(&buf[..read]);
+                            }
+                        }
+                    }
+                }
+            });
+            let resolver: Resolver = Arc::new(|_, _| Ok(vec![public_ip()]));
+            let connect_started = Arc::new(AtomicBool::new(false));
+            let started_flag = Arc::clone(&connect_started);
+            let connector: Connector = Arc::new(move |_, timeout| {
+                started_flag.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(600));
+                TcpStream::connect_timeout(&upstream_addr, timeout)
+            });
+            let deadline = if abandon_first {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(300)
+            };
+            // Plain HTTP judges port 80, CONNECT port 443: the
+            // entry pins the port each case actually uses.
+            let entry = if plain_http {
+                "api.example.com:80"
+            } else {
+                "api.example.com"
+            };
+            let handle = serve_with(
+                dir.path(),
+                "egress-connect-abandon-test",
+                parse_allowlist(&[entry.to_string()]).unwrap(),
+                TOKEN.to_string(),
+                deadline,
+                resolver,
+                connector,
+            )
+            .unwrap();
+            let run_id = format!("egress-connect-{case}-{}", std::process::id());
+            register(&run_id, &handle);
+            let mut client = proxy_client(dir.path());
+            let request = if plain_http {
+                format!(
+                    "GET http://api.example.com/ HTTP/1.1\r\nHost: api.example.com\r\nProxy-Authorization: Bearer {TOKEN}\r\nContent-Length: 4\r\n\r\nbody"
+                )
+            } else {
+                format!(
+                    "CONNECT api.example.com:443 HTTP/1.1\r\nProxy-Authorization: Bearer {TOKEN}\r\n\r\nping"
+                )
+            };
+            client.write_all(request.as_bytes()).unwrap();
+            // Abandon only once the connect attempt is in
+            // flight, so the stop lands during connect, not
+            // during resolve.
+            let wait_started = Instant::now();
+            while !connect_started.load(Ordering::SeqCst) {
+                assert!(
+                    wait_started.elapsed() < Duration::from_secs(5),
+                    "connect never started ({case})"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if abandon_first {
+                abandon(&run_id);
+            }
+            let response = read_to_end(&mut client);
+            assert_status(&response, 403);
+            assert!(
+                !response.contains(" 200 "),
+                "no tunnel/head after abandon or deadline ({case})"
+            );
+            // Give any wrongly forwarded bytes a chance to land
+            // before asserting the upstream saw nothing.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                received.lock().unwrap().is_empty(),
+                "upstream received bytes after abandon or deadline ({case})"
             );
             abandon(&run_id);
             handle.stop();

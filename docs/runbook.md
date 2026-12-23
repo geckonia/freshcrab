@@ -1975,8 +1975,10 @@ every upstream host the worker may fetch from, redirect
 targets included — the proxy judges each connection on
 its own host, so a `github.com` tarball fetch also needs
 `codeload.github.com` and a release-asset fetch needs
-`objects.githubusercontent.com` (covered by
-`*.githubusercontent.com`); the `config.yaml` example
+`objects.githubusercontent.com` or
+`release-assets.githubusercontent.com` (both covered by
+`*.githubusercontent.com`; an exact-host list needs both
+named); the `config.yaml` example
 lists a working GitHub set. Entries are exact hosts,
 `*.suffix` wildcards (exactly one label, TLS semantics:
 `*.example.com` allows `www.example.com`, never the apex

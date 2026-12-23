@@ -195,9 +195,13 @@ review_follow_up_stage: false
 # The list must name every host a fetch touches, redirect
 # targets included: a github.com tarball redirects to
 # codeload.github.com and a release asset to
-# objects.githubusercontent.com, and an unlisted redirect
-# target is refused like any other unlisted host. Listing
-# a host trusts it with whatever the worker sends, and
+# objects.githubusercontent.com or
+# release-assets.githubusercontent.com (the example's
+# *.githubusercontent.com wildcard covers both asset
+# hosts; an exact-host list needs both named), and an
+# unlisted redirect target is refused like any other
+# unlisted host. Listing a host trusts it with whatever
+# the worker sends, and
 # CONNECT also trusts co-tenants on its resolved IP
 # (shared hosting / CDN). The agent image must carry a
 # freshcrab binary with the worker-egress-proxy
