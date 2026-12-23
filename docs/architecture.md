@@ -1198,8 +1198,9 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   update plus release projects for maintenance,
   source RPMs off the surface, a previous package
   confirmed absent from some declared arches judged on
-  the arches it carries, fail-closed on unread
-  evidence; a soname removed legitimately with no
+  the arches it carries, a candidate settled arch with
+  no installed binaries partial evidence reading
+  Unknown, fail-closed on unread evidence; a soname removed legitimately with no
   successor and no version bump passes only when the
   package's `soname_removal_allow:` override names that
   exact soname, qualifiers as judged — the entry exempts

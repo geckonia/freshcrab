@@ -9922,8 +9922,10 @@ fn build_cells_for(
 /// alone and do not block, but a skipped duplicate beside a
 /// retained cell of the same identity is contradictory
 /// evidence and conflicts unknown, under the shared
-/// duplicate discipline the bounded-wait judge reads
-/// ([`dedupe_candidate_cells`]).
+/// duplicate discipline the bounded-wait judge reads on the
+/// candidate side ([`dedupe_candidate_cells`]); on the
+/// previous side a skipped duplicate vanishes, so it never
+/// erases a proven baseline.
 #[cfg(test)]
 fn classify_build(cells: &[BuildCell]) -> String {
     classify_build_parity(cells, &[])
@@ -9974,11 +9976,12 @@ fn classify_build_parity(cells: &[BuildCell], previous: &[BuildCell]) -> String 
 /// alone vanishes, and a skipped duplicate beside a
 /// retained cell of the same identity conflicts Unknown the
 /// same way, so classify never reads all_green where the
-/// parity judge defers Pending on the same matrix. The
-/// previous-version side already reads conflicting
-/// duplicates as unknown; the candidate side shares the
-/// rule in both parity and raw modes. A third duplicate
-/// never flips the cell back.
+/// parity judge defers Pending on the same matrix.
+/// Retained conflicting duplicates read unknown on the
+/// previous-version side too, but its skipped duplicates
+/// vanish there ([`classify_build_cells`]): the conflict
+/// is candidate-side discipline, in both parity and raw
+/// modes. A third duplicate never flips the cell back.
 fn dedupe_candidate_cells(cells: &[BuildCell]) -> Vec<BuildCell> {
     dedupe_duplicate_cells(
         cells.to_vec(),
@@ -10020,6 +10023,15 @@ fn classify_build_cells(cells: &[BuildCell], previous: Option<&[BuildCell]>) -> 
     let mut previous_states: std::collections::HashMap<(String, String, String), CellBuildState> =
         std::collections::HashMap::new();
     for cell in previous.unwrap_or(&[]) {
+        // Baseline side: a skipped cell vanishes, beside
+        // retained evidence too, so a skipped duplicate
+        // never erases a proven previous green or broken
+        // into unknown — the skipped-duplicate conflict is
+        // candidate-side discipline, as in the bounded-wait
+        // judge.
+        if cell_carries_no_evidence(&cell.repository_code, &cell.code) {
+            continue;
+        }
         let key = cell_key(&cell.project, &cell.repository, &cell.arch, &cell.flavor);
         let state = cell_state(cell);
         match previous_states.get(&key) {
@@ -35296,6 +35308,101 @@ mod tests {
         ];
         assert_eq!(classify_build_raw(&candidate), "unknown");
         assert!(dedupe_candidate_cells(&candidate).is_empty());
+    }
+
+    #[test]
+    fn build_classify_disabled_repository_distinct_identity_and_previous_skipped() {
+        fn cell(repository: &str, arch: &str, code: &str) -> BuildCell {
+            BuildCell {
+                project: "home:alice:branches:foo".to_string(),
+                repository: repository.to_string(),
+                arch: arch.to_string(),
+                flavor: String::new(),
+                code: code.to_string(),
+                dirty: false,
+                repository_code: "published".to_string(),
+            }
+        }
+        let green = [
+            cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+        ];
+        // A disabled-repository cell of a distinct identity
+        // beside the full arm credits vanishes: it carries
+        // no evidence and does not block all_green, in
+        // parity and raw modes — unlike a same-identity
+        // skipped duplicate, which conflicts unknown.
+        for mut distinct in [
+            cell("openSUSE_Leap_16.1", "x86_64", "failed"),
+            cell("openSUSE_Tumbleweed", "ppc64le", "failed"),
+        ] {
+            distinct.repository_code = "disabled".to_string();
+            let mut candidate = green.to_vec();
+            candidate.push(distinct);
+            assert_eq!(classify_build_parity(&candidate, &green), "all_green");
+            assert_eq!(classify_build_raw(&candidate), "all_green");
+        }
+        // Previous side: a skipped duplicate beside a proven
+        // previous green vanishes, so a candidate breakage
+        // there is a regression (any_failed), never
+        // undetermined unknown — the skipped-duplicate
+        // conflict is candidate-side discipline, as in the
+        // bounded-wait judge.
+        let mut candidate = green.to_vec();
+        candidate[2].code = "failed".to_string();
+        for duplicate in [
+            cell("16.0", "x86_64", "excluded"),
+            cell("16.0", "x86_64", "disabled"),
+            cell("16.0", "x86_64", "locked"),
+            {
+                let mut duplicate = cell("16.0", "x86_64", "succeeded");
+                duplicate.repository_code = "disabled".to_string();
+                duplicate
+            },
+            {
+                let mut duplicate = cell("16.0", "x86_64", "succeeded");
+                duplicate.repository_code = "broken".to_string();
+                duplicate
+            },
+        ] {
+            for mut previous in [
+                {
+                    let mut previous = green.to_vec();
+                    previous.push(duplicate.clone());
+                    previous
+                },
+                {
+                    let mut previous = vec![duplicate.clone()];
+                    previous.extend(green.iter().cloned());
+                    previous
+                },
+            ] {
+                // Previous cells name the target project; the
+                // candidate identity keys by canonical
+                // repository either way.
+                for cell in &mut previous {
+                    cell.project = "devel:foo".to_string();
+                }
+                assert_eq!(
+                    classify_build_parity(&candidate, &previous),
+                    "any_failed",
+                    "previous skipped duplicate {duplicate:?}"
+                );
+            }
+        }
+        // Previous broken beside a skipped duplicate still
+        // proves parity for the broken candidate.
+        let mut previous = green.to_vec();
+        previous[2].code = "failed".to_string();
+        previous.push(cell("16.0", "x86_64", "excluded"));
+        assert_eq!(classify_build_parity(&candidate, &previous), "all_green");
+        // A skipped previous cell alone creates no baseline:
+        // the broken candidate against it stays unknown.
+        let mut previous = green.to_vec();
+        previous[2].code = "excluded".to_string();
+        assert_eq!(classify_build_parity(&candidate, &previous), "unknown");
     }
 
     #[test]
