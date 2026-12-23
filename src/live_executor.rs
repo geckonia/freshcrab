@@ -18,7 +18,12 @@
 //! scoped broker token, both by name (`podman run -e NAME`);
 //! podman reads the values from the daemon's own environment
 //! at spawn time — a name absent from the daemon env is
-//! skipped, never passed empty.
+//! skipped, never passed empty. The container runs with
+//! `--network=none`: its only egress is the daemon egress
+//! proxy (see `worker_egress`) over a Unix socket in the
+//! workdir, judged against `agent.egress_allowlist`, reached
+//! through the in-container `worker-egress-proxy` forwarder
+//! the agent command is wrapped in.
 
 use crate::api_dto::RpmcrabMetricsDto;
 use crate::atomic::atomic_write_private;
@@ -781,6 +786,7 @@ pub fn stop_spawn_backend_agnostic(spawn: &SpawnRecord) -> bool {
         // further OBS operation and drops its log receiver.
         // An unconfirmed stop keeps both beside the record.
         crate::worker_broker::abandon(&spawn.run_id);
+        crate::worker_egress::abandon(&spawn.run_id);
         crate::worker_log::abandon(&spawn.run_id);
     }
     stopped
@@ -1023,12 +1029,14 @@ pub trait ContainerSpawner {
 
 /// The `podman run` argv for a spec, as a pure function so the
 /// shape is pinned by a unit test: detached, removed on exit,
-/// named, confined (read-only root filesystem, tmpfs scratch),
-/// one read-write workdir mount (the broker socket lives in
+/// named, confined (read-only root filesystem, tmpfs scratch,
+/// `--network=none` — no route out at all), one read-write
+/// workdir mount (the broker and egress proxy sockets live in
 /// it), env passthrough by name only plus the explicit env
 /// assignments, then the image and the agent command. No OBS
 /// credential, geectl config, or agent socket mounts: the
-/// broker is the worker's only OBS path.
+/// broker is the worker's only OBS path and the daemon egress
+/// proxy its only network path.
 pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
     let mut argv = vec![
         "run".to_string(),
@@ -1048,6 +1056,10 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         // so it is the agent's home.
         "--user".to_string(),
         spec.run_as.clone(),
+        // No network namespace route: loopback inside the
+        // container plus the workdir sockets are the whole
+        // path out, through the daemon egress proxy.
+        "--network=none".to_string(),
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges".to_string(),
         format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
@@ -1278,15 +1290,27 @@ impl LiveExecutor {
     }
 
     /// The agent invocation inside the worker container: the
+    /// egress forwarder (`freshcrab worker-egress-proxy`, the
+    /// image carries freshcrab for `worker-obs`) wrapping the
     /// configured command (`opencode` by default),
     /// non-interactive, the brief mounted at [`WORK_MOUNT`], the
     /// run as the session, `--auto` (permission auto-approve —
     /// the container is confined by the `podman run` argv, see
-    /// [`podman_run_argv`]). The `--agent` flag runs the
-    /// configured opencode agent (`agent.agent`, design §3);
-    /// absent, the flag is omitted and the default agent runs.
+    /// [`podman_run_argv`]). The forwarder listens on loopback,
+    /// sets the child's proxy environment, and injects the
+    /// broker token toward the daemon egress proxy socket. The
+    /// `--agent` flag runs the configured opencode agent
+    /// (`agent.agent`, design §3); absent, the flag is omitted
+    /// and the default agent runs.
     fn agent_command(agent: &AgentSettings, run_id: &str) -> Vec<String> {
         let mut command = vec![
+            "freshcrab".to_string(),
+            "worker-egress-proxy".to_string(),
+            "--socket".to_string(),
+            format!("{WORK_MOUNT}/{}", crate::worker_egress::EGRESS_SOCKET_FILE),
+            "--listen".to_string(),
+            crate::worker_egress::EGRESS_LISTEN.to_string(),
+            "--".to_string(),
             agent.command.clone(),
             "run".to_string(),
             "--model".to_string(),
@@ -1341,6 +1365,10 @@ impl LiveExecutor {
             crate::worker_broker::BROKER_TOKEN_ENV.to_string(),
             broker_token.to_string(),
         ));
+        // The broker socket travels by environment (the
+        // in-container worker-obs reads it); the egress socket
+        // travels only as the forwarder's `--socket` argument
+        // in the agent command, its single source.
         let env_values = vec![(
             crate::worker_broker::BROKER_SOCKET_ENV.to_string(),
             format!("{WORK_MOUNT}/{}", crate::worker_broker::BROKER_SOCKET_FILE),
@@ -1523,6 +1551,14 @@ impl UpdateExecutor for LiveExecutor {
                     "live opencode executor needs a non-blank agent {name}"
                 ));
             }
+        }
+        if agent.egress_allowlist.is_empty() {
+            return Err(
+                "live opencode executor needs a non-empty agent egress_allowlist: \
+                 the worker container has no network, and the daemon egress proxy \
+                 is its only path to the model provider and upstream hosts"
+                    .to_string(),
+            );
         }
         // The workdir root feeds the `podman run -v` spec verbatim:
         // a relative root becomes a named volume and a `:` splits
@@ -1759,11 +1795,25 @@ impl UpdateExecutor for LiveExecutor {
         let broker = crate::worker_broker::serve(
             &workdir,
             scope,
-            broker_token,
+            broker_token.clone(),
             std::time::Duration::from_secs(agent.max_run_secs),
             Box::new(crate::worker_broker::GeectlBrokerOps::new(workdir.clone())),
         )
         .inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&workdir);
+        })?;
+        // Serve the egress proxy before spawning, like the
+        // broker: a bind failure fails the spawn closed instead
+        // of stranding a worker with no network path at all.
+        let egress = crate::worker_egress::serve(
+            &workdir,
+            &run_id,
+            agent.egress_allowlist.clone(),
+            broker_token,
+            std::time::Duration::from_secs(agent.max_run_secs),
+        )
+        .inspect_err(|_| {
+            broker.stop();
             let _ = std::fs::remove_dir_all(&workdir);
         })?;
         // The socket buffers early reports; failed launches never consume a slot.
@@ -1777,6 +1827,7 @@ impl UpdateExecutor for LiveExecutor {
         // wrappers name theirs.
         let container_id = self.spawner.spawn_detached(&spec).map_err(|e| {
             broker.stop();
+            egress.stop();
             if reports.is_some() {
                 crate::worker_log::unlink(&workdir);
             }
@@ -1786,6 +1837,7 @@ impl UpdateExecutor for LiveExecutor {
             )
         })?;
         crate::worker_broker::register(&run_id, &broker);
+        crate::worker_egress::register(&run_id, &egress);
         if let Some(socket) = reports {
             crate::worker_log::register(&run_id, socket);
         }
@@ -1862,6 +1914,7 @@ impl UpdateExecutor for LiveExecutor {
         // until its record actually clears.
         if stopped {
             crate::worker_broker::abandon(&spawn.run_id);
+            crate::worker_egress::abandon(&spawn.run_id);
             crate::worker_log::abandon(&spawn.run_id);
         }
         stopped
@@ -1921,6 +1974,10 @@ mod tests {
             grader_prefix: None,
             muse_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
             external_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
+            egress_allowlist: crate::worker_egress::parse_allowlist(&[
+                "api.anthropic.com".to_string()
+            ])
+            .unwrap(),
         }
     }
 
@@ -2191,6 +2248,13 @@ mod tests {
         assert_eq!(
             command,
             vec![
+                "freshcrab",
+                "worker-egress-proxy",
+                "--socket",
+                "/work/.egress-proxy",
+                "--listen",
+                "127.0.0.1:18080",
+                "--",
                 "opencode",
                 "run",
                 "--model",
@@ -2260,6 +2324,7 @@ mod tests {
                 "freshcrab-worker-run-1",
                 "--user",
                 "1001:1001",
+                "--network=none",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "--pids-limit=1024",
@@ -2315,6 +2380,7 @@ mod tests {
                 "freshcrab-worker-run-1",
                 "--user",
                 "1001:1001",
+                "--network=none",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "--pids-limit=1024",
@@ -2517,6 +2583,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn execute_live_refuses_an_empty_egress_allowlist() {
+        // A hand-built settings value bypasses the config-load
+        // requirement: the spawner refuses too, before anything
+        // is written, instead of spawning a worker with no
+        // network path.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut agent = opencode_agent(dir.path());
+        agent.egress_allowlist = Vec::new();
+        let (spawner, spawned) = FakeSpawner::new("fake-id");
+        let executor = test_executor(Some(agent), Box::new(spawner));
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("egress_allowlist"));
+        assert!(spawned.borrow().is_empty());
+    }
+
     fn take_started(execution: Execution) -> SpawnRecord {
         let Execution::Started { spawn } = execution else {
             panic!("expected Started, got {execution:?}");
@@ -2616,6 +2703,26 @@ mod tests {
             spec.env_values
                 .contains(&("FRESHCRAB_STEP_REPORTS".into(), "1".into()))
         );
+        // The egress proxy socket is served in the workdir
+        // before the spawn and named only as the forwarder's
+        // `--socket` argument below: with --network=none it is
+        // the worker's only network path, and no redundant
+        // environment entry names it a second time.
+        assert!(
+            workdir
+                .join(crate::worker_egress::EGRESS_SOCKET_FILE)
+                .exists()
+        );
+        assert!(
+            !spec
+                .env_values
+                .iter()
+                .any(|(name, _)| name == "FRESHCRAB_EGRESS_PROXY"),
+            "{:?}",
+            spec.env_values
+        );
+        crate::worker_egress::abandon(&spawn.run_id);
+        crate::worker_broker::abandon(&spawn.run_id);
         // The container runs as the workdir owner.
         {
             use std::os::unix::fs::MetadataExt;
@@ -2625,6 +2732,13 @@ mod tests {
         assert_eq!(
             spec.command,
             vec![
+                "freshcrab",
+                "worker-egress-proxy",
+                "--socket",
+                "/work/.egress-proxy",
+                "--listen",
+                "127.0.0.1:18080",
+                "--",
                 "opencode",
                 "run",
                 "--model",

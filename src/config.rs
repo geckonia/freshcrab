@@ -444,11 +444,35 @@ pub struct AgentSettings {
     /// the same rule as `muse_claim_window_secs`, for the
     /// external watcher. Default 20 minutes; must be >= 1.
     pub external_claim_window_secs: u64,
+    /// The hosts the worker container may reach
+    /// (`agent.egress_allowlist`): the container runs with no
+    /// network, and the daemon egress proxy allows only these
+    /// host/port pairs. Required non-empty for the
+    /// container-bearing backends (`opencode`, `auto`), and
+    /// for a handover backend whose model, image, and workdir
+    /// configure the opencode fallback; a handover-only
+    /// section needs none. Listing a host trusts it with whatever
+    /// the worker sends, the provider key included.
+    pub egress_allowlist: Vec<crate::worker_egress::EgressAllowEntry>,
+}
+
+/// Whether the three opencode fields configure the fallback
+/// path, before the egress allowlist is considered: a valid
+/// model shape, a container image, and a workdir root, none
+/// blank. The one spelling `opencode_configured` and config
+/// load share, so load can refuse a handover section whose
+/// fallback fields are present but whose allowlist is not.
+fn opencode_fields_configured(model: &str, container_image: &str, workdir_root: &str) -> bool {
+    !model.trim().is_empty()
+        && valid_model_name(model)
+        && !container_image.trim().is_empty()
+        && !workdir_root.trim().is_empty()
 }
 
 impl AgentSettings {
     /// Whether the opencode path can run from this section:
-    /// a model, a container image, and a workdir root all present.
+    /// a model, a container image, a workdir root, and a
+    /// non-empty egress allowlist all present.
     /// A handover backend (`muse`, `external`) leaves them blank
     /// by design, so a handover-configured section usually
     /// answers false — the fallback to opencode is only
@@ -471,10 +495,8 @@ impl AgentSettings {
         // handover-configured model like `test model` or `a:b`
         // would select the opencode fallback here only to die
         // in the spawner instead of refusing cleanly.
-        !self.model.trim().is_empty()
-            && valid_model_name(&self.model)
-            && !self.container_image.trim().is_empty()
-            && !self.workdir_root.trim().is_empty()
+        opencode_fields_configured(&self.model, &self.container_image, &self.workdir_root)
+            && !self.egress_allowlist.is_empty()
     }
 
     /// The claim window for a handover backend: the per-backend
@@ -3466,6 +3488,7 @@ const AGENT_KEYS: &[&str] = &[
     "grader_prefix",
     "muse_claim_window_secs",
     "external_claim_window_secs",
+    "egress_allowlist",
 ];
 
 /// Validate the `agent:` section into `AgentSettings`. Absent
@@ -3489,6 +3512,15 @@ const AGENT_KEYS: &[&str] = &[
 /// load; `max_run_secs` defaults to 6 hours and must be >= 1;
 /// `muse_claim_window_secs` and `external_claim_window_secs`
 /// default to 20 minutes and must be >= 1;
+/// `egress_allowlist` lists the host/port pairs the worker
+/// container may reach through the daemon egress proxy and
+/// is required non-empty for `opencode`/`auto`, and for a
+/// handover backend whose valid model, container image, and
+/// workdir root configure the opencode fallback — without a
+/// list that fallback would silently vanish and a watcher
+/// outage would select the dry-run executor instead, so
+/// load refuses and names the choice (list the hosts, or
+/// drop the fallback fields for a handover-only section).
 /// `backend` defaults to `opencode`
 /// (`opencode | muse | external | auto`). `external` requires
 /// a `grader_prefix`: the review-agent identity the daemon
@@ -3633,6 +3665,38 @@ fn require_agent(
         1,
         i64::MAX,
     )? as u64;
+    // The egress allowlist parses on every backend, so a bad
+    // entry fails at load even where the list is ignored; the
+    // container-bearing backends require it non-empty, because
+    // the worker container has no network and the daemon proxy
+    // is its only egress. A handover backend whose model,
+    // image, and workdir would otherwise configure the
+    // opencode fallback requires it too: without a list the
+    // fallback is unavailable, and that loss is explicit at
+    // load instead of surfacing as a dry-run refusal during a
+    // watcher outage. A handover-only section (no fallback
+    // fields, partial fields, or a model shape that never
+    // selected the fallback) needs no list.
+    let egress_entries = require_list(section, "egress_allowlist")
+        .map_err(|e| ConfigError(e.0.replacen("egress_allowlist", "agent egress_allowlist", 1)))?;
+    let egress_allowlist = crate::worker_egress::parse_allowlist(&egress_entries)
+        .map_err(|e| ConfigError(format!("agent egress_allowlist: {e}")))?;
+    if egress_allowlist.is_empty() {
+        if backend.container_bearing() {
+            return Err(ConfigError(
+                "agent egress_allowlist: required when backend is opencode or auto (the worker container has no network; list the model provider and upstream hosts it may reach)"
+                    .to_string(),
+            ));
+        }
+        if backend.is_handover()
+            && opencode_fields_configured(&model, &container_image, &workdir_root)
+        {
+            return Err(ConfigError(format!(
+                "agent egress_allowlist: required when backend is {} and model, container_image, and workdir_root configure the opencode fallback (the worker container has no network; list the model provider and upstream hosts it may reach, or remove the fallback fields for a handover-only setup)",
+                backend.as_str()
+            )));
+        }
+    }
     Ok(Some(AgentSettings {
         command,
         model,
@@ -3644,6 +3708,7 @@ fn require_agent(
         grader_prefix,
         muse_claim_window_secs,
         external_claim_window_secs,
+        egress_allowlist,
     }))
 }
 
@@ -4874,7 +4939,7 @@ mod tests {
             err.0.contains("poll_interval_seconds: expected an integer"),
             "unexpected error: {err}"
         );
-        let agent_prefix = "observer:\n  prices:\n    - \"test-model=1:2\"\nagent:\n  model: test-model\n  container_image: img\n  workdir_root: /tmp/wd\n";
+        let agent_prefix = "observer:\n  prices:\n    - \"test-model=1:2\"\nagent:\n  model: test-model\n  container_image: img\n  workdir_root: /tmp/wd\n  egress_allowlist:\n    - api.example.com\n";
         let err = load_config_text(&format!("{agent_prefix}  max_run_secs: 0\n")).unwrap_err();
         assert!(
             err.0.contains("agent max_run_secs: must be >= 1, got 0"),
@@ -6573,7 +6638,7 @@ mod tests {
     #[test]
     fn agent_section_parses() {
         let cfg = load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
         )
         .unwrap();
         let agent = cfg.agent.clone().unwrap();
@@ -6590,13 +6655,13 @@ mod tests {
         assert!(cfg.require_agent_for_live(true).is_ok());
         // Command and backstop override.
         let cfg = load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  command: opencode\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  max_run_secs: 3600\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  command: opencode\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n  max_run_secs: 3600\n",
         )
         .unwrap();
         assert_eq!(cfg.agent.as_ref().unwrap().max_run_secs, 3600);
         // Claim windows override per backend.
         let cfg = load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  muse_claim_window_secs: 300\n  external_claim_window_secs: 1800\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n  muse_claim_window_secs: 300\n  external_claim_window_secs: 1800\n",
         )
         .unwrap();
         let agent = cfg.agent.as_ref().unwrap();
@@ -6606,7 +6671,7 @@ mod tests {
         assert_eq!(agent.claim_window_secs(AgentBackend::External), 1800);
         // A zero window is rejected at load, not late in the check.
         assert!(load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  muse_claim_window_secs: 0\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n  muse_claim_window_secs: 0\n",
         )
         .is_err());
         // An empty section means not configured.
@@ -6615,9 +6680,117 @@ mod tests {
     }
 
     #[test]
+    fn agent_egress_allowlist_required_for_container_backends() {
+        let base = "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n";
+        // opencode (the default) and auto refuse an absent or
+        // empty allowlist: the worker container has no network
+        // and the proxy is its only egress.
+        for text in [
+            base.to_string(),
+            format!("{base}  egress_allowlist:\n"),
+            base.replace("agent:\n", "agent:\n  backend: auto\n"),
+        ] {
+            let err = load_config_text(&text).unwrap_err();
+            assert!(err.to_string().contains("agent egress_allowlist: required"));
+            assert!(
+                err.to_string().contains("auto (the worker container"),
+                "single-spaced error: {err}"
+            );
+        }
+        // Entries parse, normalize, and dedupe.
+        let cfg = load_config_text(&format!(
+            "{base}  egress_allowlist:\n    - api.anthropic.com\n    - '*.Example.com'\n    - downloads.example.org:80\n    - API.anthropic.com.\n"
+        ))
+        .unwrap();
+        let rendered: Vec<String> = cfg
+            .agent
+            .as_ref()
+            .unwrap()
+            .egress_allowlist
+            .iter()
+            .map(|entry| entry.to_string())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "api.anthropic.com",
+                "*.example.com",
+                "downloads.example.org:80"
+            ]
+        );
+        // A bad entry fails at load on any backend, handover
+        // included; a handover backend needs no list at all.
+        for bad in [
+            "localhost",
+            "127.0.0.1",
+            "https://example.com",
+            "example.com:0",
+        ] {
+            let err = load_config_text(&format!("{base}  egress_allowlist:\n    - '{bad}'\n"))
+                .unwrap_err();
+            assert!(err.to_string().contains("agent egress_allowlist"), "{bad}");
+        }
+        assert!(load_config_text("agent:\n  backend: muse\n").is_ok());
+        let err =
+            load_config_text("agent:\n  backend: muse\n  egress_allowlist:\n    - localhost\n")
+                .unwrap_err();
+        assert!(err.to_string().contains("agent egress_allowlist"));
+        // A non-list value fails as a list error.
+        assert!(load_config_text(&format!("{base}  egress_allowlist: api.example.com\n")).is_err());
+    }
+
+    #[test]
+    fn agent_handover_fallback_fields_require_egress_allowlist() {
+        // A handover backend carrying a valid model, image, and
+        // workdir configured the opencode fallback before the
+        // allowlist existed; without one that fallback is gone,
+        // so load refuses instead of silently selecting the
+        // dry-run executor on a watcher outage.
+        for backend in ["muse", "external"] {
+            let grader = if backend == "external" {
+                "  grader_prefix: skill-changes-review\n"
+            } else {
+                ""
+            };
+            for allowlist in ["", "  egress_allowlist:\n"] {
+                let err = load_config_text(&format!(
+                    "agent:\n  backend: {backend}\n{grader}  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n{allowlist}"
+                ))
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("agent egress_allowlist: required"),
+                    "{backend}: {err}"
+                );
+                assert!(
+                    err.to_string().contains("opencode fallback"),
+                    "{backend}: {err}"
+                );
+            }
+            let cfg = load_config_text(&format!(
+                "agent:\n  backend: {backend}\n{grader}  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
+            ))
+            .unwrap();
+            assert!(cfg.agent.as_ref().unwrap().opencode_configured());
+        }
+        // Handover-only setups stay valid: no fallback fields,
+        // partial fields, and a model shape that never selected
+        // the fallback all load without a list.
+        for text in [
+            "agent:\n  backend: muse\n",
+            "agent:\n  backend: external\n  grader_prefix: skill-changes-review\n",
+            "agent:\n  backend: muse\n  model: test-model\n",
+            "agent:\n  backend: muse\n  model: 'test model'\n  container_image: img\n  workdir_root: /srv/freshcrab/runs\n",
+            "agent:\n  backend: muse\n  model: '   '\n  container_image: img\n  workdir_root: /srv/freshcrab/runs\n",
+        ] {
+            let cfg = load_config_text(text).unwrap();
+            assert!(!cfg.agent.as_ref().unwrap().opencode_configured(), "{text}");
+        }
+    }
+
+    #[test]
     fn agent_backend_defaults_to_opencode() {
         let cfg = load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
         )
         .unwrap();
         assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::Opencode);
@@ -6625,7 +6798,7 @@ mod tests {
 
     #[test]
     fn agent_blank_values_trimmed_or_rejected() {
-        let base = "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n";
+        let base = "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n";
         // A whitespace-only command reads as empty and means the default.
         let cfg =
             load_config_text(&base.replace("agent:\n", "agent:\n  command: '   '\n")).unwrap();
@@ -6666,7 +6839,7 @@ mod tests {
         // would fail fast there instead of refusing cleanly.
         let blank = " ".repeat(3);
         let cfg = load_config_text(&format!(
-            "agent:\n  backend: muse\n  model: '{blank}'\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+            "agent:\n  backend: muse\n  model: '{blank}'\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
         ))
         .unwrap();
         let agent = cfg.agent.as_ref().unwrap();
@@ -6683,7 +6856,7 @@ mod tests {
         // of refusing cleanly.
         for model in ["test model", "a:b", "a=b"] {
             let cfg = load_config_text(&format!(
-                "agent:\n  backend: muse\n  model: '{model}'\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+                "agent:\n  backend: muse\n  model: '{model}'\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
             ))
             .unwrap();
             let agent = cfg.agent.as_ref().unwrap();
@@ -6695,7 +6868,7 @@ mod tests {
         }
         // A well-shaped model still selects the fallback.
         let cfg = load_config_text(
-            "agent:\n  backend: muse\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+            "agent:\n  backend: muse\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
         )
         .unwrap();
         assert!(cfg.agent.as_ref().unwrap().opencode_configured());
@@ -6709,7 +6882,7 @@ mod tests {
         let err = load_config_text("agent:\n  backend: auto\n").unwrap_err();
         assert!(err.to_string().contains("agent model"), "{err}");
         let cfg = load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: auto\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: auto\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
         )
         .unwrap();
         let agent = cfg.agent.clone().unwrap();
@@ -6736,14 +6909,14 @@ mod tests {
         assert!(cfg.require_agent_for_live(true).is_ok());
         // An explicit opencode is the same as the default.
         let cfg = load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: opencode\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: opencode\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
         )
         .unwrap();
         assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::Opencode);
         // auto needs the opencode path available, like opencode.
         assert!(load_config_text("agent:\n  backend: auto\n").is_err());
         let cfg = load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: auto\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: auto\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n",
         )
         .unwrap();
         assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::Auto);
@@ -6838,11 +7011,11 @@ mod tests {
         .is_err());
         // A present section needs a model, an image, and a workdir.
         assert!(load_config_text(
-            "agent:\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n"
+            "agent:\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
         )
         .is_err());
         assert!(load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  workdir_root: /srv/freshcrab/runs\n"
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
         )
         .is_err());
         assert!(load_config_text(
@@ -6853,22 +7026,22 @@ mod tests {
         // accounted — the same fail-fast rule as the observer's
         // action-unit model.
         assert!(load_config_text(
-            "agent:\n  model: unpriced-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n"
+            "agent:\n  model: unpriced-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
         )
         .is_err());
         // A model name with whitespace cannot be priced.
         assert!(load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: \"test model\"\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n"
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: \"test model\"\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
         )
         .is_err());
         // A zero backstop would kill every run at once.
         assert!(load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  max_run_secs: 0\n"
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n  max_run_secs: 0\n"
         )
         .is_err());
         // Wrong type.
         assert!(load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  max_run_secs: soon\n"
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n  max_run_secs: soon\n"
         )
         .is_err());
     }

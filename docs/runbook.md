@@ -1946,11 +1946,51 @@ Jira source keys, or the notification webhooks — including when
 the model prefix would derive `BUGZILLA_API_KEY` or
 `REDMINE_API_KEY` as the provider key: those names are reserved,
 no provider key passes, and the agent fails at its first LLM call
-instead of running on a daemon credential. Worker egress remains
-for the model provider and upstream fetches; it carries no OBS
-credential, and authenticated OBS operations exist only through
-the broker. The provider key and the scoped broker token are
-the remaining readable secrets in the container.
+instead of running on a daemon credential. The worker
+container runs with `--network=none`: it has no route out,
+to host and private addresses included. Its only egress is
+the daemon egress proxy over a Unix socket in the per-run
+workdir, reached through the in-container
+`freshcrab worker-egress-proxy` forwarder on loopback,
+which injects the broker token as `Proxy-Authorization`
+and sets the child's `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+(the FTP/SOCKS proxy variables are removed). The agent
+image must carry a `freshcrab` binary with the
+`worker-egress-proxy` subcommand — rebuild or update the
+agent image with the daemon; an older image fails every
+run closed at spawn. Set
+`agent.egress_allowlist` to the model provider host and
+every upstream host the worker may fetch from: entries are
+exact hosts, `*.suffix` wildcards (subdomains, never the
+apex), or public IP literals, each pinned to one port —
+443 unless the entry names another, so an `http://`
+upstream needs an explicit `host:80` entry. The list is
+required non-empty when the backend is `opencode` or
+`auto`, at config load and at spawn, and for a handover
+backend (`muse`/`external`) whose model, container image,
+and workdir root configure the opencode fallback — without
+a list that fallback is unavailable, so load refuses
+instead of letting a watcher outage fall through to the
+dry-run executor; a handover-only section needs no list.
+The proxy resolves names daemon-side and
+refuses the whole DNS answer when any resolved address is
+non-public, and localhost, special-use names, and private
+or reserved addresses are denied even if listed, so a
+missing upstream host surfaces as a proxy refusal in the
+worker log and is fixed by listing that host, never by
+opening the network. Egress carries no OBS credential, and
+authenticated OBS operations exist only through the
+broker. The provider key and the scoped broker token are
+the remaining readable secrets in the container: they can
+be sent only to allowlisted hosts, so listing a host is a
+trust decision about that host — and, for CONNECT, about
+co-tenants sharing its resolved IP (shared hosting / CDN
+addresses): the proxy connects to a resolved address, so
+TLS SNI routing at that address is within the blast radius
+of a listing. A wildcard is the same decision at breadth:
+`*.co.uk` trusts every subdomain under it. Plain HTTP
+forwards exactly one framed request, then half-closes; a
+pipelined second request is dropped.
 
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,

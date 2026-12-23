@@ -1466,6 +1466,7 @@ fn collect_runs(
         // Filing can stay cap-held after Podman has confirmed the worker stopped.
         if dry_run.live() && !queue.is_shadow() {
             crate::worker_broker::abandon(&spawn.run_id);
+            crate::worker_egress::abandon(&spawn.run_id);
             crate::worker_log::stopped(&spawn.run_id);
         }
         if let Some(reason) = crash_reason {
@@ -22691,6 +22692,10 @@ pub(crate) mod tests {
                 grader_prefix: None,
                 muse_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
                 external_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
+                egress_allowlist: crate::worker_egress::parse_allowlist(&[
+                    "api.anthropic.com".to_string()
+                ])
+                .unwrap(),
             }),
             ..Config::default()
         }
@@ -23323,6 +23328,10 @@ pub(crate) mod tests {
             grader_prefix: None,
             muse_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
             external_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
+            egress_allowlist: crate::worker_egress::parse_allowlist(&[
+                "api.anthropic.com".to_string()
+            ])
+            .unwrap(),
         }
     }
 
@@ -23683,6 +23692,7 @@ pub(crate) mod tests {
             grader_prefix: None,
             muse_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
             external_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
+            egress_allowlist: Vec::new(),
         }
     }
 

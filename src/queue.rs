@@ -11373,6 +11373,7 @@ impl Queue {
         // reclaim would kill the live run's broker and socket.
         if dry_run.live() && !self.shadow {
             crate::worker_broker::abandon(&spawn.run_id);
+            crate::worker_egress::abandon(&spawn.run_id);
         }
         // The taken spawn carries the matching intent's
         // identity unioned in before the intent record drops:
@@ -14770,6 +14771,7 @@ impl Queue {
         // shadow clear updates only the preview record.
         if !stands && dry_run.live() && !self.shadow {
             crate::worker_broker::abandon(run_id);
+            crate::worker_egress::abandon(run_id);
             crate::worker_log::abandon(run_id);
         }
     }

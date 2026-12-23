@@ -1,0 +1,31 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-worker-egress-proxy 1  "freshcrab-worker-egress-proxy 0.2.2" 
+.SH NAME
+freshcrab\-worker\-egress\-proxy \- run the worker egress forwarder and the child command behind it: listen on loopback, forward each connection to the daemon egress proxy over the workdir Unix socket with the broker token injected as Proxy\-Authorization, and set the child\*(Aqs HTTP_PROXY/HTTPS_PROXY/ALL_PROXY to the loopback listener (FTP/SOCKS proxy variables are removed); the worker container has no network, so this is its only egress, judged daemon\-side against agent.egress_allowlist. Live\-only: an explicit dry\-run selection (\-\-dry\-run before worker\-egress\-proxy, or FRESHCRAB_DRY_RUN) is refused, never previewed, and every other top\-level flag except \-\-live is refused as unused
+.SH SYNOPSIS
+\fBfreshcrab worker\-egress\-proxy\fR [\fB\-\-listen\fR] [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-socket\fR> <\fIcommand\fR> 
+.SH DESCRIPTION
+run the worker egress forwarder and the child command behind it: listen on loopback, forward each connection to the daemon egress proxy over the workdir Unix socket with the broker token injected as Proxy\-Authorization, and set the child\*(Aqs HTTP_PROXY/HTTPS_PROXY/ALL_PROXY to the loopback listener (FTP/SOCKS proxy variables are removed); the worker container has no network, so this is its only egress, judged daemon\-side against agent.egress_allowlist. Live\-only: an explicit dry\-run selection (\-\-dry\-run before worker\-egress\-proxy, or FRESHCRAB_DRY_RUN) is refused, never previewed, and every other top\-level flag except \-\-live is refused as unused
+.SH OPTIONS
+.TP
+\fB\-\-socket\fR \fI<path>\fR
+the daemon egress proxy Unix socket in the workdir
+.TP
+\fB\-\-listen\fR \fI<addr>\fR [default: 127.0.0.1:18080]
+the loopback address to listen on
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIcommand\fR>
+the child command to run behind the forwarder, after \-\-

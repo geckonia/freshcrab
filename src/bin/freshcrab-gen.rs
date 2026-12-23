@@ -490,7 +490,9 @@ mod tests {
         // `help worker-obs <op>` page and a
         // `worker-obs help <op>` page, plus `worker-obs help
         // help`: forty-six more, seventy-four in all.
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 74);
+        // `worker-egress-proxy` adds its page and the
+        // `help worker-egress-proxy` page: seventy-six.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 76);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
         assert!(root.join("man").join("freshcrab-ui.1").exists());
         assert!(root.join("completions").join("freshcrab-ui.bash").exists());
@@ -625,6 +627,8 @@ mod tests {
             "freshcrab-worker-obs-rebuild.1",
             "freshcrab-worker-obs-source-files.1",
             "freshcrab-worker-obs.1",
+            "freshcrab-help-worker-egress-proxy.1",
+            "freshcrab-worker-egress-proxy.1",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -635,7 +639,7 @@ mod tests {
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 74);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 76);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
     }
 }

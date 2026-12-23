@@ -178,3 +178,27 @@ review_follow_up_stage: false
 #   action_unit_estimate_input_tokens: 1000
 #   action_unit_estimate_output_tokens: 500
 
+# The live-executor agent (see docs/runbook.md). The worker
+# container runs with no network: agent.egress_allowlist is
+# required for the opencode/auto backends (and for a
+# muse/external section whose model/image/workdir configure
+# the opencode fallback; a handover-only section needs none)
+# and lists every
+# host the worker may reach through the daemon egress proxy
+# — the model provider and the upstream hosts it fetches
+# from. Entries are exact hosts, *.suffix wildcards, or
+# public IP literals, pinned to port 443 unless the entry
+# names another port (host:80 for an http:// upstream).
+# Listing a host trusts it with whatever the worker sends,
+# and CONNECT also trusts co-tenants on its resolved IP
+# (shared hosting / CDN). The agent image must carry a
+# freshcrab binary with the worker-egress-proxy subcommand.
+# agent:
+#   backend: opencode
+#   model: anthropic/claude-opus-4-1
+#   container_image: localhost/freshcrab-worker:latest
+#   workdir_root: /srv/freshcrab/runs
+#   egress_allowlist:
+#     - api.anthropic.com
+#     - "*.githubusercontent.com"
+#     - github.com
