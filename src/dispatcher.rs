@@ -384,13 +384,14 @@ pub(crate) const DISPATCHER_EXECUTOR: &str = "dispatcher";
 /// is the per-fingerprint cap's job). The set accumulates across
 /// runs in the queue store, so a batch smaller than the threshold
 /// still trips the guard once enough distinct packages have
-/// been seen. At default concurrency at most 3 workers are live
-/// at once, so 3 is the whole live set failing — a shared-
+/// been seen. At default concurrency
+/// (`crate::config::DEFAULT_CONCURRENCY` workers live at
+/// once) the threshold is the whole live set failing — a shared-
 /// dependency signature, not a per-item problem. A uniform backend failure reports the
 /// same unknown for every item, so the key is the package, never
 /// the unknown: three different unknowns on one package is three
 /// per-item problems, the opposite signature.
-pub const LLM_OUTAGE_PACKAGES: usize = 3;
+pub const LLM_OUTAGE_PACKAGES: usize = crate::config::DEFAULT_CONCURRENCY as usize;
 
 /// Release a reservation without recording spend, when one was
 /// taken and an observer is present: the unit never started, or

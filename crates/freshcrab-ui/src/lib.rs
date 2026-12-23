@@ -225,10 +225,11 @@ impl DaemonUrl {
                 (host.as_str(), port)
                     .to_socket_addrs()
                     .map(|addrs| addrs.collect())
-                    .map_err(|e| format!("cannot resolve {host}: {e}"))
+                    .map_err(|e| {
+                        std::io::Error::new(e.kind(), format!("cannot resolve {host}: {e}"))
+                    })
             },
-        )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))?;
+        )?;
         if addrs.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,

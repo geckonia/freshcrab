@@ -1418,8 +1418,8 @@ never logged.
   total and an abandon releases a resolver wait promptly,
   so a hung resolver cannot hold a connection slot past
   its bound, the run deadline, or an abandon; resolver
-  threads are capped process-wide (256, covering the
-  default 3 runs × 64 connection slots plus headroom),
+  threads are capped process-wide (covering every
+  connection slot at default concurrency plus headroom),
   and past the cap resolution fails closed for every run
   until threads return. Connect attempts share one total
   budget capped by the run deadline; an attempt already in
