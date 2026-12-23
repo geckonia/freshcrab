@@ -4140,6 +4140,107 @@ fn hold_unresolved_forward(
     }
 }
 
+/// The one testing-hold partition for forward candidates,
+/// shared by an initial testing run and a Live -> Testing
+/// flip between candidates: bind every candidate's resolved
+/// destination, decide the graduation release from the
+/// pre-hold state, record the hold (or its refusal) on the
+/// rest, and commit destination and hold in one save.
+/// Returns the graduation-released candidates, which keep
+/// evaluating under testing; a graduated forward never takes
+/// the sticky flag or a held report graduation releases.
+///
+/// The destination binding is part of the partition, never a
+/// caller pre-step: an alias forward held without it keeps
+/// no or a stale `testing_factory_package`, and the approval
+/// for the resolved destination neither answers nor releases
+/// it. A refused hold is not counted held:
+/// `record_testing_held` refuses a record with no forward
+/// fingerprint — the hold would be unreleasable, no decision
+/// could approve it — so the candidate is escalated, naming
+/// the missing fingerprint, and the refusal is recorded on
+/// the record so the forward stays withheld instead of
+/// filing unreviewed on the next live run.
+#[allow(clippy::too_many_arguments)]
+fn partition_testing_forwards(
+    queue: &mut Queue,
+    reviews: &mut ReviewIndex,
+    entries: &EntryIndex,
+    candidates: Vec<ForwardCandidate>,
+    filing_instance: Option<&str>,
+    dry_run: &DryRun,
+    report: &mut SubmitterReport,
+) -> Result<Vec<ForwardCandidate>, GeectlError> {
+    for candidate in &candidates {
+        if let Some(record) = reviews.get_mut(queue, &candidate.instance, &candidate.reference) {
+            record.bind_testing_destination(&candidate.factory_package);
+        }
+    }
+    // Graduation releases the hold, like the direct leg: a
+    // graduated package files live in a testing run, unless
+    // this forward was declined for its own tree.
+    let released: Vec<bool> = candidates
+        .iter()
+        .map(|candidate| {
+            reviews
+                .get(queue, &candidate.instance, &candidate.reference)
+                .is_some_and(|record| {
+                    forward_released_by_graduation(queue, entries, record, filing_instance)
+                })
+        })
+        .collect();
+    let mut kept = Vec::new();
+    let mut outcomes = Vec::new();
+    {
+        let mut review_queue = ReviewQueue::new(queue);
+        for (candidate, released) in candidates.into_iter().zip(released) {
+            if released {
+                kept.push(candidate);
+                continue;
+            }
+            if review_queue.record_testing_held(&candidate.instance, &candidate.reference, dry_run)
+            {
+                outcomes.push(SubmitterEntryOutcome {
+                    package: candidate.package,
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance,
+                    outcome: "held".to_string(),
+                    reason: "testing mode: forward held for human review".to_string(),
+                    sr_id: None,
+                    forward: true,
+                });
+            } else {
+                review_queue.record_testing_hold_refused(
+                    &candidate.instance,
+                    &candidate.reference,
+                    dry_run,
+                );
+                outcomes.push(SubmitterEntryOutcome {
+                    package: candidate.package,
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: candidate.instance,
+                    outcome: "escalated".to_string(),
+                    reason: "testing mode: forward has no forward fingerprint, so the testing hold cannot be recorded; escalated for human review".to_string(),
+                    sr_id: None,
+                    forward: true,
+                });
+            }
+        }
+        // Destination and hold commit together: a save failure
+        // leaves neither durable without the other.
+        save_reviews(&mut review_queue, dry_run)?;
+    }
+    for outcome in outcomes {
+        if outcome.outcome == "held" {
+            report.forwards_held += 1;
+        } else {
+            report.escalated += 1;
+        }
+        report.outcomes.push(outcome);
+    }
+    Ok(kept)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_forward_evaluations(
     queue: &mut Queue,
@@ -4376,22 +4477,23 @@ fn run_forward_evaluations(
         });
     }
     let mut candidates = scoped;
-    if dry_run.live() {
+    if dry_run.live() && !testing {
+        // A withheld forward or a saved refusal remaps to the
+        // resolved destination even on a live run, so the
+        // decision that answers it names the current Factory
+        // package. Testing binds inside the partition below,
+        // committing destination and hold together.
         let mut changed = false;
         for candidate in &candidates {
             let Some(record) = reviews.get_mut(queue, &candidate.instance, &candidate.reference)
             else {
                 continue;
             };
-            if effective_testing
-                || record.forward_withheld()
-                || record.has_saved_refusal(&candidate.factory_package)
-            {
+            if record.forward_withheld() || record.has_saved_refusal(&candidate.factory_package) {
                 changed |= record.bind_testing_destination(&candidate.factory_package);
             }
         }
-        // Testing commits the destination and its hold together in save_reviews below.
-        if changed && !effective_testing {
+        if changed {
             queue
                 .save(dry_run)
                 .map_err(|e| store_error(&format!("cannot save the forward destination: {e}")))?;
@@ -4401,112 +4503,30 @@ fn run_forward_evaluations(
     // nothing, and a forward is a filing. The hold is recorded
     // on the record — sticky across runs, so a later live run
     // skips the held forward until a human approves the exact
-    // forward or it is filed. Each held candidate is counted and
-    // reported per record instead of vanishing into a silent
-    // return. Dry-run plans, never holds: in dry-run nothing
-    // files, so the hold has nothing to withhold.
+    // forward or it is filed. Dry-run plans, never holds: in
+    // dry-run nothing files, so the hold has nothing to
+    // withhold.
     if effective_testing {
-        // Graduation releases the hold, like the direct
-        // leg: a graduated package files live in a testing run,
-        // unless this forward was declined for its own tree. The
-        // release is decided from the pre-hold state, before any
-        // hold is recorded below.
-        let released: Vec<bool> = candidates
-            .iter()
-            .map(|candidate| {
-                reviews
-                    .get(queue, &candidate.instance, &candidate.reference)
-                    .is_some_and(|record| {
-                        forward_released_by_graduation(queue, &entries, record, filing_instance)
-                    })
-            })
-            .collect();
-        // A refused hold is not counted held here:
-        // `record_testing_held` refuses a record with no forward
-        // fingerprint — the hold would be unreleasable, no decision
-        // could approve it — so the candidate is escalated, naming
-        // the missing fingerprint, instead of counted held.
-        // The refusal is recorded on the record below, so the
-        // forward stays withheld; a forward merely reported held,
-        // with nothing recorded, would file unreviewed on the next
-        // live run, the shape for the fingerprint-less
-        // record class.
-        let held: Vec<bool> = {
-            let mut reviews = ReviewQueue::new(queue);
-            let held: Vec<bool> = candidates
-                .iter()
-                .zip(&released)
-                .map(|(candidate, released)| {
-                    if *released {
-                        return false;
-                    }
-                    reviews.record_testing_held(&candidate.instance, &candidate.reference, dry_run)
-                })
-                .collect();
-            // A refused hold is durable, not just a report row:
-            // the candidate was escalated for a missing
-            // fingerprint, so the refusal is recorded on the record
-            // — the next live run withholds it instead of filing
-            // it unreviewed on gate ELIGIBLE alone.
-            for (candidate, (held, released)) in candidates.iter().zip(held.iter().zip(&released)) {
-                if !released && !held {
-                    reviews.record_testing_hold_refused(
-                        &candidate.instance,
-                        &candidate.reference,
-                        dry_run,
-                    );
-                }
-            }
-            save_reviews(&mut reviews, dry_run)?;
-            held
-        };
+        candidates = partition_testing_forwards(
+            queue,
+            &mut reviews,
+            &entries,
+            candidates,
+            filing_instance,
+            dry_run,
+            report,
+        )?;
         if mapping_auth_failed {
             return Err(auth_error("OBS"));
-        }
-        for (candidate, (held, released)) in candidates.iter().zip(held.iter().zip(&released)) {
-            if *released {
-                continue;
-            }
-            if *held {
-                report.forwards_held += 1;
-                report.outcomes.push(SubmitterEntryOutcome {
-                    package: candidate.package.clone(),
-                    forge: ForgeKind::Obs.as_str().to_string(),
-                    instance: candidate.instance.clone(),
-                    outcome: "held".to_string(),
-                    reason: "testing mode: forward held for human review".to_string(),
-                    sr_id: None,
-                    forward: true,
-                });
-            } else {
-                report.escalated += 1;
-                report.outcomes.push(SubmitterEntryOutcome {
-                    package: candidate.package.clone(),
-                    forge: ForgeKind::Obs.as_str().to_string(),
-                    instance: candidate.instance.clone(),
-                    outcome: "escalated".to_string(),
-                    reason: "testing mode: forward has no forward fingerprint, so the testing hold cannot be recorded; escalated for human review".to_string(),
-                    sr_id: None,
-                    forward: true,
-                });
-            }
         }
         eprintln!(
             "submitter: {} forward evaluation(s) held in testing mode",
             report.forwards_held
         );
-        // Only the graduation-released candidates are evaluated in
-        // this testing run: the held ones were reported above, and
-        // a refused hold was escalated — neither may be evaluated
-        // here, or the testing run would file what the hold was
-        // meant to withhold.
-        let mut kept = Vec::new();
-        for (candidate, released) in candidates.into_iter().zip(released) {
-            if released {
-                kept.push(candidate);
-            }
-        }
-        candidates = kept;
+        // Only the graduation-released candidates are evaluated
+        // in this testing run: neither a held nor a refused
+        // forward may be evaluated here, or the testing run
+        // would file what the hold was meant to withhold.
         if candidates.is_empty() {
             return Ok(());
         }
@@ -4540,66 +4560,19 @@ fn run_forward_evaluations(
             BoundaryFlip::None
         };
         if flip == BoundaryFlip::TestingHold {
-            // The flip binds like an initial testing run: the
-            // graduation release is decided from the pre-hold
-            // state, released candidates keep evaluating under
-            // testing, and only the rest take the recorded
-            // hold — a graduated forward never takes the
-            // sticky flag or a held report graduation releases.
+            // The flip binds like an initial testing run, through
+            // the same partition: destination binding, graduation
+            // release and the recorded hold are one decision.
             let remaining: Vec<_> = std::iter::once(candidate).chain(candidates).collect();
-            let released: Vec<bool> = remaining
-                .iter()
-                .map(|candidate| {
-                    reviews
-                        .get(queue, &candidate.instance, &candidate.reference)
-                        .is_some_and(|record| {
-                            forward_released_by_graduation(queue, &entries, record, filing_instance)
-                        })
-                })
-                .collect();
-            let mut kept = Vec::new();
-            {
-                let mut reviews = ReviewQueue::new(queue);
-                for (candidate, released) in remaining.into_iter().zip(released) {
-                    if released {
-                        kept.push(candidate);
-                        continue;
-                    }
-                    if reviews.record_testing_held(
-                        &candidate.instance,
-                        &candidate.reference,
-                        dry_run,
-                    ) {
-                        report.forwards_held += 1;
-                        report.outcomes.push(SubmitterEntryOutcome {
-                            package: candidate.package.clone(),
-                            forge: ForgeKind::Obs.as_str().to_string(),
-                            instance: candidate.instance.clone(),
-                            outcome: "held".to_string(),
-                            reason: "testing mode: forward held for human review".to_string(),
-                            sr_id: None,
-                            forward: true,
-                        });
-                    } else {
-                        reviews.record_testing_hold_refused(
-                            &candidate.instance,
-                            &candidate.reference,
-                            dry_run,
-                        );
-                        report.escalated += 1;
-                        report.outcomes.push(SubmitterEntryOutcome {
-                            package: candidate.package.clone(),
-                            forge: ForgeKind::Obs.as_str().to_string(),
-                            instance: candidate.instance.clone(),
-                            outcome: "escalated".to_string(),
-                            reason: "testing mode: forward has no forward fingerprint, so the testing hold cannot be recorded; escalated for human review".to_string(),
-                            sr_id: None,
-                            forward: true,
-                        });
-                    }
-                }
-                save_reviews(&mut reviews, dry_run)?;
-            }
+            let kept = partition_testing_forwards(
+                queue,
+                &mut reviews,
+                &entries,
+                remaining,
+                filing_instance,
+                dry_run,
+                report,
+            )?;
             testing = true;
             candidates = kept.into_iter().peekable();
             eprintln!(
@@ -16532,6 +16505,103 @@ mod tests {
             .expect("declined record");
         assert!(declined.testing_held);
         assert!(!declined.self_filed);
+    }
+
+    #[test]
+    fn testing_flip_hold_binds_the_alias_destination() {
+        // A Live -> Testing flip between forward candidates
+        // holds the remaining forwards like an initial testing
+        // run, destination binding included: an alias forward
+        // held by the flip records the resolved Factory name,
+        // never no destination or a stale one, so the approval
+        // for that destination answers and releases it.
+        let dry = live();
+        let mut queue = test_queue();
+        for (reference, stale) in [
+            ("obs:1001", None),
+            ("obs:1002", None),
+            ("obs:1003", Some("old-alias")),
+        ] {
+            let mut record = forward_record();
+            record.reference = reference.to_string();
+            record.forward_verdict = Some("DUE".to_string());
+            record.signal_snapshot = Some(serde_json::json!({}));
+            record.testing_factory_package = stale.map(str::to_string);
+            queue.reviews_mut().push(record);
+        }
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(None);
+        gateway.devel_project_by_key.insert(
+            "alias".into(),
+            ("devel:languages:python".into(), "foo".into()),
+        );
+        gateway.source_file_by_key.insert(
+            (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
+            "Name: alias\nVersion: 1.9\n".into(),
+        );
+        let mut cfg = config(Some(10));
+        cfg.packages = vec!["alias".into()];
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip_state = state.clone();
+        *gateway.file_forward_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            flip_state.tighten_gate(crate::live_gate::LiveGate::Testing);
+        }));
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &cfg,
+            Some("default"),
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 1, "{report:?}");
+        assert_eq!(report.forwards_held, 2, "{report:?}");
+        for reference in ["obs:1002", "obs:1003"] {
+            let record = queue
+                .reviews()
+                .iter()
+                .find(|record| record.reference == reference)
+                .expect("held record");
+            assert!(record.testing_held, "{reference}");
+            assert_eq!(
+                record.testing_factory_package.as_deref(),
+                Some("alias"),
+                "{reference}: flip hold kept no/stale destination"
+            );
+            assert_eq!(record.forward_package(), Some("alias"), "{reference}");
+            let key = record
+                .testing_review_fingerprint()
+                .expect("held forward has a fingerprint");
+            assert!(
+                record.answers_forward_decision("alias", &key),
+                "{reference}: approval for the bound destination does not answer"
+            );
+        }
+        // The approval for the bound destination releases both
+        // held forwards on the next live run.
+        for reference in ["obs:1002", "obs:1003"] {
+            let key = queue
+                .reviews()
+                .iter()
+                .find(|record| record.reference == reference)
+                .and_then(|record| record.testing_review_fingerprint())
+                .expect("held forward has a fingerprint");
+            queue
+                .record_handoff_decision(
+                    "alias",
+                    HandoffDecision::new(&key, "approve", "tom", None, None),
+                    &dry,
+                )
+                .expect("record approval");
+        }
+        let report = run_submitter(&mut queue, &gateway, &cfg, Some("default"), &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.forwards_filed, 2, "{report:?}");
     }
 
     #[test]
