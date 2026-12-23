@@ -6039,27 +6039,10 @@ impl<'a> Worker<'a> {
                 .dispatch_intent
                 .as_ref()
                 .map(|intent| intent.run_id.clone()),
-            // The matching intent, wherever it stands —
-            // primary or orphan list — merged across stored
-            // duplicates, unioned with the spawn stamp: a
-            // restrictive stamp on the orphan half must not
-            // read as live because the primary names another
-            // run. Without a spawn, the intent naming the
-            // dispatch run judges.
-            mode: crate::live_gate::LiveGate::union(
-                entry
-                    .matching_dispatch_intent()
-                    .or_else(|| {
-                        entry.dispatch_intents().into_iter().find(|intent| {
-                            entry
-                                .dispatch_intent
-                                .as_ref()
-                                .is_some_and(|primary| primary.run_id == intent.run_id)
-                        })
-                    })
-                    .and_then(|intent| intent.mode),
-                entry.spawn_record.as_ref().and_then(|spawn| spawn.mode),
-            ),
+            // The one stamped-mode derivation: spawn union
+            // matching intent, primary intent only without
+            // a spawn (see `QueueEntry::stamped_mode`).
+            mode: entry.stamped_mode(),
         })
     }
 }
@@ -7235,6 +7218,33 @@ mod tests {
             crate::queue::DispatchIntent::new("run-a", "1000")
                 .with_mode(Some(crate::live_gate::LiveGate::Testing)),
         ];
+        let plan = worker.build_plan(&entry, None, None, None).unwrap();
+        assert_eq!(plan.mode, Some(crate::live_gate::LiveGate::Testing));
+    }
+
+    #[test]
+    fn plan_mode_ignores_distinct_primary_intent_beside_live_spawn() {
+        // A spawn with no matching intent judges by its own
+        // stamp: a distinct primary intent's restrictive mode
+        // belongs to another run and must not change this
+        // spawn's effective mode. Without a spawn, the primary
+        // intent still judges.
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut entry = entry("foo");
+        let mut spawn =
+            crate::queue::SpawnRecord::new("run-a", "cid-a", "renamed-a", "/srv/work/run-a");
+        spawn.mode = Some(crate::live_gate::LiveGate::Live);
+        entry.spawn_record = Some(spawn);
+        entry.dispatch_intent = Some(
+            crate::queue::DispatchIntent::new("run-other", "1000")
+                .with_mode(Some(crate::live_gate::LiveGate::Testing)),
+        );
+        let plan = worker.build_plan(&entry, None, None, None).unwrap();
+        assert_eq!(plan.mode, Some(crate::live_gate::LiveGate::Live));
+        entry.spawn_record = None;
         let plan = worker.build_plan(&entry, None, None, None).unwrap();
         assert_eq!(plan.mode, Some(crate::live_gate::LiveGate::Testing));
     }

@@ -545,10 +545,38 @@ impl Queue {
         {
             return Err(QueueError("stale cancellation".into()));
         }
-        let c = entry.cancellation.as_mut().expect("pending cancellation");
-        if c.phase == phase {
+        if entry
+            .cancellation
+            .as_ref()
+            .expect("pending cancellation")
+            .phase
+            == phase
+        {
             return Ok(false);
         }
+        // Quiesce before committing the terminal phase: a
+        // broker mutation still executing past the bound
+        // keeps the cancellation retryable (phase, spawn
+        // and status standing) instead of committing
+        // Cancelled and then erroring on the spawn clear,
+        // which aborted the whole collect loop. The
+        // pre-quiesce mirrors the resolved-intent clear:
+        // only a busy broker abandons here, an idle one
+        // stops at the clear funnel below.
+        if phase == CancelPhase::Cancelled
+            && let Some(spawn) = &item.spawn_record
+            && crate::worker_broker::in_flight(&spawn.run_id)
+            && !crate::worker_broker::abandon(&spawn.run_id)
+        {
+            eprintln!(
+                "cancel: {}: broker operation for run {} still in flight; cancellation stays retryable",
+                item.package, spawn.run_id
+            );
+            return Ok(false);
+        }
+        let previous = entry.cancellation.clone();
+        let previous_updated_at = entry.updated_at.clone();
+        let c = entry.cancellation.as_mut().expect("pending cancellation");
         c.phase = phase;
         c.updated_at = now;
         entry.updated_at = now.to_string();
@@ -557,8 +585,30 @@ impl Queue {
         }
         if phase == CancelPhase::Cancelled {
             crate::obs_build::finish(self, item, now);
+            match self.clear_spawn_deferrable(&item.package, &item.instance, dry)? {
+                SpawnClear::Cleared(_) => {}
+                // An operation that started after the
+                // pre-quiesce is still executing: roll the
+                // terminal phase back so the cancellation
+                // stays retryable and the collect loop
+                // routes the remaining entries.
+                SpawnClear::BrokerBusy(run_id) => {
+                    eprintln!(
+                        "cancel: {}: broker operation for run {run_id} still in flight; cancellation stays retryable",
+                        item.package
+                    );
+                    if let Some(entry) = self
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.matches_identity(&item.package, &item.instance))
+                    {
+                        entry.cancellation = previous;
+                        entry.updated_at = previous_updated_at;
+                    }
+                    return Ok(false);
+                }
+            }
             self.finish_run(item, crate::outcomes::Run::Cancelled, dry);
-            self.clear_spawn_for(&item.package, &item.instance, dry)?;
             self.set_status_for(&item.package, &item.instance, "cancelled", dry)?;
         }
         Ok(true)

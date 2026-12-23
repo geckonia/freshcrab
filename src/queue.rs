@@ -3646,6 +3646,29 @@ impl QueueEntry {
             .find(|intent| intent.run_id == spawn_run)
     }
 
+    /// The dispatch mode stamp judging this entry's run:
+    /// with a spawn, the union of the spawn stamp and its
+    /// matching intent's stamp — a distinct intent beside
+    /// the spawn belongs to another run and never changes
+    /// this run's mode. Without a spawn, the primary
+    /// intent (merged across stored duplicates) judges.
+    pub fn stamped_mode(&self) -> Option<crate::live_gate::LiveGate> {
+        match &self.spawn_record {
+            Some(spawn) => crate::live_gate::LiveGate::union(
+                spawn.mode,
+                self.matching_dispatch_intent()
+                    .and_then(|intent| intent.mode),
+            ),
+            None => {
+                let primary = self.dispatch_intent.as_ref()?;
+                self.dispatch_intents()
+                    .into_iter()
+                    .find(|intent| intent.run_id == primary.run_id)
+                    .and_then(|intent| intent.mode)
+            }
+        }
+    }
+
     /// The spawn record with its matching intent's identity
     /// unioned in: the one read every guard, kill, revoke,
     /// and collect path takes for a same-run pair, so a
@@ -31934,6 +31957,26 @@ third"
         assert!(
             q.merged_away_runs.contains_key(&run_id),
             "unconfirmed abandon dropped from the retry set"
+        );
+        // A retry on the save path must not block on the
+        // quiesce bound again: every successful save would
+        // otherwise add five seconds per stuck run. The
+        // receiver and registry entry stand until confirmed.
+        let save_started = std::time::Instant::now();
+        q.save(&live()).unwrap();
+        assert!(
+            save_started.elapsed() < std::time::Duration::from_millis(2500),
+            "save-path abandon retry blocked for {:?}",
+            save_started.elapsed()
+        );
+        assert!(
+            crate::worker_broker::registered(&run_id),
+            "nonblocking retry retired the broker early"
+        );
+        assert_eq!(logged(&run_id), Some(false), "receiver kept for the retry");
+        assert!(
+            q.merged_away_runs.contains_key(&run_id),
+            "nonblocking retry dropped the run from the retry set"
         );
         // The operation lands; the next load retries the
         // abandon from the retry set and retires both.

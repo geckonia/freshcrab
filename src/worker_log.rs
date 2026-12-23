@@ -446,7 +446,13 @@ pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) -> Parked {
     // still landing.
     let mut unconfirmed = Parked::new();
     before.retain(|id, identity| {
-        let quiesced = crate::worker_broker::abandon(id);
+        // Nonblocking: reconcile runs on the save/reload
+        // path, and a blocking abandon would add the
+        // quiesce bound per stuck run to every save. An
+        // unconfirmed run keeps its receiver and registry
+        // entry in the retry set until a later reconcile
+        // confirms quiescence.
+        let quiesced = crate::worker_broker::try_abandon(id);
         if !quiesced {
             eprintln!(
                 "broker operation for cleared run {id} still in flight; keeping its log receiver for the retry"

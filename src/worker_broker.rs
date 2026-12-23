@@ -1354,6 +1354,17 @@ pub fn abandon(run_id: &str) -> bool {
     abandon_with_timeout(run_id, BROKER_QUIESCE_TIMEOUT)
 }
 
+/// Nonblocking `abandon`: stop serving and report whether
+/// the run is already quiesced, without waiting out the
+/// quiesce bound. The save-path retry of an unconfirmed
+/// abandon uses this, so every successful save does not
+/// add the bound per stuck run; the caller keeps the
+/// registry entry and log receiver until a retry
+/// confirms, exactly like an unconfirmed `abandon`.
+pub(crate) fn try_abandon(run_id: &str) -> bool {
+    abandon_with_timeout(run_id, Duration::ZERO)
+}
+
 pub fn abandon_with_timeout(run_id: &str, timeout: Duration) -> bool {
     let mut stopped = Vec::new();
     // A poisoned registry proves nothing about in-flight

@@ -1124,10 +1124,7 @@ impl<'a> CollectRouter<'a> {
                 // current mode: a testing-stamped run holds
                 // after a flip to live, and a live run drains
                 // into the hold when kill/report-only lands.
-                let gate = crate::live_gate::LiveGate::effective(
-                    entry.spawn_record.as_ref().and_then(|s| s.mode),
-                    self.gate,
-                );
+                let gate = crate::live_gate::LiveGate::effective(entry.stamped_mode(), self.gate);
                 match route_ready_to_file(
                     queue,
                     self.config,

@@ -929,6 +929,32 @@ fn still_running_why(stale: bool, start: SpawnStart) -> &'static str {
     }
 }
 
+/// Park an entry whose broker operation is still in
+/// flight after the container stopped: defer to the next
+/// collect without age escalation. Escalating past the
+/// backstop (or on an invalid `started_at`) would take
+/// the entry out of the collect filter, so the retry
+/// would never happen and the unfinished spawn would
+/// keep its concurrency slot. The heartbeat keeps
+/// reclaim from clearing the spawn beside the mutation
+/// still landing, at any age.
+fn park_broker_busy(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    report: &mut DispatchReport,
+    now: u64,
+    dry_run: &DryRun,
+) -> bool {
+    eprintln!(
+        "collect: {}: broker operation still in flight after the container stopped, leaving parked for the next collect",
+        entry.package
+    );
+    if heartbeat_parked_log(queue, entry, now, dry_run) {
+        report.save_failed = true;
+    }
+    false
+}
+
 /// Park a spawned entry whose run state cannot be proven, or
 /// escalate it once the park outlives the run backstop. Inside
 /// `max_run_secs` the entry heartbeats (see
@@ -1482,16 +1508,7 @@ fn collect_runs(
                 // retries the quiesce against the same
                 // registry entry instead of routing beside a
                 // mutation still landing.
-                cleared_any |= park_or_escalate(
-                    queue,
-                    entry,
-                    spawn,
-                    &mut report,
-                    now,
-                    dry_run,
-                    max_run_secs,
-                    "broker operation still in flight after the container stopped",
-                )?;
+                cleared_any |= park_broker_busy(queue, entry, &mut report, now, dry_run);
                 continue;
             }
             crate::worker_egress::abandon(&spawn.run_id);
@@ -2747,11 +2764,7 @@ fn route_collected_outcome(
         && queue.no_sr_slot_left(config.daily_sr_cap)
         && Queue::sr_bound(entry)
         && !entry.testing_hold_applies(
-            crate::live_gate::LiveGate::effective(
-                entry.spawn_record.as_ref().and_then(|s| s.mode),
-                crate::live_gate::LiveGate::resolve(config, dry_run, testing),
-            )
-            .holds_filing(),
+            crate::live_gate::LiveGate::effective(entry.stamped_mode(), gate).holds_filing(),
         )
     {
         // The ReadyToFile outcome proves the worker finished:
@@ -25325,6 +25338,229 @@ pub(crate) mod tests {
         handle.stop();
         let _ = workdir;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_busy_broker_cancellation_defers_and_routes_the_next() {
+        // A cancelling entry whose broker operation is still
+        // in flight past the quiesce bound keeps its
+        // cancellation retryable (phase and spawn standing,
+        // status not terminal) and collect routes the second
+        // ready entry instead of aborting on the busy broker.
+        // Once the operation lands, the next collect cancels.
+        let dir = test_dir("busy-cancel");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let busy_run = "busy-cancel-run-1";
+        let mut foo = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        foo.lock = Some(ItemLock::new("worker", now_unix()));
+        foo.spawn_record = Some(SpawnRecord::new(
+            busy_run,
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue.add(foo, DedupChecks::none(), &dry).expect("add foo");
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        let bar_workdir = dir.join("run-2");
+        std::fs::create_dir_all(&bar_workdir).unwrap();
+        let mut bar = QueueEntry::new(
+            "bar",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        bar.lock = Some(ItemLock::new("worker", now_unix()));
+        bar.spawn_record = Some(SpawnRecord::new(
+            "busy-cancel-run-2",
+            "c2",
+            "c2",
+            bar_workdir.to_str().unwrap(),
+        ));
+        queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+        queue.set_status("bar", "in_progress", &dry).unwrap();
+        queue.save(&dry).unwrap();
+        let body = queue
+            .find("foo")
+            .unwrap()
+            .run_request(crate::queue::RunAction::Cancel)
+            .unwrap();
+        assert!(
+            queue
+                .request_run_action(crate::queue::RunAction::Cancel, &body, &dry)
+                .unwrap()
+        );
+        let cancelling = queue.find("foo").unwrap().clone();
+        queue
+            .save_kill_progress(&cancelling, crate::queue::KillProgress::Accepted, &dry)
+            .unwrap();
+        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let (handle, socket, token, started, release) =
+            crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
+        let caller = std::thread::spawn(move || {
+            crate::worker_broker::call_at(&socket, token, &crate::worker_broker::BrokerOp::Branch)
+        });
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "slow broker operation never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Gone);
+        inspector.state("c2", ContainerState::Gone);
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::Live,
+        )
+        .expect("busy broker cancellation must defer, not abort collect");
+        let foo = queue.find("foo").unwrap();
+        assert!(foo.cancelling(), "cancellation stays retryable: {foo:?}");
+        assert!(foo.spawn_record.is_some(), "busy entry spawn stands");
+        assert_eq!(foo.status, "in_progress");
+        assert!(
+            queue.find("bar").unwrap().spawn_record.is_none(),
+            "second ready entry routed"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(caller.join().unwrap().is_ok());
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::Live,
+        )
+        .expect("retry collect");
+        let foo = queue.find("foo").unwrap();
+        assert_eq!(foo.status, "cancelled");
+        assert!(foo.spawn_record.is_none());
+        assert_eq!(
+            foo.cancellation.as_ref().map(|c| c.phase),
+            Some(crate::queue::CancelPhase::Cancelled)
+        );
+        assert!(crate::worker_broker::abandon(busy_run));
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_busy_broker_past_backstop_defers_without_escalating() {
+        // The container stopped but a broker operation is
+        // still in flight: the entry defers for the next
+        // collect even past the run backstop or with an
+        // invalid started_at. Escalating would take it out
+        // of the collect filter, so the promised retry would
+        // never happen and the unfinished spawn would keep
+        // its concurrency slot. After quiescence it collects.
+        for (tag, started_at) in [
+            ("busy-park-invalid", "bogus".to_string()),
+            ("busy-park-over", (now_unix() - 7 * 3600).to_string()),
+        ] {
+            let (dir, mut queue, dry, workdir, mut completion) = valid_setup(tag);
+            completion.run_id = tag.to_string();
+            write_completion(&workdir, &completion);
+            let mut spawn = queue.find("foo").unwrap().spawn_record.clone().unwrap();
+            spawn.started_at = started_at;
+            // Unique run id: the broker registry is
+            // process-global and parallel tests abandon
+            // the fixture run-1.
+            spawn.run_id = tag.to_string();
+            queue.clear_spawn_for("foo", "", &dry).unwrap();
+            queue.record_spawn_for("foo", "", spawn, &dry).unwrap();
+            let broker_tmp = crate::test_support::test_tempdir().unwrap();
+            let (handle, socket, token, started, release) =
+                crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), tag);
+            let caller = std::thread::spawn(move || {
+                crate::worker_broker::call_at(
+                    &socket,
+                    token,
+                    &crate::worker_broker::BrokerOp::Branch,
+                )
+            });
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !started.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < wait_deadline,
+                    "{tag}: slow broker operation never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let gateway = leap_gateway();
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+            let inspector = FakeInspector::new();
+            inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+            let config = Config {
+                report_only: false,
+                ..test_config()
+            };
+            let report = collect_finished_runs(
+                &mut queue,
+                &mut None,
+                &config,
+                &dry,
+                &worker,
+                &inspector,
+                now_unix(),
+                crate::live_gate::LiveGate::Live,
+            )
+            .expect("busy broker collect");
+            assert_eq!(report.escalated, 0, "{tag}: busy broker escalated");
+            let stored = queue.find("foo").unwrap();
+            assert_ne!(stored.status, "escalated", "{tag}");
+            assert!(stored.escalation_reason.is_none(), "{tag}");
+            assert!(stored.spawn_record.is_some(), "{tag}: spawn stands");
+            assert!(
+                stored.pending_filing.is_none(),
+                "{tag}: routed beside busy broker"
+            );
+            release.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(caller.join().unwrap().is_ok());
+            collect_finished_runs(
+                &mut queue,
+                &mut None,
+                &config,
+                &dry,
+                &worker,
+                &inspector,
+                now_unix(),
+                crate::live_gate::LiveGate::Live,
+            )
+            .expect("collect after quiescence");
+            let stored = queue.find("foo").unwrap();
+            assert!(
+                stored.spawn_record.is_none(),
+                "{tag}: collected after quiescence"
+            );
+            assert!(stored.pending_filing.is_some(), "{tag}: filing recorded");
+            assert!(crate::worker_broker::abandon(tag));
+            handle.stop();
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

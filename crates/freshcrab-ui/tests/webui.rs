@@ -64,6 +64,7 @@ fn route_test_with_budget(
             None,
             None,
             None,
+            &freshcrab::worker_broker::BrokerState::default(),
         );
     }
     let state = if request.path == "/activity" {
@@ -130,6 +131,7 @@ fn route_decide_published_test(
         state.testing_override,
         remote,
         state.mutation_token.as_deref(),
+        &state.broker_state,
     )
 }
 

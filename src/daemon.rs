@@ -3007,6 +3007,47 @@ pub(crate) fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: 
     dry_run_override.unwrap_or(config_dry_run)
 }
 
+/// Clamp the cycle's config reload to the shared mode
+/// boundary and publish the restriction to running
+/// brokers immediately, before any filing-alias lookup
+/// or drain-hold persistence: a safe flip this cycle
+/// observes binds broker authorization from the clamp,
+/// not from the cycle gate reset after that I/O. A
+/// failed reload enforces the boundary on the last good
+/// config and publishes the same way. Returns whether
+/// the config is current.
+pub(crate) fn clamp_cycle_config(
+    boundary: &SharedModeBoundary,
+    broker_state: &crate::worker_broker::BrokerState,
+    current: &mut Config,
+    reloaded: Result<Config, crate::config::ConfigError>,
+) -> bool {
+    // The shared mode boundary: the reload may move only
+    // toward safe, and the ratchet is the one the API
+    // serves from, so a safe window this cycle observes
+    // binds the API even if the file flips back before
+    // the next request (and the reverse).
+    let config_current = match reloaded {
+        Ok(mut reloaded) => {
+            boundary.clamp_reload(&mut reloaded);
+            *current = reloaded;
+            true
+        }
+        Err(e) => {
+            // The last good config still runs the cycle
+            // (live stages paused), held to the boundary
+            // the API may have ratcheted since it loaded.
+            boundary.enforce(current);
+            eprintln!(
+                "cannot reload the config ({e}): keeping the last good config, live stages paused until it loads"
+            );
+            false
+        }
+    };
+    broker_state.tighten_gate(boundary.gate());
+    config_current
+}
+
 /// Persist the drain hold a dry-run flip over the live
 /// namespace needs before the gate turns: hold recorded and
 /// in-flight work while the store still writes live, with
@@ -4149,29 +4190,16 @@ pub fn run_daemon(
     loop {
         // Scope Apply holds this same lock through replacement.
         let mut queue = lock_queue(&shared_queue);
-        match load_config(config_path) {
-            Ok(mut reloaded) => {
-                // The shared mode boundary: the reload may
-                // move only toward safe, and the ratchet is
-                // the one the API serves from, so a safe
-                // window this cycle observes binds the API
-                // even if the file flips back before the next
-                // request (and the reverse).
-                api_state.mode_boundary.clamp_reload(&mut reloaded);
-                current = reloaded;
-                config_current = true;
-            }
-            Err(e) => {
-                // The last good config still runs the cycle
-                // (live stages paused), held to the boundary
-                // the API may have ratcheted since it loaded.
-                api_state.mode_boundary.enforce(&mut current);
-                config_current = false;
-                eprintln!(
-                    "cannot reload the config ({e}): keeping the last good config, live stages paused until it loads"
-                );
-            }
-        }
+        // Clamp and publish the restriction before the
+        // filing-alias lookup and drain-hold persistence
+        // below: a running broker must not authorize
+        // against the previous gate during that I/O.
+        config_current = clamp_cycle_config(
+            &api_state.mode_boundary,
+            &api_state.broker_state,
+            &mut current,
+            load_config(config_path),
+        );
         // The dry-run gate follows the clamped config unless the
         // CLI or env overrode it at startup: a reload may turn
         // dry-run on from this cycle, never off. The namespace
@@ -10009,6 +10037,80 @@ mod tests {
         );
         let saved = std::fs::read_to_string(&store).unwrap();
         assert!(saved.contains("\"testing\": true"), "{saved}");
+    }
+
+    #[test]
+    fn cycle_clamp_publishes_restriction_before_drain_hold_save() {
+        // The daemon clamps the boundary at cycle start, then
+        // filing-alias lookup and drain-hold persistence run
+        // before the cycle gate reset: the restriction must
+        // bind running brokers from the clamp, through a
+        // paused/failed drain-hold save, and survive the
+        // reset storing a stale live cycle gate.
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            kill_switch: false,
+            testing: false,
+            ..Config::default()
+        };
+        let boundary = SharedModeBoundary::new(&live, None, None);
+        let state = Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let mut current = live.clone();
+        let reloaded = Config {
+            dry_run: true,
+            ..live.clone()
+        };
+        assert!(clamp_cycle_config(
+            &boundary,
+            &state,
+            &mut current,
+            Ok(reloaded)
+        ));
+        assert!(current.dry_run);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::DryRun);
+        // The drain-hold save cannot land (store is a
+        // directory): the flip holds, and the broker gate
+        // stays restricted while it retries.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let store = dir.path().join("queue.json");
+        let mut queue = Queue::open(store.to_str().unwrap()).unwrap();
+        queue.save(&DryRun::new(false)).unwrap();
+        std::fs::remove_file(&store).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        assert!(!persist_dry_drain_hold(
+            &mut queue,
+            &DryRun::new(false),
+            None,
+            true
+        ));
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::DryRun);
+        state.set_gate(crate::live_gate::LiveGate::Live);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::DryRun);
+        // A failed reload enforces the ratcheted boundary on
+        // the last good config and publishes it the same way.
+        let dry_boundary = SharedModeBoundary::new(
+            &Config {
+                dry_run: true,
+                ..live.clone()
+            },
+            None,
+            None,
+        );
+        let state = Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let mut current = live;
+        assert!(!clamp_cycle_config(
+            &dry_boundary,
+            &state,
+            &mut current,
+            Err(crate::config::ConfigError("broken".into()))
+        ));
+        assert!(current.dry_run);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::DryRun);
     }
 
     #[test]
