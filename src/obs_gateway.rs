@@ -12,6 +12,7 @@
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
 use crate::forward::ReviewerRole;
+use crate::gates::CheckOutcome;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{
     GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution,
@@ -408,6 +409,22 @@ pub trait ObsGateway {
         arch: &str,
         package: Option<&str>,
     ) -> Result<Vec<PackageDeps>, GeectlError>;
+    /// The `rdeps` gate outcome for the binary/subpackage
+    /// names a filing drops, one set per target project
+    /// aligned with `projects`: geectl's typed `whatdependson`
+    /// leaf over every repository cell on a judged arch of
+    /// each name's own project, judged by the shared
+    /// reverse-dependency judge (`crate::rdeps`). A proven
+    /// dependent is Fail, an unread meta or cell is Unknown,
+    /// never Pass; dropped sets that do not align with
+    /// `projects` are Unknown, never Pass over unjudged names;
+    /// an auth rejection is an error the caller stops on.
+    fn dropped_name_rdeps(
+        &self,
+        projects: &[String],
+        submitted: &str,
+        dropped_per_project: &[Vec<String>],
+    ) -> Result<CheckOutcome, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -1742,6 +1759,15 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: Option<&str>,
     ) -> Result<Vec<PackageDeps>, GeectlError> {
         crate::error::guarded_geectl(|| self.obs.dependson(project, repository, arch, package))
+    }
+
+    fn dropped_name_rdeps(
+        &self,
+        projects: &[String],
+        submitted: &str,
+        dropped_per_project: &[Vec<String>],
+    ) -> Result<CheckOutcome, GeectlError> {
+        crate::rdeps::dropped_names_outcome(self.obs, projects, submitted, dropped_per_project)
     }
 
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {

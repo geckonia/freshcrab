@@ -31,12 +31,14 @@
 //! (a note, never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags` — plus three
+//! `spec-header`, `spec-comments`, `patch-tags` — plus four
 //! daemon-side checks, `branch-attestation`,
-//! `adversarial-audit` and `build-cycle` (the submission must
+//! `adversarial-audit`, `build-cycle` (the submission must
 //! not close a build dependency cycle in its target project;
-//! see `crate::build_cycle`). Seventeen red-able checks in
-//! all. The inventory is single-source: [`GateCheck::all`]
+//! see `crate::build_cycle`) and `rdeps` (the submission must
+//! not drop a binary/subpackage name other packages still
+//! build-require; see `crate::rdeps`). Eighteen red-able
+//! checks in all. The inventory is single-source: [`GateCheck::all`]
 //! is the list and [`GateCheck::red_able_count`] derives the
 //! count from it, so a leg landing after this one recounts
 //! by adding its variant and list entry — only the prose
@@ -178,6 +180,9 @@ pub enum GateCheck {
     /// The submission closes no build dependency cycle in its
     /// target project (`crate::build_cycle`).
     BuildCycle,
+    /// The submission drops no binary/subpackage name other
+    /// packages still build-require (`crate::rdeps`).
+    Rdeps,
     /// The parse surface: a note with unknown provenance,
     /// never red and never proof. The daemon runs no parse
     /// scan over every spec in the listing; the parse evidence
@@ -209,6 +214,7 @@ impl GateCheck {
             GateCheck::SpecComments => "spec-comments",
             GateCheck::PatchTags => "patch-tags",
             GateCheck::BuildCycle => "build-cycle",
+            GateCheck::Rdeps => "rdeps",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
@@ -254,6 +260,7 @@ impl GateCheck {
             GateCheck::SpecComments,
             GateCheck::PatchTags,
             GateCheck::BuildCycle,
+            GateCheck::Rdeps,
         ]
     }
 }
@@ -911,6 +918,11 @@ pub struct DaemonGateEvidence<'a> {
     /// target graph and the candidate's resolved dependencies,
     /// or Unknown when either read failed).
     pub build_cycle: CheckOutcome,
+    /// The daemon-judged reverse-dependency outcome
+    /// (`crate::rdeps::dropped_names_outcome` over the names
+    /// the candidate drops, or Unknown when the graph or
+    /// candidate read failed).
+    pub rdeps: CheckOutcome,
     /// Filing source packages beyond the branch package this
     /// evidence binds (a multi-package maintenance payload):
     /// their source, download, spec-cleaner, changelog,
@@ -1547,6 +1559,7 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::PatchTags, spec_cleaner),
         GateOutcome::proven(GateCheck::BuildCycle, guard_siblings(evidence.build_cycle)),
+        GateOutcome::proven(GateCheck::Rdeps, guard_siblings(evidence.rdeps)),
     ]
 }
 
@@ -1858,6 +1871,7 @@ mod tests {
             build,
             spec_cleaner,
             build_cycle: CheckOutcome::Pass,
+            rdeps: CheckOutcome::Pass,
             sibling_packages: &[],
         }
     }
@@ -2095,6 +2109,7 @@ mod tests {
                     | GateCheck::ChangelogValidate
                     | GateCheck::BranchAttestation
                     | GateCheck::BuildCycle
+                    | GateCheck::Rdeps
             ) {
                 match &result.outcome {
                     CheckOutcome::Unknown { reason } => assert!(
@@ -3174,6 +3189,8 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), all.len());
         assert!(GateCheck::BuildCycle.is_red_able());
+        assert!(GateCheck::Rdeps.is_red_able());
+        assert_eq!(all.last(), Some(&GateCheck::Rdeps));
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right
