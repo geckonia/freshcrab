@@ -53,8 +53,10 @@
 //! args (see [`validate_changelog_snapshots`]). `source-binaries`
 //! is daemon-computed over the exact branch listing: a committed
 //! or service-generated prebuilt binary artifact in the sources
-//! reddens the run, and a proven pass records the stamp's
-//! separable RPM-check sub-record (`record_gate_rpms_stamped`) with
+//! reddens the run, except exact file names the package's
+//! `source_binaries_allow:` override lists; a proven pass
+//! records the stamp's separable RPM-check sub-record
+//! (`record_gate_rpms_stamped`) with
 //! proven provenance. The listing scan judges artifact names in
 //! the exact tree; bytes inside source archives are not daemon
 //! evidence and no claim is made over them.
@@ -1272,6 +1274,11 @@ pub struct DaemonGateEvidence<'a> {
     /// siblings. Empty for the single-package filings the
     /// payload builders construct.
     pub sibling_packages: &'a [String],
+    /// The exact source file names the judged package's
+    /// `source_binaries_allow:` override exempts from the
+    /// `source-binaries` scan. Empty when no override lists
+    /// any: every artifact name then fails.
+    pub source_binaries_allow: &'a [String],
 }
 
 /// The plain name a service-generated listing entry carries in
@@ -1370,6 +1377,25 @@ pub(crate) fn is_text_file(name: &str) -> bool {
     is_spec_file(name) || is_changes_file(name)
 }
 
+/// The OBS listing metadata names the gate legs classify the
+/// same way: `_link` names linked sources the plain listing
+/// does not carry, `_aggregate` is binary-aggregation metadata
+/// in the package itself. Both stay out of every judged name
+/// set; only `_link` leaves contents unjudged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingMetadata {
+    Link,
+    Aggregate,
+}
+
+fn listing_metadata(name: &str) -> Option<ListingMetadata> {
+    match name {
+        "_link" => Some(ListingMetadata::Link),
+        "_aggregate" => Some(ListingMetadata::Aggregate),
+        _ => None,
+    }
+}
+
 /// The spec/changes files in the listing whose bytes the
 /// snapshot does not carry: a plain text file the snapshot
 /// never read, or a service-generated spec/changes (its
@@ -1384,7 +1410,7 @@ pub(crate) fn is_text_file(name: &str) -> bool {
 fn unread_text_files(listing: &BTreeMap<String, String>, local: &PackageSnapshot) -> Vec<String> {
     let mut unread = BTreeSet::new();
     for name in listing.keys() {
-        if name == "_link" {
+        if listing_metadata(name).is_some() {
             continue;
         }
         match generated_plain_name(name) {
@@ -1411,9 +1437,10 @@ fn unread_text_files(listing: &BTreeMap<String, String>, local: &PackageSnapshot
 /// rest — the source-files validator judges names and spec
 /// entries, never tarball bytes. The `_service` definition
 /// itself stays in, so generated-source resolution can see it;
-/// `_link` stays out (the snapshot read already fails closed
-/// when the stem spec is not in the listing). A committed and a
-/// generated namesake collapse to one entry, as in the
+/// `_link` and `_aggregate` stay out (the snapshot read already
+/// fails closed when the stem spec is not in the listing, and
+/// aggregation metadata is no stray source file). A committed
+/// and a generated namesake collapse to one entry, as in the
 /// expanded listing.
 fn listing_package(
     listing: &BTreeMap<String, String>,
@@ -1421,7 +1448,7 @@ fn listing_package(
 ) -> EffectivePackage {
     let mut pairs: BTreeMap<String, String> = BTreeMap::new();
     for name in listing.keys() {
-        if name == "_link" {
+        if listing_metadata(name).is_some() {
             continue;
         }
         let plain = generated_plain_name(name).unwrap_or(name.as_str());
@@ -2089,51 +2116,64 @@ fn is_prebuilt_binary_artifact(name: &str) -> bool {
 /// the exact branch listing: every entry under its expanded
 /// plain name (a service-generated artifact is still a prebuilt
 /// binary in the sources), `_link`/`_aggregate` excluded like
-/// the other listing legs. A prebuilt artifact is Fail naming
-/// it; an empty listing proves nothing and reads Unknown, and
-/// a metadata-only listing reads Unknown naming the linked
-/// contents the plain listing does not carry.
-fn source_binaries_outcome(listing: &BTreeMap<String, String>) -> CheckOutcome {
+/// the other listing legs (see [`listing_metadata`]). A prebuilt
+/// artifact is Fail naming it, except an exact plain name in
+/// `allow` (the package's `source_binaries_allow:` override: a
+/// legitimately shipped firmware/blob file, still a judged
+/// name, exempt by exact spelling only). A `_link` leaves the
+/// linked files unjudged, so a clean plain scan beside one
+/// reads Unknown naming them; `_aggregate` is metadata in the
+/// package itself and blocks nothing by itself. An empty
+/// listing, and an aggregate-only listing, prove nothing and
+/// read Unknown with distinct reasons.
+fn source_binaries_outcome(listing: &BTreeMap<String, String>, allow: &[String]) -> CheckOutcome {
     let mut artifacts = BTreeSet::new();
     let mut judged = 0usize;
-    // A link/aggregate pulls files from another package into
-    // the expanded tree the stamp binds; the plain listing
-    // names none of them, so a clean plain scan proves
-    // nothing over the linked files.
-    let linked = listing.contains_key("_link") || listing.contains_key("_aggregate");
+    // A link pulls files from another package into the expanded
+    // tree the stamp binds; the plain listing names none of
+    // them, so a clean plain scan proves nothing over the
+    // linked files. An aggregate copies binaries, not sources:
+    // the plain listing is the whole source tree to scan.
+    let linked = listing
+        .keys()
+        .any(|name| listing_metadata(name) == Some(ListingMetadata::Link));
     for name in listing.keys() {
-        if name == "_link" || name == "_aggregate" {
+        if listing_metadata(name).is_some() {
             continue;
         }
         judged += 1;
         let plain = generated_plain_name(name).unwrap_or(name.as_str());
-        if is_prebuilt_binary_artifact(plain) {
+        if is_prebuilt_binary_artifact(plain) && !allow.iter().any(|allowed| allowed == plain) {
             artifacts.insert(strip_newlines(plain));
         }
     }
-    if artifacts.is_empty() && linked {
-        // Checked before the empty case: a metadata-only
-        // listing (`_link`/`_aggregate` alone) also judges
-        // nothing, but its reason is the unavailable linked
-        // contents, not an empty listing.
-        CheckOutcome::Unknown {
-            reason: "branch listing links/aggregates another package: linked files are not in the plain listing to scan"
-                .to_string(),
-        }
-    } else if artifacts.is_empty() && judged == 0 {
-        CheckOutcome::Unknown {
-            reason: "branch listing is empty: no source tree to scan for prebuilt binaries"
-                .to_string(),
-        }
-    } else if artifacts.is_empty() {
-        CheckOutcome::Pass
-    } else {
+    if !artifacts.is_empty() {
         CheckOutcome::Fail {
             reason: format!(
                 "prebuilt binary artifacts in the sources: {}",
                 artifacts.into_iter().collect::<Vec<_>>().join(", ")
             ),
         }
+    } else if linked {
+        // Checked before the empty case: a link-only listing
+        // also judges nothing, but its reason is the
+        // unavailable linked contents, not an empty listing.
+        CheckOutcome::Unknown {
+            reason: "branch listing links another package: linked files are not in the plain listing to scan"
+                .to_string(),
+        }
+    } else if judged == 0 && listing.is_empty() {
+        CheckOutcome::Unknown {
+            reason: "branch listing is empty: no source tree to scan for prebuilt binaries"
+                .to_string(),
+        }
+    } else if judged == 0 {
+        CheckOutcome::Unknown {
+            reason: "branch listing carries only _aggregate metadata: no source tree to scan for prebuilt binaries"
+                .to_string(),
+        }
+    } else {
+        CheckOutcome::Pass
     }
 }
 
@@ -2378,7 +2418,10 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::Rdeps, guard_siblings(evidence.rdeps)),
         GateOutcome::proven(
             GateCheck::SourceBinaries,
-            guard_siblings(source_binaries_outcome(evidence.listing)),
+            guard_siblings(source_binaries_outcome(
+                evidence.listing,
+                evidence.source_binaries_allow,
+            )),
         ),
     ]
 }
@@ -2704,6 +2747,7 @@ mod tests {
             tracked: Some(true),
             skill_scripts_attested: true,
             sibling_packages: &[],
+            source_binaries_allow: &[],
         }
     }
 
@@ -4706,12 +4750,10 @@ mod tests {
         };
         // Clean sources pass: spec, changes, tarball, patch.
         assert_eq!(
-            source_binaries_outcome(&listing(&[
-                "foo.spec",
-                "foo.changes",
-                "foo-2.0.tar.gz",
-                "fix.patch",
-            ])),
+            source_binaries_outcome(
+                &listing(&["foo.spec", "foo.changes", "foo-2.0.tar.gz", "fix.patch",]),
+                &[]
+            ),
             CheckOutcome::Pass
         );
         // Committed and service-generated artifacts fail, named;
@@ -4733,7 +4775,7 @@ mod tests {
             "boot.efi",
             "_service:download_files:prebuilt.so",
         ] {
-            let outcome = source_binaries_outcome(&listing(&["foo.spec", name]));
+            let outcome = source_binaries_outcome(&listing(&["foo.spec", name]), &[]);
             assert!(
                 matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("prebuilt")),
                 "{name}: {outcome:?}"
@@ -4742,12 +4784,15 @@ mod tests {
         // Lookalikes pass: a source file merely containing the
         // suffix, and a non-numeric soname tail.
         assert_eq!(
-            source_binaries_outcome(&listing(&[
-                "foo.spec",
-                "notes.so.txt",
-                "libfoo.so.bak",
-                "libfoo.so.1.bak",
-            ])),
+            source_binaries_outcome(
+                &listing(&[
+                    "foo.spec",
+                    "notes.so.txt",
+                    "libfoo.so.bak",
+                    "libfoo.so.1.bak",
+                ]),
+                &[]
+            ),
             CheckOutcome::Pass
         );
         // Exhaustive sweep over the shared tables: every
@@ -4759,7 +4804,7 @@ mod tests {
             let name = format!("artifact{suffix}");
             assert!(
                 matches!(
-                    source_binaries_outcome(&listing(&["foo.spec", &name])),
+                    source_binaries_outcome(&listing(&["foo.spec", &name]), &[]),
                     CheckOutcome::Fail { .. }
                 ),
                 "{name} must fail"
@@ -4769,7 +4814,7 @@ mod tests {
             let name = format!("libfoo.so{wrapper}");
             assert!(
                 matches!(
-                    source_binaries_outcome(&listing(&["foo.spec", &name])),
+                    source_binaries_outcome(&listing(&["foo.spec", &name]), &[]),
                     CheckOutcome::Fail { .. }
                 ),
                 "{name} must fail"
@@ -4778,58 +4823,164 @@ mod tests {
         // Independent representatives, not derived from the
         // tables: mixed case through stacked wrappers.
         assert!(matches!(
-            source_binaries_outcome(&listing(&["foo.spec", "libfoo.SO.Gz"])),
+            source_binaries_outcome(&listing(&["foo.spec", "libfoo.SO.Gz"]), &[]),
             CheckOutcome::Fail { .. }
         ));
         assert!(matches!(
-            source_binaries_outcome(&listing(&["foo.spec", "libfoo.so.gz.zip"])),
+            source_binaries_outcome(&listing(&["foo.spec", "libfoo.so.gz.zip"]), &[]),
             CheckOutcome::Fail { .. }
         ));
         assert!(matches!(
-            source_binaries_outcome(&listing(&["foo.spec", "x.cab.gz"])),
+            source_binaries_outcome(&listing(&["foo.spec", "x.cab.gz"]), &[]),
             CheckOutcome::Fail { .. }
         ));
         assert!(matches!(
-            source_binaries_outcome(&listing(&["foo.spec", "x.pkg.tar.zst"])),
+            source_binaries_outcome(&listing(&["foo.spec", "x.pkg.tar.zst"]), &[]),
             CheckOutcome::Fail { .. }
         ));
         // An empty listing proves nothing, and says so.
         assert!(matches!(
-            source_binaries_outcome(&listing(&[])),
+            source_binaries_outcome(&listing(&[]), &[]),
             CheckOutcome::Unknown { reason } if reason.contains("listing is empty")
         ));
-        // A metadata-only listing is not empty: the linked
-        // contents are unavailable to scan, and the reason
-        // names that instead of the empty-listing reason.
-        for names in [
-            &["_link"][..],
-            &["_aggregate"][..],
-            &["_link", "_aggregate"][..],
-        ] {
+        // A link-only listing is not empty: the linked contents
+        // are unavailable to scan, and the reason names that
+        // instead of the empty-listing reason. An aggregate-only
+        // listing judges no source tree either, with its own
+        // reason — aggregation metadata is not linked sources.
+        for names in [&["_link"][..], &["_link", "_aggregate"][..]] {
             assert!(
                 matches!(
-                    source_binaries_outcome(&listing(names)),
+                    source_binaries_outcome(&listing(names), &[]),
                     CheckOutcome::Unknown { reason }
-                        if reason.contains("links/aggregates another package")
+                        if reason.contains("links another package")
                             && !reason.contains("empty")
                 ),
                 "{names:?} must read Unknown for unavailable linked contents"
             );
         }
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["_aggregate"]), &[]),
+            CheckOutcome::Unknown { reason }
+                if reason.contains("only _aggregate metadata")
+                    && !reason.contains("links another package")
+        ));
         // Linked files are unjudged: a clean plain listing
-        // beside a link/aggregate reads Unknown, while an
-        // artifact in the plain listing still fails.
-        for link in ["_link", "_aggregate"] {
-            assert!(matches!(
-                source_binaries_outcome(&listing(&["foo.spec", link])),
-                CheckOutcome::Unknown { reason }
-                    if reason.contains("links/aggregates another package")
-            ));
-            assert!(matches!(
-                source_binaries_outcome(&listing(&["foo.spec", link, "libfoo.so"])),
-                CheckOutcome::Fail { .. }
-            ));
+        // beside a link reads Unknown, while an artifact in the
+        // plain listing still fails. An aggregate beside clean
+        // sources passes — the legs agree it is metadata — and
+        // beside an artifact still fails.
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "_link"]), &[]),
+            CheckOutcome::Unknown { reason } if reason.contains("links another package")
+        ));
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "_link", "libfoo.so"]), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+        assert_eq!(
+            source_binaries_outcome(&listing(&["foo.spec", "_aggregate"]), &[]),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "_aggregate", "libfoo.so"]), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+        // The per-package allowlist exempts the exact name
+        // only: the same file without the allowlist fails, a
+        // case/lookalike spelling is not exempt, another
+        // artifact beside an allowlisted one still fails named,
+        // and an allowlisted name that is absent changes
+        // nothing. The allowlist never turns an unjudged
+        // listing (empty, link-only, aggregate-only) into Pass.
+        let allow = vec!["firmware.bin".to_string()];
+        assert_eq!(
+            source_binaries_outcome(&listing(&["foo.spec", "firmware.bin"]), &allow),
+            CheckOutcome::Pass
+        );
+        assert_eq!(
+            source_binaries_outcome(&listing(&["firmware.bin"]), &allow),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "firmware.bin"]), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+        for name in ["Firmware.bin", "firmware.bin.gz", "xfirmware.bin"] {
+            assert!(
+                matches!(
+                    source_binaries_outcome(&listing(&["foo.spec", name]), &allow),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{name} is not the allowlisted exact name"
+            );
         }
+        assert!(matches!(
+            source_binaries_outcome(
+                &listing(&["foo.spec", "firmware.bin", "libfoo.so"]),
+                &allow
+            ),
+            CheckOutcome::Fail { reason }
+                if reason.contains("libfoo.so") && !reason.contains("firmware.bin")
+        ));
+        assert_eq!(
+            source_binaries_outcome(&listing(&["foo.spec"]), &allow),
+            CheckOutcome::Pass
+        );
+        for names in [&[][..], &["_link"][..], &["_aggregate"][..]] {
+            assert!(
+                matches!(
+                    source_binaries_outcome(&listing(names), &allow),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{names:?} stays Unknown under an allowlist"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_gate_source_binaries_reads_the_allowlist_evidence() {
+        // The evidence allowlist reaches the leg: the same
+        // listing fails without it and passes with the exact
+        // name listed.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("firmware.bin".to_string(), "d".repeat(32));
+        let outcome = |allow: &[String]| {
+            let mut evidence = daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            );
+            evidence.source_binaries_allow = allow;
+            daemon_gate_outcomes(evidence, true, true)
+                .into_iter()
+                .find(|outcome| outcome.check == GateCheck::SourceBinaries)
+                .unwrap()
+                .outcome
+        };
+        assert!(matches!(outcome(&[]), CheckOutcome::Fail { .. }));
+        assert_eq!(outcome(&["firmware.bin".to_string()]), CheckOutcome::Pass);
+        assert!(matches!(
+            outcome(&["other.bin".to_string()]),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn listing_metadata_stays_out_of_the_validator_view() {
+        // `_aggregate` (like `_link`) is metadata, not a stray
+        // source file: the effective package the validators
+        // judge carries neither name.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("_aggregate".to_string(), "d".repeat(32));
+        listing.insert("_link".to_string(), "e".repeat(32));
+        let package = listing_package(&listing, &local);
+        let names = package.names();
+        assert!(!names.contains(&"_aggregate"), "{names:?}");
+        assert!(!names.contains(&"_link"), "{names:?}");
+        assert!(names.contains(&"foo.spec"), "{names:?}");
+        assert!(unread_text_files(&listing, &local).is_empty());
     }
 
     #[test]

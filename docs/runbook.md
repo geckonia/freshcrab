@@ -515,6 +515,7 @@ packages:
   - python3-requests
   - geectl
   - gcc13
+  - linux-firmware
 
 # Outside auto-update (bare package names, or a single bug
 # component/product name like "SUSE Studio": a qualified or
@@ -525,7 +526,8 @@ exclusions:
   - kernel
 
 # Per-package watcher overrides: a pin, a tracked upstream stream, a
-# lockstep partner, or a skip with a reason. One override per package;
+# lockstep partner, a skip with a reason, or a source-binaries
+# allowlist. One override per package;
 # the fields combine, except `skip`, which wins over every other field
 # for that package. An override never silently drops a package: what it
 # suppresses shows up as a note in the report-only feed, with the reason.
@@ -568,6 +570,14 @@ package_overrides:
   # has a surviving entry in this sweep.
   foo:
     lockstep_with: bar
+  # Exact source file names the daemon source-binaries gate leg
+  # allows for this package (legitimately shipped firmware/blob
+  # files): exact names only, no globs or paths. Every other
+  # prebuilt artifact name in the sources still reddens the run.
+  linux-firmware:
+    source_binaries_allow:
+      - firmware.bin
+      - blob.fw
 
 concurrency: 4
 # 0 means unlimited.

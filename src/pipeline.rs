@@ -3949,7 +3949,8 @@ fn collect_only(
         .with_daemon_grader(grader.as_ref())
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry, testing).live_run(),
-        );
+        )
+        .with_source_binaries_allowlist(&config.package_overrides);
     queue.reset_sr_reservations();
     let _timer = metrics.timer(STAGE_COLLECT);
     let report = collect_runs(
@@ -4284,7 +4285,8 @@ pub fn run_pipeline_once_with_state(
         .with_daemon_grader(grader.as_ref())
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).live_run(),
-        );
+        )
+        .with_source_binaries_allowlist(&config.package_overrides);
     queue.retry_scope.clear();
     // The sweep is the caller's, never inferred from the
     // observer: both paths carry a budget observer now, and a
@@ -5530,7 +5532,8 @@ pub fn run_pipeline_once_with_state(
         .with_daemon_grader(grader.as_ref())
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).live_run(),
-        );
+        )
+        .with_source_binaries_allowlist(&config.package_overrides);
     // The dispatch gate reads the
     // store's review records plus live OBS reads. The reviewer
     // record is this run's fresh one when discovery produced

@@ -56,6 +56,7 @@
 //! the gate stamp for the filing's exact tree.
 
 use crate::build_cycle::build_cycle_outcome;
+use crate::config::PackageOverride;
 use crate::cve::changelog_names_cve;
 use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
@@ -2685,6 +2686,11 @@ pub enum GraderBudget {
     /// fresh grade: a second fresh grade in the same entry
     /// has no reservation and must not launch unreserved.
     Spent,
+    /// The per-package overrides from config, for the
+    /// `source-binaries` gate leg's exact-name allowlist.
+    /// Empty when the caller attached none: every artifact
+    /// name then fails that leg.
+    package_overrides: &'a [PackageOverride],
 }
 
 impl<'a> Worker<'a> {
@@ -2721,6 +2727,7 @@ impl<'a> Worker<'a> {
             grader_enabled: true,
             grader_spends: std::cell::RefCell::new(Vec::new()),
             grader_budget: std::cell::RefCell::new(GraderBudget::Unchecked),
+            package_overrides: &[],
         }
     }
 
@@ -2773,6 +2780,16 @@ impl<'a> Worker<'a> {
     /// `Worker::new` call sites don't change.
     pub fn with_metrics(mut self, metrics: &'a Metrics) -> Self {
         self.metrics = Some(metrics);
+        self
+    }
+
+    /// Attach the config's per-package overrides: the judged
+    /// package's `source_binaries_allow:` exact names exempt
+    /// those files from the daemon `source-binaries` gate leg.
+    /// A builder, so the existing `Worker::new` call sites
+    /// don't change; production sites with config attach it.
+    pub fn with_source_binaries_allowlist(mut self, overrides: &'a [PackageOverride]) -> Self {
+        self.package_overrides = overrides;
         self
     }
 
@@ -4689,6 +4706,12 @@ impl<'a> Worker<'a> {
                 ),
                 CandidateGraphEvidenceOutcome::Unknown(unknown) => (unknown.clone(), unknown),
             };
+        let source_binaries_allow: &[String] = self
+            .package_overrides
+            .iter()
+            .find(|entry| entry.package == plan.package)
+            .map(|entry| entry.source_binaries_allow.as_slice())
+            .unwrap_or(&[]);
         let outcomes_with = |adversarial: &LegEvidence| {
             daemon_gate_outcomes(
                 DaemonGateEvidence {
@@ -4710,6 +4733,7 @@ impl<'a> Worker<'a> {
                     // is the skill-scripts leg's evidence.
                     skill_scripts_attested: steps.branch && steps.bump,
                     sibling_packages: &sibling_packages,
+                    source_binaries_allow,
                 },
                 adversarial,
                 &spec_notices,
