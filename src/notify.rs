@@ -1302,14 +1302,14 @@ fn valid_webhook_url(url: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
+    // The prefix check above fixes the scheme, and userinfo
+    // always carries an at-sign in the raw authority; the
+    // parse rejects an empty or invalid host or port. The
+    // fragment has no raw-spelling check, so it stays parsed.
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    parsed.scheme() == "https"
-        && parsed.host_str().is_some_and(|host| !host.is_empty())
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && parsed.fragment().is_none()
+    parsed.fragment().is_none()
 }
 
 /// Recover a poisoned mutex instead of aborting the run: a
@@ -3004,6 +3004,8 @@ pub(crate) mod tests {
             "ftp://discord.example/hook",
             "discord.example/hook",
             "https://user:pass@discord.example/hook",
+            "https://:pass@discord.example/hook",
+            "https://:8443/hook",
             "https://discord.example/hook#fragment",
             "https:///hook",
             "https://@discord.example/hook",

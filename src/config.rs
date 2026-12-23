@@ -2394,22 +2394,27 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     // so the authority must be non-empty on the raw spelling:
     // `https:///evil` has no host, and the link line would point
     // at a path the scheme only pretends to name.
-    let parsed = url::Url::parse(base).map_err(|_| {
+    // The parse rejects an empty or invalid host or port;
+    // the raw authority check below catches the empty-authority
+    // spelling the parser collapses.
+    url::Url::parse(base).map_err(|_| {
         ConfigError(format!(
             "ui_base_url: expected a host after the scheme, got {raw:?}"
         ))
     })?;
     let authority = raw_authority(base);
-    if authority.is_empty() || parsed.host_str().is_none_or(|host| host.is_empty()) {
+    if authority.is_empty() {
         return Err(ConfigError(format!(
             "ui_base_url: expected a host after the scheme, got {raw:?}"
         )));
     }
     // No userinfo: `https://user@host` names a host the authority
     // only pretends to — `is_http_base` rejects it, so the config
-    // check must too. The parser normalizes an empty userinfo
-    // away, so the raw authority carries the check as well.
-    if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
+    // check must too. Userinfo always carries an at-sign in the
+    // raw authority, including the empty userinfo the parser
+    // normalizes away and a password-only userinfo, so the raw
+    // authority carries the check.
+    if authority.contains('@') {
         return Err(ConfigError(format!(
             "ui_base_url: expected a host with no userinfo, got {raw:?}"
         )));
@@ -5326,6 +5331,9 @@ mod tests {
         // (or inject lines into) the link line.
         assert!(load_config_text("ui_base_url: https://user@host.example\n").is_err());
         assert!(load_config_text("ui_base_url: https://user:pass@host.example\n").is_err());
+        // A password-only userinfo has an empty username: only
+        // the raw at-sign check rejects it.
+        assert!(load_config_text("ui_base_url: https://:pass@host.example\n").is_err());
         // An empty userinfo is normalized away by the parser:
         // `https://@host` keeps the `@` in the stored spelling.
         assert!(load_config_text("ui_base_url: https://@host.example\n").is_err());
@@ -5341,6 +5349,9 @@ mod tests {
         // A non-numeric port is not a host: the `url` crate
         // rejects it; a hand split would accept it.
         assert!(load_config_text("ui_base_url: https://host.example:abc\n").is_err());
+        // An empty host with a port: the raw authority is
+        // non-empty, so only the parse rejects it.
+        assert!(load_config_text("ui_base_url: https://:8080\n").is_err());
         // A `://` in the path is not a scheme delimiter: the
         // retained raw prefix check rejects it before the
         // authority split ever runs.
