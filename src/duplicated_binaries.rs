@@ -226,12 +226,11 @@ fn source_base(source: &str) -> &str {
 /// reads Unknown unless a separate well-formed row proves the
 /// duplicate.
 fn well_formed_source(source: &str) -> bool {
-    if malformed_name(source) {
-        return false;
-    }
     match source.split_once(':') {
-        None => true,
-        Some((base, flavor)) => !base.is_empty() && !flavor.is_empty() && !flavor.contains(':'),
+        None => !malformed_binary_name(source),
+        Some((base, flavor)) => {
+            !malformed_binary_name(base) && !malformed_binary_name(flavor) && !flavor.contains(':')
+        }
     }
 }
 
@@ -280,7 +279,22 @@ pub fn duplicated_binaries_outcome(
             };
         }
     };
-    let own: BTreeSet<&str> = own_sources.iter().map(|s| source_base(s)).collect();
+    // Only a well-formed own-source spelling proves a row
+    // own. A malformed own spelling collapsing to the row
+    // source proves neither own nor foreign: the row is
+    // unattributed, never a proven duplicate. A row from a
+    // plainly different source still duplicates.
+    let own: BTreeSet<&str> = own_sources
+        .iter()
+        .filter(|s| well_formed_source(s))
+        .map(|s| source_base(s))
+        .collect();
+    let malformed_own: BTreeSet<String> = own_sources
+        .iter()
+        .filter(|s| !well_formed_source(s))
+        .map(|s| normalized_name(source_base(s)))
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut duplicates: BTreeSet<String> = BTreeSet::new();
     let mut unattributed = false;
     for binary in &candidate.binaries {
@@ -317,6 +331,12 @@ pub fn duplicated_binaries_outcome(
             }
             match &row.source {
                 Some(source) if well_formed_source(source) && own.contains(source_base(source)) => {
+                }
+                Some(source)
+                    if well_formed_source(source)
+                        && malformed_own.contains(&normalized_name(source_base(source))) =>
+                {
+                    unattributed = true;
                 }
                 Some(source) if well_formed_source(source) => {
                     duplicates.insert(format!(
@@ -673,6 +693,41 @@ mod tests {
                 duplicated_binaries_outcome(&own(), Some(&cand), &RepoListing::Complete(vec![])),
                 CheckOutcome::Unknown { .. }
             ));
+        }
+    }
+
+    #[test]
+    fn malformed_source_attribution_spelling_is_unattributed() {
+        // A source attribution outside the RPM name charset
+        // collapsing to the own source establishes neither
+        // own nor a distinct foreign producer.
+        let cand = candidate(&[("foo", "x86_64")], true);
+        for source in ["f/oo", "foo:bar/baz", "foo::bar"] {
+            let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some(source))]);
+            let outcome = duplicated_binaries_outcome(&own(), Some(&cand), &listing);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{source:?}: {outcome:?}"
+            );
+        }
+        // A malformed own-source spelling collapsing to the
+        // row source does not prove the row foreign; a row
+        // from a plainly different source still duplicates.
+        for own_source in ["foo ", "f/oo", "foo::bar"] {
+            let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some("foo"))]);
+            let outcome =
+                duplicated_binaries_outcome(&[own_source.to_string()], Some(&cand), &listing);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{own_source:?}: {outcome:?}"
+            );
+            let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some("bar"))]);
+            let outcome =
+                duplicated_binaries_outcome(&[own_source.to_string()], Some(&cand), &listing);
+            assert!(
+                matches!(outcome, CheckOutcome::Fail { .. }),
+                "{own_source:?}: {outcome:?}"
+            );
         }
     }
 
