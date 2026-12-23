@@ -2020,13 +2020,22 @@ fn require_acting_login(gateway: &dyn ObsGateway, what: &str) -> Result<String, 
 /// if one stands: searched by source package, judged on every
 /// identity leg the incident payload sets — creator (the
 /// acting login; no proven login refuses the lookup),
-/// description, no title/priority/
-/// accept-at, open and not superseded, and maintenance-incident
-/// actions covering exactly the filing's source packages from
-/// the filing's source project to the maintenance project,
-/// cleanup on accept, no make-origin-older, no acceptinfo.
-/// The target package is not judged: the payload names none,
-/// and the server may fill it. A truncated search is an error,
+/// description, no title/priority/accept-at, open and not
+/// superseded, and maintenance-incident actions covering
+/// exactly the filing's source packages from the filing's
+/// source project to the maintenance project, cleanup on
+/// accept, no make-origin-older, no acceptinfo, and a target
+/// package the payload could have produced (none named, or
+/// the base package the server fills from the source name).
+/// The pinned source revision cannot be judged: geectl's
+/// `RequestAction::MaintenanceIncident` exposes no source
+/// revision (the parser discards it), while the payload pins
+/// every package — so an otherwise-exact incident pinning an
+/// older tree is indistinguishable from this filing, and
+/// exact adoption is refused (`None`) until the type exposes
+/// the revision. The residue caller escalates and the
+/// filed-foreign caller retains its intent; neither records
+/// a lookalike id as filed. A truncated search is an error,
 /// never a guess.
 fn exact_open_maintenance_incident(
     gateway: &dyn ObsGateway,
@@ -2065,7 +2074,7 @@ fn exact_open_maintenance_incident(
                     source_project,
                     source_package,
                     target_project,
-                    target_package: _,
+                    target_package,
                     sourceupdate,
                     makeoriginolder,
                     acceptinfo,
@@ -2075,10 +2084,17 @@ fn exact_open_maintenance_incident(
                     && !*makeoriginolder
                     && acceptinfo.is_none() =>
                 {
-                    if let Some(package) = source_package {
-                        packages.push(package.clone());
-                    } else {
-                        identity = false;
+                    match source_package {
+                        Some(package)
+                            if maintenance_target_package_matches(
+                                filing,
+                                package,
+                                target_package.as_deref(),
+                            ) =>
+                        {
+                            packages.push(package.clone());
+                        }
+                        _ => identity = false,
                     }
                 }
                 _ => identity = false,
@@ -2094,11 +2110,41 @@ fn exact_open_maintenance_incident(
             }
         }
     }
-    Ok(match exact.len() {
-        0 => ExactOpenSr::None,
-        1 => ExactOpenSr::Adopted(exact.remove(0)),
-        _ => ExactOpenSr::Ambiguous(exact),
-    })
+    // Every identity leg the type exposes is judged above, and
+    // the matches are still not adopted: the payload pins each
+    // source package's revision and the incident type exposes
+    // no revision to judge against the pin, so a match may pin
+    // an older tree. Refusing adoption is the fail-closed leg;
+    // the matches stay unrecorded until geectl exposes the
+    // maintenance action's source revision.
+    let _ = exact;
+    Ok(ExactOpenSr::None)
+}
+
+/// Whether a maintenance incident action's target package is
+/// one this filing could have produced: the payload names no
+/// target package, so the action names none, or the base
+/// package the server fills from the source name (the source
+/// package without its specified-repository suffix, the
+/// parity baseline's derivation). Any other target package is
+/// another incident's shape.
+fn maintenance_target_package_matches(
+    filing: &PendingFiling,
+    source_package: &str,
+    target_package: Option<&str>,
+) -> bool {
+    let Some(target_package) = target_package else {
+        return true;
+    };
+    let base = filing
+        .target_releaseproject
+        .as_deref()
+        .filter(|project| !project.is_empty())
+        .and_then(|project| {
+            source_package.strip_suffix(&format!(".{}", specified_repository(project)))
+        })
+        .unwrap_or(source_package);
+    target_package == base
 }
 
 /// The exact id recorded when several exact open requests
@@ -2363,7 +2409,8 @@ fn file_submit(
     }
 }
 
-/// What the exact-open-SR lookup found for a submit filing.
+/// What an exact-adoption lookup found.
+#[derive(Debug)]
 enum ExactOpenSr {
     /// One open request is exactly this filing: adopt it as
     /// filed under its id.
@@ -4586,13 +4633,17 @@ fn evaluate_forward_for_record(
             ],
             _ => &[RequestState::Declined],
         };
-        match exact_forward(
-            gateway,
-            candidate,
-            &factory_package,
-            description.as_str(),
-            states,
-        ) {
+        let exact = forward_expected_pin(gateway, candidate).and_then(|pin| {
+            exact_forward(
+                gateway,
+                candidate,
+                &factory_package,
+                description.as_str(),
+                states,
+                &pin,
+            )
+        });
+        match exact {
             Ok(ExactOpenSr::Adopted(id)) => {
                 let marked = intent_escalates_on_reconcile(&intent);
                 if decision.filing == ForwardFiling::File && !marked {
@@ -5842,8 +5893,13 @@ fn record_reconciled_forward(
 /// package exactly, target Factory and the judged Factory
 /// package, sourceupdate unset or update (the payload files
 /// without cleanup), neither updatelink nor makeoriginolder,
-/// no acceptinfo. The pinned source revision is the server's
-/// pin, not an action option, and is not judged here.
+/// no acceptinfo, and the pinned source revision equal to
+/// `expected_source_rev`: the payload pins the reviewed tree's
+/// expanded identity, so an otherwise-exact forward pinning an
+/// older tree — or no revision — is a lookalike, never this
+/// filing adopted as done (the direct-submit sibling judges
+/// its pin the same way).
+#[allow(clippy::too_many_arguments)]
 fn exact_forward_request(
     request: &Request,
     devel_project: &str,
@@ -5852,6 +5908,7 @@ fn exact_forward_request(
     description: &str,
     acting_login: &str,
     states: &[RequestState],
+    expected_source_rev: &str,
 ) -> bool {
     let Request {
         id: _,
@@ -5883,7 +5940,7 @@ fn exact_forward_request(
     let RequestAction::Submit {
         source_project,
         source_package,
-        source_rev: _,
+        source_rev,
         target_project,
         target_package,
         sourceupdate,
@@ -5894,7 +5951,10 @@ fn exact_forward_request(
     else {
         return false;
     };
-    source_project == devel_project
+    source_rev
+        .as_deref()
+        .is_some_and(|rev| rev.eq_ignore_ascii_case(expected_source_rev))
+        && source_project == devel_project
         && source_package == devel_package
         && target_project.as_deref() == Some(FACTORY_PROJECT)
         && target_package.as_deref() == Some(factory_package)
@@ -5904,12 +5964,69 @@ fn exact_forward_request(
         && acceptinfo.is_none()
 }
 
+/// The source revision pin the ambiguous forward POST filed,
+/// re-derived from the candidate's binding for the reconcile:
+/// a digest binding is the pin itself (the payload pins the
+/// expanded identity the digest names); a numeric binding
+/// pins the expanded identity of the tree at that revision,
+/// read back from the pinned listing — only while that
+/// listing's expansion does not float, since a floating
+/// expansion's identity at POST time cannot be re-derived.
+/// Anything else (no binding, a git SHA, an unparsable or
+/// floating binding, a listing with no digest) is an error:
+/// the reconcile defers with the intent standing instead of
+/// adopting a lookalike blind or consuming the intent unread.
+fn forward_expected_pin(
+    gateway: &dyn ObsGateway,
+    candidate: &ForwardCandidate,
+) -> Result<String, GeectlError> {
+    let unprovable = |detail: String| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot judge an exact forward for {}: {detail}",
+                candidate.package
+            ),
+        )
+    };
+    let head = candidate
+        .binding_head
+        .as_deref()
+        .filter(|head| !head.is_empty())
+        .ok_or_else(|| unprovable("the review binding names no source revision".to_string()))?;
+    match RevisionSpec::parse(head) {
+        Ok(RevisionSpec::Md5(_)) => Ok(head.to_string()),
+        Ok(rev @ RevisionSpec::Rev(_)) => {
+            let pinned =
+                gateway.source_tree_at_rev(&candidate.devel_project, &candidate.package, &rev)?;
+            if pinned.expansion_floats {
+                return Err(unprovable(format!(
+                    "the binding revision {head} expands through a link or service, so the pin the POST filed cannot be re-derived"
+                )));
+            }
+            match pinned.srcmd5 {
+                Some(srcmd5) if crate::obs_gateway::is_srcmd5_digest(&srcmd5) => Ok(srcmd5),
+                _ => Err(unprovable(format!(
+                    "the devel tree at the binding revision {head} carries no expanded srcmd5"
+                ))),
+            }
+        }
+        Ok(RevisionSpec::Sha(_)) => Err(unprovable(format!(
+            "the binding revision {head:?} is a git SHA, not an OBS revision"
+        ))),
+        Err(_) => Err(unprovable(format!(
+            "the binding revision {head:?} does not parse"
+        ))),
+    }
+}
+
 fn exact_forward(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
     factory_package: &str,
     description: &str,
     states: &[RequestState],
+    expected_source_rev: &str,
 ) -> Result<ExactOpenSr, GeectlError> {
     let acting_login = require_acting_login(gateway, "an exact forward")?;
     // The search narrows on exact legs only (source package,
@@ -5942,6 +6059,7 @@ fn exact_forward(
             description,
             &acting_login,
             states,
+            expected_source_rev,
         ) {
             continue;
         }
@@ -6091,13 +6209,30 @@ fn file_forward(
                 // lookup cannot find or read it yet, retain the
                 // intent unresolved and retry: the next live
                 // evaluation reconciles.
-                match exact_forward(
-                    gateway,
-                    candidate,
-                    factory_package,
-                    payload.description(),
-                    &[RequestState::New, RequestState::Review],
-                ) {
+                // The payload pins the reviewed tree: the exact
+                // lookup judges that pin, so an older-tree
+                // lookalike beside the foreign duplicate is
+                // never recorded as this filing. A payload with
+                // no pin cannot be judged exactly and defers
+                // like a failed lookup.
+                let exact = match payload.source_rev() {
+                    Some(pin) => exact_forward(
+                        gateway,
+                        candidate,
+                        factory_package,
+                        payload.description(),
+                        &[RequestState::New, RequestState::Review],
+                        pin,
+                    ),
+                    None => Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "cannot judge an exact forward for {}: the payload pins no source revision",
+                            candidate.package
+                        ),
+                    )),
+                };
+                match exact {
                     Ok(exact) => {
                         let (id, reason) = match exact {
                             ExactOpenSr::Adopted(id) => {
@@ -16501,7 +16636,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_maintenance_residue_adopts_exact_incident_without_repost() {
+    fn ambiguous_maintenance_residue_escalates_without_adopting_a_lookalike() {
         let dry = live();
         let mut queue = test_queue();
         let tree = add_stamped_leap156_entry(&mut queue);
@@ -16545,9 +16680,21 @@ mod tests {
         }));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
-        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
-        assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1407900"));
-        assert!(queue.find("foo").expect("entry").action_intent.is_none());
+        // The incident type exposes no pinned revision, so the
+        // otherwise-exact incident may pin an older tree: it is
+        // never adopted or recorded as filed, and the residue
+        // escalates for a human instead of re-posting.
+        assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        assert_eq!(report.outcomes[0].sr_id, None);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("unreconciled action intent"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert_eq!(queue.find("foo").expect("entry").status, "escalated");
     }
 
     #[test]
@@ -16602,6 +16749,7 @@ mod tests {
                 "foo",
                 "Forwarded request #1001 from alice\n\nUpdate foo to 2.0",
                 &[RequestState::New, RequestState::Review],
+                crate::test_support::TEST_SOURCE_SRCMD5,
             ) {
                 Ok(_) => panic!("loginless exact forward must not adopt"),
                 Err(err) => err,
@@ -16802,6 +16950,113 @@ mod tests {
     }
 
     #[test]
+    fn exact_forward_rejects_an_old_revision_lookalike() {
+        // Otherwise exact, but pinning an older tree (or no
+        // revision): never adopted as this filing. The correct
+        // pin adopts, and ambiguity counts only correct pins.
+        let candidate = refusal_candidate();
+        let description = "Forwarded request #1001 from alice\n\nUpdate foo to 2.0";
+        let pin = crate::test_support::TEST_SOURCE_SRCMD5;
+        let varied = |id: &str, rev: Option<&str>| {
+            let mut request = exact_forward_request(id, "new");
+            if let RequestAction::Submit { source_rev, .. } = &mut request.actions[0] {
+                *source_rev = rev.map(str::to_string);
+            }
+            request
+        };
+        for (label, requests, adopted) in [
+            (
+                "old revision",
+                vec![varied("1005", Some("oldrev123"))],
+                None,
+            ),
+            ("unpinned", vec![varied("1005", None)], None),
+            ("correct pin", vec![varied("1005", Some(pin))], Some("1005")),
+            (
+                "old beside correct",
+                vec![varied("1006", Some("oldrev123")), varied("1005", Some(pin))],
+                Some("1005"),
+            ),
+        ] {
+            let mut gateway = forward_filing_gateway();
+            gateway.search_requests = Ok(requests);
+            let exact = exact_forward(
+                &gateway,
+                &candidate,
+                "foo",
+                description,
+                &[RequestState::New, RequestState::Review],
+                pin,
+            )
+            .expect("exact read");
+            match adopted {
+                Some(id) => assert!(
+                    matches!(&exact, ExactOpenSr::Adopted(found) if found == id),
+                    "{label}: {exact:?}"
+                ),
+                None => assert!(matches!(exact, ExactOpenSr::None), "{label}: {exact:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn exact_maintenance_lookalike_is_never_adopted() {
+        // Every exposed leg exact — target package the base the
+        // server fills, or none named — still never adopts: the
+        // incident type exposes no pinned revision to judge
+        // against the filing's pin, so the incident may pin an
+        // older tree. A foreign target package is not even a
+        // lookalike.
+        for target in [
+            r#" package="foo""#,
+            "",
+            r#" package="bar""#,
+            r#" package="foo.openSUSE_Leap_15.6_Update""#,
+        ] {
+            let mut gateway = FakeObsGateway::new();
+            gateway.acting_login = Some("alice".to_string());
+            gateway.search_requests = Ok(vec![parse_request(&format!(
+                r#"<request id="1407900" creator="alice">
+  <action type="maintenance_incident">
+    <source project="home:scarabeus_iv:branches:OBS_Maintained:foo" package="foo.openSUSE_Leap_15.6_Update" rev="oldrev123" />
+    <target project="openSUSE:Maintenance"{target} />
+    <options><sourceupdate>cleanup</sourceupdate></options>
+  </action>
+  <state name="new" who="alice" when="2026-12-02T00:00:00" />
+  <description>Update foo to 2.0</description>
+</request>"#
+            ))
+            .expect("parse incident")]);
+            let filing = maintenance_obs_filing("tree".to_string());
+            let exact = exact_open_maintenance_incident(&gateway, &filing).expect("exact read");
+            assert!(
+                matches!(exact, ExactOpenSr::None),
+                "target {target:?} must not adopt"
+            );
+            // The target leg itself: base or none matches, any
+            // other package does not.
+            let target_package = match target {
+                "" => None,
+                _ => Some(
+                    target
+                        .trim()
+                        .trim_start_matches("package=\"")
+                        .trim_end_matches('"'),
+                ),
+            };
+            assert_eq!(
+                maintenance_target_package_matches(
+                    &filing,
+                    "foo.openSUSE_Leap_15.6_Update",
+                    target_package,
+                ),
+                matches!(target_package, None | Some("foo")),
+                "target {target:?}"
+            );
+        }
+    }
+
+    #[test]
     fn exact_forward_rejects_multi_action_branch_and_metadata() {
         let dry = live();
         let candidate = refusal_candidate();
@@ -16812,8 +17067,8 @@ mod tests {
                 format!(
                     r#"<request id="1005" creator="alice">
   <action type="submit">
-    <source project="devel:languages:python" package="foo" />
-    <target project="openSUSE:Factory" package="foo" />
+    <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
+    <target project="openSUSE:Factory" package="foo" rev="0123456789abcdef0123456789abcdef" />
   </action>
   <action type="submit">
     <source project="devel:languages:python" package="bar" />
@@ -16829,8 +17084,8 @@ mod tests {
                 format!(
                     r#"<request id="1005" creator="alice">
   <action type="submit">
-    <source project="home:alice:branches:devel:languages:python" package="foo" />
-    <target project="openSUSE:Factory" package="foo" />
+    <source project="home:alice:branches:devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
+    <target project="openSUSE:Factory" package="foo" rev="0123456789abcdef0123456789abcdef" />
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
   <description>{description}</description>
@@ -16842,8 +17097,8 @@ mod tests {
                 format!(
                     r#"<request id="1005" creator="alice">
   <action type="submit">
-    <source project="devel:languages:python" package="foo" />
-    <target project="openSUSE:Factory" package="foo" />
+    <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
+    <target project="openSUSE:Factory" package="foo" rev="0123456789abcdef0123456789abcdef" />
     <options><sourceupdate>cleanup</sourceupdate></options>
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
@@ -16856,8 +17111,8 @@ mod tests {
                 format!(
                     r#"<request id="1005" creator="alice">
   <action type="submit">
-    <source project="devel:languages:python" package="foo" />
-    <target project="openSUSE:Factory" package="foo" />
+    <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
+    <target project="openSUSE:Factory" package="foo" rev="0123456789abcdef0123456789abcdef" />
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
   <title>hand shaped</title>
@@ -16874,6 +17129,7 @@ mod tests {
                 "foo",
                 description,
                 &[RequestState::New, RequestState::Review],
+                crate::test_support::TEST_SOURCE_SRCMD5,
             )
             .expect("exact read");
             assert!(
@@ -16892,7 +17148,7 @@ mod tests {
         parse_request(&format!(
             r#"<request id="{id}" creator="{creator}">
   <action type="submit">
-    <source project="devel:languages:python" package="foo" />
+    <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
     <target project="openSUSE:Factory" package="foo" />
   </action>
   <state name="{state}" who="{creator}" when="2026-12-02T00:00:00" />
@@ -17200,7 +17456,7 @@ mod tests {
         let mut declined = exact_forward_request("1005", "declined");
         for action in &mut declined.actions {
             if let RequestAction::Submit { source_rev, .. } = action {
-                *source_rev = Some("1".to_string());
+                *source_rev = Some(crate::test_support::TEST_SOURCE_SRCMD5.to_string());
             }
         }
         gateway.search_requests = Ok(vec![declined]);
@@ -17239,7 +17495,7 @@ mod tests {
         let mut declined = exact_forward_request("1005", "declined");
         for action in &mut declined.actions {
             if let RequestAction::Submit { source_rev, .. } = action {
-                *source_rev = Some("1".to_string());
+                *source_rev = Some(crate::test_support::TEST_SOURCE_SRCMD5.to_string());
             }
         }
         gateway.search_requests = Ok(vec![declined]);
@@ -19682,7 +19938,7 @@ mod tests {
             parse_request(
                 r#"<request id="1005" creator="alice">
   <action type="submit">
-    <source project="devel:languages:python" package="foo" />
+    <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
     <target project="openSUSE:Factory" package="foo" />
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
@@ -19779,7 +20035,7 @@ Update foo to 2.0</description>
             parse_request(
                 r#"<request id="1006" creator="alice">
   <action type="submit">
-    <source project="devel:languages:python" package="foo" />
+    <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
     <target project="openSUSE:Factory" package="foo" />
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
@@ -19792,7 +20048,7 @@ Update foo to 2.0</description>
             parse_request(
                 r#"<request id="1005" creator="alice">
   <action type="submit">
-    <source project="devel:languages:python" package="foo" />
+    <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
     <target project="openSUSE:Factory" package="foo" />
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
