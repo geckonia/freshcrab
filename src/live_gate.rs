@@ -58,7 +58,7 @@ impl LiveGate {
         }
     }
 
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
             LiveGate::KillSwitch => 0,
             LiveGate::DryRun => 1,
@@ -78,6 +78,42 @@ impl LiveGate {
             Some(stamped) if stamped.rank() < current.rank() => stamped,
             _ => current,
         }
+    }
+
+    /// The more restrictive of two modes: the union rule for
+    /// same-run records, so merging two halves never upgrades
+    /// the run toward live.
+    pub fn most_restrictive(a: LiveGate, b: LiveGate) -> LiveGate {
+        if a.rank() <= b.rank() { a } else { b }
+    }
+
+    /// The union of two optional mode stamps: the more
+    /// restrictive stamp that stands, `None` only when neither
+    /// half was stamped.
+    pub fn union(a: Option<LiveGate>, b: Option<LiveGate>) -> Option<LiveGate> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(Self::most_restrictive(a, b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
+    }
+
+    pub(crate) fn from_rank(rank: u8) -> LiveGate {
+        match rank {
+            0 => LiveGate::KillSwitch,
+            1 => LiveGate::DryRun,
+            2 => LiveGate::ReportOnly,
+            3 => LiveGate::Testing,
+            _ => LiveGate::Live,
+        }
+    }
+
+    /// Whether a mutating external operation may start under
+    /// this gate: testing and live do the real work (testing
+    /// holds only the filing); kill, dry-run and report-only
+    /// refuse new mutations while reads and completion stand.
+    pub fn may_mutate(self) -> bool {
+        matches!(self, LiveGate::Testing | LiveGate::Live)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -138,11 +174,14 @@ impl LiveGate {
 
     /// The testing hold applies to a filing judged by this gate:
     /// testing holds by design, drain modes hold because the
-    /// operator pulled the brake mid-flight.
+    /// operator pulled the brake mid-flight, and dry-run holds
+    /// because adding dry-run beside kill/report-only resolves
+    /// to dry-run (it outranks report-only) and must not remove
+    /// the drain hold the brake had already engaged.
     pub fn holds_filing(self) -> bool {
         matches!(
             self,
-            LiveGate::KillSwitch | LiveGate::ReportOnly | LiveGate::Testing
+            LiveGate::KillSwitch | LiveGate::DryRun | LiveGate::ReportOnly | LiveGate::Testing
         )
     }
 }
@@ -186,6 +225,20 @@ impl MayAct {
     /// The resolved gate this token carries.
     pub fn gate(self) -> LiveGate {
         self.gate
+    }
+
+    /// This token tightened by a later gate observation (a
+    /// mid-cycle safe flip published to the broker boundary):
+    /// the carried gate becomes the more restrictive of the
+    /// two, and a kill/report-only observation sets the exact
+    /// input flags, so no predicate loosens. Restricting by
+    /// a looser gate changes nothing.
+    pub fn restrict(self, gate: LiveGate) -> Self {
+        MayAct {
+            gate: LiveGate::most_restrictive(self.gate, gate),
+            kill_switch: self.kill_switch || gate == LiveGate::KillSwitch,
+            report_only: self.report_only || gate == LiveGate::ReportOnly,
+        }
     }
 
     /// A filing may reach the forge without a per-entry hold
@@ -349,6 +402,19 @@ mod tests {
         assert!(!LiveGate::KillSwitch.may_act().live_run());
         assert!(!LiveGate::DryRun.may_act().live_run());
         assert!(!LiveGate::ReportOnly.may_act().live_run());
+        // Dry-run holds a filing: it outranks report-only in
+        // resolution, so excluding it would let adding dry-run
+        // beside the brake remove the drain hold.
+        assert!(LiveGate::DryRun.holds_filing());
+        assert_eq!(
+            LiveGate::union(Some(LiveGate::Live), Some(LiveGate::Testing)),
+            Some(LiveGate::Testing)
+        );
+        assert_eq!(
+            LiveGate::union(None, Some(LiveGate::DryRun)),
+            Some(LiveGate::DryRun)
+        );
+        assert_eq!(LiveGate::union(None, None), None);
     }
 
     #[test]
@@ -369,12 +435,12 @@ mod tests {
             let parsed: LiveGate = serde_json::from_str(&format!("\"{text}\"")).unwrap();
             assert_eq!(parsed, gate);
         }
-        // The drain and testing modes hold a filing; dry-run
-        // plans and live files, neither holds.
+        // The drain, dry-run and testing modes hold a
+        // filing; only live files.
         assert!(LiveGate::KillSwitch.holds_filing());
         assert!(LiveGate::ReportOnly.holds_filing());
         assert!(LiveGate::Testing.holds_filing());
-        assert!(!LiveGate::DryRun.holds_filing());
+        assert!(LiveGate::DryRun.holds_filing());
         assert!(!LiveGate::Live.holds_filing());
     }
 }

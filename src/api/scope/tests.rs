@@ -151,6 +151,7 @@ fn api_fixture(f: Fixture) -> (Arc<ApiState>, Config, crate::test_support::TestT
         dry_run_override: None,
         testing_override: None,
         mode_boundary: SharedModeBoundary::new(&config, None, None),
+        broker_state: Arc::default(),
         published: ArcSwap::from_pointee(PublishedState::default()),
         mutation_token: None,
     });

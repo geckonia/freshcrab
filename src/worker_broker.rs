@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -125,6 +125,70 @@ pub struct BrokerScope {
     /// The OBS API URL the daemon resolved for this run. Empty
     /// means the daemon's configured default URL.
     pub obs_url: String,
+    /// The operating mode stamped at dispatch (see
+    /// `crate::live_gate`): a mutating operation is judged by
+    /// the more restrictive of this stamp and the daemon's
+    /// current gate, so a flip toward safe refuses new
+    /// mutations and a flip toward live never upgrades the run.
+    /// `None` on scopes stamped before the field existed: those
+    /// judge by the current gate alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::live_gate::LiveGate>,
+}
+
+/// The daemon-wide broker state shared by every running
+/// broker: the current operating gate and the process-global
+/// auth latch. One instance lives in the daemon (shared with
+/// the API thread and the auth breaker); a config reload or a
+/// breaker trip updates it, and every broker thread reads it
+/// before starting an operation, so a safe flip or a rejected
+/// credential binds workers already running instead of only
+/// the next dispatch. Tests construct isolated instances.
+#[derive(Debug)]
+pub struct BrokerState {
+    gate: AtomicU8,
+    auth_latched: AtomicBool,
+}
+
+impl Default for BrokerState {
+    fn default() -> Self {
+        Self::new(crate::live_gate::LiveGate::Live)
+    }
+}
+
+impl BrokerState {
+    pub fn new(gate: crate::live_gate::LiveGate) -> Self {
+        BrokerState {
+            gate: AtomicU8::new(gate.rank()),
+            auth_latched: AtomicBool::new(false),
+        }
+    }
+
+    /// Record the daemon's current gate after a reload or a
+    /// mode flip: running brokers refuse new mutating
+    /// operations from this point when the gate is safe.
+    pub fn set_gate(&self, gate: crate::live_gate::LiveGate) {
+        self.gate.store(gate.rank(), Ordering::SeqCst);
+    }
+
+    pub fn gate(&self) -> crate::live_gate::LiveGate {
+        crate::live_gate::LiveGate::from_rank(self.gate.load(Ordering::SeqCst))
+    }
+
+    /// Latch the process-global auth refusal: a rejected
+    /// credential is presented by no broker again until the
+    /// breaker clears on a successful probe.
+    pub fn trip_auth_latch(&self) {
+        self.auth_latched.store(true, Ordering::SeqCst);
+    }
+
+    pub fn clear_auth_latch(&self) {
+        self.auth_latched.store(false, Ordering::SeqCst);
+    }
+
+    pub fn auth_latched(&self) -> bool {
+        self.auth_latched.load(Ordering::SeqCst)
+    }
 }
 
 /// A stamped name segment: never a path. The checkout path
@@ -431,6 +495,24 @@ pub enum BrokerOp {
 }
 
 impl BrokerOp {
+    /// Whether the operation mutates OBS state: branch,
+    /// maintenance-branch, prjconf-set, commit, rebuild and
+    /// ensure-specified-repository write to the forge; the
+    /// rest read (checkout and download-rpms write only the
+    /// per-run workdir). A safe gate refuses mutating
+    /// operations and lets reads and completion stand.
+    pub fn mutating(&self) -> bool {
+        matches!(
+            self,
+            BrokerOp::Branch
+                | BrokerOp::MaintenanceBranch
+                | BrokerOp::PrjconfSet { .. }
+                | BrokerOp::Commit { .. }
+                | BrokerOp::Rebuild { .. }
+                | BrokerOp::EnsureSpecifiedRepository
+        )
+    }
+
     /// The operation name, for logs and refusals.
     pub fn name(&self) -> &'static str {
         match self {
@@ -560,6 +642,29 @@ pub fn authorize(scope: &BrokerScope, op: &BrokerOp) -> Result<(), String> {
             }
         }
         BrokerOp::PrjconfShow | BrokerOp::Checkout => {}
+    }
+    Ok(())
+}
+
+/// Authorize one operation against the stamped scope and the
+/// daemon's current gate: a mutating operation refuses when
+/// the effective gate (the more restrictive of the dispatch
+/// stamp and the current gate) is kill, dry-run or
+/// report-only. Reads stand under every gate, so a worker can
+/// finish and report after the brake lands.
+pub fn authorize_at(
+    scope: &BrokerScope,
+    op: &BrokerOp,
+    current: crate::live_gate::LiveGate,
+) -> Result<(), String> {
+    authorize(scope, op)?;
+    let effective = crate::live_gate::LiveGate::effective(scope.mode, current);
+    if op.mutating() && !effective.may_mutate() {
+        return Err(format!(
+            "{} refused: the daemon is in {} mode; mutating OBS operations do not start under a safe gate",
+            op.name(),
+            effective.as_str()
+        ));
     }
     Ok(())
 }
@@ -756,20 +861,73 @@ fn checkout_parent_relative(scope: &BrokerScope) -> Result<PathBuf, String> {
         .ok_or_else(|| "checkout target has no project directory".to_string())
 }
 
-/// A running broker: the stop flag and the socket path. The
-/// serving thread exits at the run deadline, on `stop`, or
-/// when the socket file is removed.
+/// How long abandon waits for an in-flight broker operation
+/// to quiesce before reporting the run unconfirmed: long
+/// enough for a normal OBS write to land, short enough that
+/// a stuck operation parks resolution for the next cycle
+/// instead of holding the queue lock.
+pub const BROKER_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One broker's serving state: the stop flag, the generation
+/// abandon bumps so a request read before the abandon never
+/// starts executing after it, and the in-flight operation
+/// count abandon quiesces on.
+#[derive(Debug, Default)]
+struct BrokerServing {
+    stop: AtomicBool,
+    generation: AtomicU64,
+    in_flight: AtomicUsize,
+}
+
+impl BrokerServing {
+    fn request_stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait bounded for in-flight operations to finish.
+    /// True when quiesced (none executing).
+    fn quiesce(&self, timeout: Duration) -> bool {
+        let started = Instant::now();
+        while self.in_flight.load(Ordering::SeqCst) > 0 {
+            if started.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
+
+/// A running broker: the serving state and the socket path.
+/// The serving thread exits at the run deadline, on `stop`,
+/// or when the socket file is removed.
 pub struct BrokerHandle {
-    stop: Arc<AtomicBool>,
+    serving: Arc<BrokerServing>,
     socket_path: PathBuf,
     socket_id: Option<SocketId>,
 }
 
 impl BrokerHandle {
     /// Stop serving and remove the socket file. Idempotent.
+    /// An operation already executing runs to completion;
+    /// `stop_and_quiesce` waits for it.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.serving.request_stop();
         remove_own_socket(&self.socket_path, self.socket_id);
+    }
+
+    /// Stop serving, remove the socket, and wait bounded for
+    /// an in-flight operation: true when no operation is
+    /// executing, so the caller may clear the run's record
+    /// without a mutation landing beside the clear.
+    pub fn stop_and_quiesce(&self, timeout: Duration) -> bool {
+        self.stop();
+        self.serving.quiesce(timeout)
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.serving.in_flight.load(Ordering::SeqCst)
     }
 }
 
@@ -783,18 +941,17 @@ pub(crate) fn lock_recovering<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Live brokers by run id, so collect and abandon paths can
 /// stop a run's broker without holding the handle.
-type BrokerRegistry = Mutex<Vec<(String, Arc<AtomicBool>, PathBuf, Option<SocketId>)>>;
+type BrokerRegistry = Mutex<Vec<(String, Arc<BrokerServing>, PathBuf, Option<SocketId>)>>;
 static BROKERS: BrokerRegistry = Mutex::new(Vec::new());
 
 /// Register a broker under its run id. A broker already
 /// registered for the run is stopped first: abandon must stop
 /// every broker the run ever had, never only the newest.
 pub fn register(run_id: &str, handle: &BrokerHandle) {
-    {
-        let mut brokers = lock_recovering(&BROKERS);
-        brokers.retain(|(id, stop, path, socket)| {
+    if let Ok(mut brokers) = BROKERS.lock() {
+        brokers.retain(|(id, serving, path, socket)| {
             if id == run_id {
-                stop.store(true, Ordering::SeqCst);
+                serving.request_stop();
                 remove_own_socket(path, *socket);
                 false
             } else {
@@ -803,7 +960,7 @@ pub fn register(run_id: &str, handle: &BrokerHandle) {
         });
         brokers.push((
             run_id.to_string(),
-            Arc::clone(&handle.stop),
+            Arc::clone(&handle.serving),
             handle.socket_path.clone(),
             handle.socket_id,
         ));
@@ -820,22 +977,54 @@ pub(crate) fn registered(run_id: &str) -> bool {
         .any(|(id, ..)| id == run_id)
 }
 
-/// Stop and forget one run's broker. Unknown runs are a no-op:
-/// a daemon restart orphans the socket, and the worker then
-/// fails closed at its next broker call.
-pub fn abandon(run_id: &str) {
-    {
-        let mut brokers = lock_recovering(&BROKERS);
-        brokers.retain(|(id, stop, path, socket)| {
+/// Stop and forget one run's broker, waiting bounded for an
+/// in-flight operation to quiesce. Returns true when no
+/// operation is executing (including unknown runs: a daemon
+/// restart orphans the socket, and the worker then fails
+/// closed at its next broker call). False means a mutation
+/// may still be executing: the caller keeps the run's record
+/// and retries resolution instead of clearing beside it.
+/// The registry lock drops before the wait, so other runs'
+/// brokers stay reachable while this one quiesces.
+pub fn abandon(run_id: &str) -> bool {
+    abandon_with_timeout(run_id, BROKER_QUIESCE_TIMEOUT)
+}
+
+pub fn abandon_with_timeout(run_id: &str, timeout: Duration) -> bool {
+    let mut stopped = Vec::new();
+    if let Ok(brokers) = BROKERS.lock() {
+        for (id, serving, path, socket) in brokers.iter() {
             if id == run_id {
-                stop.store(true, Ordering::SeqCst);
+                serving.request_stop();
                 remove_own_socket(path, *socket);
-                false
-            } else {
-                true
+                stopped.push(Arc::clone(serving));
             }
-        });
+        }
     }
+    let quiesced = stopped.iter().all(|serving| serving.quiesce(timeout));
+    if quiesced {
+        // Forget only once quiesced: an unconfirmed abandon
+        // keeps the registry entry, so a resolution retry
+        // quiesces the same in-flight operation instead of
+        // reading an empty registry as resolved.
+        if let Ok(mut brokers) = BROKERS.lock() {
+            brokers.retain(|(id, serving, ..)| {
+                !(id == run_id && stopped.iter().any(|s| Arc::ptr_eq(s, serving)))
+            });
+        }
+    }
+    quiesced
+}
+
+/// Whether a broker operation is executing for the run: the
+/// queue's spawn-clear funnel checks before taking the
+/// record, so a clear never lands beside a mutation.
+pub fn in_flight(run_id: &str) -> bool {
+    BROKERS.lock().is_ok_and(|brokers| {
+        brokers
+            .iter()
+            .any(|(id, serving, ..)| id == run_id && serving.in_flight.load(Ordering::SeqCst) > 0)
+    })
 }
 
 /// Serve and register a test broker for `run_id` in `dir`:
@@ -870,6 +1059,7 @@ pub(crate) fn serve_test_broker(dir: &Path, run_id: &str) -> (BrokerHandle, Path
         instance_alias_configured: false,
         instance_is_default: true,
         obs_url: "https://api.opensuse.org".to_string(),
+        mode: Some(crate::live_gate::LiveGate::Live),
     };
     let handle = serve(
         dir,
@@ -883,15 +1073,35 @@ pub(crate) fn serve_test_broker(dir: &Path, run_id: &str) -> (BrokerHandle, Path
     (handle, dir.join(BROKER_SOCKET_FILE), "token-1")
 }
 
-/// Bind and serve one run's broker in the workdir. Binding
-/// fails the spawn closed: a worker without its broker has no
-/// OBS path at all, and spawning it would only strand the run.
+/// Bind and serve one run's broker in the workdir with an
+/// isolated broker state seeded from the scope stamp: the
+/// test and one-shot form. The daemon serves through
+/// `serve_with_state` so a reload flip binds the broker.
 pub fn serve(
     workdir: &Path,
     scope: BrokerScope,
     token: String,
     deadline: Duration,
+    ops: Box<dyn BrokerOps>,
+) -> Result<BrokerHandle, String> {
+    let state = Arc::new(BrokerState::new(
+        scope.mode.unwrap_or(crate::live_gate::LiveGate::Live),
+    ));
+    serve_with_state(workdir, scope, token, deadline, ops, state)
+}
+
+/// Bind and serve one run's broker in the workdir, reading
+/// the daemon's shared gate/auth state before every
+/// operation. Binding fails the spawn closed: a worker
+/// without its broker has no OBS path at all, and spawning
+/// it would only strand the run.
+pub fn serve_with_state(
+    workdir: &Path,
+    scope: BrokerScope,
+    token: String,
+    deadline: Duration,
     mut ops: Box<dyn BrokerOps>,
+    state: Arc<BrokerState>,
 ) -> Result<BrokerHandle, String> {
     scope.validate()?;
     // The checkout, encoded project and download directories
@@ -950,8 +1160,8 @@ pub fn serve(
         }
     }
     let bound_id = socket_id(&socket_path);
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
+    let serving = Arc::new(BrokerServing::default());
+    let thread_serving = Arc::clone(&serving);
     let thread_path = socket_path.clone();
     std::thread::Builder::new()
         .name(format!("worker-broker-{}", scope.run_id))
@@ -959,7 +1169,7 @@ pub fn serve(
             #[cfg(target_os = "linux")]
             let _directory = directory;
             let started = Instant::now();
-            while !thread_stop.load(Ordering::SeqCst) && started.elapsed() < deadline {
+            while !thread_serving.stop.load(Ordering::SeqCst) && started.elapsed() < deadline {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         handle_connection(
@@ -967,7 +1177,8 @@ pub fn serve(
                             &scope,
                             &token,
                             ops.as_mut(),
-                            &thread_stop,
+                            &thread_serving,
+                            &state,
                             started,
                             deadline,
                         );
@@ -982,7 +1193,7 @@ pub fn serve(
         })
         .map_err(|e| format!("cannot spawn the worker OBS broker thread: {e}"))?;
     Ok(BrokerHandle {
-        stop,
+        serving,
         socket_path,
         socket_id: bound_id,
     })
@@ -993,10 +1204,15 @@ fn handle_connection(
     scope: &BrokerScope,
     token: &str,
     ops: &mut dyn BrokerOps,
-    stop: &AtomicBool,
+    serving: &BrokerServing,
+    state: &BrokerState,
     started: Instant,
     deadline: Duration,
 ) {
+    // The generation this connection was accepted under: an
+    // abandon during the request read bumps it, and the
+    // operation then never starts.
+    let generation = serving.generation.load(Ordering::SeqCst);
     // The listener is nonblocking so the serve loop can poll
     // the stop flag and the deadline, and on macOS an accepted
     // socket inherits that mode: a request read issued before
@@ -1027,13 +1243,16 @@ fn handle_connection(
                     result: None,
                     error: Some("broker token refused".to_string()),
                 }
-            } else if let Err(error) = authorize(scope, &request.op) {
+            } else if let Err(error) = authorize_at(scope, &request.op, state.gate()) {
                 BrokerResponse {
                     ok: false,
                     result: None,
                     error: Some(error),
                 }
-            } else if stop.load(Ordering::SeqCst) || started.elapsed() >= deadline {
+            } else if serving.stop.load(Ordering::SeqCst)
+                || serving.generation.load(Ordering::SeqCst) != generation
+                || started.elapsed() >= deadline
+            {
                 // Rechecked after the request is read: a
                 // connection accepted just before the deadline
                 // or the stop must not start executing after it.
@@ -1048,7 +1267,17 @@ fn handle_connection(
                     ),
                 }
             } else {
-                match ops.execute(scope, &request.op) {
+                // Counted in flight for the whole execution:
+                // abandon quiesces on this count, so orphan
+                // resolution never clears the record while a
+                // mutation is still landing. The gate rechecks
+                // here, immediately before execution, so a flip
+                // during the request read refuses the mutation.
+                serving.in_flight.fetch_add(1, Ordering::SeqCst);
+                let result = authorize_at(scope, &request.op, state.gate())
+                    .and_then(|()| ops.execute(scope, &request.op));
+                serving.in_flight.fetch_sub(1, Ordering::SeqCst);
+                match result {
                     Ok(result) => BrokerResponse {
                         ok: true,
                         result: Some(result),
@@ -1157,13 +1386,23 @@ pub struct GeectlBrokerOps {
     /// repeated authenticated requests against OBS. Later
     /// operations refuse locally, without touching the network.
     auth_failed: bool,
+    /// The daemon-wide gate/auth state: the auth latch here
+    /// is process-global, so one broker's rejection (or the
+    /// daemon breaker's trip) stops every running broker
+    /// presenting the credential, not only this run's.
+    state: Arc<BrokerState>,
 }
 
 impl GeectlBrokerOps {
     pub fn new(workdir_host: PathBuf) -> Self {
+        Self::with_state(workdir_host, Arc::new(BrokerState::default()))
+    }
+
+    pub fn with_state(workdir_host: PathBuf, state: Arc<BrokerState>) -> Self {
         Self {
             workdir_host,
             auth_failed: false,
+            state,
         }
     }
 
@@ -1880,10 +2119,10 @@ impl BrokerOps for GeectlBrokerOps {
         // dispatch, and the executor refuses out-of-scope
         // operations itself, so no caller can reach geectl
         // with an unauthorized operation.
-        authorize(scope, op)?;
-        if self.auth_failed {
+        authorize_at(scope, op, self.state.gate())?;
+        if self.auth_failed || self.state.auth_latched() {
             return Err(
-                "broker authentication failed earlier in this run; refusing further OBS operations"
+                "broker authentication failed earlier; refusing further OBS operations without presenting the credential again"
                     .to_string(),
             );
         }
@@ -1891,6 +2130,10 @@ impl BrokerOps for GeectlBrokerOps {
         let result = self.execute_inner(scope, op, &auth_failed);
         if auth_failed.get() {
             self.auth_failed = true;
+            // Process-global: every other running broker
+            // refuses locally from here, and the daemon
+            // breaker reads the same latch.
+            self.state.trip_auth_latch();
         }
         result
     }
@@ -2556,6 +2799,7 @@ mod tests {
             instance_alias_configured: false,
             instance_is_default: true,
             obs_url: "https://api.opensuse.org".to_string(),
+            mode: Some(crate::live_gate::LiveGate::Live),
         }
     }
 
@@ -2745,6 +2989,17 @@ mod tests {
             .execute(&scope(), &BrokerOp::Branch)
             .expect_err("latched broker refuses locally");
         assert!(err.contains("refusing further OBS operations"), "{err}");
+        // The process-global latch refuses a fresh broker
+        // sharing the state, without presenting anything.
+        let state = Arc::new(BrokerState::default());
+        state.trip_auth_latch();
+        let mut other = GeectlBrokerOps::with_state(PathBuf::from("/nonexistent"), state.clone());
+        let err = other
+            .execute(&scope(), &BrokerOp::PrjconfShow)
+            .expect_err("global latch refuses every broker");
+        assert!(err.contains("without presenting"), "{err}");
+        state.clear_auth_latch();
+        assert!(!state.auth_latched());
     }
 
     #[test]
@@ -2848,7 +3103,8 @@ mod tests {
         let mut ops = FakeOps {
             seen: Arc::clone(&seen),
         };
-        let stop = AtomicBool::new(false);
+        let serving = BrokerServing::default();
+        let state = BrokerState::default();
         let scope = scope();
         std::thread::scope(|threads| {
             threads.spawn(move || {
@@ -2864,7 +3120,8 @@ mod tests {
                 &scope,
                 "token-1",
                 &mut ops,
-                &stop,
+                &serving,
+                &state,
                 Instant::now(),
                 Duration::from_secs(30),
             );
@@ -2874,6 +3131,117 @@ mod tests {
         let response: BrokerResponse = serde_json::from_str(&line).unwrap();
         assert!(response.ok, "broker refused a delayed request: {line}");
         assert_eq!(seen.lock().unwrap().as_slice(), ["branch"]);
+    }
+
+    #[test]
+    fn safe_gate_refuses_mutating_ops_and_keeps_reads() {
+        use crate::live_gate::LiveGate;
+        let scope = scope();
+        for gate in [LiveGate::KillSwitch, LiveGate::DryRun, LiveGate::ReportOnly] {
+            assert!(
+                authorize_at(&scope, &BrokerOp::Branch, gate).is_err(),
+                "{gate:?}"
+            );
+            assert!(
+                authorize_at(
+                    &scope,
+                    &BrokerOp::Commit {
+                        message: "x".to_string()
+                    },
+                    gate
+                )
+                .is_err(),
+                "{gate:?}"
+            );
+            assert!(
+                authorize_at(&scope, &BrokerOp::PrjconfShow, gate).is_ok(),
+                "{gate:?}"
+            );
+        }
+        assert!(authorize_at(&scope, &BrokerOp::Branch, LiveGate::Testing).is_ok());
+        assert!(authorize_at(&scope, &BrokerOp::Branch, LiveGate::Live).is_ok());
+        // A testing stamp never upgrades under a live gate for
+        // filing, but its mutating work stands; a dry stamp
+        // refuses mutation even when the current gate is live.
+        let mut dry = scope.clone();
+        dry.mode = Some(LiveGate::DryRun);
+        assert!(authorize_at(&dry, &BrokerOp::Branch, LiveGate::Live).is_err());
+    }
+
+    #[test]
+    fn gate_flip_binds_a_running_broker() {
+        use crate::live_gate::LiveGate;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(BrokerState::new(LiveGate::Live));
+        let handle = serve_with_state(
+            dir.path(),
+            scope(),
+            "token-1".to_string(),
+            Duration::from_secs(30),
+            Box::new(FakeOps {
+                seen: Arc::clone(&seen),
+            }),
+            Arc::clone(&state),
+        )
+        .unwrap();
+        let socket = dir.path().join(BROKER_SOCKET_FILE);
+        assert!(call_at(&socket, "token-1", &BrokerOp::Branch).is_ok());
+        state.set_gate(LiveGate::KillSwitch);
+        assert!(call_at(&socket, "token-1", &BrokerOp::Branch).is_err());
+        assert!(call_at(&socket, "token-1", &BrokerOp::PrjconfShow).is_ok());
+        assert_eq!(seen.lock().unwrap().as_slice(), ["branch", "prjconf-show"]);
+        handle.stop();
+    }
+
+    #[test]
+    fn abandon_waits_for_an_in_flight_operation() {
+        struct SlowOps {
+            started: Arc<Mutex<bool>>,
+        }
+        impl BrokerOps for SlowOps {
+            fn execute(
+                &mut self,
+                _scope: &BrokerScope,
+                _op: &BrokerOp,
+            ) -> Result<serde_json::Value, String> {
+                *self.started.lock().unwrap() = true;
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(serde_json::json!({"op": "branch"}))
+            }
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let started = Arc::new(Mutex::new(false));
+        let handle = serve(
+            dir.path(),
+            scope(),
+            "token-1".to_string(),
+            Duration::from_secs(30),
+            Box::new(SlowOps {
+                started: Arc::clone(&started),
+            }),
+        )
+        .unwrap();
+        register("opencode-1", &handle);
+        let socket = dir.path().join(BROKER_SOCKET_FILE);
+        let caller = std::thread::spawn(move || call_at(&socket, "token-1", &BrokerOp::Branch));
+        while !*started.lock().unwrap() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(in_flight("opencode-1"));
+        // A short bound reports unconfirmed while the mutation
+        // still executes; the full abandon quiesces.
+        assert!(!abandon_with_timeout(
+            "opencode-1",
+            Duration::from_millis(50)
+        ));
+        assert!(
+            in_flight("opencode-1"),
+            "unconfirmed abandon keeps the entry"
+        );
+        assert!(abandon("opencode-1"), "retry quiesces the same operation");
+        assert!(caller.join().unwrap().is_ok());
+        assert!(!in_flight("opencode-1"));
     }
 
     #[test]

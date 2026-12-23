@@ -1875,6 +1875,19 @@ fn main() -> ExitCode {
     // it, `heartbeat` works for the worker, so lock progress feeds
     // stale reclaim and content-silence escalation.
     if let Some((package, worker, run, instance)) = claim_args {
+        // A claim takes new work: under the kill switch or
+        // report-only a live claim refuses, like dispatch.
+        // The dry-run shadow claim stands (preview), and
+        // heartbeat below stays open — it reports progress
+        // on work already held, the completion path.
+        let gate = freshcrab::live_gate::LiveGate::resolve(&config, &dry_run, config.testing);
+        if dry_run.live() && !gate.may_dispatch() {
+            eprintln!(
+                "cannot claim {package}: {} mode takes no new work",
+                gate.as_str()
+            );
+            return ExitCode::from(1);
+        }
         let instance = instance.unwrap_or_default();
         match run_queue_action(
             &queue_path,

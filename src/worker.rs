@@ -164,6 +164,13 @@ pub struct UpdatePlan {
     /// tests, dry-run): the executor mints a fresh id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_run_id: Option<String>,
+    /// The operating mode stamped at dispatch (see
+    /// `crate::live_gate`): the broker scope carries it, so a
+    /// mutating broker operation judges by the more
+    /// restrictive of stamp and current gate. `None` for
+    /// plans built without a dispatch stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::live_gate::LiveGate>,
 }
 
 /// The filing payload a plan carries: a submit request for Factory,
@@ -6032,6 +6039,13 @@ impl<'a> Worker<'a> {
                 .dispatch_intent
                 .as_ref()
                 .map(|intent| intent.run_id.clone()),
+            mode: crate::live_gate::LiveGate::union(
+                entry
+                    .dispatch_intent
+                    .as_ref()
+                    .and_then(|intent| intent.mode),
+                entry.spawn_record.as_ref().and_then(|spawn| spawn.mode),
+            ),
         })
     }
 }
@@ -15929,6 +15943,7 @@ mod tests {
             cves: Vec::new(),
             cve_regression_test: None,
             dispatch_run_id: None,
+            mode: None,
         };
         let executor = VerdictExecutor {
             verdict: test_verdict(),
@@ -15961,6 +15976,7 @@ mod tests {
             cves: Vec::new(),
             cve_regression_test: None,
             dispatch_run_id: None,
+            mode: None,
         }
     }
 

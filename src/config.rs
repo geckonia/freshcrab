@@ -4881,6 +4881,25 @@ impl ModeBoundary {
     /// the refusal. Serving a cached config goes through
     /// this too, so a boundary another holder ratcheted binds
     /// a config loaded before the ratchet.
+    /// The gate this boundary resolves to: the ratcheted
+    /// safe-mode flags as one `LiveGate`, testing included.
+    /// The shared broker state publishes it, so a flip the
+    /// API or daemon reload observes binds running brokers.
+    pub fn gate(&self) -> crate::live_gate::LiveGate {
+        use crate::live_gate::LiveGate;
+        if self.kill_switch {
+            LiveGate::KillSwitch
+        } else if self.dry_run {
+            LiveGate::DryRun
+        } else if self.report_only {
+            LiveGate::ReportOnly
+        } else if self.testing {
+            LiveGate::Testing
+        } else {
+            LiveGate::Live
+        }
+    }
+
     pub fn enforce(&self, config: &mut Config) -> Vec<&'static str> {
         let mut refused = Vec::new();
         let mut toward_on = |name: &'static str, boundary_on: bool, field: &mut bool| {
@@ -4954,6 +4973,15 @@ impl ModeBoundary {
 pub struct SharedModeBoundary(std::sync::Arc<std::sync::Mutex<ModeBoundary>>);
 
 impl SharedModeBoundary {
+    /// The boundary's current gate; a poisoned boundary
+    /// resolves to the kill switch, never toward live.
+    pub fn gate(&self) -> crate::live_gate::LiveGate {
+        self.0
+            .lock()
+            .map(|boundary| boundary.gate())
+            .unwrap_or(crate::live_gate::LiveGate::KillSwitch)
+    }
+
     /// Seed the shared boundary from the startup config and
     /// the startup dry-run/testing overrides.
     pub fn new(

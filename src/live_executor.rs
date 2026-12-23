@@ -1022,8 +1022,20 @@ pub fn stop_spawn_backend_agnostic(spawn: &SpawnRecord) -> bool {
         // A confirmed stop clears the run: it authorizes no
         // further OBS operation and drops its log receiver.
         // An unconfirmed stop keeps both beside the record.
-        crate::worker_broker::abandon(&spawn.run_id);
+        // The broker quiesce is part of confirmation: a
+        // mutation still executing reports unconfirmed, so
+        // orphan resolution keeps the record for the retry.
+        // The egress proxy stops either way: cutting the
+        // worker's egress never waits on the broker.
+        let broker_quiesced = crate::worker_broker::abandon(&spawn.run_id);
         crate::worker_egress::abandon(&spawn.run_id);
+        if !broker_quiesced {
+            eprintln!(
+                "orphan stop: broker operation for run {} still in flight; keeping the record",
+                spawn.run_id
+            );
+            return false;
+        }
         crate::worker_log::abandon(&spawn.run_id);
     }
     stopped
@@ -1805,6 +1817,9 @@ pub struct LiveExecutor {
     /// The environment snapshot seam: the process environment
     /// in production, a canned snapshot in tests.
     env: Box<dyn Fn() -> Result<WorkerEnv, String>>,
+    /// The daemon-shared broker gate/latch state every
+    /// broker this executor serves judges by.
+    broker_state: std::sync::Arc<crate::worker_broker::BrokerState>,
 }
 
 impl LiveExecutor {
@@ -1813,7 +1828,19 @@ impl LiveExecutor {
             agent,
             spawner,
             env: Box::new(WorkerEnv::from_process),
+            broker_state: std::sync::Arc::default(),
         }
+    }
+
+    /// Share the daemon's broker state: brokers served here
+    /// refuse mutating operations after a safe flip and
+    /// refuse presenting a credential the breaker rejected.
+    pub fn with_broker_state(
+        mut self,
+        state: std::sync::Arc<crate::worker_broker::BrokerState>,
+    ) -> Self {
+        self.broker_state = state;
+        self
     }
 
     /// An executor over a canned environment snapshot: tests
@@ -1834,6 +1861,7 @@ impl LiveExecutor {
                     dotenv_names: env.dotenv_names.clone(),
                 })
             }),
+            broker_state: std::sync::Arc::default(),
         }
     }
 
@@ -1846,6 +1874,7 @@ impl LiveExecutor {
             agent,
             spawner,
             env: Box::new(|| Err("cannot load the opt-in .env file".to_string())),
+            broker_state: std::sync::Arc::default(),
         }
     }
 
@@ -2392,6 +2421,7 @@ impl UpdateExecutor for LiveExecutor {
             instance_alias_configured: resolved.alias_configured,
             instance_is_default: resolved.is_default,
             obs_url: resolved.url.clone(),
+            mode: plan.mode,
         };
         scope.validate()?;
         let broker_token = crate::worker_broker::mint_token()?;
@@ -2444,12 +2474,16 @@ impl UpdateExecutor for LiveExecutor {
         // fails the spawn closed instead of stranding a worker
         // with no OBS path. The broker thread lives for the
         // run deadline and stops on collect/abandon.
-        let broker = crate::worker_broker::serve(
+        let broker = crate::worker_broker::serve_with_state(
             &workdir,
             scope,
             broker_token.clone(),
             std::time::Duration::from_secs(agent.max_run_secs),
-            Box::new(crate::worker_broker::GeectlBrokerOps::new(workdir.clone())),
+            Box::new(crate::worker_broker::GeectlBrokerOps::with_state(
+                workdir.clone(),
+                self.broker_state.clone(),
+            )),
+            self.broker_state.clone(),
         )
         .inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&workdir);
@@ -2585,8 +2619,15 @@ impl UpdateExecutor for LiveExecutor {
         // and the possibly-live run keeps its authorization
         // until its record actually clears.
         if stopped {
-            crate::worker_broker::abandon(&spawn.run_id);
+            let broker_quiesced = crate::worker_broker::abandon(&spawn.run_id);
             crate::worker_egress::abandon(&spawn.run_id);
+            if !broker_quiesced {
+                eprintln!(
+                    "orphan stop: broker operation for run {} still in flight; keeping the record",
+                    spawn.run_id
+                );
+                return false;
+            }
             crate::worker_log::abandon(&spawn.run_id);
         }
         stopped
@@ -2670,6 +2711,7 @@ mod tests {
             cves: Vec::new(),
             cve_regression_test: None,
             dispatch_run_id: None,
+            mode: None,
         }
     }
 

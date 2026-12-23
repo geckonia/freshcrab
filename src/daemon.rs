@@ -60,7 +60,7 @@ use crate::metrics::{
 };
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
-use crate::pipeline::{reclaim_for_cycle, run_pipeline_once};
+use crate::pipeline::reclaim_for_cycle;
 use crate::queue::{CleanupBackoff, HygieneFirstSeen, Queue, ReclaimSummary, now_unix};
 use crate::review_queue::{
     CheckEntry, Instance, ReviewEntry, ReviewQueue, ReviewQueueError, ReviewRecord,
@@ -125,6 +125,10 @@ pub struct AuthBreaker {
     /// against it, and the state file's `0600` mode is the
     /// barrier against other local users reading it.
     salt: [u8; 16],
+    /// The daemon-shared broker state the trip latches: a
+    /// breaker trip refuses every running broker's next
+    /// credential presentation, not only the next cycle's.
+    broker_state: Option<std::sync::Arc<crate::worker_broker::BrokerState>>,
 }
 
 impl Default for AuthBreaker {
@@ -132,6 +136,7 @@ impl Default for AuthBreaker {
         AuthBreaker {
             tripped: None,
             salt: new_breaker_salt(),
+            broker_state: None,
         }
     }
 }
@@ -239,6 +244,19 @@ impl AuthBreaker {
             tripped_at: now,
             reason,
         });
+        if let Some(state) = &self.broker_state {
+            state.trip_auth_latch();
+        }
+    }
+
+    /// Share the daemon's broker state: the latch mirrors
+    /// the breaker from here on, including a trip restored
+    /// at startup.
+    pub fn set_broker_state(&mut self, state: std::sync::Arc<crate::worker_broker::BrokerState>) {
+        if self.is_tripped() {
+            state.trip_auth_latch();
+        }
+        self.broker_state = Some(state);
     }
 
     /// Whether the breaker is tripped (blocking or probing).
@@ -254,11 +272,17 @@ impl AuthBreaker {
             tripped.tripped_at = now;
             tripped.fingerprint = fingerprint.to_string();
         }
+        if let Some(state) = &self.broker_state {
+            state.trip_auth_latch();
+        }
     }
 
     /// A poll succeeded: the credentials work, close the breaker.
     pub fn clear(&mut self) {
         self.tripped = None;
+        if let Some(state) = &self.broker_state {
+            state.clear_auth_latch();
+        }
     }
 
     /// Whether a probe cycle failing `Other` (network/5xx,
@@ -354,6 +378,7 @@ impl AuthBreaker {
                 reason: "credentials rejected (restored after restart)".to_string(),
             }),
             salt,
+            broker_state: None,
         }
     }
 
@@ -3037,6 +3062,7 @@ fn clear_breaker_after_poll(breaker: &mut AuthBreaker) {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn cycle(
     geectl_http: &UreqClient,
@@ -3057,6 +3083,59 @@ fn cycle(
     fingerprint: &str,
     requested: bool,
     config_current: bool,
+) -> (
+    CycleOutcome,
+    bool,
+    Option<PollAttempt>,
+    Option<crate::api_dto::CoverageHealthDto>,
+) {
+    let broker_state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+        crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()),
+    ));
+    cycle_with_state(
+        geectl_http,
+        http,
+        obs,
+        factory,
+        watcher,
+        config,
+        queue,
+        observer,
+        queue_path,
+        review_ruleset_path,
+        dry_run,
+        testing,
+        queue_clean,
+        metrics,
+        breaker,
+        fingerprint,
+        requested,
+        config_current,
+        &broker_state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cycle_with_state(
+    geectl_http: &UreqClient,
+    http: &crate::http::UreqClient,
+    obs: &SshObsClient,
+    factory: &FactoryClient,
+    watcher: &Watcher,
+    config: &Config,
+    queue: &mut Queue,
+    observer: &mut Observer,
+    queue_path: &str,
+    review_ruleset_path: &str,
+    dry_run: &DryRun,
+    testing: &Testing,
+    queue_clean: bool,
+    metrics: &Metrics,
+    breaker: &mut AuthBreaker,
+    fingerprint: &str,
+    requested: bool,
+    config_current: bool,
+    broker_state: &std::sync::Arc<crate::worker_broker::BrokerState>,
 ) -> (
     CycleOutcome,
     bool,
@@ -3430,7 +3509,7 @@ fn cycle(
     let (pipeline_failed, pipeline_save_failed) = if auth_stopped {
         (true, !reconcile(queue, observer))
     } else {
-        match run_pipeline_once(
+        match crate::pipeline::run_pipeline_once_with_state(
             geectl_http,
             http,
             obs,
@@ -3447,6 +3526,7 @@ fn cycle(
             down_set,
             metrics,
             &[],
+            broker_state,
         ) {
             Ok(report) => {
                 eprintln!(
@@ -3506,10 +3586,26 @@ fn cycle(
         eprintln!("stage auth rejection: auth circuit breaker tripped");
     }
     let mut cleanup_timer = metrics.timer(STAGE_CLEANUP);
+    // Boundary recheck before cleanup enforcement: a safe
+    // flip during the pipeline binds cleanup too.
+    let cleanup_live = live && broker_state.gate().may_mutate();
+    if live && !cleanup_live {
+        eprintln!(
+            "mode flipped safe mid-cycle ({}): cleanup enforcement held this cycle",
+            broker_state.gate().as_str()
+        );
+    }
     let run = if breaker.blocks(now_unix(), fingerprint).is_some() {
         CleanupRun::not_run(queue, None)
     } else {
-        run_cleanup_if_due(obs, config, queue, queue_path, now, may_act)
+        run_cleanup_if_due(
+            obs,
+            config,
+            queue,
+            queue_path,
+            now,
+            may_act.restrict(broker_state.gate()),
+        )
     };
     // A cleanup that never started (no trigger fired) records
     // nothing: a near-zero observation would deflate the average
@@ -3837,6 +3933,9 @@ pub fn run_daemon(
         dry_run_override,
         testing_override,
         mode_boundary: SharedModeBoundary::new(&current, dry_run_override, testing_override),
+        broker_state: Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::resolve(&current, dry_run, testing.enabled()),
+        )),
         metrics: Arc::clone(&metrics),
         mutation_token,
     });
@@ -3871,6 +3970,7 @@ pub fn run_daemon(
         AuthBreaker::load_for_mode(queue_path, dry_run.enabled(), now_unix(), &|salt| {
             credential_fingerprint(&current, salt)
         });
+    auth_breaker.set_broker_state(api_state.broker_state.clone());
     let mut requested = false;
     let mut last_poll = std::time::Instant::now();
     let mut interval = Duration::ZERO;
@@ -3906,6 +4006,30 @@ pub fn run_daemon(
         // dry-run on from this cycle, never off. The namespace
         // stays the startup fork (see `apply_dry_run_reload`).
         let effective = effective_dry_run(dry_run_override, current.dry_run);
+        // Dry turning on over the live namespace removes the
+        // cycle drain-hold (the gate is no longer live), so
+        // hold recorded and in-flight work first, while the
+        // store still writes live: adding dry-run beside
+        // kill/report-only must not release the brake. A
+        // daemon that starts dry on the shadow namespace
+        // never holds the live store; `holds_filing` covers
+        // dry while it runs, and the restart-live residual
+        // is the operator's restart decision.
+        if effective && dry_run.live() && !queue.is_shadow() {
+            let filing_alias = crate::pipeline::filing_alias();
+            let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_alias.as_deref());
+            if direct + forwards > 0 {
+                if let Err(e) = queue.save(dry_run) {
+                    eprintln!("dry-run flip drain hold save failed: {e}");
+                    queue_clean = false;
+                } else {
+                    eprintln!(
+                        "dry-run flip: drain-held {} pending filing(s) before the gate turned",
+                        direct + forwards
+                    );
+                }
+            }
+        }
         let dry_flipped = apply_dry_run_reload(dry_run, effective, queue.is_shadow());
         // The testing mode follows the clamped config the same way:
         // a reload may turn testing on from this cycle, never
@@ -3930,6 +4054,16 @@ pub fn run_daemon(
         if dry_flipped || testing_flipped {
             testing.warn_if_dry_run(dry_run);
         }
+        // Publish the cycle's gate to running brokers: the
+        // boundary ratchet and the dry/testing flips above
+        // bind mutating broker operations from here, and the
+        // API reload path publishes between cycles.
+        api_state
+            .broker_state
+            .set_gate(crate::live_gate::LiveGate::most_restrictive(
+                crate::live_gate::LiveGate::resolve(&current, dry_run, testing.enabled()),
+                api_state.mode_boundary.gate(),
+            ));
         let cycle_started = now_unix();
         api_state.mark_cycle_started(cycle_started);
         // Rebuild the OBS client from the current credential
@@ -3985,7 +4119,7 @@ pub fn run_daemon(
             }
             watcher = watcher.with_forge_tokens_from_env();
             let fingerprint = credential_fingerprint(&current, auth_breaker.salt());
-            let (outcome, mut clean, poll, coverage) = cycle(
+            let (outcome, mut clean, poll, coverage) = cycle_with_state(
                 geectl_http,
                 http,
                 &obs,
@@ -4004,6 +4138,7 @@ pub fn run_daemon(
                 &fingerprint,
                 requested,
                 config_current,
+                &api_state.broker_state,
             );
             queue.on_progress = None;
             // Publish the cycle-end state before releasing the
@@ -4130,6 +4265,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         })
@@ -10817,6 +10953,7 @@ mod tests {
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
+            broker_state: Arc::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });

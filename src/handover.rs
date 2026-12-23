@@ -4608,6 +4608,7 @@ mod tests {
             cves: Vec::new(),
             cve_regression_test: None,
             dispatch_run_id: None,
+            mode: None,
         }
     }
 
