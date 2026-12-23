@@ -1183,7 +1183,8 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   spec-cleaner, changelog-validate, branch-attestation,
   adversarial-audit, build-summary,
   spec-notices, spec-header, spec-comments, patch-tags,
-  build-cycle, rdeps, source-binaries, ownership, soname-abi.
+  build-cycle, rdeps, source-binaries, ownership, soname-abi,
+  duplicated-binaries.
   The list is the skill's `gate.sh` at the merged
   skill state plus the daemon-side legs
   (`branch-attestation`, `adversarial-audit` and
@@ -1467,6 +1468,16 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   does not refuse what the gate allowed; the decision is
   logged at the gate, at filing, and in the forward
   evaluation, and recorded as a skip in review grading.
+  The `duplicated-binaries` leg judges the candidate build's
+  binaries against the target project's `standard` repository
+  published listing, one published-binary search per candidate
+  name: another source producing the same binary name for a
+  colliding arch (either side `noarch` collides) reddens the
+  run naming the other source; an unread or partial listing, an
+  incomplete candidate set, or an unattributed colliding row
+  reads UNKNOWN, never Pass. There is no allowlist: a proven
+  duplicate surfaces for a human decision instead of filing
+  silently.
   The spec-cleaner exec runs only the pinned image symlink
   (off-image, with the symlink absent, the leg reads UNKNOWN,
   never an unpinned tool resolved through PATH) with a

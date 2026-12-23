@@ -247,6 +247,10 @@ pub enum GateCheck {
     /// covering its package, or an exact
     /// `soname_removal_allow:` entry for the package.
     SonameAbi,
+    /// No other source in the target repository produces a
+    /// binary name the candidate produces for a colliding arch
+    /// (see `crate::duplicated_binaries`).
+    DuplicatedBinaries,
     /// The parse surface: a note with unknown provenance,
     /// never red and never proof. The daemon runs no parse
     /// scan over every spec in the listing; the parse evidence
@@ -282,6 +286,7 @@ impl GateCheck {
             GateCheck::SourceBinaries => "source-binaries",
             GateCheck::Ownership => "ownership",
             GateCheck::SonameAbi => "soname-abi",
+            GateCheck::DuplicatedBinaries => "duplicated-binaries",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
@@ -331,6 +336,7 @@ impl GateCheck {
             GateCheck::SourceBinaries,
             GateCheck::Ownership,
             GateCheck::SonameAbi,
+            GateCheck::DuplicatedBinaries,
         ]
     }
 }
@@ -1328,6 +1334,12 @@ pub struct DaemonGateEvidence<'a> {
     /// allowed and logged with its decision, never silent.
     /// Empty authorizes nothing.
     pub downgrade_overrides: &'a [DowngradeOverride],
+    /// The daemon-computed duplicated-binaries outcome
+    /// (`crate::duplicated_binaries::duplicated_binaries_outcome`
+    /// over the candidate binaries and the target repository
+    /// listing the worker read, or Unknown when either read
+    /// failed).
+    pub duplicated_binaries: CheckOutcome,
 }
 
 /// Whether `name` ends with `suffix`, ASCII case-insensitively,
@@ -2845,6 +2857,10 @@ pub fn daemon_gate_outcomes(
             GateCheck::SonameAbi,
             guard_siblings(evidence.soname_abi.clone()),
         ),
+        GateOutcome::proven(
+            GateCheck::DuplicatedBinaries,
+            guard_siblings(evidence.duplicated_binaries),
+        ),
     ]
 }
 
@@ -3174,6 +3190,7 @@ mod tests {
             source_binaries_allow: &[],
             soname_abi: CheckOutcome::Pass,
             downgrade_overrides: &[],
+            duplicated_binaries: CheckOutcome::Pass,
         }
     }
 
@@ -3753,6 +3770,7 @@ mod tests {
                     | GateCheck::BuildCycle
                     | GateCheck::Rdeps
                     | GateCheck::SourceBinaries
+                    | GateCheck::DuplicatedBinaries
             ) {
                 match &result.outcome {
                     CheckOutcome::Unknown { reason } => assert!(

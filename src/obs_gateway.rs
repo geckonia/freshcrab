@@ -12,6 +12,7 @@
 use crate::config::DowngradeOverride;
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
+use crate::duplicated_binaries::{CandidateBinaries, PublishedBinaryRow, parse_rpm_file_name};
 use crate::forward::ReviewerRole;
 use crate::gates::{BinaryAbi, CheckOutcome, GroupLookup, PersonLookup, judged_soname};
 use geectl::error::{ErrorKind, GeectlError};
@@ -568,6 +569,45 @@ pub trait ObsGateway {
         repository: &str,
         arches: Option<&BTreeSet<String>>,
     ) -> Result<Option<Vec<BinaryAbi>>, GeectlError>;
+    /// The binaries the candidate build produced in its judged
+    /// cells — the same cell discipline as the build leg: the
+    /// devel subset for a devel update, the specified
+    /// repository only for a maintenance incident — every RPM
+    /// file name in every succeeded, non-dirty judged cell for
+    /// the package (multibuild flavors included), parsed to
+    /// name and arch. `complete` is false when a judged cell
+    /// did not succeed (locked included: unsettled, its
+    /// binaries unread), a repository carries no settled
+    /// evidence, or an RPM file name does not parse — the
+    /// duplicated-binaries leg then reads Unknown unless a
+    /// duplicate is already proven. Cells outside the judged
+    /// scope neither complete nor incomplete the set. A failed
+    /// read is an error, never an empty set.
+    fn candidate_binaries(
+        &self,
+        project: &str,
+        package: &str,
+        context: crate::scope::ValidationContext,
+        specified_repository: Option<&str>,
+    ) -> Result<CandidateBinaries, GeectlError>;
+    /// The published rows for one binary name in one project
+    /// repository (geectl's published-binary search): name, arch
+    /// and the source package each row was built from, when the
+    /// row carries it — plus whether the listing is proven
+    /// complete. The pinned geectl leaf judges incompleteness
+    /// only for the "any installable binary" question and
+    /// returns rows from an incomplete response when one is
+    /// confirmed, so it cannot prove the absence of a foreign
+    /// source row: completeness reads false until the checked
+    /// leaf (geectl #1372) releases and this read consumes it,
+    /// and the leg stays Unknown rather than passing on a
+    /// listing that may have been truncated.
+    fn published_binary_sources(
+        &self,
+        project: &str,
+        repository: &str,
+        binary: &str,
+    ) -> Result<(Vec<PublishedBinaryRow>, bool), GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -1906,6 +1946,120 @@ fn binary_abi_arches(
         .collect())
 }
 
+/// The judged candidate cells whose binaries the
+/// duplicated-binaries leg reads, with whether the set is
+/// complete: `(repository, arch, cell package)` per succeeded,
+/// non-dirty judged cell (multibuild flavors as their own
+/// cells), and false when a judged cell did not succeed —
+/// locked included, its binaries are unread — or no judged
+/// cell succeeded at all. The cell discipline is the build
+/// leg's: devel judges the scope subset and skips off and
+/// no-evidence repositories; maintenance judges the specified
+/// repository only (every repository when it is unknown, the
+/// fail-closed shape) and skips no repository state. A judged
+/// excluded/disabled package status is not built there by
+/// design and neither completes nor incompletes the set.
+/// Foreign-project cells earn no credit.
+fn candidate_cells(
+    results: &BuildResults,
+    project: &str,
+    package: &str,
+    context: crate::scope::ValidationContext,
+    specified_repository: Option<&str>,
+) -> (Vec<(String, String, String)>, bool) {
+    use crate::scope::{
+        Scope, ValidationContext, flavor_suffix, is_off, repository_carries_no_evidence,
+        repository_is_settled_evidence,
+    };
+    let scope = Scope::default();
+    let mut cells = Vec::new();
+    let mut complete = true;
+    let mut any_succeeded = false;
+    // Conflicting duplicate statuses for one cell identity read
+    // as unknown evidence, never a coin flip: the cell is not
+    // read and the set is incomplete.
+    let mut seen: std::collections::BTreeMap<(String, String, String), (String, bool, String)> =
+        std::collections::BTreeMap::new();
+    let mut conflicted: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for cell in &results.results {
+        if cell.project != project {
+            continue;
+        }
+        let judged = match context {
+            ValidationContext::Devel => {
+                scope.judged(&cell.project, &cell.repository, &cell.arch)
+                    && !is_off(&cell.code)
+                    && !repository_carries_no_evidence(&cell.code)
+            }
+            ValidationContext::Maintenance => {
+                specified_repository.is_none_or(|specified| cell.repository == specified)
+            }
+        };
+        if !judged {
+            continue;
+        }
+        let mut matched = false;
+        for status in &cell.statuses {
+            if flavor_suffix(&status.package, package).is_none() {
+                continue;
+            }
+            matched = true;
+            let key = (
+                cell.repository.clone(),
+                cell.arch.clone(),
+                status.package.clone(),
+            );
+            // Duplicate evidence must agree on the whole cell
+            // state, not the status alone: a dirty or
+            // unsettled-repository duplicate of a clean settled
+            // cell is conflicting evidence, never first-wins.
+            let evidence = (status.code.clone(), cell.dirty, cell.code.clone());
+            match seen.get(&key) {
+                Some(previous) if *previous != evidence => {
+                    conflicted.insert(key);
+                    complete = false;
+                    continue;
+                }
+                Some(_) => continue,
+                None => {
+                    seen.insert(key, evidence);
+                }
+            }
+            match status.code.as_str() {
+                // Only a settled, non-dirty excluded/disabled
+                // status is by-design absence; a dirty or
+                // unsettled-repository one is stale evidence
+                // whose binaries are unread.
+                "excluded" | "disabled"
+                    if !cell.dirty && repository_is_settled_evidence(&cell.code) =>
+                {
+                    continue;
+                }
+                "succeeded" if !cell.dirty && repository_is_settled_evidence(&cell.code) => {
+                    any_succeeded = true;
+                    cells.push((
+                        cell.repository.clone(),
+                        cell.arch.clone(),
+                        status.package.clone(),
+                    ));
+                }
+                _ => complete = false,
+            }
+        }
+        // A judged cell carrying no status for the package is
+        // absent evidence, not by-design absence: its candidate
+        // output is unread.
+        if !matched {
+            complete = false;
+        }
+    }
+    cells.retain(|cell| !conflicted.contains(cell));
+    if !any_succeeded {
+        complete = false;
+    }
+    (cells, complete)
+}
+
 impl ObsGateway for GeectlObsGateway<'_> {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
         // A view answers for the instance it was resolved for:
@@ -2202,6 +2356,85 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: Option<&str>,
     ) -> Result<Vec<PackageDeps>, GeectlError> {
         self.obs.dependson(project, repository, arch, package)
+    }
+
+    fn candidate_binaries(
+        &self,
+        project: &str,
+        package: &str,
+        context: crate::scope::ValidationContext,
+        specified_repository: Option<&str>,
+    ) -> Result<CandidateBinaries, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            let results = self.obs.results(
+                project,
+                &ResultsQuery {
+                    package: Some(package.to_string()),
+                    multibuild: true,
+                    ..ResultsQuery::default()
+                },
+            )?;
+            let (cells, mut complete) =
+                candidate_cells(&results, project, package, context, specified_repository);
+            let mut binaries = BTreeSet::new();
+            for (repository, arch, cell_package) in cells {
+                let files =
+                    self.obs
+                        .list_binaries(project, Some(&cell_package), &repository, &arch)?;
+                // A succeeded cell yielding no installable RPM
+                // is absent candidate evidence, not an empty
+                // output to pass over.
+                let mut cell_binaries = 0usize;
+                for file in files {
+                    if !file.name.ends_with(".rpm")
+                        || file.name.ends_with(".src.rpm")
+                        || file.name.ends_with(".nosrc.rpm")
+                    {
+                        continue;
+                    }
+                    match parse_rpm_file_name(&file.name) {
+                        Some(binary) => {
+                            cell_binaries += 1;
+                            binaries.insert(binary);
+                        }
+                        None => complete = false,
+                    }
+                }
+                if cell_binaries == 0 {
+                    complete = false;
+                }
+            }
+            Ok(CandidateBinaries {
+                binaries: binaries.into_iter().collect(),
+                complete,
+            })
+        })
+    }
+
+    fn published_binary_sources(
+        &self,
+        project: &str,
+        repository: &str,
+        binary: &str,
+    ) -> Result<(Vec<PublishedBinaryRow>, bool), GeectlError> {
+        crate::error::guarded_geectl(|| {
+            Ok((
+                self.obs
+                    .search_published_binaries(project, repository, binary)?
+                    .into_iter()
+                    .map(|row| PublishedBinaryRow {
+                        name: row.name,
+                        arch: row.arch,
+                        source: row.package,
+                    })
+                    .collect(),
+                // The pinned geectl leaf cannot prove listing
+                // completeness (see the trait documentation):
+                // false until the checked leaf releases.
+                false,
+            ))
+        })
+>>>>>>> 37c9e8b (feat(gate): duplicated-binaries leg over target repo listing)
     }
 
     fn dropped_name_rdeps(
@@ -5842,5 +6075,266 @@ mod workflow_reviewers_tests {
         // A // inside a string survives the strip.
         let body = r#"{"Reviewers": ["a//b"]}"#;
         assert!(parse_workflow_reviewers(body).is_err());
+    }
+    #[test]
+    fn candidate_cells_judge_only_the_build_legs_scope() {
+        use super::{BuildResults, candidate_cells};
+        use crate::scope::ValidationContext;
+        fn cell(
+            repo: &str,
+            arch: &str,
+            code: &str,
+            pkg: &str,
+            status: &str,
+            dirty: bool,
+        ) -> geectl::obs::BuildResult {
+            geectl::obs::BuildResult {
+                project: "home:u:branches:foo".to_string(),
+                repository: repo.to_string(),
+                arch: arch.to_string(),
+                code: code.to_string(),
+                state: code.to_string(),
+                dirty,
+                details: None,
+                statuses: vec![geectl::obs::PackageBuildStatus {
+                    package: pkg.to_string(),
+                    code: status.to_string(),
+                    details: None,
+                }],
+            }
+        }
+        let results = BuildResults {
+            state: None,
+            results: vec![
+                // Judged devel cell, succeeded: read.
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+                // Out-of-scope repository failed: neither read
+                // nor incomplete.
+                cell(
+                    "openSUSE_Leap_15.6",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "failed",
+                    false,
+                ),
+                // Judged flavor locked: incomplete, not read.
+                cell(
+                    "openSUSE_Factory",
+                    "aarch64",
+                    "published",
+                    "foo:bootstrap",
+                    "locked",
+                    false,
+                ),
+            ],
+        };
+        let (cells, complete) = candidate_cells(
+            &results,
+            "home:u:branches:foo",
+            "foo",
+            ValidationContext::Devel,
+            None,
+        );
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        assert!(!complete);
+        // Without the locked flavor the same matrix is complete.
+        let results = BuildResults {
+            state: None,
+            results: results.results[..2].to_vec(),
+        };
+        let (cells, complete) = candidate_cells(
+            &results,
+            "home:u:branches:foo",
+            "foo",
+            ValidationContext::Devel,
+            None,
+        );
+        assert_eq!(cells.len(), 1);
+        assert!(complete);
+        // Maintenance judges the specified repository only: a
+        // failed cell elsewhere does not incomplete the set, a
+        // dirty succeeded cell in it does.
+        let results = BuildResults {
+            state: None,
+            results: vec![
+                cell(
+                    "openSUSE_Leap_15.6_Update",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+                cell("standard", "x86_64", "published", "foo", "failed", false),
+            ],
+        };
+        let (cells, complete) = candidate_cells(
+            &results,
+            "home:u:branches:foo",
+            "foo",
+            ValidationContext::Maintenance,
+            Some("openSUSE_Leap_15.6_Update"),
+        );
+        assert_eq!(cells.len(), 1);
+        assert!(complete);
+        let results = BuildResults {
+            state: None,
+            results: vec![cell(
+                "openSUSE_Leap_15.6_Update",
+                "x86_64",
+                "published",
+                "foo",
+                "succeeded",
+                true,
+            )],
+        };
+        let (cells, complete) = candidate_cells(
+            &results,
+            "home:u:branches:foo",
+            "foo",
+            ValidationContext::Maintenance,
+            Some("openSUSE_Leap_15.6_Update"),
+        );
+        assert!(cells.is_empty());
+        assert!(!complete);
+        // Absent status, dirty excluded, and conflicting
+        // duplicate statuses are incomplete evidence beside a
+        // succeeded judged cell.
+        for results in [
+            vec![
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+                cell(
+                    "openSUSE_Factory",
+                    "aarch64",
+                    "published",
+                    "other",
+                    "succeeded",
+                    false,
+                ),
+            ],
+            vec![
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+                cell(
+                    "openSUSE_Factory",
+                    "aarch64",
+                    "published",
+                    "foo",
+                    "excluded",
+                    true,
+                ),
+            ],
+            vec![
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "excluded",
+                    false,
+                ),
+            ],
+            // Unsettled-repository excluded is stale evidence.
+            vec![
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+                cell(
+                    "openSUSE_Factory",
+                    "aarch64",
+                    "blocked",
+                    "foo",
+                    "excluded",
+                    false,
+                ),
+            ],
+            // Same status, differing dirty flag: conflicting
+            // duplicate evidence, never first-wins.
+            vec![
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    true,
+                ),
+            ],
+            // Same status and dirty flag, differing repository
+            // code: conflicting duplicate evidence.
+            vec![
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+                cell(
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "blocked",
+                    "foo",
+                    "succeeded",
+                    false,
+                ),
+            ],
+        ] {
+            let results = BuildResults {
+                state: None,
+                results,
+            };
+            let (_cells, complete) = candidate_cells(
+                &results,
+                "home:u:branches:foo",
+                "foo",
+                ValidationContext::Devel,
+                None,
+            );
+            assert!(!complete, "{results:?}");
+        }
     }
 }
