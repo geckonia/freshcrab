@@ -230,6 +230,31 @@ impl AuthBreaker {
         Some(&tripped.reason)
     }
 
+    /// Read the broker auth latch into the breaker: a broker
+    /// auth failure latches the shared state from its thread,
+    /// and the daemon stages must stop presenting the same
+    /// credential instead of waiting for a noted rejection
+    /// at cycle end. A tripped breaker stands as-is — its
+    /// probe cycle is the one presentation that can clear
+    /// both, and `clear` releases the latch with it.
+    pub fn sync_broker_auth_latch(
+        &mut self,
+        state: &crate::worker_broker::BrokerState,
+        now: u64,
+        fingerprint: &str,
+    ) {
+        if state.auth_latched() && !self.is_tripped() {
+            self.trip(
+                now,
+                fingerprint,
+                "broker authentication failed; credential refused".to_string(),
+            );
+            eprintln!(
+                "broker auth latch tripped: auth circuit breaker tripped, forge work stopped"
+            );
+        }
+    }
+
     /// The fingerprint salt: the caller computes each cycle's
     /// fingerprint under it, so a trip and the cycles after it
     /// compare like with like.
@@ -2923,6 +2948,48 @@ pub(crate) fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: 
 /// boundary already clamps it; this is the second lock), so
 /// a shadow daemon never goes live in-process. Returns true
 /// when the gate flipped on.
+/// Persist the drain hold a dry-run flip over the live
+/// namespace needs before the gate turns: hold recorded and
+/// in-flight work while the store still writes live, with
+/// one retry on a failed save. Returns true when the flip
+/// may proceed — the hold is durable, or there was nothing
+/// to hold. False keeps the flip held: the caller runs the
+/// cycle under the kill switch instead and retries next
+/// cycle, because turning dry with the hold only in memory
+/// loses it on the next reload or restart and flip-back
+/// could file unreviewed. `unsaved` carries a previous
+/// cycle's failed save: the hold already stands in memory,
+/// so the drain counts zero newly held and the save must
+/// still retry.
+pub(crate) fn persist_dry_drain_hold(
+    queue: &mut crate::queue::Queue,
+    dry_run: &DryRun,
+    filing_alias: Option<&str>,
+    unsaved: bool,
+) -> bool {
+    let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_alias);
+    if direct + forwards == 0 && !unsaved {
+        return true;
+    }
+    match queue.save(dry_run).or_else(|_| queue.save(dry_run)) {
+        Ok(()) => {
+            if direct + forwards > 0 {
+                eprintln!(
+                    "dry-run flip: drain-held {} pending filing(s) before the gate turned",
+                    direct + forwards
+                );
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "dry-run flip drain hold save failed ({e}): holding the dry-run flip, this cycle runs under the kill switch and the save retries next cycle"
+            );
+            false
+        }
+    }
+}
+
 pub(crate) fn apply_dry_run_reload(
     dry_run: &DryRun,
     effective: bool,
@@ -3172,6 +3239,7 @@ fn cycle_with_state(
         }
     }
     let now = now_unix();
+    breaker.sync_broker_auth_latch(broker_state, now, fingerprint);
     if config.kill_switch {
         // The brake drains: finished in-flight runs collect
         // into the testing hold and recorded filings are held,
@@ -3504,6 +3572,7 @@ fn cycle_with_state(
     // A poll auth rejection this cycle stops the pipeline too:
     // discovery and collect would present the same rejected
     // credentials again within the cycle.
+    breaker.sync_broker_auth_latch(broker_state, now_unix(), fingerprint);
     let auth_stopped = breaker.blocks(now_unix(), fingerprint).is_some();
     let mut coverage = None;
     let (pipeline_failed, pipeline_save_failed) = if auth_stopped {
@@ -3595,6 +3664,7 @@ fn cycle_with_state(
             broker_state.gate().as_str()
         );
     }
+    breaker.sync_broker_auth_latch(broker_state, now_unix(), fingerprint);
     let run = if breaker.blocks(now_unix(), fingerprint).is_some() {
         CleanupRun::not_run(queue, None)
     } else {
@@ -3971,6 +4041,10 @@ pub fn run_daemon(
             credential_fingerprint(&current, salt)
         });
     auth_breaker.set_broker_state(api_state.broker_state.clone());
+    // A dry-flip drain hold whose save failed: the flip
+    // stays held and the save retries every cycle until it
+    // lands (see `persist_dry_drain_hold`).
+    let mut dry_drain_hold_unsaved = false;
     let mut requested = false;
     let mut last_poll = std::time::Instant::now();
     let mut interval = Duration::ZERO;
@@ -4015,22 +4089,29 @@ pub fn run_daemon(
         // never holds the live store; `holds_filing` covers
         // dry while it runs, and the restart-live residual
         // is the operator's restart decision.
+        let mut dry_flip_held = false;
         if effective && dry_run.live() && !queue.is_shadow() {
             let filing_alias = crate::pipeline::filing_alias();
-            let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_alias.as_deref());
-            if direct + forwards > 0 {
-                if let Err(e) = queue.save(dry_run) {
-                    eprintln!("dry-run flip drain hold save failed: {e}");
-                    queue_clean = false;
-                } else {
-                    eprintln!(
-                        "dry-run flip: drain-held {} pending filing(s) before the gate turned",
-                        direct + forwards
-                    );
-                }
+            if persist_dry_drain_hold(
+                &mut queue,
+                dry_run,
+                filing_alias.as_deref(),
+                dry_drain_hold_unsaved,
+            ) {
+                dry_drain_hold_unsaved = false;
+            } else {
+                dry_drain_hold_unsaved = true;
+                dry_flip_held = true;
+                queue_clean = false;
+                // The operator asked for a safe gate; until
+                // the hold persists, the kill switch is that
+                // gate for this cycle — never the live
+                // snapshot the dry flip was replacing.
+                current.kill_switch = true;
             }
         }
-        let dry_flipped = apply_dry_run_reload(dry_run, effective, queue.is_shadow());
+        let dry_flipped =
+            !dry_flip_held && apply_dry_run_reload(dry_run, effective, queue.is_shadow());
         // The testing mode follows the clamped config the same way:
         // a reload may turn testing on from this cycle, never
         // off. A flip is logged loudly, like the startup mode.
@@ -9739,7 +9820,7 @@ mod tests {
 
     #[test]
     fn auth_breaker_trip_latches_the_shared_broker_state() {
-        // The breaker is process-global for brokers: a trip
+        // The breaker latch is daemon-shared for brokers: a trip
         // latches the shared state every running broker
         // checks before presenting, a clear releases it, and
         // a restored trip latches on sharing.
@@ -9755,6 +9836,88 @@ mod tests {
         let restored_state = Arc::new(crate::worker_broker::BrokerState::default());
         breaker.set_broker_state(restored_state.clone());
         assert!(restored_state.auth_latched());
+    }
+
+    #[test]
+    fn dry_drain_hold_save_failure_holds_flip_until_saved() {
+        // The hold must persist before the dry gate turns:
+        // a failed save holds the flip, the retry saves even
+        // though the drain then counts zero newly held, and
+        // only then may the flip proceed.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let store = dir.path().join("queue.json");
+        let path = store.to_str().unwrap();
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path).unwrap();
+        let mut entry = crate::queue::QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &crate::target::Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        entry.pending_filing = Some(crate::queue::PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:alice:branches:devel:languages:python".to_string(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "devel:languages:python".to_string(),
+            target_releaseproject: None,
+            description: "Update foo to 2.0".to_string(),
+            changes_entry: String::new(),
+            cves: Vec::new(),
+            tree: "a".repeat(64),
+            source_revs: Default::default(),
+            gitea_head_sha: None,
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
+        });
+        queue
+            .add(entry, crate::queue::DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        // Break the store: the save cannot land.
+        std::fs::remove_file(&store).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        assert!(
+            !persist_dry_drain_hold(&mut queue, &live, None, false),
+            "flip proceeded on an unsaved hold"
+        );
+        assert!(queue.find("foo").unwrap().testing, "hold stands in memory");
+        assert!(
+            !persist_dry_drain_hold(&mut queue, &live, None, true),
+            "retry proceeded while the store still fails"
+        );
+        std::fs::remove_dir(&store).unwrap();
+        assert!(
+            persist_dry_drain_hold(&mut queue, &live, None, true),
+            "retry did not save the standing hold"
+        );
+        let saved = std::fs::read_to_string(&store).unwrap();
+        assert!(saved.contains("\"testing\": true"), "{saved}");
+    }
+
+    #[test]
+    fn broker_auth_latch_trips_the_breaker_on_sync() {
+        // A broker thread latching the shared state stops
+        // daemon stages at the next sync point; a tripped
+        // breaker's probe stands, and clearing releases both.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        state.trip_auth_latch();
+        breaker.sync_broker_auth_latch(&state, 1000, FP);
+        assert!(breaker.is_tripped());
+        assert!(breaker.blocks(1000, FP).is_some());
+        breaker.clear();
+        assert!(!state.auth_latched());
+        assert!(!breaker.is_tripped());
     }
 
     #[test]

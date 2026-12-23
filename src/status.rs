@@ -1437,7 +1437,7 @@ pub(crate) struct InFlightEntry {
 
 /// The in-flight entries (#632): an entry or review record
 /// with a live (non-reclaimable) lock, whatever its phase, an
-/// `in_progress` entry with a spawn record, or a
+/// unfinished spawn record at any phase, or a
 /// dispatch-intent orphan (an
 /// intent naming no spawn record's run: the crash shape, where a
 /// worker may be running beside the entry). A live lock is work
@@ -1465,18 +1465,24 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
     let mut out = Vec::new();
     for entry in queue.entries() {
         let mut assignment_counted = false;
-        if let Some(lock) = &entry.lock {
-            if !lock.reclaimable(now) {
-                assignment_counted = true;
-                out.push(InFlightEntry {
-                    package: entry.package.clone(),
-                    instance: entry.instance.clone(),
-                    step: lock.step.clone(),
-                    locked_by: lock.locked_by.clone(),
-                    since: lock.locked_at.parse::<u64>().unwrap_or(0),
-                });
-            }
-        } else if let Some(spawn) = &entry.spawn_record
+        if let Some(lock) = &entry.lock
+            && !lock.reclaimable(now)
+        {
+            assignment_counted = true;
+            out.push(InFlightEntry {
+                package: entry.package.clone(),
+                instance: entry.instance.clone(),
+                step: lock.step.clone(),
+                locked_by: lock.locked_by.clone(),
+                since: lock.locked_at.parse::<u64>().unwrap_or(0),
+            });
+        }
+        // The spawn leg stands beside a stale lock too: the
+        // lock is dead work, the unfinished spawn is not. A
+        // live lock already counted the assignment, so the
+        // spawn row only fills in when no live lock did.
+        if !assignment_counted
+            && let Some(spawn) = &entry.spawn_record
             && !spawn.finished
         {
             out.push(InFlightEntry {
@@ -7824,6 +7830,45 @@ mod tests {
         assert!(busy, "text was: {text}");
         assert_eq!(text.lines().count(), 1, "text was: {text}");
         assert!(!text.contains("\nforged"), "text was: {text}");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn in_flight_counts_unfinished_spawn_beside_stale_lock() {
+        // A reclaimable (stale) lock is dead work, but the
+        // unfinished spawn beside it is still an unresolved
+        // worker: the spawn row stands even though a lock
+        // record exists.
+        let (queue_path, config_path) = budget_paths();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let mut entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            entry.status = "in_progress".to_string();
+            entry.spawn_record = Some(crate::queue::SpawnRecord::new(
+                "run-stale-lock",
+                "cid-stale",
+                "renamed-stale",
+                "/srv/work/run-stale-lock",
+            ));
+            entry.lock = Some(crate::queue::ItemLock::new("worker-1", 1000));
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["entries"][0]["locked_by"], "run-stale-lock", "{text}");
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }

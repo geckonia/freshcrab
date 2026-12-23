@@ -6039,10 +6039,24 @@ impl<'a> Worker<'a> {
                 .dispatch_intent
                 .as_ref()
                 .map(|intent| intent.run_id.clone()),
+            // The matching intent, wherever it stands —
+            // primary or orphan list — merged across stored
+            // duplicates, unioned with the spawn stamp: a
+            // restrictive stamp on the orphan half must not
+            // read as live because the primary names another
+            // run. Without a spawn, the intent naming the
+            // dispatch run judges.
             mode: crate::live_gate::LiveGate::union(
                 entry
-                    .dispatch_intent
-                    .as_ref()
+                    .matching_dispatch_intent()
+                    .or_else(|| {
+                        entry.dispatch_intents().into_iter().find(|intent| {
+                            entry
+                                .dispatch_intent
+                                .as_ref()
+                                .is_some_and(|primary| primary.run_id == intent.run_id)
+                        })
+                    })
                     .and_then(|intent| intent.mode),
                 entry.spawn_record.as_ref().and_then(|spawn| spawn.mode),
             ),
@@ -7196,6 +7210,33 @@ mod tests {
             }
             other => panic!("expected Fail on the mismatched author, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn plan_mode_reads_matching_intent_from_orphan_list() {
+        // The spawn's matching intent stands in the orphan
+        // list beside a distinct primary: its restrictive
+        // stamp judges the plan, never the primary's live
+        // stamp or the spawn's alone.
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut entry = entry("foo");
+        let mut spawn =
+            crate::queue::SpawnRecord::new("run-a", "cid-a", "renamed-a", "/srv/work/run-a");
+        spawn.mode = Some(crate::live_gate::LiveGate::Live);
+        entry.spawn_record = Some(spawn);
+        entry.dispatch_intent = Some(
+            crate::queue::DispatchIntent::new("run-other", "1000")
+                .with_mode(Some(crate::live_gate::LiveGate::Live)),
+        );
+        entry.dispatch_orphans = vec![
+            crate::queue::DispatchIntent::new("run-a", "1000")
+                .with_mode(Some(crate::live_gate::LiveGate::Testing)),
+        ];
+        let plan = worker.build_plan(&entry, None, None, None).unwrap();
+        assert_eq!(plan.mode, Some(crate::live_gate::LiveGate::Testing));
     }
 
     #[test]

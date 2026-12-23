@@ -178,6 +178,26 @@ impl LiveGate {
     /// because adding dry-run beside kill/report-only resolves
     /// to dry-run (it outranks report-only) and must not remove
     /// the drain hold the brake had already engaged.
+    /// A mid-cycle flip toward a mutation-refusing gate:
+    /// the cycle snapshot may mutate, the effective gate
+    /// (the more restrictive of snapshot and the shared
+    /// current gate) may not. Acting stages, dispatch and
+    /// filing bind at their boundaries; reads and
+    /// completion stand.
+    pub fn flipped_safe(snapshot: LiveGate, current: LiveGate) -> bool {
+        snapshot.may_mutate() && !Self::most_restrictive(snapshot, current).may_mutate()
+    }
+
+    /// A mid-cycle Live -> Testing flip: mutations stand
+    /// (testing does the real work), but the filing hold
+    /// engages — new dispatches stamp testing and the
+    /// submitter holds filings instead of filing them live.
+    /// Keying the flip on `may_mutate` alone misses this:
+    /// testing mutates, so the cycle would file live.
+    pub fn flipped_to_testing(snapshot: LiveGate, current: LiveGate) -> bool {
+        snapshot == LiveGate::Live && Self::most_restrictive(snapshot, current) == LiveGate::Testing
+    }
+
     pub fn holds_filing(self) -> bool {
         matches!(
             self,
@@ -415,6 +435,29 @@ mod tests {
             Some(LiveGate::DryRun)
         );
         assert_eq!(LiveGate::union(None, None), None);
+        // Mid-cycle flips: Live -> Testing holds filing but
+        // stands mutations; Live -> kill/dry/report binds
+        // every acting boundary; a flip toward live binds
+        // nothing.
+        assert!(LiveGate::flipped_to_testing(
+            LiveGate::Live,
+            LiveGate::Testing
+        ));
+        assert!(!LiveGate::flipped_safe(LiveGate::Live, LiveGate::Testing));
+        for gate in [LiveGate::KillSwitch, LiveGate::DryRun, LiveGate::ReportOnly] {
+            assert!(LiveGate::flipped_safe(LiveGate::Live, gate), "{gate:?}");
+            assert!(LiveGate::flipped_safe(LiveGate::Testing, gate), "{gate:?}");
+            assert!(!LiveGate::flipped_to_testing(LiveGate::Live, gate));
+        }
+        assert!(!LiveGate::flipped_safe(LiveGate::Testing, LiveGate::Live));
+        assert!(!LiveGate::flipped_to_testing(
+            LiveGate::Testing,
+            LiveGate::Live
+        ));
+        assert!(!LiveGate::flipped_safe(
+            LiveGate::KillSwitch,
+            LiveGate::Live
+        ));
     }
 
     #[test]

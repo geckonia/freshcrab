@@ -137,7 +137,7 @@ pub struct BrokerScope {
 }
 
 /// The daemon-wide broker state shared by every running
-/// broker: the current operating gate and the process-global
+/// broker: the current operating gate and the daemon-shared
 /// auth latch. One instance lives in the daemon (shared with
 /// the API thread and the auth breaker); a config reload or a
 /// breaker trip updates it, and every broker thread reads it
@@ -175,7 +175,7 @@ impl BrokerState {
         crate::live_gate::LiveGate::from_rank(self.gate.load(Ordering::SeqCst))
     }
 
-    /// Latch the process-global auth refusal: a rejected
+    /// Latch the daemon-shared auth refusal: a rejected
     /// credential is presented by no broker again until the
     /// breaker clears on a successful probe.
     pub fn trip_auth_latch(&self) {
@@ -885,6 +885,31 @@ impl BrokerServing {
         self.stop.store(true, Ordering::SeqCst);
     }
 
+    /// Begin one operation: count it in flight FIRST, then
+    /// recheck the stop flag, the accepted generation and
+    /// the deadline. The order closes the abandon race: an
+    /// abandon either bumps the generation before the
+    /// recheck (this bails and uncounts) or quiesces on a
+    /// count that already includes this operation. Checking
+    /// first and counting after would let abandon read zero
+    /// in between and clear the record beside the mutation.
+    fn begin(
+        &self,
+        generation: u64,
+        started: Instant,
+        deadline: Duration,
+    ) -> Option<InFlightGuard<'_>> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.stop.load(Ordering::SeqCst)
+            || self.generation.load(Ordering::SeqCst) != generation
+            || started.elapsed() >= deadline
+        {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(InFlightGuard(self))
+    }
+
     /// Wait bounded for in-flight operations to finish.
     /// True when quiesced (none executing).
     fn quiesce(&self, timeout: Duration) -> bool {
@@ -896,6 +921,18 @@ impl BrokerServing {
             std::thread::sleep(Duration::from_millis(10));
         }
         true
+    }
+}
+
+/// One executing operation's in-flight count, released on
+/// drop: a panic in the executor unwinds through the guard,
+/// so the count never leaks and abandon never waits on an
+/// operation that already died.
+struct InFlightGuard<'a>(&'a BrokerServing);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -948,23 +985,28 @@ static BROKERS: BrokerRegistry = Mutex::new(Vec::new());
 /// registered for the run is stopped first: abandon must stop
 /// every broker the run ever had, never only the newest.
 pub fn register(run_id: &str, handle: &BrokerHandle) {
-    if let Ok(mut brokers) = BROKERS.lock() {
-        brokers.retain(|(id, serving, path, socket)| {
-            if id == run_id {
-                serving.request_stop();
-                remove_own_socket(path, *socket);
-                false
-            } else {
-                true
-            }
-        });
-        brokers.push((
-            run_id.to_string(),
-            Arc::clone(&handle.serving),
-            handle.socket_path.clone(),
-            handle.socket_id,
-        ));
-    }
+    // A poisoned registry cannot record the broker, and an
+    // unregistered broker would authorize operations no
+    // abandon can quiesce: stop it instead of serving it.
+    let Ok(mut brokers) = BROKERS.lock() else {
+        handle.stop();
+        return;
+    };
+    brokers.retain(|(id, serving, path, socket)| {
+        if id == run_id {
+            serving.request_stop();
+            remove_own_socket(path, *socket);
+            false
+        } else {
+            true
+        }
+    });
+    brokers.push((
+        run_id.to_string(),
+        Arc::clone(&handle.serving),
+        handle.socket_path.clone(),
+        handle.socket_id,
+    ));
 }
 
 /// Whether a broker is registered for the run: the queue's
@@ -972,9 +1014,12 @@ pub fn register(run_id: &str, handle: &BrokerHandle) {
 /// receiver never registered still stops its broker when a
 /// merge or reload drops it.
 pub(crate) fn registered(run_id: &str) -> bool {
-    lock_recovering(&BROKERS)
-        .iter()
-        .any(|(id, ..)| id == run_id)
+    // A poisoned registry proves nothing: fail closed, so a
+    // merged-away run keeps its capture instead of reading
+    // as never registered.
+    BROKERS
+        .lock()
+        .map_or(true, |brokers| brokers.iter().any(|(id, ..)| id == run_id))
 }
 
 /// Stop and forget one run's broker, waiting bounded for an
@@ -992,26 +1037,34 @@ pub fn abandon(run_id: &str) -> bool {
 
 pub fn abandon_with_timeout(run_id: &str, timeout: Duration) -> bool {
     let mut stopped = Vec::new();
-    if let Ok(brokers) = BROKERS.lock() {
-        for (id, serving, path, socket) in brokers.iter() {
-            if id == run_id {
-                serving.request_stop();
-                remove_own_socket(path, *socket);
-                stopped.push(Arc::clone(serving));
-            }
+    // A poisoned registry proves nothing about in-flight
+    // operations: fail closed (unconfirmed), never read the
+    // lock failure as an empty registry that quiesced.
+    let Ok(brokers) = BROKERS.lock() else {
+        eprintln!("broker registry lock poisoned: abandon of run {run_id} unconfirmed");
+        return false;
+    };
+    for (id, serving, path, socket) in brokers.iter() {
+        if id == run_id {
+            serving.request_stop();
+            remove_own_socket(path, *socket);
+            stopped.push(Arc::clone(serving));
         }
     }
+    drop(brokers);
     let quiesced = stopped.iter().all(|serving| serving.quiesce(timeout));
     if quiesced {
         // Forget only once quiesced: an unconfirmed abandon
         // keeps the registry entry, so a resolution retry
         // quiesces the same in-flight operation instead of
         // reading an empty registry as resolved.
-        if let Ok(mut brokers) = BROKERS.lock() {
-            brokers.retain(|(id, serving, ..)| {
-                !(id == run_id && stopped.iter().any(|s| Arc::ptr_eq(s, serving)))
-            });
-        }
+        let Ok(mut brokers) = BROKERS.lock() else {
+            eprintln!("broker registry lock poisoned: abandon of run {run_id} unconfirmed");
+            return false;
+        };
+        brokers.retain(|(id, serving, ..)| {
+            !(id == run_id && stopped.iter().any(|s| Arc::ptr_eq(s, serving)))
+        });
     }
     quiesced
 }
@@ -1020,7 +1073,8 @@ pub fn abandon_with_timeout(run_id: &str, timeout: Duration) -> bool {
 /// queue's spawn-clear funnel checks before taking the
 /// record, so a clear never lands beside a mutation.
 pub fn in_flight(run_id: &str) -> bool {
-    BROKERS.lock().is_ok_and(|brokers| {
+    // A poisoned registry proves nothing: fail closed.
+    BROKERS.lock().map_or(true, |brokers| {
         brokers
             .iter()
             .any(|(id, serving, ..)| id == run_id && serving.in_flight.load(Ordering::SeqCst) > 0)
@@ -1244,40 +1298,18 @@ fn handle_connection(
                     result: None,
                     error: Some("broker token refused".to_string()),
                 }
-            } else if let Err(error) = authorize_at(scope, &request.op, state.gate()) {
-                BrokerResponse {
-                    ok: false,
-                    result: None,
-                    error: Some(error),
-                }
-            } else if serving.stop.load(Ordering::SeqCst)
-                || serving.generation.load(Ordering::SeqCst) != generation
-                || started.elapsed() >= deadline
-            {
-                // Rechecked after the request is read: a
-                // connection accepted just before the deadline
-                // or the stop must not start executing after it.
-                // An operation already executing is not
-                // cancelled; it runs to completion.
-                BrokerResponse {
-                    ok: false,
-                    result: None,
-                    error: Some(
-                        "broker token expired or broker stopped before the operation started"
-                            .to_string(),
-                    ),
-                }
-            } else {
-                // Counted in flight for the whole execution:
-                // abandon quiesces on this count, so orphan
-                // resolution never clears the record while a
-                // mutation is still landing. The gate rechecks
-                // here, immediately before execution, so a flip
-                // during the request read refuses the mutation.
-                serving.in_flight.fetch_add(1, Ordering::SeqCst);
+            } else if let Some(_in_flight) = serving.begin(generation, started, deadline) {
+                // Counted in flight before the stop/generation
+                // recheck inside `begin`, and held by the guard
+                // for the whole execution (a panic releases
+                // it): abandon quiesces on this count, so
+                // orphan resolution never clears the record
+                // while a mutation is still landing. The gate
+                // authorizes here, immediately before
+                // execution, so a flip during the request read
+                // refuses the mutation.
                 let result = authorize_at(scope, &request.op, state.gate())
                     .and_then(|()| ops.execute(scope, &request.op));
-                serving.in_flight.fetch_sub(1, Ordering::SeqCst);
                 match result {
                     Ok(result) => BrokerResponse {
                         ok: true,
@@ -1289,6 +1321,21 @@ fn handle_connection(
                         result: None,
                         error: Some(error),
                     },
+                }
+            } else {
+                // The stop, an abandon generation bump, or
+                // the deadline landed during the request
+                // read: the operation never starts, and
+                // `begin` already uncounted it. An operation
+                // already executing is not cancelled; it
+                // runs to completion under its guard.
+                BrokerResponse {
+                    ok: false,
+                    result: None,
+                    error: Some(
+                        "broker token expired or broker stopped before the operation started"
+                            .to_string(),
+                    ),
                 }
             }
         }
@@ -1388,7 +1435,7 @@ pub struct GeectlBrokerOps {
     /// operations refuse locally, without touching the network.
     auth_failed: bool,
     /// The daemon-wide gate/auth state: the auth latch here
-    /// is process-global, so one broker's rejection (or the
+    /// is daemon-shared, so one broker's rejection (or the
     /// daemon breaker's trip) stops every running broker
     /// presenting the credential, not only this run's.
     state: Arc<BrokerState>,
@@ -2990,7 +3037,7 @@ mod tests {
             .execute(&scope(), &BrokerOp::Branch)
             .expect_err("latched broker refuses locally");
         assert!(err.contains("refusing further OBS operations"), "{err}");
-        // The process-global latch refuses a fresh broker
+        // The daemon-shared latch refuses a fresh broker
         // sharing the state, without presenting anything.
         let state = Arc::new(BrokerState::default());
         state.trip_auth_latch();
@@ -3246,6 +3293,46 @@ mod tests {
         );
         assert!(caller.join().unwrap().is_ok());
         assert!(!in_flight("opencode-quiesce-1"));
+    }
+
+    #[test]
+    fn begin_counts_first_bails_after_stop_and_guard_releases_on_panic() {
+        // Increment first, recheck after: an operation that
+        // began before the stop is counted until its guard
+        // drops (abandon quiesces on it), one beginning after
+        // the stop/generation bump bails uncounted, and a
+        // panic through the guard never leaks the count.
+        let serving = BrokerServing::default();
+        let generation = serving.generation.load(Ordering::SeqCst);
+        let guard = serving
+            .begin(generation, Instant::now(), Duration::from_secs(30))
+            .expect("begins before the stop");
+        assert_eq!(serving.in_flight.load(Ordering::SeqCst), 1);
+        assert!(!serving.quiesce(Duration::from_millis(20)));
+        serving.request_stop();
+        assert!(
+            serving
+                .begin(generation, Instant::now(), Duration::from_secs(30))
+                .is_none(),
+            "begin after the abandon bump must bail"
+        );
+        assert_eq!(
+            serving.in_flight.load(Ordering::SeqCst),
+            1,
+            "the bailed begin uncounts itself"
+        );
+        drop(guard);
+        assert!(serving.quiesce(Duration::from_millis(20)));
+        let serving = BrokerServing::default();
+        let generation = serving.generation.load(Ordering::SeqCst);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = serving
+                .begin(generation, Instant::now(), Duration::from_secs(30))
+                .expect("begins");
+            panic!("executor died");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(serving.in_flight.load(Ordering::SeqCst), 0);
     }
 
     #[test]

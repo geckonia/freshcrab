@@ -1844,11 +1844,10 @@ impl<'a> Dispatcher<'a> {
         // it before any spawn, and counting it would starve
         // the guard itself at the bound — the residue would
         // hold the only slot forever, never evaluated.
-        // A terminal entry keeps its spawn for triage but holds no
-        // slot, and neither does a proven-finished park
-        // (cap-stopped awaiting filing, settlement deferred):
-        // its spawn is filing evidence, not a live worker, so
-        // it must not starve unrelated dispatch. With nothing live the batch is at least 1, so a
+        // A proven-finished park (cap-stopped awaiting
+        // filing, settlement deferred) holds no slot: its
+        // spawn is filing evidence, not a live worker, so it
+        // must not starve unrelated dispatch. With nothing live the batch is at least 1, so a
         // concurrency-1 reviewer-stage run still dispatches; with
         // live workers filling the bound the batch is 0 and this
         // cycle spawns nothing.
@@ -1860,31 +1859,48 @@ impl<'a> Dispatcher<'a> {
         } else {
             1
         };
-        // An unfinished spawn or a distinct dispatch orphan
-        // on a non-pending entry (escalated, blocked, done)
-        // is still an unresolved worker holding its slot: it
-        // was invisible here while only `in_progress` counted.
-        // A pending entry's residue stays uncounted: the
-        // dispatch guard must evaluate it to resolve it, and
-        // counting it would starve the guard at the bound.
-        // One entry counts once however many records stand.
-        let live_parked = queue
-            .entries()
-            .iter()
-            .filter(|entry| {
-                entry.status != "pending"
-                    && (entry
-                        .spawn_record
-                        .as_ref()
-                        .is_some_and(|spawn| !spawn.finished)
-                        || !entry.distinct_orphan_intents().is_empty())
-            })
-            .count() as u32;
+        // Every unresolved worker holds a slot: an
+        // unfinished spawn and each distinct dispatch orphan
+        // are separate possible workers, on a non-pending
+        // entry (escalated, blocked, done) and on a pending
+        // one alike. Pending residue counts past one
+        // reserved guard slot: the dispatch guard must
+        // evaluate a residue entry to resolve it, so one
+        // residue worker stays uncounted and the batch keeps
+        // a floor of one while residue stands — counting
+        // every residue worker with no floor would starve
+        // the guard at the bound and deadlock the residue,
+        // while counting none lets fresh work spawn beside
+        // residue the scan never reaches.
+        let workers = |entry: &crate::queue::QueueEntry| -> u32 {
+            u32::from(
+                entry
+                    .spawn_record
+                    .as_ref()
+                    .is_some_and(|spawn| !spawn.finished),
+            ) + entry.distinct_orphan_intents().len() as u32
+        };
+        let mut live_parked = 0u32;
+        let mut pending_residue = 0u32;
+        for entry in queue.entries() {
+            if entry.status == "pending" {
+                pending_residue = pending_residue.saturating_add(workers(entry));
+            } else {
+                live_parked = live_parked.saturating_add(workers(entry));
+            }
+        }
+        live_parked = live_parked.saturating_add(pending_residue.saturating_sub(1));
         let live_slots = live_parked.saturating_mul(slots_per_entry);
         let batch_size = if live_parked == 0 {
             (self.config.concurrency / slots_per_entry).max(1) as usize
         } else {
-            (self.config.concurrency.saturating_sub(live_slots) / slots_per_entry) as usize
+            let remaining =
+                (self.config.concurrency.saturating_sub(live_slots) / slots_per_entry) as usize;
+            if pending_residue > 0 {
+                remaining.max(1)
+            } else {
+                remaining
+            }
         };
         // The batch refills: gated and waiting entries spend no
         // slot — only entries reaching the worker count toward
@@ -6038,6 +6054,59 @@ pub(crate) mod tests {
         let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
         assert_eq!(dispatcher.dispatch(&mut queue, None).unwrap().parked, 0);
         assert!(queue.find("a").unwrap().spawn_record.is_none());
+    }
+
+    #[test]
+    fn dispatch_live_parked_counts_every_worker_and_pending_residue() {
+        // Multiple unresolved workers on one entry each hold a
+        // slot, and pending residue counts past the one guard
+        // slot reserved to evaluate it: concurrency 2 beside
+        // three residue workers parks at most the guard slot.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        held.dispatch_intent = Some(crate::queue::DispatchIntent::new("run-1", "1000"));
+        held.dispatch_orphans = vec![crate::queue::DispatchIntent::new("run-2", "1000")];
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        for pkg in ["a", "b", "c"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(2, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert!(
+            report.parked <= 1,
+            "pending residue workers uncounted: parked {}",
+            report.parked
+        );
+        // A non-pending entry's spawn plus two orphans is
+        // three workers: at concurrency 2 nothing fresh parks.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.status = "escalated".to_string();
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        held.dispatch_intent = Some(crate::queue::DispatchIntent::new("run-1", "1000"));
+        held.dispatch_orphans = vec![crate::queue::DispatchIntent::new("run-2", "1000")];
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue
+            .add(entry("a", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 0, "three workers on one entry counted once");
     }
 
     #[test]
