@@ -313,6 +313,12 @@ pub fn spec_release_line(line: &str) -> Option<String> {
     spec_tag_line(line, "release:")
 }
 
+/// The `Epoch:` field of one spec line, when the line sets
+/// it: the same casefolded reader as `spec_version_line`.
+pub fn spec_epoch_line(line: &str) -> Option<String> {
+    spec_tag_line(line, "epoch:")
+}
+
 /// The first token of a spec tag value: whitespace ends
 /// it, except inside a `%{...}` macro, whose body may
 /// carry spaces (`%{defined dist}`). A `#` glued to the
@@ -1582,10 +1588,48 @@ fn valid_macro_name(name: &str) -> bool {
 pub fn parse_spec_version(spec_text: &str) -> Option<String> {
     let lines = spec_preamble_lines(spec_text);
     let (_defs, tag_values) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+    let FrozenTag::Value(expanded) =
+        frozen_spec_tag(&lines, &tag_values, "version", spec_version_line)
+    else {
+        return None;
+    };
+    valid_version_charset(&expanded).then_some(expanded)
+}
+
+/// RPM's version/release charset: alphanumerics and
+/// `. _ + ~ ^`. Anything else (`-`, `:`, `#`, a leftover
+/// `%`, ...) is not a version or release, however spelled.
+fn valid_version_charset(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^'))
+}
+
+/// One preamble tag as the frozen-tag machinery reads it.
+enum FrozenTag {
+    /// No unguarded or guarded tag line stands in the preamble.
+    Absent,
+    /// The frozen value: expanded where the tag stands, never
+    /// against the final definitions.
+    Value(String),
+    /// Duplicate tags naming different values, a guarded tag
+    /// that could change the reading, or a frozen slot the
+    /// collect poisoned: which value RPM would take is not
+    /// guessed here.
+    Ambiguous,
+}
+
+fn frozen_spec_tag(
+    lines: &[(&str, bool)],
+    tag_values: &std::collections::HashMap<String, String>,
+    macro_name: &str,
+    read: fn(&str) -> Option<String>,
+) -> FrozenTag {
     let mut raw: Option<String> = None;
     let mut guarded: Vec<String> = Vec::new();
-    for (line, is_guarded) in &lines {
-        let Some(value) = spec_version_line(line) else {
+    for (line, is_guarded) in lines {
+        let Some(value) = read(line) else {
             continue;
         };
         if *is_guarded {
@@ -1593,29 +1637,197 @@ pub fn parse_spec_version(spec_text: &str) -> Option<String> {
         } else if raw.is_none() {
             raw = Some(value);
         } else if raw.as_deref() != Some(value.as_str()) {
-            // Two unguarded tags naming different versions:
-            // which one rpm would take is not guessed here.
-            return None;
+            return FrozenTag::Ambiguous;
         }
     }
-    let raw = raw?;
+    let Some(raw) = raw else {
+        return if guarded.is_empty() {
+            FrozenTag::Absent
+        } else {
+            FrozenTag::Ambiguous
+        };
+    };
     if guarded.iter().any(|value| value != &raw) {
-        return None;
+        return FrozenTag::Ambiguous;
     }
-    // The frozen tag value: expanded where the tag stands,
-    // never against the final definitions.
-    let expanded = tag_values.get("version")?.clone();
-    // RPM's version charset: alphanumerics and `. _ + ~ ^`.
-    // Anything else (`-`, `:`, `#`, a leftover `%`, ...)
-    // is not a version, however it was spelled.
-    if expanded.is_empty()
-        || !expanded
+    match tag_values.get(macro_name) {
+        Some(expanded) => FrozenTag::Value(expanded.clone()),
+        // No frozen value: the tag spelling itself is the
+        // reading. Every consumer validates it (version and
+        // release charset, epoch digits, package name), so an
+        // unexpandable macro or an invalid seed spelling
+        // reads malformed there, never as a plausible value —
+        // and a malformed release keeps its verbatim spelling
+        // for the unchanged-spelling tie.
+        None => FrozenTag::Value(raw),
+    }
+}
+
+/// One spec's EVR: the `Epoch:` / `Version:` / `Release:`
+/// preamble tags, macro-expanded where each tag stands (the
+/// same frozen-tag reading as [`parse_spec_version`]).
+///
+/// Semantics, stated once for every downgrade consumer:
+/// an absent `Epoch:` is epoch 0; a present epoch that is
+/// not a plain non-negative integer (a macro that does not
+/// expand to digits, a guarded or duplicate tag, an integer
+/// past `u64`) is malformed and no ordering exists. The
+/// version must be present and in RPM's version charset.
+/// The release decides only when epoch and version tie:
+/// two concrete releases compare by `rpmvercmp`; the same
+/// absence or the same malformed spelling on both sides
+/// (an OBS build-counter spelling such as
+/// `<CI_CNT>.<B_CNT>` carried unchanged) ties equal; a
+/// missing, malformed, or ambiguous release on one side
+/// only makes the comparison unjudgeable, never a pass.
+/// When epoch or version already decides, the release
+/// cannot change the verdict and its shape is irrelevant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecEvr {
+    pub epoch: u64,
+    pub version: String,
+    pub release: SpecRelease,
+}
+
+/// The `Release:` of one spec, as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecRelease {
+    /// A concrete release in RPM's release charset.
+    Concrete(String),
+    /// No `Release:` tag stands in the preamble.
+    Absent,
+    /// A release spelling outside the charset (a build
+    /// counter, a leftover macro), kept verbatim so an
+    /// unchanged spelling ties equal.
+    Malformed(String),
+    /// A guarded or duplicate `Release:`: which spelling
+    /// stands is not guessed.
+    Ambiguous,
+}
+
+impl SpecEvr {
+    /// RPM EVR ordering: epoch, then version by `rpmvercmp`,
+    /// then release by `rpmvercmp`. `None` when epoch and
+    /// version tie and the release comparison is
+    /// unjudgeable: the deciding input was not read, so no
+    /// ordering is claimed.
+    pub fn compare(&self, other: &SpecEvr) -> Option<Ordering> {
+        let decided = self
+            .epoch
+            .cmp(&other.epoch)
+            .then_with(|| rpmvercmp(&self.version, &other.version));
+        if decided != Ordering::Equal {
+            return Some(decided);
+        }
+        match (&self.release, &other.release) {
+            (SpecRelease::Concrete(release), SpecRelease::Concrete(other_release)) => {
+                Some(rpmvercmp(release, other_release))
+            }
+            (SpecRelease::Absent, SpecRelease::Absent) => Some(Ordering::Equal),
+            (SpecRelease::Malformed(release), SpecRelease::Malformed(other_release))
+                if release == other_release =>
+            {
+                Some(Ordering::Equal)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SpecEvr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.epoch > 0 {
+            write!(f, "{}:", self.epoch)?;
+        }
+        write!(f, "{}", self.version)?;
+        match &self.release {
+            SpecRelease::Concrete(release) | SpecRelease::Malformed(release) => {
+                write!(f, "-{release}")
+            }
+            SpecRelease::Absent | SpecRelease::Ambiguous => write!(f, "-?"),
+        }
+    }
+}
+
+/// Why a spec carries no judgeable EVR. Every variant is
+/// fail-closed: the caller reads Unknown, never a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecEvrError {
+    MissingVersion,
+    MalformedVersion,
+    MalformedEpoch,
+}
+
+impl std::fmt::Display for SpecEvrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SpecEvrError::MissingVersion => "the spec carries no Version:",
+            SpecEvrError::MalformedVersion => {
+                "the spec Version: is malformed, guarded, duplicated, or does not expand to a version"
+            }
+            SpecEvrError::MalformedEpoch => {
+                "the spec Epoch: is malformed, guarded, duplicated, or does not expand to a plain integer"
+            }
+        })
+    }
+}
+
+/// The EVR of one spec text, or why none can be judged.
+/// See [`SpecEvr`] for the stated semantics.
+pub fn parse_spec_evr(spec_text: &str) -> Result<SpecEvr, SpecEvrError> {
+    let lines = spec_preamble_lines(spec_text);
+    let (_defs, tag_values) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+    let epoch = match frozen_spec_tag(&lines, &tag_values, "epoch", spec_epoch_line) {
+        FrozenTag::Absent => 0,
+        FrozenTag::Value(value)
+            if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            value
+                .parse::<u64>()
+                .map_err(|_| SpecEvrError::MalformedEpoch)?
+        }
+        FrozenTag::Value(_) | FrozenTag::Ambiguous => {
+            return Err(SpecEvrError::MalformedEpoch);
+        }
+    };
+    let version = match frozen_spec_tag(&lines, &tag_values, "version", spec_version_line) {
+        FrozenTag::Absent => return Err(SpecEvrError::MissingVersion),
+        FrozenTag::Value(value) if valid_version_charset(&value) => value,
+        FrozenTag::Value(_) | FrozenTag::Ambiguous => {
+            return Err(SpecEvrError::MalformedVersion);
+        }
+    };
+    let release = match frozen_spec_tag(&lines, &tag_values, "release", spec_release_line) {
+        FrozenTag::Value(value) if valid_version_charset(&value) => SpecRelease::Concrete(value),
+        FrozenTag::Value(value) => SpecRelease::Malformed(value),
+        FrozenTag::Absent => SpecRelease::Absent,
+        FrozenTag::Ambiguous => SpecRelease::Ambiguous,
+    };
+    Ok(SpecEvr {
+        epoch,
+        version,
+        release,
+    })
+}
+
+/// The `Name:` of one spec text, macro-expanded where the
+/// tag stands, or `None` when absent, guarded, duplicated,
+/// or not a plain package name. The downgrade guard matches
+/// a renamed spec against the base spec carrying the same
+/// name through this reader.
+pub fn parse_spec_name(spec_text: &str) -> Option<String> {
+    let lines = spec_preamble_lines(spec_text);
+    let (_defs, tag_values) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
+    let FrozenTag::Value(name) = frozen_spec_tag(&lines, &tag_values, "name", |line| {
+        spec_tag_line(line, "name:")
+    }) else {
+        return None;
+    };
+    (!name.is_empty()
+        && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^'))
-    {
-        return None;
-    }
-    Some(expanded)
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')))
+    .then_some(name)
 }
 
 /// Parse an RFC 3339 timestamp (`2021-03-04T05:06:07Z`, with an
