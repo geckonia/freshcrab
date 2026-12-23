@@ -24,11 +24,12 @@ pub use geectl::obs::CveId;
 /// The primary check: does the changelog text reference this CVE?
 ///
 /// Case-insensitive on the id. The match must be a standalone id: a
-/// alphanumeric right after means the changelog names a longer token
-/// that merely starts with this id (`CVE-2026-123` skips a changelog
-/// that names `CVE-2026-1234`, and `CVE-2026-12345a` is not
-/// `CVE-2026-12345`), and an alphanumeric right before means the
-/// match is part of a longer token (`XCVE-2026-12345` skips
+/// word character (alphanumeric or `_`) right after means the
+/// changelog names a longer token that merely starts with this id
+/// (`CVE-2026-123` skips a changelog that names `CVE-2026-1234`,
+/// and `CVE-2026-12345a` is not `CVE-2026-12345`), and a word
+/// character right before means the match is part of a longer
+/// token (`XCVE-2026-12345` and `_CVE-2026-12345` skip
 /// `CVE-2026-12345`). An empty changelog returns false.
 pub fn changelog_names_cve(changelog: &str, cve: &CveId) -> bool {
     let haystack = changelog.to_ascii_lowercase();
@@ -37,14 +38,19 @@ pub fn changelog_names_cve(changelog: &str, cve: &CveId) -> bool {
     while let Some(pos) = haystack[start..].find(&needle) {
         let match_start = start + pos;
         let after = match_start + needle.len();
-        // Leading boundary: the char before must not be alphanumeric.
-        let leading_ok =
-            match_start == 0 || !haystack.as_bytes()[match_start - 1].is_ascii_alphanumeric();
-        // Trailing boundary: an alphanumeric right after means the
-        // changelog names a longer token that merely starts with
-        // this id.
-        let trailing_ok =
-            after >= haystack.len() || !haystack.as_bytes()[after].is_ascii_alphanumeric();
+        // Boundaries: the char before/after must not be a word
+        // character. Unicode alphanumeric counts — a non-ASCII
+        // letter glued to the id is still a longer token — and
+        // so does `_`.
+        let word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let leading_ok = haystack[..match_start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !word_char(ch));
+        let trailing_ok = haystack[after..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !word_char(ch));
         if leading_ok && trailing_ok {
             return true;
         }
@@ -119,5 +125,11 @@ mod tests {
         let cve = CveId::parse("CVE-2026-12345").unwrap();
         assert!(!changelog_names_cve("- Fix CVE-2026-12345a.\n", &cve));
         assert!(changelog_names_cve("- Fix CVE-2026-12345-fixed.\n", &cve));
+        // Underscore and non-ASCII letters are word characters:
+        // glued to the id they make a longer token, either side.
+        assert!(!changelog_names_cve("- Fix _CVE-2026-12345.\n", &cve));
+        assert!(!changelog_names_cve("- Fix CVE-2026-12345_x.\n", &cve));
+        assert!(!changelog_names_cve("- Fix \u{e9}CVE-2026-12345.\n", &cve));
+        assert!(!changelog_names_cve("- Fix CVE-2026-12345\u{e9}.\n", &cve));
     }
 }
