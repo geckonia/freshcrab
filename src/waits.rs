@@ -216,7 +216,15 @@ fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>>
 /// (a different code, state, dirty flag, or repository
 /// settledness for the same cell) read as one Unknown cell —
 /// contradictory evidence is never a coin flip, and a green
-/// duplicate must not earn credit beside a broken one. The
+/// duplicate must not earn credit beside a broken one.
+/// Building-code duplicates agree with each other, mirroring
+/// the review-queue classify dedupe: two in-flight codes are
+/// one building cell, canonicalized to the `building` code so
+/// a scheduled/building pair never reads queued-stuck (or a
+/// blocked/building pair blocked-upstream) on whichever code
+/// came first. The conflict cell is likewise canonical —
+/// unknown code and state, not dirty, settled repository —
+/// in either order, as in the review-queue dedupe. The
 /// previous-version side and the maintenance judge already
 /// read conflicting duplicates as unknown; the candidate side
 /// shares the rule so parity and the settled-state read
@@ -233,14 +241,26 @@ fn dedupe_judge_cells(cells: Vec<JudgeCell<'_>>) -> Vec<JudgeCell<'_>> {
             }
             Some(&at) => {
                 let existing = &mut deduped[at];
-                let identical = existing.code == cell.code
-                    && existing.state == cell.state
+                let building = |code: &str| geectl::obs::is_pending_code(code);
+                let equivalent = existing.state == cell.state
                     && existing.dirty == cell.dirty
-                    && existing.settled_repository == cell.settled_repository;
-                if !identical && existing.state != CellBuildState::Unknown {
+                    && existing.settled_repository == cell.settled_repository
+                    && (existing.code == cell.code
+                        || (building(&existing.code) && building(&cell.code)));
+                if equivalent {
+                    if existing.code != cell.code {
+                        // Building synonyms: the canonical
+                        // building code, no detail either side
+                        // can claim.
+                        existing.code = std::borrow::Cow::Borrowed("building");
+                        existing.detail = None;
+                    }
+                } else {
                     existing.code = std::borrow::Cow::Borrowed("unknown");
                     existing.detail = None;
                     existing.state = CellBuildState::Unknown;
+                    existing.dirty = false;
+                    existing.settled_repository = true;
                 }
             }
         }
@@ -1008,6 +1028,103 @@ mod tests {
             ),
             SettledBuildState::Succeeded
         );
+    }
+
+    #[test]
+    fn building_code_synonym_duplicates_agree_and_canonicalize() {
+        // Building-code duplicates agree with each other, as in
+        // the review-queue classify dedupe: scheduled beside
+        // building is one building cell, never Unknown, and the
+        // surviving code is the canonical building code in
+        // either order — a scheduled/building pair must not read
+        // queued-stuck or blocked-upstream on the first code.
+        let dup = |codes: &[&str]| {
+            results(
+                codes
+                    .iter()
+                    .map(|code| {
+                        cell(
+                            "devel:foo",
+                            "openSUSE_Factory",
+                            "x86_64",
+                            "published",
+                            false,
+                            vec![status("foo", code)],
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let previous = WaitState {
+            verdict: BuildWaitVerdict::Pending,
+            next_check_at: 0,
+            reason: "waiting".to_string(),
+            recorded_at: 0,
+        };
+        for codes in [
+            ["scheduled", "building"],
+            ["building", "scheduled"],
+            ["blocked", "building"],
+            ["building", "blocked"],
+        ] {
+            let candidate = dup(&codes);
+            let (verdict, reason) =
+                judge_build_parity(&candidate, None, "foo", Some(&previous), 100_000);
+            assert_eq!(verdict, BuildWaitVerdict::Pending, "{codes:?}: {reason}");
+            assert!(reason.contains("building"), "{codes:?}: {reason}");
+            assert!(!reason.contains("unknown"), "{codes:?}: {reason}");
+            let cells = judge_cells(&candidate, "foo");
+            assert_eq!(cells.len(), 1, "{codes:?}");
+            assert_eq!(cells[0].code.as_ref(), "building", "{codes:?}");
+            assert_eq!(cells[0].state, CellBuildState::Building, "{codes:?}");
+        }
+        // Identical scheduled duplicates keep their code: the
+        // queued-stuck read still applies to a cell that only
+        // ever reported scheduled.
+        let candidate = dup(&["scheduled", "scheduled"]);
+        let cells = judge_cells(&candidate, "foo");
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].code.as_ref(), "scheduled");
+    }
+
+    #[test]
+    fn conflicting_duplicates_canonicalize_dirty_in_either_order() {
+        // The conflict cell is canonical — unknown code/state,
+        // not dirty, settled repository — whichever duplicate
+        // came first, matching the review-queue dedupe.
+        let dup = |first_dirty: bool| {
+            results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    first_dirty,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    !first_dirty,
+                    vec![status("foo", "failed")],
+                ),
+            ])
+        };
+        for first_dirty in [true, false] {
+            let candidate = dup(first_dirty);
+            let cells = judge_cells(&candidate, "foo");
+            assert_eq!(cells.len(), 1, "first_dirty {first_dirty}");
+            assert_eq!(
+                cells[0].code.as_ref(),
+                "unknown",
+                "first_dirty {first_dirty}"
+            );
+            assert_eq!(cells[0].state, CellBuildState::Unknown);
+            assert!(!cells[0].dirty, "first_dirty {first_dirty}");
+            assert!(cells[0].settled_repository, "first_dirty {first_dirty}");
+        }
     }
 
     #[test]
