@@ -1362,8 +1362,11 @@ never logged.
   must carry a `freshcrab` binary with that subcommand; an
   older image fails every run closed. The proxy judges
   each target against `agent.egress_allowlist` (exact hosts,
-  `*.suffix` wildcards, and public IP literals, each pinned
-  to one port, 443 unless an entry names another), resolves
+  `*.suffix` wildcards matching exactly one label — TLS
+  semantics, so `*.example.com` allows `www.example.com`,
+  never the apex and never `a.b.example.com` — and public
+  IP literals, each pinned to one port, 443 unless an entry
+  names another), resolves
   the name daemon-side, refuses the whole DNS answer when
   any resolved address is non-public, and connects to a
   resolved public address itself; localhost, special-use
@@ -1376,8 +1379,17 @@ never logged.
   rather than silently losing the fallback; a handover-only
   section needs none), so the operator lists the model
   provider and every upstream host the worker may fetch
-  from, and nothing else
-  is reachable. Egress carries no OBS credential, and
+  from — redirect targets included, since the proxy judges
+  each connection on its own host: a `github.com` tarball
+  redirects to `codeload.github.com` and a release asset to
+  `objects.githubusercontent.com`, so a working GitHub
+  allowlist names those beside `github.com` itself (the
+  shipped `config.yaml` example does) — and nothing else
+  is reachable. Resolution and connect are bounded in
+  total (a hung resolver or a slow address cannot hold a
+  connection slot past its bound, the run deadline, or an
+  abandon). A tool that ignores the proxy environment has
+  no route out and fails; it never bypasses the proxy. Egress carries no OBS credential, and
   authenticated OBS operations exist only through the
   broker. The provider key and the scoped broker token are
   the remaining readable secrets in the container: they can

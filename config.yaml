@@ -188,11 +188,24 @@ review_follow_up_stage: false
 # — the model provider and the upstream hosts it fetches
 # from. Entries are exact hosts, *.suffix wildcards, or
 # public IP literals, pinned to port 443 unless the entry
-# names another port (host:80 for an http:// upstream).
-# Listing a host trusts it with whatever the worker sends,
-# and CONNECT also trusts co-tenants on its resolved IP
+# names another port (host:80 for an http:// upstream). A
+# wildcard matches exactly one label (TLS semantics):
+# *.example.com allows www.example.com, never example.com
+# and never a.b.example.com — list deeper hosts explicitly.
+# The list must name every host a fetch touches, redirect
+# targets included: a github.com tarball redirects to
+# codeload.github.com and a release asset to
+# objects.githubusercontent.com, and an unlisted redirect
+# target is refused like any other unlisted host. Listing
+# a host trusts it with whatever the worker sends, and
+# CONNECT also trusts co-tenants on its resolved IP
 # (shared hosting / CDN). The agent image must carry a
-# freshcrab binary with the worker-egress-proxy subcommand.
+# freshcrab binary with the worker-egress-proxy
+# subcommand — rebuild or update the image with the
+# daemon; an older image fails every run closed. Tools
+# that ignore the HTTP_PROXY/HTTPS_PROXY environment have
+# no route out and simply fail; they never bypass the
+# proxy.
 # agent:
 #   backend: opencode
 #   model: anthropic/claude-opus-4-1
@@ -202,3 +215,4 @@ review_follow_up_stage: false
 #     - api.anthropic.com
 #     - "*.githubusercontent.com"
 #     - github.com
+#     - codeload.github.com

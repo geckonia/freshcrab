@@ -452,8 +452,10 @@ pub struct AgentSettings {
     /// container-bearing backends (`opencode`, `auto`), and
     /// for a handover backend whose model, image, and workdir
     /// configure the opencode fallback; a handover-only
-    /// section needs none. Listing a host trusts it with whatever
-    /// the worker sends, the provider key included.
+    /// section needs none. A `*.suffix` entry matches exactly
+    /// one label (TLS semantics), and redirect targets need
+    /// their own entries. Listing a host trusts it with
+    /// whatever the worker sends, the provider key included.
     pub egress_allowlist: Vec<crate::worker_egress::EgressAllowEntry>,
 }
 
@@ -3587,8 +3589,10 @@ const AGENT_KEYS: &[&str] = &[
 /// `muse_claim_window_secs` and `external_claim_window_secs`
 /// default to 20 minutes and must be >= 1;
 /// `egress_allowlist` lists the host/port pairs the worker
-/// container may reach through the daemon egress proxy and
-/// is required non-empty for `opencode`/`auto`, and for a
+/// container may reach through the daemon egress proxy
+/// (a `*.suffix` entry matches exactly one label, and
+/// redirect targets need their own entries) and is
+/// required non-empty for `opencode`/`auto`, and for a
 /// handover backend whose valid model, container image, and
 /// workdir root configure the opencode fallback — without a
 /// list that fallback would silently vanish and a watcher
