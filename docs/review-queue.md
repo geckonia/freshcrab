@@ -594,7 +594,15 @@ and classifies from the run. OBS submissions only; a Gitea record
 carries no validator run. The registry runs five validators:
 copyright (warning), changelog (error), source-files (error),
 version-downgrade (error), source-urls (error; skipped in review —
-no downloader, so URL mismatches stay uncovered).
+no downloader, so URL mismatches stay uncovered). Freshcrab's EVR
+downgrade guard runs beside the registry on the same file sets:
+the submitted epoch/version/release against the target's on every
+target kind, Factory included (the registry validator judges
+`Version:` only and never runs on Tumbleweed). A downgrade, or a
+malformed/missing deciding EVR input, is a `version-downgrade`
+error finding; a first submission records the skip. An
+intentional downgrade surfaces for an explicit human decision,
+never a silent clean.
 
 Signal paths on the snapshot:
 

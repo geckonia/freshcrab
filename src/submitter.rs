@@ -68,7 +68,7 @@ use crate::config::Config;
 use crate::dispatcher::forge_dispatch_key;
 use crate::dry_run::DryRun;
 use crate::error::store_error;
-use crate::factory::{FACTORY_PROJECT, parse_spec_version};
+use crate::factory::FACTORY_PROJECT;
 use crate::forward::{
     DevelRelation, ForwardDecision, ForwardFiling, ForwardInput, ForwardInputs, ForwardProof,
     ForwardState, ForwardVerdict, ReviewerRole, autoforward_gate, evaluate_forward,
@@ -89,7 +89,7 @@ use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_f
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
 use crate::target::MaintenanceRoute;
-use crate::version::{is_newer, landed_at_or_past};
+use crate::version::{SpecEvr, landed_at_or_past, parse_spec_evr};
 use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
 use crate::worker::{
     MAINTENANCE_PROJECT, OcrVerdict, cleanup_source_refusal, own_home_project,
@@ -5613,22 +5613,31 @@ fn forward_input_for_project(
         Err(err) => return Err(err),
     };
     // Factory holds older files when the devel spec names a newer
-    // version than the Factory spec: the forward updates Factory.
-    // A gone devel package skips the comparison entirely — there
-    // is no devel version to compare, and the GONE verdict below
-    // decides on the package's absence instead of the comparison
-    // swallowing it as UNKNOWN. Either spec unreadable on an
-    // existing package is an error, not UNKNOWN: the caller defers
-    // the candidate and the recorded verdict stands, so a missing
-    // spec or a missing `Version:` line can never wipe a DUE.
+    // EVR than the Factory spec: the forward updates Factory. The
+    // comparison is the full EVR, never the version alone: an
+    // epoch drop under a newer version is a downgrade, and
+    // forwarding it would regress Factory. A gone devel package
+    // skips the comparison entirely — there is no devel EVR to
+    // compare, and the GONE verdict below decides on the
+    // package's absence instead of the comparison swallowing it
+    // as UNKNOWN. Either spec unreadable on an existing package
+    // is an error, not UNKNOWN: the caller defers the candidate
+    // and the recorded verdict stands, so a missing spec or a
+    // malformed EVR can never wipe a DUE. An epoch+version tie
+    // whose release cannot be judged is the same error: the
+    // forward never files on an unjudged comparison.
     let factory_files_older = if in_factory && devel_exists {
-        let Some(factory_version) = spec_version_on(gateway, FACTORY_PROJECT, package)? else {
-            return Err(unreadable_spec_version(FACTORY_PROJECT, package));
+        let Some(factory_evr) = spec_evr_on(gateway, FACTORY_PROJECT, package)? else {
+            return Err(unreadable_spec_evr(FACTORY_PROJECT, package));
         };
-        let Some(devel_version) = spec_version_on(gateway, devel_project, devel_package)? else {
-            return Err(unreadable_spec_version(devel_project, devel_package));
+        let Some(devel_evr) = spec_evr_on(gateway, devel_project, devel_package)? else {
+            return Err(unreadable_spec_evr(devel_project, devel_package));
         };
-        is_newer(&devel_version, &factory_version)
+        match devel_evr.compare(&factory_evr) {
+            Some(std::cmp::Ordering::Greater) => true,
+            Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Less) => false,
+            None => return Err(unreadable_spec_evr(devel_project, devel_package)),
+        }
     } else {
         false
     };
@@ -6414,35 +6423,35 @@ fn expand_maintainers(
     Ok(expanded)
 }
 
-/// The `Version:` value of a package's spec file on the server.
-/// `Ok(None)` when the file is missing or names no version; a
-/// failed read is an error. The version comes from the one
-/// canonical reader (`crate::factory::parse_spec_version`, shared
-/// with the review-queue bump classifier): a trailing comment is
-/// never part of the version, and a macro reference resolves
-/// against the spec's own `%define` / `%global version` or reads
-/// as no version — never the literal `%{version}` through
-/// rpmvercmp.
-fn spec_version_on(
+/// The EVR of a package's spec file on the server. `Ok(None)`
+/// when the file is missing or carries no judgeable EVR; a
+/// failed read is an error. The EVR comes from the one
+/// canonical reader (`crate::version::parse_spec_evr`): a
+/// trailing comment is never part of a tag value, and a macro
+/// reference resolves against the spec's own definitions or
+/// reads as no EVR — never the literal through rpmvercmp.
+fn spec_evr_on(
     gateway: &dyn ObsGateway,
     project: &str,
     package: &str,
-) -> Result<Option<String>, GeectlError> {
+) -> Result<Option<SpecEvr>, GeectlError> {
     let text = match gateway.source_file(project, package, &format!("{package}.spec"), None) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    Ok(parse_spec_version(&text))
+    Ok(parse_spec_evr(&text).ok())
 }
 
-/// The error for a package whose spec names no version: the spec
-/// file is missing or carries no `Version:` line, so the forward
-/// input cannot be built. The caller defers the candidate (the
-/// recorded verdict stands) instead of stamping UNKNOWN over it.
-fn unreadable_spec_version(project: &str, package: &str) -> GeectlError {
+/// The error for a package whose spec carries no judgeable
+/// EVR: the spec file is missing, or its epoch/version is
+/// missing or malformed, or an epoch+version tie leaves the
+/// release unjudgeable, so the forward input cannot be built.
+/// The caller defers the candidate (the recorded verdict
+/// stands) instead of stamping UNKNOWN over it.
+fn unreadable_spec_evr(project: &str, package: &str) -> GeectlError {
     store_error(&format!(
-        "cannot read the spec version for {package} in {project}: the spec names no Version:"
+        "cannot read the spec EVR for {package} in {project}: the spec carries no judgeable Epoch:/Version:/Release:"
     ))
 }
 
@@ -20122,12 +20131,12 @@ mod tests {
         // instead of the literal `%{version}` through rpmvercmp.
         // (The parser itself is covered in factory.rs.)
         assert_eq!(
-            parse_spec_version("Name: foo\nVersion:    2.0 # hotfix\nRelease: 1\n"),
+            crate::factory::parse_spec_version("Name: foo\nVersion:    2.0 # hotfix\nRelease: 1\n"),
             Some("2.0".to_string())
         );
-        assert_eq!(parse_spec_version("Name: foo\n"), None);
+        assert_eq!(crate::factory::parse_spec_version("Name: foo\n"), None);
         assert_eq!(
-            parse_spec_version("Name: foo\nVersion: %{version}\nRelease: 1\n"),
+            crate::factory::parse_spec_version("Name: foo\nVersion: %{version}\nRelease: 1\n"),
             None
         );
     }
@@ -21573,10 +21582,10 @@ mod tests {
     #[test]
     fn forward_version_compares_by_rpmvercmp_not_lexicographic() {
         // The forward comparison runs through the shared RPM layer
-        // (`crate::version::is_newer` -> `compare_evr` ->
-        // `rpmvercmp`): 1.10 is newer than 1.9, so the forward is
-        // DUE and files. A lexicographic compare would read 1.10
-        // as older than 1.9 and miss the forward.
+        // (`SpecEvr::compare` -> `rpmvercmp`): 1.10 is newer than
+        // 1.9, so the forward is DUE and files. A lexicographic
+        // compare would read 1.10 as older than 1.9 and miss the
+        // forward.
         let dry = live();
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
@@ -21621,6 +21630,54 @@ mod tests {
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1400001"));
         assert!(report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn forward_epoch_drop_under_newer_version_never_files() {
+        // Devel dropped the epoch under a newer version: the
+        // EVR is older than Factory's, so forwarding would
+        // regress Factory. The version alone reads newer; the
+        // EVR guard is what refuses the forward.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nEpoch: 1\nVersion: 1.9\nRelease: 0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\nRelease: 0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0, "{report:?}");
     }
 
     #[test]

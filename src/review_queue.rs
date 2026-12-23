@@ -269,6 +269,7 @@ use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::discovery::{
     GroupDirectory, GroupMembershipCache, TeamMembershipCache, expand_maintainer_logins,
 };
+use crate::downgrade_guard::judge_evr_downgrade;
 use crate::dry_run::DryRun;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardDecision;
@@ -2624,10 +2625,45 @@ fn read_validator_signal(
     };
     // Validators are pure over small inputs, but a panic must
     // not kill the daemon run: step-2 failures are per-record
-    // and the run continues.
+    // and the run continues. The EVR downgrade guard runs in
+    // the same guarded run: the registry's version-only
+    // downgrade validator never runs on a Tumbleweed target
+    // and reads no epoch or release, so the guard is the
+    // downgrade leg here, on every target kind. Its
+    // unjudgeable comparisons are error findings — the
+    // grading fails closed for a human, never clean over an
+    // EVR nobody judged — and the registry's own downgrade
+    // skip lines are dropped, since the guard now names the
+    // only downgrade skip (a first submission).
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let findings = registry.run(&source_view, target_view.as_ref(), ctx);
-        let skipped = registry.skipped(&source_view, target_view.as_ref(), ctx);
+        let mut findings = registry.run(&source_view, target_view.as_ref(), ctx);
+        let mut skipped: Vec<String> = registry
+            .skipped(&source_view, target_view.as_ref(), ctx)
+            .into_iter()
+            .filter(|skip| !skip.starts_with("skipped: version-downgrade:"))
+            .collect();
+        let downgrade = judge_evr_downgrade(
+            source_view.files(),
+            target_view.as_ref().map(|view| view.files()),
+        );
+        if let Some(skip) = downgrade.skipped {
+            skipped.push(skip);
+        }
+        // A registry version-downgrade error already refuses
+        // the submission; the guard's findings beside it would
+        // only repeat the refusal.
+        let already_refused = findings.iter().any(|finding| {
+            finding.rule == "version-downgrade"
+                && finding.severity == geectl::validators::Severity::Error
+        });
+        if !already_refused {
+            for message in downgrade.downgrades.into_iter().chain(downgrade.unknowns) {
+                findings.push(geectl::validators::Finding::error(
+                    "version-downgrade",
+                    message,
+                ));
+            }
+        }
         (findings, skipped)
     }));
     let (findings, skipped) = match run {
@@ -37014,10 +37050,12 @@ mod tests {
     }
 
     #[test]
-    fn read_signals_validator_downgrade_is_quiet_on_tumbleweed() {
-        // The same version pair on a Tumbleweed target: a
-        // downgrade there is a normal part of the rolling flow,
-        // not a mistake to refuse.
+    fn read_signals_validator_downgrade_errors_on_tumbleweed() {
+        // The same version pair on a Tumbleweed target: the
+        // EVR downgrade guard judges Factory too, so the
+        // downgrade errors instead of reading clean. An
+        // intentional downgrade surfaces for an explicit
+        // human decision, never a silent pass.
         let xml = r#"<request creator="someone" id="123">
   <action type="submit">
     <source package="foo" project="home:alice" rev="5" />
@@ -37088,8 +37126,11 @@ mod tests {
                 Ok(validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026")),
             );
         let snapshot = validator_snapshot(&source);
-        assert_eq!(snapshot.validator.status, "clean");
-        assert!(snapshot.validator.rules.is_empty());
+        assert_eq!(snapshot.validator.status, "errors");
+        assert_eq!(
+            snapshot.validator.rules,
+            vec!["version-downgrade".to_string()]
+        );
     }
 
     #[test]
