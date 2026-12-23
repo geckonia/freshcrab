@@ -3477,11 +3477,15 @@ impl GateBuild {
     }
 }
 
-/// The shipped-binary (RPM) check recorded for a stamped tree
-/// (gate.sh `--rpms DIR`).
+/// The shipped-binary check recorded for a stamped tree
+/// (gate.sh `--rpms DIR`). The daemon records it from its
+/// proven `source-binaries` scan of the exact branch listing;
+/// it never saw built RPMs, and the record claims no more
+/// than that scan judged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateRpms {
-    /// The directory the shipped RPMs were checked from.
+    /// What was checked: a local RPM directory, or the
+    /// daemon's `daemon-branch-listing` sentinel.
     pub dir: String,
     /// The tree the check was carried from, when a `.changes`-only
     /// diff carried it (first 12 hex chars of the old tree key).

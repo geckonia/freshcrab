@@ -6,3 +6,4 @@
 # name, an API term).
 [default.extend-words]
 WRONLY = "WRONLY"
+cmo = "cmo"
