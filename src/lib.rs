@@ -38,6 +38,7 @@ pub mod discovery;
 pub mod dispatcher;
 pub(crate) mod downgrade_guard;
 pub mod dry_run;
+pub(crate) mod duplicated_binaries;
 pub(crate) mod error;
 pub mod factory;
 pub mod feed;
