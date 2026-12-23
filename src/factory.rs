@@ -5,8 +5,7 @@
 //! package list, both over `/source/...` with the client's
 //! credentials. The client is freshcrab's SSH-only
 //! `SshObsClient`, so a refused credential form cannot be
-//! presented here; each presenting method re-checks the
-//! policy as defense in depth. freshcrab implements
+//! presented here. freshcrab implements
 //! no OBS logic of its own here: endpoint construction, URL building,
 //! and directory XML parsing all live in geectl (see
 //! docs/architecture.md for the rule). The spec Version field is parsed
@@ -37,7 +36,6 @@ impl<'a> FactoryClient<'a> {
 
     /// Return the raw spec text for `package` on Factory.
     pub fn get_spec(&self, package: &str) -> Result<String, GeectlError> {
-        crate::credential_policy::require_signature_obs(self.obs.as_obs())?;
         let file = format!("{package}.spec");
         crate::error::guarded_geectl(|| self.obs.cat(FACTORY_PROJECT, package, &file, None))
     }
@@ -46,7 +44,6 @@ impl<'a> FactoryClient<'a> {
     /// The watcher reads it only as the `_service` obs_scm fallback,
     /// when the spec's `URL:` / `Source0:` resolve to no upstream.
     pub fn get_service(&self, package: &str) -> Result<String, GeectlError> {
-        crate::credential_policy::require_signature_obs(self.obs.as_obs())?;
         crate::error::guarded_geectl(|| self.obs.cat(FACTORY_PROJECT, package, "_service", None))
     }
 
@@ -57,7 +54,6 @@ impl<'a> FactoryClient<'a> {
 
     /// Return the list of package names on Factory.
     pub fn list_packages(&self) -> Result<Vec<String>, GeectlError> {
-        crate::credential_policy::require_signature_obs(self.obs.as_obs())?;
         crate::error::guarded_geectl(|| self.obs.list_packages(FACTORY_PROJECT))
     }
 }

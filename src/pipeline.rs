@@ -92,7 +92,7 @@ use crate::worker::{
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::{BuildResults, DevelRecord};
-use geectl::pull_request::{PullRequestBackend, PullRequestClient};
+use geectl::pull_request::PullRequestBackend;
 
 /// The outcome of one pipeline pass: the dispatch counts and the
 /// stdout JSON for the one-shot path.
@@ -6188,8 +6188,9 @@ fn run_reviewer_discovery_with(
                 break;
             }
         }
-        let obs_client = PullRequestClient::new(obs.as_ref().map(|obs| obs.as_obs()), None);
-        let gitea_client = PullRequestClient::new(None, gitea.as_ref());
+        let obs_client = crate::credential_policy::SshPullRequestClient::new(obs.as_ref(), None);
+        let gitea_client =
+            crate::credential_policy::SshPullRequestClient::new(None, gitea.as_ref());
         let obs_user = members
             .iter()
             .find(|entry| entry.obs_credentials.is_some())
@@ -7483,7 +7484,8 @@ fn run_delta_watch(
                 }
                 continue;
             };
-            let client = PullRequestClient::new(Some(client_obs), None);
+            let client =
+                crate::credential_policy::SshPullRequestClient::new(Some(client_obs), None);
             let only_ids: Vec<u64> = ids.iter().map(|(id, _, _)| *id).collect();
             // The fetch preserves input order, so zipping pairs
             // each result with its leg and handle.
@@ -9300,7 +9302,10 @@ impl GateSource for PipelineGateSource<'_, '_> {
                         ));
                         continue;
                     };
-                    let client = PullRequestClient::new(Some(*instance_obs), None);
+                    let client = crate::credential_policy::SshPullRequestClient::new(
+                        Some(*instance_obs),
+                        None,
+                    );
                     match client.obs_request(id) {
                         Ok(request) => {
                             let types: Vec<&str> = request
@@ -9450,7 +9455,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // never-scheduled name, so querying (or judging) on the
         // Factory name would read NoAnswer for a renamed devel
         // package and file on a failed build.
-        let client = PullRequestClient::new(Some(obs), None);
+        let client = crate::credential_policy::SshPullRequestClient::new(Some(obs), None);
         let results = client.build_results(&devel_project, &devel_package)?;
         Ok((
             crate::waits::BuildMatrix::new(devel_project, results),

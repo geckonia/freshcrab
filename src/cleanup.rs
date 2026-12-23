@@ -697,10 +697,8 @@ fn delete_message() -> String {
 /// still run. Packages are deleted with `force` off: geectl
 /// refuses a delete with open submit requests, and a hygiene
 /// delete must never override that guard. The client is
-/// freshcrab's SSH-only `SshObsClient`; the live path still
-/// re-checks the credential policy before presenting, and a
-/// refusal is recorded as a failure per due entry with
-/// nothing presented.
+/// freshcrab's SSH-only `SshObsClient`, so a refused
+/// credential form cannot be presented here.
 pub fn execute_cleanup(
     obs: &SshObsClient,
     partition: &HygienePartition,
@@ -718,21 +716,6 @@ pub fn execute_cleanup(
                 &obsolete.project,
                 &obsolete.repository,
             ));
-        }
-        return report;
-    }
-    if let Err(refusal) = crate::credential_policy::require_signature_obs(obs.as_obs()) {
-        for stale in &partition.due_packages {
-            report.failures.push(ExecutionFailure {
-                key: stale_package_key(&stale.project, &stale.package),
-                error: refusal.to_string(),
-            });
-        }
-        for obsolete in &partition.due_repositories {
-            report.failures.push(ExecutionFailure {
-                key: obsolete_repository_key(&obsolete.project, &obsolete.repository),
-                error: refusal.to_string(),
-            });
         }
         return report;
     }

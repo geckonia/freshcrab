@@ -45,6 +45,7 @@
 #![cfg(feature = "test-support")]
 
 use freshcrab::config::Config;
+use freshcrab::credential_policy::SshPullRequestClient;
 use freshcrab::discovery::{GroupDirectory, GroupMembershipCache};
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::Queue;
@@ -54,9 +55,7 @@ use freshcrab::review_queue::{
     read_signals, refresh_signals, request_changes_on, triage_comment_body,
 };
 use geectl::auth::{Credentials, SignatureKey};
-use geectl::pull_request::{
-    PullRequestBackend, PullRequestClient, PullRequestRef, PullRequestStatus,
-};
+use geectl::pull_request::{PullRequestBackend, PullRequestRef, PullRequestStatus};
 use std::env;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -117,7 +116,11 @@ fn assert_no_submit_build_failure(snapshot: &SignalSnapshot, id: &str) {
 /// stage's `reviewer_names` matches); a group ask names
 /// `group {name}`, and membership is read live — a failed read
 /// fails the proof, never a silent pass.
-fn assert_no_asked_review_for(source: &PullRequestClient, snapshot: &SignalSnapshot, login: &str) {
+fn assert_no_asked_review_for(
+    source: &SshPullRequestClient,
+    snapshot: &SignalSnapshot,
+    login: &str,
+) {
     let asked = format!("user {login}");
     for entry in &snapshot.review.reviews {
         if entry.state != "asked" {
@@ -165,7 +168,7 @@ fn validator_live_proof() {
     let http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
     let obs =
         freshcrab::credential_policy::SshObsClient::with_credentials(&http, creds.clone()).unwrap();
-    let source = PullRequestClient::new(Some(&obs), None);
+    let source = SshPullRequestClient::new(Some(&obs), None);
     let ruleset = Ruleset::load("review_ruleset.json").unwrap();
     let freshness = freshness_token();
 
