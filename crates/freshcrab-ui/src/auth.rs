@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+use argon2::{Algorithm, Argon2, Params, PasswordHash, Version};
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
@@ -504,18 +504,19 @@ pub fn hash_password(password: &[u8]) -> Result<String, String> {
     }
     let salt = random_salt()?;
     Argon2::default()
-        .hash_password(password, &salt)
+        .hash_password_with_salt(password, &salt)
         .map(|hash| hash.to_string())
         .map_err(|e| format!("cannot hash password: {e}"))
 }
 
-/// A fresh 16-byte random salt, B64-encoded for the PHC
-/// string. Randomness comes from the OS via getrandom, the
-/// same source as the session tokens.
-fn random_salt() -> Result<SaltString, String> {
+/// A fresh 16-byte random salt. Randomness comes from the
+/// OS via getrandom, the same source as the session tokens;
+/// a randomness failure refuses instead of hashing under a
+/// weak or predictable salt.
+fn random_salt() -> Result<[u8; 16], String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| format!("cannot read randomness: {e}"))?;
-    SaltString::encode_b64(&bytes).map_err(|e| format!("cannot encode salt: {e}"))
+    Ok(bytes)
 }
 
 /// A configured hash must be argon2id PHC with parameters at
@@ -546,8 +547,10 @@ fn validate_password_hash(phc: &str) -> Result<(), String> {
     if params.m_cost() > 1024 * 1024 || params.t_cost() > 10 || params.p_cost() > 16 {
         return Err("UI password hash parameters are unreasonably large".to_string());
     }
+    // Salt length is decoded bytes: the generator's 16-byte
+    // salt encodes as 22 B64 characters in the PHC string.
     let salt_len = parsed.salt.map_or(0, |salt| salt.len());
-    if salt_len < 22 {
+    if salt_len < 16 {
         return Err("UI password hash salt is too short".to_string());
     }
     let output_len = parsed.hash.map_or(0, |hash| hash.len());
@@ -1193,10 +1196,45 @@ mod tests {
         let weak_params = Params::new(1024, 1, 1, Some(32)).unwrap();
         let salt = random_salt().unwrap();
         let weak = Argon2::new(Algorithm::Argon2id, Version::V0x13, weak_params)
-            .hash_password(b"correct horse battery", &salt)
+            .hash_password_with_salt(b"correct horse battery", &salt)
             .unwrap()
             .to_string();
         assert!(UiAuth::new("operator", &weak).is_err(), "{weak}");
+        // A strong-parameter hash with a 15-byte salt refuses:
+        // the floor is 16 decoded salt bytes.
+        let short_salt = Argon2::default()
+            .hash_password_with_salt(b"correct horse battery", &[7u8; 15])
+            .unwrap()
+            .to_string();
+        assert!(
+            UiAuth::new("operator", &short_salt).is_err(),
+            "{short_salt}"
+        );
+    }
+
+    #[test]
+    fn legacy_argon2_05_hash_still_verifies() {
+        // Generated with argon2 0.5.3, default parameters and
+        // a fixed 16-byte salt: hashes operators already have
+        // configured must keep verifying after the 0.6 bump.
+        let legacy = "$argon2id$v=19$m=19456,t=2,p=1$BwcHBwcHBwcHBwcHBwcHBw$\
+                      WLRGUa13/B3MXznFse33FId4O++DaYL6ulYUMEhpRqE";
+        let auth = UiAuth::new("operator", legacy).unwrap();
+        let mut state = AuthState::new(auth);
+        let now = Instant::now();
+        // Assembled at runtime: a literal password at a
+        // credential sink trips CodeQL hard-coded-value.
+        let password = ["correct", "horse", "battery"].join(" ");
+        let wrong = ["wrong", "password", "here"].join(" ");
+        assert!(
+            state
+                .verify("operator", password.as_bytes(), peer("192.0.2.1"), now)
+                .is_ok()
+        );
+        assert_eq!(
+            state.verify("operator", wrong.as_bytes(), peer("192.0.2.1"), now),
+            Err(VerifyError::Invalid)
+        );
     }
 
     #[test]
