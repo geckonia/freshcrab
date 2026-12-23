@@ -2145,6 +2145,10 @@ pub struct HandoverExecutor {
     config_path: String,
     /// The daemon's queue path, as above.
     queue_path: String,
+    /// The store namespace this executor dispatches for: a
+    /// shadow store's handovers land in `handover.dry-run`,
+    /// never the live dir a live watcher claims from.
+    shadow_store: bool,
 }
 
 impl HandoverExecutor {
@@ -2161,12 +2165,22 @@ impl HandoverExecutor {
             backend,
             config_path,
             queue_path,
+            shadow_store: false,
         }
     }
 
-    /// The handover dir: `<data-dir>/handover`.
+    /// Dispatch for a shadow store: handovers land in the
+    /// shadow fork, like review handovers.
+    pub fn with_shadow_store(mut self, shadow_store: bool) -> Self {
+        self.shadow_store = shadow_store;
+        self
+    }
+
+    /// The handover dir for this store's namespace:
+    /// `<data-dir>/handover`, or `handover.dry-run` for a
+    /// shadow store.
     pub fn handover_dir(&self) -> PathBuf {
-        self.data_dir.join("handover")
+        crate::dry_run::shadow_dir_path(&self.data_dir, "handover", self.shadow_store)
     }
 }
 
@@ -5806,6 +5820,25 @@ always `null`
             "/srv/work/escape",
         );
         assert!(!executor.stop_spawn(&spawn));
+    }
+
+    #[test]
+    fn handover_executor_dir_follows_the_store_namespace() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
+        assert_eq!(executor.handover_dir(), dir.path().join("handover"));
+        let shadow = executor.with_shadow_store(true);
+        assert_eq!(
+            shadow.handover_dir(),
+            dir.path().join("handover.dry-run"),
+            "shadow store must not dispatch into the live handover dir"
+        );
     }
 
     #[test]

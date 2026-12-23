@@ -39,11 +39,7 @@ impl Target {
         valid_label(&self.instance)
             && valid_label(&self.project)
             && valid_label(&self.package)
-            && self.server.len() == 64
-            && self
-                .server
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            && crate::digest::is_lower_hex_digest(&self.server, 64)
     }
 
     fn public(&self) -> bool {

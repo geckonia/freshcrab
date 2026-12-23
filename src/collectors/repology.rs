@@ -347,7 +347,7 @@ impl<'a> RepologyCollector<'a> {
     /// written, removed, or renamed.
     pub fn with_shadow_state_dir(&mut self, dir: PathBuf) {
         let http = self.client.http();
-        let shadow = dir.join("repology.dry-run");
+        let shadow = crate::dry_run::shadow_dir_path(&dir, "repology", true);
         self.client = RepologyClient::with_limiter(
             http,
             RepologyLimiter::production_shadow(dir.clone(), shadow.clone()),

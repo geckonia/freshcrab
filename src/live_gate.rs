@@ -95,6 +95,13 @@ impl LiveGate {
         matches!(self, LiveGate::DryRun | LiveGate::Testing | LiveGate::Live)
     }
 
+    /// Work may act and spend: testing and live. The one
+    /// derivation callers previously spelled as
+    /// `live && !kill && !report_only` (sometimes omitting kill).
+    pub fn may_act(self) -> bool {
+        matches!(self, LiveGate::Testing | LiveGate::Live)
+    }
+
     /// A filing may reach the forge.
     pub fn may_file(self) -> bool {
         self == LiveGate::Live
@@ -187,6 +194,11 @@ mod tests {
         assert!(LiveGate::Testing.may_dispatch() && !LiveGate::Testing.may_file());
         assert!(LiveGate::Live.may_file() && !LiveGate::Live.holds_filing());
         assert!(LiveGate::KillSwitch.drains() && LiveGate::ReportOnly.drains());
+        // may_act: testing and live act/spend; every brake does not.
+        assert!(LiveGate::Testing.may_act() && LiveGate::Live.may_act());
+        assert!(!LiveGate::KillSwitch.may_act());
+        assert!(!LiveGate::DryRun.may_act());
+        assert!(!LiveGate::ReportOnly.may_act());
     }
 
     #[test]

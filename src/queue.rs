@@ -10360,6 +10360,29 @@ impl Queue {
         self.llm_outage_packages.clear();
     }
 
+    /// The handover directory for this store's namespace: the
+    /// one derivation every liveness reader/writer shares, so
+    /// the shadow predicate cannot drift between call sites.
+    pub fn handover_dir(&self) -> Result<std::path::PathBuf, std::io::Error> {
+        Ok(crate::dry_run::shadow_dir_path(
+            &self.data_dir()?,
+            "handover",
+            self.shadow,
+        ))
+    }
+
+    /// The handover directory for `dry_run` over this store, or
+    /// `None` on a gate/namespace mismatch (dry gate over the
+    /// live store after a reload flip): neither fork's liveness
+    /// signal is this run's, so readers fall to the age rule
+    /// instead of reading the other namespace's watcher.
+    pub fn handover_dir_for(
+        &self,
+        dry_run: &DryRun,
+    ) -> Option<Result<std::path::PathBuf, std::io::Error>> {
+        self.namespace_matches(dry_run).then(|| self.handover_dir())
+    }
+
     /// The daemon's data dir: the parent of the queue file — the
     /// handover dir lives under it. A bare queue filename has no
     /// parent (`Path::parent` yields empty), so the empty parent
@@ -15313,7 +15336,7 @@ impl Queue {
         if !live_request {
             return false;
         }
-        let dir = match self.data_dir() {
+        let dir = match self.handover_dir() {
             Ok(dir) => dir,
             Err(e) => {
                 eprintln!(
@@ -15322,16 +15345,7 @@ impl Queue {
                 return false;
             }
         };
-        crate::handover::watcher_liveness_fresh(
-            &dir.join(if self.shadow {
-                "handover.dry-run"
-            } else {
-                "handover"
-            }),
-            backend,
-            now,
-            claim_window_secs,
-        )
+        crate::handover::watcher_liveness_fresh(&dir, backend, now, claim_window_secs)
     }
 
     /// Snapshot the reclaimable entries carrying a live-executor

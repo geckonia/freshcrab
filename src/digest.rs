@@ -7,8 +7,9 @@
 //! verdict parse, collect — judges the same shape here, so
 //! a key one leg accepts is never refused by the next for
 //! its spelling. OBS srcmd5 and commit pins are a different
-//! rule (case-insensitive, compared case-insensitively) and
-//! stay in `obs_gateway`.
+//! rule (case-insensitive, compared case-insensitively);
+//! their shape judge is `is_hex_digest` here, the named
+//! wrappers stay in `obs_gateway`.
 
 /// Whether `value` is exactly `len` lowercase hex chars.
 pub(crate) fn is_lower_hex_digest(value: &str, len: usize) -> bool {
@@ -16,6 +17,13 @@ pub(crate) fn is_lower_hex_digest(value: &str, len: usize) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `value` is exactly `len` hex chars, either case:
+/// the OBS srcmd5 / commit-pin shape, compared
+/// case-insensitively by its callers.
+pub(crate) fn is_hex_digest(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Whether `value` is a gate-stamp tree key: exactly 64
@@ -37,10 +45,7 @@ pub(crate) fn is_stamp_key(value: &str) -> bool {
 /// key is case-sensitive, so an uppercase prefix names
 /// nothing.
 pub(crate) fn is_gate_tree_prefix(value: &str) -> bool {
-    value.len() >= 12
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() >= 12 && is_lower_hex_digest(value, value.len())
 }
 
 #[cfg(test)]
