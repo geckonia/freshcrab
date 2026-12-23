@@ -7649,6 +7649,45 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_counts_an_escalated_unfinished_spawn() {
+        // An escalated entry with an unfinished spawn is an
+        // unresolved worker at any phase; a proven-finished
+        // spawn is filing evidence, not work in flight.
+        for finished in [false, true] {
+            let (queue_path, config_path) = budget_paths();
+            {
+                let mut queue = Queue::open(&queue_path).unwrap();
+                let mut entry = QueueEntry::new(
+                    "alpha",
+                    "1",
+                    "2",
+                    "event",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                );
+                entry.status = "escalated".to_string();
+                let mut spawn = crate::queue::SpawnRecord::new(
+                    "run-esc",
+                    "cid-esc",
+                    "renamed-esc",
+                    "/srv/work/run-esc",
+                );
+                spawn.finished = finished;
+                entry.spawn_record = Some(spawn);
+                queue
+                    .add(entry, crate::queue::DedupChecks::none(), &live())
+                    .unwrap();
+                queue.save(&live()).unwrap();
+            }
+            std::fs::write(&config_path, "").unwrap();
+            let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+            assert_eq!(busy, !finished, "finished={finished} text was: {text}");
+            let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+            let _ = std::fs::remove_file(&config_path);
+        }
+    }
+
+    #[test]
     fn in_flight_fails_closed_on_namespace_degradation_not_budget() {
         // A config that cannot be read selects the live
         // namespace by fallback: the gate may be reading the

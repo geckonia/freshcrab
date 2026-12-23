@@ -3222,26 +3222,29 @@ mod tests {
             }),
         )
         .unwrap();
-        register("opencode-1", &handle);
+        register("opencode-quiesce-1", &handle);
         let socket = dir.path().join(BROKER_SOCKET_FILE);
         let caller = std::thread::spawn(move || call_at(&socket, "token-1", &BrokerOp::Branch));
         while !*started.lock().unwrap() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(in_flight("opencode-1"));
+        assert!(in_flight("opencode-quiesce-1"));
         // A short bound reports unconfirmed while the mutation
         // still executes; the full abandon quiesces.
         assert!(!abandon_with_timeout(
-            "opencode-1",
+            "opencode-quiesce-1",
             Duration::from_millis(50)
         ));
         assert!(
-            in_flight("opencode-1"),
+            in_flight("opencode-quiesce-1"),
             "unconfirmed abandon keeps the entry"
         );
-        assert!(abandon("opencode-1"), "retry quiesces the same operation");
+        assert!(
+            abandon("opencode-quiesce-1"),
+            "retry quiesces the same operation"
+        );
         assert!(caller.join().unwrap().is_ok());
-        assert!(!in_flight("opencode-1"));
+        assert!(!in_flight("opencode-quiesce-1"));
     }
 
     #[test]
