@@ -23,13 +23,13 @@ pub(super) fn handle(
     published: &ArcSwap<PublishedState>,
     dashboard: &DashboardSnapshot,
     config_path: &str,
-    config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
     testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
     broker_state: &crate::worker_broker::BrokerState,
+    mode_boundary: &crate::config::SharedModeBoundary,
 ) -> Response {
     handle_with(
         request,
@@ -38,13 +38,13 @@ pub(super) fn handle(
         published,
         dashboard.snapshot.check_instance.as_deref(),
         config_path,
-        config,
         config_error,
         dry_run_override,
         testing_override,
         remote,
         mutation_token,
         broker_state,
+        mode_boundary,
         checks::current_instance,
     )
 }
@@ -57,13 +57,13 @@ fn handle_with(
     published: &ArcSwap<PublishedState>,
     snapshot_check_instance: Option<&str>,
     config_path: &str,
-    config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
     testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
     broker_state: &crate::worker_broker::BrokerState,
+    mode_boundary: &crate::config::SharedModeBoundary,
     resolve: impl FnMut() -> Option<String>,
 ) -> Response {
     let response = post(
@@ -73,13 +73,13 @@ fn handle_with(
         published,
         snapshot_check_instance,
         config_path,
-        config,
         config_error,
         dry_run_override,
         testing_override,
         remote,
         mutation_token,
         broker_state,
+        mode_boundary,
         resolve,
     );
     crate::api::audit_log_outcome(
@@ -119,13 +119,13 @@ fn post(
     published: &ArcSwap<PublishedState>,
     snapshot_check_instance: Option<&str>,
     config_path: &str,
-    config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
     testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
     broker_state: &crate::worker_broker::BrokerState,
+    mode_boundary: &crate::config::SharedModeBoundary,
     mut resolve: impl FnMut() -> Option<String>,
 ) -> Response {
     // Loopback-only: a loopback peer with no credential, or
@@ -159,16 +159,18 @@ fn post(
     if !request.query.is_empty() || !checks::valid(&body.package) {
         return Response::bad_request(true);
     }
-    // The config is the per-request reload the router already
-    // clamped to the mode boundary; a failed reload refuses
-    // here instead of acting on the last good config. The
-    // per-attempt reload below is clamped to a boundary seeded
-    // from that clamped config, so a file flip toward live
-    // between attempts cannot loosen the mode either.
+    // The router already clamped its per-request reload to
+    // the shared mode boundary; a failed reload refuses here
+    // instead of acting on the last good config.
+    // The per-attempt reload below clamps to that same shared
+    // boundary — the one seeded with the daemon's dry-run and
+    // testing overrides — so a file flip toward live between
+    // attempts cannot loosen the mode, and a `--no-testing`
+    // daemon never publishes a Testing gate from a file that
+    // says `testing: true`.
     if config_error.is_some() {
         return Response::service_unavailable(true, "Cannot verify the current configuration");
     }
-    let mut boundary = crate::config::ModeBoundary::new(config, dry_run_override, testing_override);
     // During a cycle the live queue is held: the check lands on
     // the coordinated disk queue instead of refusing for the
     // cycle's whole length, and the scheduled cycle picks the
@@ -192,13 +194,13 @@ fn post(
         let Ok(mut config) = load_config(config_path) else {
             return Response::service_unavailable(true, "Cannot verify the current configuration");
         };
-        boundary.clamp_reload(&mut config);
+        mode_boundary.clamp_reload(&mut config);
         // Publish a safe flip this attempt observed to
         // running brokers now, before the resolve and
         // queue I/O below: the router reload published
         // what it observed, this per-attempt reload may
         // observe a newer flip.
-        broker_state.tighten_gate(boundary.gate());
+        broker_state.tighten_gate(mode_boundary.gate());
         let resolved = resolve();
         // Dry-run manual checks queue into the shadow fork and
         // run discovery there; the disk fork follows the mode.
@@ -371,6 +373,7 @@ mod tests {
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, "dry_run: false\nreport_only: false\n").unwrap();
         let loaded = load_config(config.to_str().unwrap()).unwrap();
+        let boundary = crate::config::SharedModeBoundary::new(&loaded, None, None);
         let request = HttpRequest {
             update_check_v1: true,
             worker_protocol: false,
@@ -396,13 +399,13 @@ mod tests {
                 &published,
                 Some(INSTANCE),
                 config.to_str().unwrap(),
-                &loaded,
                 None,
                 None,
                 None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
                 &crate::worker_broker::BrokerState::default(),
+                &boundary,
                 || Some(INSTANCE.into()),
             );
             crate::api::audit_request_end();
@@ -425,13 +428,13 @@ mod tests {
             &published,
             Some(INSTANCE),
             config.to_str().unwrap(),
-            &loaded,
             None,
             None,
             None,
             Some("127.0.0.1:1234".parse().unwrap()),
             None,
             &crate::worker_broker::BrokerState::default(),
+            &boundary,
             || Some("obs/https/other.example".into()),
         );
         crate::api::audit_request_end();
@@ -588,13 +591,17 @@ mod tests {
                 &published,
                 Some(INSTANCE),
                 config.to_str().unwrap(),
-                &load_config(config.to_str().unwrap()).unwrap(),
                 None,
                 None,
                 None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
                 &crate::worker_broker::BrokerState::default(),
+                &crate::config::SharedModeBoundary::new(
+                    &load_config(config.to_str().unwrap()).unwrap(),
+                    None,
+                    None,
+                ),
                 || Some(INSTANCE.to_string()),
             )
         };
@@ -685,13 +692,17 @@ mod tests {
                 &published,
                 Some(INSTANCE),
                 config.to_str().unwrap(),
-                &load_config(config.to_str().unwrap()).unwrap(),
                 None,
                 None,
                 None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
                 &crate::worker_broker::BrokerState::default(),
+                &crate::config::SharedModeBoundary::new(
+                    &load_config(config.to_str().unwrap()).unwrap(),
+                    None,
+                    None,
+                ),
                 || Some(INSTANCE.to_string()),
             )
         };
@@ -763,8 +774,7 @@ mod tests {
         )
         .unwrap();
         let startup = load_config(config.to_str().unwrap()).unwrap();
-        let boundary =
-            crate::config::SharedModeBoundary::new(&startup, None, Some(false));
+        let boundary = crate::config::SharedModeBoundary::new(&startup, None, Some(false));
         assert_eq!(boundary.gate(), crate::live_gate::LiveGate::Live);
         // The router reload clamp the request arrives with.
         let mut served = load_config(config.to_str().unwrap()).unwrap();
@@ -793,12 +803,12 @@ mod tests {
             &published,
             Some(INSTANCE),
             config.to_str().unwrap(),
-            &served,
             None,
             None,
             Some("127.0.0.1:1234".parse().unwrap()),
             None,
             &broker_state,
+            &boundary,
             || Some(INSTANCE.into()),
         );
         assert_eq!(response.status, 202, "{}", response.body);
@@ -861,13 +871,13 @@ mod tests {
                 &published,
                 Some(INSTANCE),
                 config.to_str().unwrap(),
-                &current.borrow(),
                 config_error.as_deref(),
                 None,
                 None,
                 Some(peer.parse().unwrap()),
                 token,
                 &crate::worker_broker::BrokerState::default(),
+                &boundary,
                 || Some(resolved.get().into()),
             )
         };
@@ -1139,6 +1149,7 @@ mod attestation_tests {
         let config_path = dir.path().join("config.yaml");
         std::fs::write(&config_path, "dry_run: false\nreport_only: false\n").unwrap();
         let loaded = load_config(config_path.to_str().unwrap()).unwrap();
+        let boundary = crate::config::SharedModeBoundary::new(&loaded, None, None);
         let token = "test-token-0123456789abcdef0123456789";
         let remote: SocketAddr = "10.89.0.5:1234".parse().unwrap();
         let request = |authorization: Option<&str>, protocol: bool| HttpRequest {
@@ -1157,7 +1168,7 @@ mod attestation_tests {
             forwarded_present: false,
             origin_null: false,
         };
-        let send = |request: &HttpRequest, config: &Config, config_error: Option<&str>| {
+        let send = |request: &HttpRequest, config_error: Option<&str>| {
             post(
                 request,
                 &queue,
@@ -1165,29 +1176,21 @@ mod attestation_tests {
                 &published,
                 Some(INSTANCE_FOR_TEST),
                 config_path.to_str().unwrap(),
-                config,
                 config_error,
                 None,
                 None,
                 Some(remote),
                 Some(token),
                 &crate::worker_broker::BrokerState::default(),
+                &boundary,
                 || Some(INSTANCE_FOR_TEST.into()),
             )
         };
         // Attested: passes the loopback gate and queues.
-        let response = send(
-            &request(Some(&format!("Bearer {token}")), true),
-            &loaded,
-            None,
-        );
+        let response = send(&request(Some(&format!("Bearer {token}")), true), None);
         assert_eq!(response.status, 202, "{}", response.body);
         // Token without protocol header names the protocol.
-        let response = send(
-            &request(Some(&format!("Bearer {token}")), false),
-            &loaded,
-            None,
-        );
+        let response = send(&request(Some(&format!("Bearer {token}")), false), None);
         assert_eq!(response.status, 403);
         assert!(
             response.body.contains("protocol header"),
@@ -1196,7 +1199,7 @@ mod attestation_tests {
         );
         // Wrong or absent token stays a topology refusal.
         for authorization in [Some("Bearer wrong-token-0123456789abcdef"), None] {
-            let response = send(&request(authorization, true), &loaded, None);
+            let response = send(&request(authorization, true), None);
             assert_eq!(response.status, 403, "{authorization:?} {}", response.body);
         }
         // Attestation opens the peer gate only: the clamped
@@ -1208,11 +1211,11 @@ mod attestation_tests {
             dry_run: true,
             ..loaded.clone()
         };
-        let response = send(
-            &request(Some(&format!("Bearer {token}")), true),
-            &safe,
-            None,
-        );
+        // The router clamp that served `safe` ratcheted the
+        // shared boundary dry; the per-attempt reload clamps
+        // to that same boundary.
+        boundary.clamp_reload(&mut safe.clone());
+        let response = send(&request(Some(&format!("Bearer {token}")), true), None);
         assert_eq!(response.status, 409, "{}", response.body);
         // Dry-run over the live store is a namespace
         // mismatch: a matching shadow store would queue the
@@ -1224,7 +1227,6 @@ mod attestation_tests {
         );
         let response = send(
             &request(Some(&format!("Bearer {token}")), true),
-            &loaded,
             Some("config did not load"),
         );
         assert_eq!(response.status, 503, "{}", response.body);
