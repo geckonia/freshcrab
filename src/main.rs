@@ -2884,6 +2884,33 @@ fn resolve_instance_obs_client<'a>(
     }
 }
 
+/// The recorded intentional-downgrade decisions for
+/// `forward-check`, when a config stands at the named path:
+/// the check judges the same forward the daemon would. No
+/// config at the default path means no override; an
+/// explicitly named config that does not exist, or a config
+/// that fails to load, fails the check instead of silently
+/// judging without its decisions. `symlink_metadata`, not
+/// `exists()`: a dangling symlink at the config path is a
+/// broken config the daemon would fail to load, not an
+/// absent one to judge without.
+fn forward_check_downgrade_overrides(
+    config_path: &str,
+    config_explicit: bool,
+) -> Result<Vec<freshcrab::config::DowngradeOverride>, String> {
+    let config_present = std::fs::symlink_metadata(config_path).is_ok();
+    if config_explicit && !config_present {
+        return Err(format!("config {config_path} does not exist"));
+    }
+    if config_present {
+        load_config(config_path)
+            .map(|config| config.downgrade_overrides)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn run_forward_check_cli(
     package: String,
     instance: Option<String>,
@@ -2924,31 +2951,13 @@ fn run_forward_check_cli(
     // the Gitea arm fails closed.
     let gitea = maintenance_client_for_scan(&scan, &geectl_http);
     let gateway = forward_check_gateway(&obs, gitea.as_ref());
-    // The recorded intentional-downgrade decisions, when a
-    // config stands at the named path: the check judges the
-    // same forward the daemon would. No config at the default
-    // path means no override; an explicitly named config that
-    // does not exist, or a config that fails to load, fails
-    // the check instead of silently judging without its
-    // decisions.
-    // symlink_metadata, not exists(): a dangling symlink at
-    // the config path is a broken config the daemon would
-    // fail to load, not an absent one to judge without.
-    let config_present = std::fs::symlink_metadata(config_path).is_ok();
-    if config_explicit && !config_present {
-        eprintln!("config {config_path} does not exist");
-        return ExitCode::from(1);
-    }
-    let downgrade_overrides = if config_present {
-        match load_config(config_path) {
-            Ok(config) => config.downgrade_overrides,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
+    let downgrade_overrides = match forward_check_downgrade_overrides(config_path, config_explicit)
+    {
+        Ok(overrides) => overrides,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
         }
-    } else {
-        Vec::new()
     };
     let report = freshcrab::forward_check::check_forward_with_overrides(
         &gateway,
@@ -3658,6 +3667,46 @@ mod tests {
             claim_gate(&config, &live, &freshcrab::testing::Testing::new(true)),
             freshcrab::live_gate::LiveGate::Testing
         );
+    }
+
+    #[test]
+    fn forward_check_config_absent_default_and_explicit() {
+        let dir = freshcrab::test_support::test_tempdir().unwrap();
+        let absent = dir.path().join("absent.yaml");
+        let absent = absent.to_str().unwrap();
+        assert!(
+            forward_check_downgrade_overrides(absent, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(forward_check_downgrade_overrides(absent, true).is_err());
+        // A present valid config carries its decisions; a
+        // present invalid one fails.
+        let valid = dir.path().join("valid.yaml");
+        std::fs::write(
+            &valid,
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad release\n",
+        )
+        .unwrap();
+        let overrides = forward_check_downgrade_overrides(valid.to_str().unwrap(), false).unwrap();
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].package, "foo");
+        let invalid = dir.path().join("invalid.yaml");
+        std::fs::write(&invalid, "downgrade_overrides: null\n").unwrap();
+        assert!(forward_check_downgrade_overrides(invalid.to_str().unwrap(), false).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn forward_check_config_dangling_symlink_fails_load() {
+        // A dangling symlink is a broken config, not an
+        // absent one: the check fails instead of judging
+        // without the decisions it was meant to carry.
+        let dir = freshcrab::test_support::test_tempdir().unwrap();
+        let link = dir.path().join("config.yaml");
+        std::os::unix::fs::symlink(dir.path().join("gone.yaml"), &link).unwrap();
+        assert!(forward_check_downgrade_overrides(link.to_str().unwrap(), false).is_err());
+        assert!(forward_check_downgrade_overrides(link.to_str().unwrap(), true).is_err());
     }
 
     #[test]
