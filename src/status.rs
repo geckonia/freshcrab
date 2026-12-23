@@ -1794,10 +1794,14 @@ fn in_flight_json(
 /// load error is returned, so the caller exits 1; with JSON
 /// the document carries the error and reports busy, so a JSON
 /// consumer sees the failure and the restart timer waits.
-/// Namespace-affecting degradation (an unreadable config or
-/// an invalid dry-run mode selection: the answer may have
-/// read the wrong fork) fails closed the same way, naming
-/// the reason; a budget-ledger failure does not block. The
+/// Namespace-affecting degradation (an unreadable config
+/// the namespace fell back from, or an invalid dry-run mode
+/// selection: the answer may have read the wrong fork)
+/// fails closed the same way, naming the reason; an
+/// unreadable config beside a valid `FRESHCRAB_DRY_RUN`
+/// does not block — the env value selected the namespace
+/// over the config, so idle is provable — and neither does
+/// a budget-ledger failure. The
 /// answer labels its namespace like every status surface: in
 /// dry-run the JSON carries `shadow: true` and the shadow
 /// `queue_path`, the text answer carries the shadow banner,
