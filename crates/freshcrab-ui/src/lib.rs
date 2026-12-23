@@ -209,17 +209,38 @@ impl DaemonUrl {
     }
 
     fn connect(&self) -> std::io::Result<TcpStream> {
-        let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port).to_socket_addrs()?.collect();
-        let mut last_err = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_err = Some(e),
-            }
+        // Resolution and connect are each bounded in total
+        // (see `freshcrab::bounded_net`): a hung resolver
+        // cannot hold this request thread indefinitely, and
+        // the resolved addresses share one connect budget
+        // instead of a fresh timeout each.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let host = self.host.clone();
+        let port = self.port;
+        let addrs: Vec<SocketAddr> = freshcrab::bounded_net::resolve_bounded(
+            &self.host,
+            std::time::Instant::now() + Duration::from_secs(5),
+            &stop,
+            move || {
+                (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.collect())
+                    .map_err(|e| format!("cannot resolve {host}: {e}"))
+            },
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))?;
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "daemon host did not resolve",
+            ));
         }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "daemon host did not resolve")
-        }))
+        freshcrab::bounded_net::connect_bounded(
+            &addrs,
+            std::time::Instant::now() + Duration::from_secs(5),
+            &stop,
+            |addr, timeout| TcpStream::connect_timeout(&addr, timeout),
+        )
     }
 }
 

@@ -22,6 +22,7 @@ pub mod cleanup;
 // The clap Subcommand derive in cli generates a large unoptimized
 // stack frame; the enum shape is the CLI surface, not hand-written
 // code to shrink. Item-level allow does not reach derive output.
+pub mod bounded_net;
 #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub mod cli;
 pub mod collectors;
