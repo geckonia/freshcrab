@@ -8545,13 +8545,26 @@ pub(crate) fn discover_updates(
         // queue as a false update), while a transient failure logs
         // loudly and skips that check (fail-open for this check
         // only — a hiccup must not drop the package).
-        let devel_version = |pkg: &str| match obs.devel_version(pkg) {
-            Ok(version) => Ok(version),
-            Err(e) if devel_credentials_unavailable(&e) => Err(e),
-            Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
-                eprintln!("warning: devel version check failed for {pkg}: {e}");
-                Ok(None)
+        // An auth rejection propagates, never notes-and-continues:
+        // the rejected token must not be presented again for the
+        // next candidate, and `Queue::add` returns it so the loop
+        // stops. The guard is checked before presentation too, so
+        // a rejection noted by an earlier stage is never
+        // re-presented here. Only a transient failure is
+        // fail-open `Ok(None)`.
+        let devel_version = |pkg: &str| {
+            crate::error::auth_guard()?;
+            match obs.devel_version(pkg) {
+                Ok(version) => Ok(version),
+                Err(e) if devel_credentials_unavailable(&e) => Err(e),
+                Err(e) if e.kind() == ErrorKind::AuthFailed => {
+                    crate::error::note_geectl_auth_rejection(&e);
+                    Err(e)
+                }
+                Err(e) => {
+                    eprintln!("warning: devel version check failed for {pkg}: {e}");
+                    Ok(None)
+                }
             }
         };
         // The open-SR check is fail-closed for a non-auth failure:
@@ -8588,14 +8601,20 @@ pub(crate) fn discover_updates(
         // the devel-version check above): the check still runs,
         // just under the Factory name. Missing credentials fail
         // closed in `Queue::add` instead of falling back unchecked.
-        let devel_package = |pkg: &str| match obs.devel_project(FACTORY_PROJECT, pkg) {
-            Ok(Some(record)) => Ok(Some(record.package)),
-            Ok(None) => Ok(None),
-            Err(e) if devel_credentials_unavailable(&e) => Err(e),
-            Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
-                eprintln!("warning: devel package lookup failed for {pkg}: {e}");
-                Ok(None)
+        let devel_package = |pkg: &str| {
+            crate::error::auth_guard()?;
+            match obs.devel_project(FACTORY_PROJECT, pkg) {
+                Ok(Some(record)) => Ok(Some(record.package)),
+                Ok(None) => Ok(None),
+                Err(e) if devel_credentials_unavailable(&e) => Err(e),
+                Err(e) if e.kind() == ErrorKind::AuthFailed => {
+                    crate::error::note_geectl_auth_rejection(&e);
+                    Err(e)
+                }
+                Err(e) => {
+                    eprintln!("warning: devel package lookup failed for {pkg}: {e}");
+                    Ok(None)
+                }
             }
         };
         match queue.add(
