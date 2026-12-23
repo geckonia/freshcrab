@@ -1761,14 +1761,39 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             // unquoted ` #` in its reason is a YAML comment
             // and would silently shorten the record at load.
             // Refuse it and name the fix — quote the whole
-            // entry. A quoted entry may carry `#` freely.
-            if list_key == Some("downgrade_overrides")
-                && !item.trim_start().starts_with(['"', '\''])
-                && raw_line.contains(" #")
-            {
-                return Err(ConfigError(format!(
-                    "line {lineno}: unquoted downgrade_overrides entry carries ' #', which YAML reads as a comment and would truncate the audit reason; quote the whole entry"
-                )));
+            // entry. A quoted entry may carry `#` inside the
+            // quotes freely, but text after the closing quote
+            // is dropped the same way (a ` #` there is a
+            // comment), so that refuses too.
+            if list_key == Some("downgrade_overrides") {
+                // The raw line, not the comment-stripped item:
+                // strip_comment has already dropped a trailing
+                // ` #...` after the closing quote, which is
+                // exactly the truncation this guard refuses.
+                let item = raw_line
+                    .trim_start()
+                    .strip_prefix("- ")
+                    .unwrap_or(item)
+                    .trim_start();
+                if item.starts_with(['"', '\'']) {
+                    match quoted_scalar_trailing(item) {
+                        None => {
+                            return Err(ConfigError(format!(
+                                "line {lineno}: quoted downgrade_overrides entry has no closing quote"
+                            )));
+                        }
+                        Some(trailing) if !trailing.trim().is_empty() => {
+                            return Err(ConfigError(format!(
+                                "line {lineno}: downgrade_overrides entry carries text after the closing quote, which YAML drops and would truncate the audit reason; quote the whole entry"
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                } else if raw_line.contains(" #") {
+                    return Err(ConfigError(format!(
+                        "line {lineno}: unquoted downgrade_overrides entry carries ' #', which YAML reads as a comment and would truncate the audit reason; quote the whole entry"
+                    )));
+                }
             }
             check_subset_scalar(item, lineno)?;
             // A `key:value` shape inside a list item is not a mapping
@@ -2089,6 +2114,32 @@ fn list_item_colon_is_typo(key: &str, item: &str) -> bool {
         return false;
     }
     !(key == "packages" && item.contains('/'))
+}
+
+/// The text after a quoted scalar's closing quote, or
+/// `None` when the quote never closes. Double-quoted
+/// scalars escape with a backslash, single-quoted by
+/// doubling the quote — the same spellings the YAML
+/// library reads, so a `\"` or `''` inside does not end
+/// the scalar early.
+fn quoted_scalar_trailing(item: &str) -> Option<&str> {
+    let quote = item.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut chars = item.char_indices().skip(1).peekable();
+    while let Some((i, c)) = chars.next() {
+        if quote == '"' && c == '\\' {
+            chars.next();
+        } else if c == quote {
+            if quote == '\'' && chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                chars.next();
+            } else {
+                return Some(&item[i + quote.len_utf8()..]);
+            }
+        }
+    }
+    None
 }
 
 /// Reject scalar shapes the subset never allowed. Quoted scalars are
@@ -6629,6 +6680,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.downgrade_overrides[0].reason, "bad#1234 release");
+        // A quoted entry with trailing text after the closing
+        // quote truncates the same way: YAML reads the rest as
+        // a comment. Both quote forms refuse; a hash inside
+        // the quotes (above) and an escaped quote before it
+        // load whole.
+        for bad in [
+            "downgrade_overrides:\n  - \"foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad\" #1234 release\n",
+            "downgrade_overrides:\n  - 'foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad' #1234 release\n",
+            "downgrade_overrides:\n  - \"foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad\" trailing\n",
+        ] {
+            assert!(load_config_text(bad).is_err(), "{bad}");
+        }
+        let cfg = load_config_text(
+            "downgrade_overrides:\n  - 'foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- it''s bad #1234'\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.downgrade_overrides[0].reason, "it's bad #1234");
         // No audit record, no override: reason and decider are
         // required, and an entry naming no downgrade, a
         // malformed EVR, or the same downgrade twice fails

@@ -167,7 +167,9 @@ pub(crate) fn group_liveness(
                     }
                 }
                 if active {
-                    GroupLookup::Members(members.len())
+                    GroupLookup::Members(
+                        std::num::NonZeroUsize::new(members.len()).expect("non-empty member list"),
+                    )
                 } else if let Some(reason) = unread {
                     GroupLookup::Unread { reason }
                 } else {

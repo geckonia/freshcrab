@@ -60,8 +60,13 @@
 //! - Candidate binaries parse strictly: a rich (boolean)
 //!   dependency, a malformed capability or EVR, a relative
 //!   or `..` file path, a duplicate candidate name+arch,
-//!   or a candidate arch outside the cell and `noarch` is
-//!   Unknown, never a guessed verdict. Target binaries
+//!   or a candidate arch outside the cell, `noarch` and the
+//!   cell's compat arches (`i586` in an `x86_64` cell) is
+//!   Unknown, never a guessed verdict. A provider or
+//!   survivor on a foreign arch is not installable in the
+//!   cell: it satisfies no requirement, its own broken
+//!   requirement is not this cell's, and its files clash
+//!   with nothing here. Target binaries
 //!   are the whole repository - multilib arches and
 //!   duplicate versions coexist, parenthesised
 //!   capabilities (`pkgconfig(foo)`) are ordinary, and an
@@ -80,6 +85,7 @@
 //! `DaemonGateEvidence::installcheck`), never an attested
 //! or defaulted Pass.
 
+use crate::duplicated_binaries::compat_host;
 use crate::gates::CheckOutcome;
 use crate::version::compare_evr;
 use std::cmp::Ordering;
@@ -544,7 +550,15 @@ fn provide_index<'a>(pkgs: &[&'a Parsed<'a>]) -> ProvideIndex<'a> {
 /// itself). A sole provider that conflicts with or
 /// obsoletes the requirer does not make the requirement
 /// installable.
+/// Whether `arch` is installable in a cell of
+/// `cell_arch`: the cell arch itself, `noarch`, or a
+/// compat arch of the cell (the shared compat table).
+fn arch_in_cell(cell_arch: &str, arch: &str) -> bool {
+    arch == cell_arch || arch == "noarch" || compat_host(arch) == Some(cell_arch)
+}
+
 fn requirement_satisfied(
+    cell_arch: &str,
     requirer: &Parsed<'_>,
     req: &Capability,
     index: &ProvideIndex<'_>,
@@ -552,7 +566,9 @@ fn requirement_satisfied(
     index.get(&req.name).is_some_and(|providers| {
         providers.iter().any(|(provider, cap)| {
             req.satisfied_by(cap)
-                && (std::ptr::eq(*provider, requirer) || co_installable(requirer, provider))
+                && (std::ptr::eq(*provider, requirer)
+                    || (arch_in_cell(cell_arch, &provider.pkg.arch)
+                        && co_installable(requirer, provider)))
         })
     })
 }
@@ -596,15 +612,35 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             "target repository set is empty, so the merged repo was not read".to_string(),
         );
     }
+    if cell.arch.is_empty()
+        || cell
+            .arch
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || matches!(cell.arch.as_str(), "src" | "nosrc")
+    {
+        return CellVerdict::Unknown(format!(
+            "cell arch {:?} is not a binary architecture",
+            cell.arch
+        ));
+    }
     // Candidate binaries are strict, once each; a
     // multilib candidate arch (i586 in an x86_64 cell) is
-    // ordinary. Target binaries are
+    // ordinary, a foreign arch (aarch64, src) means the
+    // snapshot does not describe this cell's build and
+    // reads Unknown. Target binaries are
     // the whole repository: multilib arches and duplicate
     // name+arch versions coexist there, and unparsable
     // capabilities parse leniently (recorded, not fatal).
     let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut candidate: Vec<Parsed<'_>> = Vec::new();
     for pkg in &cell.candidate {
+        if !arch_in_cell(&cell.arch, &pkg.arch) {
+            return CellVerdict::Unknown(format!(
+                "candidate binary {} ({}) is outside the {} cell",
+                pkg.name, pkg.arch, cell.arch
+            ));
+        }
         if !seen.insert((pkg.name.as_str(), pkg.arch.as_str())) {
             return CellVerdict::Unknown(format!(
                 "duplicate candidate binary {} ({}) in the snapshot",
@@ -689,7 +725,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     // set through a co-installable provider.
     for cand in &candidate {
         for req in &cand.requires {
-            if !requirement_satisfied(cand, req, &merged_index) {
+            if !requirement_satisfied(&cell.arch, cand, req, &merged_index) {
                 problems.push(format!(
                     "{} requires {}, which nothing co-installable in the merged repo provides",
                     cand.pkg.name,
@@ -703,9 +739,10 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     // unresolved after.
     for surv in &survivors {
         for req in &surv.requires {
-            if replaced_names.contains(&req.name)
-                && requirement_satisfied(surv, req, &target_index)
-                && !requirement_satisfied(surv, req, &merged_index)
+            if arch_in_cell(&cell.arch, &surv.pkg.arch)
+                && replaced_names.contains(&req.name)
+                && requirement_satisfied(&cell.arch, surv, req, &target_index)
+                && !requirement_satisfied(&cell.arch, surv, req, &merged_index)
             {
                 problems.push(format!(
                     "{} requires {}, which the candidate replacement drops from the merged repo",
@@ -727,6 +764,11 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         .collect();
     let mut survivor_owners: BTreeMap<&str, Vec<(&Parsed<'_>, &PackageFile)>> = BTreeMap::new();
     for surv in &survivors {
+        // A foreign-arch survivor cannot co-install in
+        // this cell, so its files clash with nothing here.
+        if !arch_in_cell(&cell.arch, &surv.pkg.arch) {
+            continue;
+        }
         for file in &surv.pkg.files {
             if candidate_paths.contains(file.path.as_str()) {
                 survivor_owners
@@ -885,6 +927,42 @@ mod tests {
             outcome(vec![cand], vec![pkg("foo", "1.0-1"), lib]),
             CheckOutcome::Pass
         );
+    }
+
+    #[test]
+    fn foreign_arch_candidate_or_provider_is_unknown() {
+        // A candidate arch outside the cell, noarch and the
+        // cell's compat arches is Unknown, never Pass: the
+        // snapshot does not describe this cell's build.
+        for arch in ["aarch64", "armv7l", "src", "nosrc"] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.arch = arch.to_string();
+            let outcome = outcome(vec![cand], vec![pkg("foo", "1.0-1")]);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{arch}: {outcome:?}"
+            );
+        }
+        // Compat and noarch candidates judge normally.
+        for arch in ["i586", "noarch"] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.arch = arch.to_string();
+            assert_eq!(
+                outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
+                CheckOutcome::Pass,
+                "{arch}"
+            );
+        }
+        // A sole provider on a foreign arch does not satisfy
+        // the candidate requirement: it is not installable
+        // in this cell.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["libbar.so.1()(64bit)".to_string()];
+        let mut lib = pkg("libbar1", "1.0-1");
+        lib.arch = "aarch64".to_string();
+        lib.provides = vec!["libbar.so.1()(64bit)".to_string()];
+        let outcome = outcome(vec![cand], vec![pkg("foo", "1.0-1"), lib]);
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
     }
 
     #[test]

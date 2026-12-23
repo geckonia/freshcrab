@@ -85,6 +85,17 @@ pub enum RepoListing {
 /// the caller reads that as incomplete candidate evidence, never
 /// as a binary to skip silently.
 pub fn parse_rpm_file_name(file_name: &str) -> Option<CandidateBinary> {
+    // No RPM name, version, release or arch carries
+    // whitespace or a control character; a spelling that
+    // does (`foo bar-1-1.x86_64.rpm`, `foo-1-1. x86_64.rpm`)
+    // is malformed evidence, never a candidate binary whose
+    // padded arch then reads as non-colliding.
+    if file_name
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
     let stem = file_name.strip_suffix(".rpm")?;
     let (name_version_release, arch) = stem.rsplit_once('.')?;
     if arch.is_empty() || arch == "src" || arch == "nosrc" {
@@ -112,14 +123,19 @@ pub fn parse_rpm_file_name(file_name: &str) -> Option<CandidateBinary> {
 /// installable on `x86_64`, `armv6l`/`armv7l` on `aarch64`), so
 /// a compat-arch binary and a host-arch binary of the same name
 /// shadow each other there.
-fn arches_collide(a: &str, b: &str) -> bool {
-    fn compat_host(arch: &str) -> Option<&'static str> {
-        match arch {
-            "i586" | "i686" => Some("x86_64"),
-            "armv6l" | "armv7l" => Some("aarch64"),
-            _ => None,
-        }
+/// The host arch a compat arch is installable on, when
+/// `arch` is one: `i586`/`i686` on `x86_64`,
+/// `armv6l`/`armv7l` on `aarch64`. The one compat table
+/// the duplicated-binaries and installcheck legs share.
+pub(crate) fn compat_host(arch: &str) -> Option<&'static str> {
+    match arch {
+        "i586" | "i686" => Some("x86_64"),
+        "armv6l" | "armv7l" => Some("aarch64"),
+        _ => None,
     }
+}
+
+fn arches_collide(a: &str, b: &str) -> bool {
     a == b
         || a == "noarch"
         || b == "noarch"
@@ -180,6 +196,23 @@ pub fn duplicated_binaries_outcome(
             reason: "candidate build produced no binaries to judge for duplicates".to_string(),
         };
     }
+    // A candidate binary with a malformed name or arch
+    // (empty, whitespace or control characters) cannot be
+    // judged colliding or not, however it was constructed:
+    // Unknown, never a non-colliding Pass.
+    if candidate.binaries.iter().any(|binary| {
+        binary.name.is_empty()
+            || binary.arch.is_empty()
+            || binary
+                .name
+                .chars()
+                .chain(binary.arch.chars())
+                .any(|c| c.is_whitespace() || c.is_control())
+    }) {
+        return CheckOutcome::Unknown {
+            reason: "candidate binary set carries a malformed binary name or arch".to_string(),
+        };
+    }
     let rows: &[PublishedBinaryRow] = match listing {
         RepoListing::Complete(rows) | RepoListing::Partial(rows) => rows,
         RepoListing::Unread => {
@@ -194,12 +227,20 @@ pub fn duplicated_binaries_outcome(
     for binary in &candidate.binaries {
         for row in rows {
             // Source rows are not installable binaries and never
-            // collide; a row with no arch cannot be judged
-            // colliding or not, so it is unattributed evidence.
+            // collide; a row with no arch, or a malformed
+            // (whitespace/control-bearing) arch, cannot be
+            // judged colliding or not, so it is unattributed
+            // evidence, never a foreign arch that cannot
+            // collide.
             if row.name != binary.name || row.arch == "src" || row.arch == "nosrc" {
                 continue;
             }
-            if row.arch.is_empty() {
+            if row.arch.is_empty()
+                || row
+                    .arch
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
                 unattributed = true;
                 continue;
             }
@@ -450,6 +491,10 @@ mod tests {
         for bad in [
             row("foo", "x86_64", Some("")),
             row("foo", "", Some("other")),
+            // A whitespace-bearing row arch is malformed
+            // evidence, not a foreign arch that cannot collide.
+            row("foo", " x86_64", Some("other")),
+            row("foo", "x86_64 ", Some("other")),
         ] {
             let listing = RepoListing::Complete(vec![bad]);
             assert!(matches!(
@@ -485,6 +530,11 @@ mod tests {
             "foo--1.x86_64.rpm",
             "foo-1.0-.x86_64.rpm",
             "foo-1.0-1.nosrc.rpm",
+            "foo-1-1. x86_64.rpm",
+            "foo bar-1-1.x86_64.rpm",
+            "foo-1 -1.x86_64.rpm",
+            "foo-1-1 .x86_64.rpm",
+            "foo\t-1-1.x86_64.rpm",
         ] {
             assert_eq!(parse_rpm_file_name(bad), None, "{bad}");
         }

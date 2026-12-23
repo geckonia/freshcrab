@@ -1493,7 +1493,12 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   incomplete candidate set, or an unattributed colliding row
   reads UNKNOWN, never Pass. There is no allowlist: a proven
   duplicate surfaces for a human decision instead of filing
-  silently.
+  silently. Until the checked published-binary search leaf
+  (geectl #1372, merged but unreleased; freshcrab pins geectl
+  0.4.7) reaches a release freshcrab consumes, the pinned
+  production adapter always reports the listing incomplete,
+  so absence reads UNKNOWN and the gate cannot go GREEN on
+  this leg yet.
   The spec-cleaner exec runs only the pinned image symlink
   (off-image, with the symlink absent, the leg reads UNKNOWN,
   never an unpinned tool resolved through PATH) with a
