@@ -43,7 +43,8 @@ mod cancellation;
 use crate::handover::{
     HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED,
     HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED, HandoverExecutor, HandoverFile,
-    HandoverReadError, MarkCollectedOutcome, handover_data_dir, mark_handover_collected,
+    HandoverReadError, MarkCollectedOutcome, absolute_queue_dir, handover_data_dir,
+    mark_handover_collected,
 };
 use crate::ident::{
     QueuedPackageMembership, forge_of_backend, identity_reference, package_of_target,
@@ -3198,15 +3199,11 @@ const MUSE_CLAIM_WINDOW_SECS: u64 = crate::config::DEFAULT_CLAIM_WINDOW_SECS;
 /// the shadow fork (`handover.dry-run`) for a shadow store,
 /// never the live handover dir a live watcher claims from.
 fn review_handover_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
-    let dir = queue
-        .handover_dir()
-        .map_err(|e| format!("cannot resolve queue data dir: {e}"))?;
-    if dir.is_absolute() {
-        return Ok(dir);
-    }
-    std::env::current_dir()
-        .map(|cwd| cwd.join(dir))
-        .map_err(|e| format!("cannot resolve absolute queue data dir: {e}"))
+    absolute_queue_dir(
+        queue
+            .handover_dir()
+            .map_err(|e| format!("cannot resolve queue data dir: {e}"))?,
+    )
 }
 
 /// Whether a handover backend is down for this run: a live
