@@ -11,17 +11,19 @@ A human reviews only on exception (see "Escalate").
 
 ## Tools in the container
 
-rpmcrab, spec-cleaner and
-open-code-review are pinned to defined versions (see the
-Dockerfile pins). Invoke them by name; do not build them from
-source. OBS operations go through `freshcrab worker-obs`: the
-daemon broker authorizes each operation against this run's
-stamped assignment (package, devel project, branch project,
-instance). You hold no OBS credential, no geectl config, and
-no agent socket, and no operation names a project or package
-— the broker resolves every coordinate from the assignment.
-A broker refusal is final for that operation: escalate with
-the refusal text instead of improvising a direct OBS path.
+rpmcrab, spec-cleaner and open-code-review are pinned
+(Dockerfile pins); invoke by name, never build from source.
+OBS operations go through `freshcrab worker-obs`: the daemon
+broker authorizes each against this run's stamped assignment
+(package, devel/branch project, instance). You hold no OBS
+credential, geectl config, or agent socket, and no operation
+names a project or package. A broker refusal is final:
+escalate with its text, never improvise a direct OBS path.
+The container has no network route: egress is the
+`HTTP_PROXY`/`HTTPS_PROXY` proxy to operator-allowlisted
+hosts only (model provider, upstreams); keep it set, fetch
+over `https://` (ssh has no route), and treat a proxy
+refusal as final — escalate naming the host.
 
 - `rpmcrab` — the linter. Run it over the built RPMs with
   `--format json`: `rpmcrab --format json <rpm>`; keep its
@@ -39,14 +41,11 @@ the refusal text instead of improvising a direct OBS path.
   every authenticated OBS leaf fails closed. You never file a
   submit request in this run — a separate submitter agent run
   files (step 7), and the broker offers no filing operation.
-- Bugzilla access is not in this image: bugwarden runs as an
-  independent container and the daemon polls its API. For
-  bug-involved items, escalate the bug-reading/posting part
-  instead of improvising it.
-- opensuse-packaging-skill docs — the packaging skill, at
-  `/usr/share/doc/freshcrab/opensuse-packaging-skill/` in the image.
-  Follow it for OBS and spec conventions. (Unpackaged upstream docs;
-  see `docs/runbook.md`.)
+- Bugzilla is not in this image (bugwarden polls it
+  daemon-side): escalate bug reading/posting, never improvise.
+- opensuse-packaging-skill docs, at
+  `/usr/share/doc/freshcrab/opensuse-packaging-skill/`: follow
+  for OBS/spec conventions (see `docs/runbook.md`).
 
 ## Input
 

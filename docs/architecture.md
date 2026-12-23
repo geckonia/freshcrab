@@ -1333,11 +1333,45 @@ never logged.
   by the same `-e NAME`, never in argv. The GitHub/GitLab
   tokens (plain and per-host names), the Gitea token, the
   Bugzilla/Redmine/Jira source keys and the webhook URLs stay
-  daemon-only. Worker egress remains for the model provider
-  and upstream fetches; it carries no OBS credential, and
-  authenticated OBS operations exist only through the broker.
-  The provider key and the scoped broker token are the
-  remaining readable secrets in the container.
+  daemon-only. The worker container runs with
+  `--network=none`: it has no route to the model provider,
+  to upstream hosts, or to host and private addresses. Its
+  only egress is the daemon egress proxy over a Unix socket
+  in the per-run workdir, reached through the in-container
+  `freshcrab worker-egress-proxy` forwarder on loopback,
+  which injects the broker token as `Proxy-Authorization`
+  and sets the child's proxy environment. The agent image
+  must carry a `freshcrab` binary with that subcommand; an
+  older image fails every run closed. The proxy judges
+  each target against `agent.egress_allowlist` (exact hosts,
+  `*.suffix` wildcards, and public IP literals, each pinned
+  to one port, 443 unless an entry names another), resolves
+  the name daemon-side, refuses the whole DNS answer when
+  any resolved address is non-public, and connects to a
+  resolved public address itself; localhost, special-use
+  names, and private, link-local, multicast, documentation,
+  and reserved addresses are denied even if listed. The
+  allowlist is required non-empty for the container-bearing
+  backends (`opencode`, `auto`) at config load and at spawn,
+  and for a handover backend whose model, image, and workdir
+  configure the opencode fallback (load refuses without one
+  rather than silently losing the fallback; a handover-only
+  section needs none), so the operator lists the model
+  provider and every upstream host the worker may fetch
+  from, and nothing else
+  is reachable. Egress carries no OBS credential, and
+  authenticated OBS operations exist only through the
+  broker. The provider key and the scoped broker token are
+  the remaining readable secrets in the container: they can
+  be sent only to allowlisted hosts, so listing a host is a
+  trust decision about that host — and, for CONNECT, about
+  co-tenants sharing its resolved IP (shared hosting / CDN
+  addresses), since the proxy connects to a resolved
+  address and TLS SNI routing there is within the blast
+  radius of a listing. Plain HTTP forwards exactly one
+  framed request (Content-Length bytes or a chunked body
+  to its terminator), then half-closes upstream and drops
+  anything pipelined behind it.
 
 ## Web UI
 

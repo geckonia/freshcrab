@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// The broker socket file name inside the per-run workdir. The
@@ -520,7 +520,7 @@ pub fn mint_token() -> Result<String, String> {
 
 /// Compare two tokens without an early exit on the first
 /// differing byte.
-fn token_matches(expected: &str, presented: &str) -> bool {
+pub(crate) fn token_matches(expected: &str, presented: &str) -> bool {
     let (a, b) = (expected.as_bytes(), presented.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -538,7 +538,7 @@ fn token_matches(expected: &str, presented: &str) -> bool {
 /// broker's stop/exit must not unlink the replacement's socket.
 type SocketId = (u64, u64);
 
-fn socket_id(path: &Path) -> Option<SocketId> {
+pub(crate) fn socket_id(path: &Path) -> Option<SocketId> {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path)
         .ok()
@@ -546,7 +546,7 @@ fn socket_id(path: &Path) -> Option<SocketId> {
 }
 
 /// Remove `path` only when it is still the socket `id` names.
-fn remove_own_socket(path: &Path, id: Option<SocketId>) {
+pub(crate) fn remove_own_socket(path: &Path, id: Option<SocketId>) {
     if id.is_some() && socket_id(path) == id {
         let _ = std::fs::remove_file(path);
     }
@@ -680,6 +680,14 @@ impl BrokerHandle {
     }
 }
 
+/// Lock a registry mutex, recovering from poison: the
+/// registry is plain data and a panic while holding it must
+/// not turn register/abandon into silent no-ops — abandon
+/// stopping the proxy/broker is the security-relevant path.
+pub(crate) fn lock_recovering<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 /// Live brokers by run id, so collect and abandon paths can
 /// stop a run's broker without holding the handle.
 type BrokerRegistry = Mutex<Vec<(String, Arc<AtomicBool>, PathBuf, Option<SocketId>)>>;
@@ -689,7 +697,8 @@ static BROKERS: BrokerRegistry = Mutex::new(Vec::new());
 /// registered for the run is stopped first: abandon must stop
 /// every broker the run ever had, never only the newest.
 pub fn register(run_id: &str, handle: &BrokerHandle) {
-    if let Ok(mut brokers) = BROKERS.lock() {
+    {
+        let mut brokers = lock_recovering(&BROKERS);
         brokers.retain(|(id, stop, path, socket)| {
             if id == run_id {
                 stop.store(true, Ordering::SeqCst);
@@ -713,16 +722,17 @@ pub fn register(run_id: &str, handle: &BrokerHandle) {
 /// receiver never registered still stops its broker when a
 /// merge or reload drops it.
 pub(crate) fn registered(run_id: &str) -> bool {
-    BROKERS
-        .lock()
-        .is_ok_and(|brokers| brokers.iter().any(|(id, ..)| id == run_id))
+    lock_recovering(&BROKERS)
+        .iter()
+        .any(|(id, ..)| id == run_id)
 }
 
 /// Stop and forget one run's broker. Unknown runs are a no-op:
 /// a daemon restart orphans the socket, and the worker then
 /// fails closed at its next broker call.
 pub fn abandon(run_id: &str) {
-    if let Ok(mut brokers) = BROKERS.lock() {
+    {
+        let mut brokers = lock_recovering(&BROKERS);
         brokers.retain(|(id, stop, path, socket)| {
             if id == run_id {
                 stop.store(true, Ordering::SeqCst);

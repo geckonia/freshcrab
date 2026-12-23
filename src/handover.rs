@@ -4312,6 +4312,7 @@ mod tests {
             grader_prefix: None,
             muse_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
             external_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
+            egress_allowlist: Vec::new(),
         }
     }
 
@@ -4327,6 +4328,7 @@ mod tests {
             grader_prefix: Some("skill-changes-review".to_string()),
             muse_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
             external_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
+            egress_allowlist: Vec::new(),
         }
     }
 

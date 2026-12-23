@@ -247,32 +247,33 @@ fn refuse_operator_unused(
     })
 }
 
-/// The unused-flag row for `worker-obs`: the broker client is
-/// live-only — the daemon broker executes the operation live
-/// against the assignment stamped at spawn, so there is no
-/// would-do preview an explicit dry-run selection could select.
-/// `--dry-run` is refused, and so is a `FRESHCRAB_DRY_RUN` that
-/// selects dry-run (an invalid value fails closed, like the
-/// mode resolve); `--live` is the one consumed mode flag: it
-/// states the live-only contract and outranks the env var, like
-/// the flag > env precedence everywhere else. A bare invocation
-/// proceeds: the broker token is the authorization, and the
-/// daemon only serves the broker on the live executor path, so
+/// The unused-flag row for the in-worker live-only commands
+/// (`worker-obs`, `worker-egress-proxy`): the daemon broker
+/// executes live against the assignment stamped at spawn and
+/// the egress forwarder carries live worker traffic, so there
+/// is no would-do preview an explicit dry-run selection could
+/// select. `--dry-run` is refused, and so is a
+/// `FRESHCRAB_DRY_RUN` that selects dry-run (an invalid value
+/// fails closed, like the mode resolve); `--live` is the one
+/// consumed mode flag: it states the live-only contract and
+/// outranks the env var, like the flag > env precedence
+/// everywhere else. A bare invocation proceeds: the broker
+/// token is the authorization, and the daemon only serves the
+/// broker and the egress proxy on the live executor path, so
 /// the global dry-run default has nothing to preview here.
-/// Every other top-level flag is refused too: the client reads
-/// no config, queue store, or ruleset, records no decision, and
-/// takes no scope or testing mode.
-fn refuse_worker_obs_unused(
+/// Every other top-level flag is refused too: the commands
+/// read no config, queue store, or ruleset, record no
+/// decision, and take no scope or testing mode.
+fn refuse_worker_live_unused(
     matches: &clap::ArgMatches,
     cli: &Cli,
     env_dry_run: Option<String>,
+    command: &str,
+    live_reason: &str,
+    config_reason: &str,
+    scope_reason: &str,
 ) -> Option<ExitCode> {
-    if let Some(code) = refuse_unused(
-        cli.dry_run,
-        "dry-run",
-        "worker-obs",
-        "worker-obs is live-only: the daemon broker executes the operation live against the stamped assignment, with no would-do preview",
-    ) {
+    if let Some(code) = refuse_unused(cli.dry_run, "dry-run", command, live_reason) {
         return Some(code);
     }
     if !cli.live
@@ -281,7 +282,7 @@ fn refuse_worker_obs_unused(
         match parse_env_bool(&value) {
             Some(true) => {
                 eprintln!(
-                    "FRESHCRAB_DRY_RUN selects dry-run, but worker-obs is live-only: the daemon broker executes the operation live against the stamped assignment, with no would-do preview; pass --live to override the env var"
+                    "FRESHCRAB_DRY_RUN selects dry-run, but {live_reason}; pass --live to override the env var"
                 );
                 return Some(ExitCode::from(2));
             }
@@ -294,32 +295,25 @@ fn refuse_worker_obs_unused(
             }
         }
     }
-    refuse_unused_flag(
-        matches,
-        "config",
-        "worker-obs",
-        "worker-obs reads no freshcrab config; the broker token authorizes the operation",
-    )
-    .or_else(|| {
-        refuse_scope_flags(
-            matches,
-            "worker-obs",
-            "the operation is scoped by the stamped assignment",
-        )
-    })
-    .or_else(|| {
-        refuse_unused_flags(
-            matches,
-            "worker-obs",
-            &[
-                ("queue", "worker-obs reads no queue store"),
-                ("review_ruleset", "worker-obs reads no ruleset"),
-                ("review_decide", "worker-obs records no human decision"),
-                ("testing", "worker-obs files nothing itself"),
-                ("no_testing", "worker-obs files nothing itself"),
-            ],
-        )
-    })
+    let queue_reason = format!("{command} reads no queue store");
+    let ruleset_reason = format!("{command} reads no ruleset");
+    let review_reason = format!("{command} records no human decision");
+    let testing_reason = format!("{command} files nothing itself");
+    refuse_unused_flag(matches, "config", command, config_reason)
+        .or_else(|| refuse_scope_flags(matches, command, scope_reason))
+        .or_else(|| {
+            refuse_unused_flags(
+                matches,
+                command,
+                &[
+                    ("queue", &queue_reason),
+                    ("review_ruleset", &ruleset_reason),
+                    ("review_decide", &review_reason),
+                    ("testing", &testing_reason),
+                    ("no_testing", &testing_reason),
+                ],
+            )
+        })
 }
 
 /// Validate one `event` / `claim` / `record-tokens` text field
@@ -567,6 +561,44 @@ fn run_worker_obs(op: &freshcrab::cli::WorkerObsOp) -> ExitCode {
     }
 }
 
+/// Run the in-container egress forwarder and its child
+/// command, returning the child's exit code. The broker token
+/// comes from the environment the spawner materialized; a
+/// missing token or a malformed listen address fails closed
+/// before the child starts, never as an unauthenticated or
+/// unproxied run.
+fn run_worker_egress_proxy(socket: &str, listen: &str, command: &[String]) -> ExitCode {
+    let listen: std::net::SocketAddr = match listen.parse() {
+        Ok(listen) => listen,
+        Err(e) => {
+            eprintln!("worker-egress-proxy: invalid --listen {listen:?}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let token = match std::env::var(freshcrab::worker_broker::BROKER_TOKEN_ENV) {
+        Ok(token) if !token.trim().is_empty() => token,
+        _ => {
+            eprintln!(
+                "worker-egress-proxy: {} is not set: the scoped broker credential is missing",
+                freshcrab::worker_broker::BROKER_TOKEN_ENV
+            );
+            return ExitCode::from(1);
+        }
+    };
+    match freshcrab::worker_egress::run_forwarder(
+        std::path::Path::new(socket),
+        listen,
+        &token,
+        command,
+    ) {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(error) => {
+            eprintln!("worker-egress-proxy: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // The prioritize subcommand predates the clap CLI: intercept it
     // before parsing so it keeps its hand-rolled parsing. It is the
@@ -610,12 +642,43 @@ fn main() -> ExitCode {
     // top-level flag it does not consume, before the broker
     // is contacted; `--live` is consumed.
     if let Some(freshcrab::cli::Commands::WorkerObs { op }) = &cli.command {
-        if let Some(code) =
-            refuse_worker_obs_unused(&matches, &cli, std::env::var("FRESHCRAB_DRY_RUN").ok())
-        {
+        if let Some(code) = refuse_worker_live_unused(
+            &matches,
+            &cli,
+            std::env::var("FRESHCRAB_DRY_RUN").ok(),
+            "worker-obs",
+            "worker-obs is live-only: the daemon broker executes the operation live against the stamped assignment, with no would-do preview",
+            "worker-obs reads no freshcrab config; the broker token authorizes the operation",
+            "the operation is scoped by the stamped assignment",
+        ) {
             return code;
         }
         return run_worker_obs(op);
+    }
+    // The worker-egress-proxy subcommand runs inside the
+    // worker container as the agent command's wrapper: it
+    // needs no config or queue — the broker token in the
+    // environment authorizes egress through the daemon proxy.
+    // Live-only like worker-obs, with the same unused-flag
+    // row; `--live` is consumed.
+    if let Some(freshcrab::cli::Commands::WorkerEgressProxy {
+        socket,
+        listen,
+        command,
+    }) = &cli.command
+    {
+        if let Some(code) = refuse_worker_live_unused(
+            &matches,
+            &cli,
+            std::env::var("FRESHCRAB_DRY_RUN").ok(),
+            "worker-egress-proxy",
+            "worker-egress-proxy is live-only: the forwarder carries live worker egress to the daemon proxy, with no would-do preview",
+            "worker-egress-proxy reads no freshcrab config; the broker token authorizes egress",
+            "egress is scoped by the stamped allowlist",
+        ) {
+            return code;
+        }
+        return run_worker_egress_proxy(socket, listen, command);
     }
     // The daemon subcommand is detected before the hygiene branch
     // (which moves `cli.command`): the daemon shares the one-shot

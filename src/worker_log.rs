@@ -406,6 +406,7 @@ pub(crate) fn parked(entries: &[QueueEntry]) -> Parked {
                         .iter()
                         .any(|(key, s)| key == id && s.finished_for.is_none())
                         || crate::worker_broker::registered(id)
+                        || crate::worker_egress::registered(id)
                 })
                 .map(|id| (id, identity(entry)))
                 .collect::<Vec<_>>()
@@ -434,6 +435,7 @@ pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
     // authorizes no further OBS operation.
     for id in before.keys() {
         crate::worker_broker::abandon(id);
+        crate::worker_egress::abandon(id);
     }
     if !before.is_empty()
         && let Ok(mut runs) = RUNS.lock()

@@ -20,10 +20,11 @@ use clap::{ArgGroup, CommandFactory, Parser};
         for each candidate there, and the dispatcher logs the would-do plan and the exact \
         SR payload and files nothing. Live state files are never written by dry-run and \
         shadow state is never adopted into live. The one live-only exception is \
-        `worker-obs`, the daemon-broker client inside a worker run: it refuses \
+        `worker-obs`, the daemon-broker client inside a worker run, and \
+        `worker-egress-proxy`, the in-container egress forwarder: they refuse \
         an explicit dry-run selection (`--dry-run` or `FRESHCRAB_DRY_RUN`) \
         instead of previewing, because the broker executes live against the \
-        stamped assignment. All plan output goes to stderr, \
+        stamped assignment and the forwarder carries live worker egress. All plan output goes to stderr, \
         so stdout stays machine-readable JSON. Report-only mode gates \
         only the dispatcher: the watcher still runs and enqueues its \
         entries into the selected namespace (the live queue in live \
@@ -494,6 +495,21 @@ pub enum Commands {
         #[command(subcommand)]
         op: WorkerObsOp,
     },
+
+    /// run the worker egress forwarder and the child command behind it: listen on loopback, forward each connection to the daemon egress proxy over the workdir Unix socket with the broker token injected as Proxy-Authorization, and set the child's HTTP_PROXY/HTTPS_PROXY/ALL_PROXY to the loopback listener (FTP/SOCKS proxy variables are removed); the worker container has no network, so this is its only egress, judged daemon-side against agent.egress_allowlist. Live-only: an explicit dry-run selection (--dry-run before worker-egress-proxy, or FRESHCRAB_DRY_RUN) is refused, never previewed, and every other top-level flag except --live is refused as unused
+    WorkerEgressProxy {
+        /// the daemon egress proxy Unix socket in the workdir
+        #[arg(long, value_name = "path")]
+        socket: String,
+
+        /// the loopback address to listen on
+        #[arg(long, value_name = "addr", default_value = "127.0.0.1:18080")]
+        listen: String,
+
+        /// the child command to run behind the forwarder, after --
+        #[arg(last = true, required = true, value_name = "command")]
+        command: Vec<String>,
+    },
 }
 
 /// The `worker-obs` operations: the brief's OBS surface, scoped
@@ -642,6 +658,44 @@ mod tests {
         assert!(!cli.live);
         assert!(!cli.testing);
         assert!(!cli.no_testing);
+    }
+
+    #[test]
+    fn worker_egress_proxy_parses_socket_listen_and_child_command() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "worker-egress-proxy",
+            "--socket",
+            "/work/.egress-proxy",
+            "--listen",
+            "127.0.0.1:18080",
+            "--",
+            "opencode",
+            "run",
+            "--auto",
+        ])
+        .unwrap();
+        let Some(Commands::WorkerEgressProxy {
+            socket,
+            listen,
+            command,
+        }) = cli.command
+        else {
+            panic!("expected worker-egress-proxy");
+        };
+        assert_eq!(socket, "/work/.egress-proxy");
+        assert_eq!(listen, "127.0.0.1:18080");
+        assert_eq!(command, vec!["opencode", "run", "--auto"]);
+        // The child command is required and rides after --.
+        assert!(
+            Cli::try_parse_from([
+                "freshcrab",
+                "worker-egress-proxy",
+                "--socket",
+                "/work/.egress-proxy",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub(crate) mod waits;
 pub mod watcher;
 pub mod worker;
 pub mod worker_broker;
+pub mod worker_egress;
 pub mod worker_log;
 
 /// Resolve `path` to an absolute path: an absolute path passes

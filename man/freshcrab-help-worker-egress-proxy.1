@@ -1,0 +1,9 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-help-worker-egress-proxy 1  "freshcrab-help-worker-egress-proxy 0.2.2" 
+.SH NAME
+freshcrab\-help\-worker\-egress\-proxy \- run the worker egress forwarder and the child command behind it: listen on loopback, forward each connection to the daemon egress proxy over the workdir Unix socket with the broker token injected as Proxy\-Authorization, and set the child\*(Aqs HTTP_PROXY/HTTPS_PROXY/ALL_PROXY to the loopback listener (FTP/SOCKS proxy variables are removed); the worker container has no network, so this is its only egress, judged daemon\-side against agent.egress_allowlist. Live\-only: an explicit dry\-run selection (\-\-dry\-run before worker\-egress\-proxy, or FRESHCRAB_DRY_RUN) is refused, never previewed, and every other top\-level flag except \-\-live is refused as unused
+.SH SYNOPSIS
+\fBfreshcrab help worker\-egress\-proxy\fR 
+.SH DESCRIPTION
+run the worker egress forwarder and the child command behind it: listen on loopback, forward each connection to the daemon egress proxy over the workdir Unix socket with the broker token injected as Proxy\-Authorization, and set the child\*(Aqs HTTP_PROXY/HTTPS_PROXY/ALL_PROXY to the loopback listener (FTP/SOCKS proxy variables are removed); the worker container has no network, so this is its only egress, judged daemon\-side against agent.egress_allowlist. Live\-only: an explicit dry\-run selection (\-\-dry\-run before worker\-egress\-proxy, or FRESHCRAB_DRY_RUN) is refused, never previewed, and every other top\-level flag except \-\-live is refused as unused
