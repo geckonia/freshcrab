@@ -310,6 +310,7 @@ pub fn run_submitter(
 // sticky entry/record marks. No raw testing flag rides
 // beside it, so the loops cannot reconstruct a second,
 // divergent Testing decision.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_submitter_in_scope(
     queue: &mut Queue,
@@ -320,14 +321,49 @@ pub(crate) fn run_submitter_in_scope(
     may_act: crate::live_gate::MayAct,
     membership: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<SubmitterReport, GeectlError> {
+    run_submitter_with_state(
+        queue,
+        gateway,
+        config,
+        filing_instance,
+        dry_run,
+        may_act,
+        membership,
+        None,
+    )
+}
+
+/// `run_submitter_in_scope` sharing the daemon's broker
+/// state: a mode flip or an auth latch landing mid-loop
+/// binds the next filing, not only the next cycle. Each
+/// filing rechecks the shared gate before it files.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_submitter_with_state(
+    queue: &mut Queue,
+    gateway: &dyn ObsGateway,
+    config: &Config,
+    filing_instance: Option<&str>,
+    dry_run: &DryRun,
+    may_act: crate::live_gate::MayAct,
+    membership: Option<&std::collections::BTreeSet<String>>,
+    broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
+) -> Result<SubmitterReport, GeectlError> {
     let mut report = SubmitterReport::default();
     // The one filing gate, carried in as a token by the
-    // caller: kill switch / report-only file nothing,
-    // whatever surface reached the submitter. Held filings
+    // caller and tightened by the shared broker gate: kill
+    // switch / report-only file nothing, whatever surface
+    // reached the submitter, and a flip the API published
+    // after the cycle snapshot holds filing here too (a
+    // Live -> Testing flip engages the testing hold via
+    // the restricted token the legs receive). Held filings
     // stay pending (collect already marked drained runs
     // testing-held); a flip back does not file them without
     // the testing review. Per-entry testing holds (and
     // graduation) are judged inside, below.
+    let may_act = match broker_state {
+        Some(state) => may_act.restrict(state.gate()),
+        None => may_act,
+    };
     let gate = may_act.gate();
     if may_act.drains() {
         // Already-recorded filings/forwards get the hold now:
@@ -355,6 +391,7 @@ pub(crate) fn run_submitter_in_scope(
         dry_run,
         may_act,
         membership,
+        broker_state,
         &mut report,
     )?;
     run_forward_evaluations(
@@ -365,6 +402,7 @@ pub(crate) fn run_submitter_in_scope(
         dry_run,
         may_act,
         membership,
+        broker_state,
         &mut report,
     )?;
     Ok(report)
@@ -550,6 +588,20 @@ fn record_direct_filed(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The gate one filing judges by right now: the cycle
+/// snapshot held to the daemon's shared gate, so a flip
+/// published mid-loop binds the next filing.
+fn effective_gate(
+    may_act: crate::live_gate::MayAct,
+    broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
+) -> crate::live_gate::LiveGate {
+    match broker_state {
+        Some(state) => may_act.restrict(state.gate()).gate(),
+        None => may_act.gate(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_direct_filings(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -558,11 +610,15 @@ fn run_direct_filings(
     dry_run: &DryRun,
     may_act: crate::live_gate::MayAct,
     membership: Option<&std::collections::BTreeSet<String>>,
+    broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
     // Effective Testing from the resolved token: under
     // dry-run the gate is DryRun and testing has no effect.
-    let effective_testing = may_act.effective_testing();
+    // A mid-loop Live -> Testing flip sets both, so the
+    // hold binds this and every later filing.
+    let mut testing = may_act.effective_testing();
+    let mut effective_testing = testing;
     // Collect the pending filings first: filing mutates the queue,
     // so the iteration cannot borrow it. Only pending entries
     // carry a filing: a filing that survives a terminal transition
@@ -590,6 +646,39 @@ fn run_direct_filings(
     for (package, instance, filing) in pending {
         if crate::error::auth_rejection_noted() {
             break;
+        }
+        // Per-filing boundary recheck: an auth latch or a
+        // mode flip landing during this loop binds the next
+        // filing. The latch stops presenting the credential;
+        // a drain/dry flip drain-holds everything pending
+        // and stops; a testing flip engages the testing
+        // hold below for this and every later filing.
+        if broker_state.is_some_and(|state| state.auth_latched()) {
+            eprintln!(
+                "submitter: broker auth latch tripped mid-loop: filing stopped, pending filings stand"
+            );
+            break;
+        }
+        // Only an actual flip binds: a snapshot that already
+        // holds or plans (testing, dry-run, report-only)
+        // keeps its own machinery below.
+        let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
+        let gate_now = effective_gate(may_act, broker_state);
+        if broker_state.is_some() && snapshot.may_file() {
+            if gate_now.drains() || gate_now == crate::live_gate::LiveGate::DryRun {
+                let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+                report.direct_held += direct;
+                report.forwards_held += forwards;
+                eprintln!(
+                    "submitter: mode flipped {} mid-loop: {direct} direct + {forwards} forward(s) drain-held",
+                    gate_now.as_str()
+                );
+                break;
+            }
+            if gate_now == crate::live_gate::LiveGate::Testing {
+                testing = true;
+                effective_testing = true;
+            }
         }
         entries.refresh(queue);
         let Some(entry) = entries.get(queue, &package, &instance).cloned() else {
@@ -4027,13 +4116,47 @@ fn run_forward_evaluations(
     dry_run: &DryRun,
     may_act: crate::live_gate::MayAct,
     membership: Option<&std::collections::BTreeSet<String>>,
+    broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
     // Effective Testing from the resolved token, shared by
     // the WrongDevel preview exclusion and every hold path
     // below: under dry-run the gate is DryRun and testing
     // has no effect, so the preview survives toggling it.
-    let effective_testing = may_act.effective_testing();
+    // A flip to Testing sets both, binding every hold path.
+    let mut testing = may_act.effective_testing();
+    let mut effective_testing = testing;
+    // Boundary recheck before the forward leg: a flip or an
+    // auth latch landing during the direct leg binds here.
+    if broker_state.is_some_and(|state| state.auth_latched()) {
+        eprintln!(
+            "submitter: broker auth latch tripped: forward evaluations stopped, forwards stand"
+        );
+        return Ok(());
+    }
+    let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
+    let gate_now = effective_gate(may_act, broker_state);
+    if broker_state.is_some() && snapshot.may_file() {
+        if gate_now.drains() || gate_now == crate::live_gate::LiveGate::DryRun {
+            let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+            if direct + forwards > 0 {
+                queue
+                    .save(dry_run)
+                    .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
+            }
+            report.direct_held += direct;
+            report.forwards_held += forwards;
+            eprintln!(
+                "submitter: mode flipped {}: {direct} direct + {forwards} forward(s) drain-held",
+                gate_now.as_str()
+            );
+            return Ok(());
+        }
+        if gate_now == crate::live_gate::LiveGate::Testing {
+            testing = true;
+            effective_testing = true;
+        }
+    }
     // No top-level login guard: each candidate judges through
     // its own gateway view, and a view with no login abstains
     // per candidate in `evaluate_forward_for_record` — one
@@ -4352,12 +4475,81 @@ fn run_forward_evaluations(
             return Ok(());
         }
     }
-    for candidate in candidates {
+    let mut candidates = candidates.into_iter().peekable();
+    while let Some(candidate) = candidates.next() {
         // A rejection noted before or during this leg stops it:
         // evaluating the next candidate would present the same
         // rejected credential again. The note stays for the
         // pipeline/daemon to trip the breaker on.
         if crate::error::auth_rejection_noted() {
+            break;
+        }
+        // Per-candidate boundary recheck, like the direct
+        // leg: an auth latch stops presenting the credential,
+        // a drain/dry flip drain-holds and stops, and a
+        // testing flip records the testing hold on this and
+        // every remaining candidate instead of filing live.
+        if broker_state.is_some_and(|state| state.auth_latched()) {
+            eprintln!(
+                "submitter: broker auth latch tripped mid-loop: forward evaluations stopped, forwards stand"
+            );
+            break;
+        }
+        let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
+        let gate_now = effective_gate(may_act, broker_state);
+        if broker_state.is_some() && snapshot.may_file() && gate_now.holds_filing() {
+            let remaining: Vec<_> = std::iter::once(candidate).chain(candidates).collect();
+            if gate_now == crate::live_gate::LiveGate::Testing {
+                let mut reviews = ReviewQueue::new(queue);
+                for candidate in &remaining {
+                    if reviews.record_testing_held(
+                        &candidate.instance,
+                        &candidate.reference,
+                        dry_run,
+                    ) {
+                        report.forwards_held += 1;
+                        report.outcomes.push(SubmitterEntryOutcome {
+                            package: candidate.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: candidate.instance.clone(),
+                            outcome: "held".to_string(),
+                            reason: "testing mode: forward held for human review".to_string(),
+                            sr_id: None,
+                            forward: true,
+                        });
+                    } else {
+                        reviews.record_testing_hold_refused(
+                            &candidate.instance,
+                            &candidate.reference,
+                            dry_run,
+                        );
+                        report.escalated += 1;
+                        report.outcomes.push(SubmitterEntryOutcome {
+                            package: candidate.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: candidate.instance.clone(),
+                            outcome: "escalated".to_string(),
+                            reason: "testing mode: forward has no forward fingerprint, so the testing hold cannot be recorded; escalated for human review".to_string(),
+                            sr_id: None,
+                            forward: true,
+                        });
+                    }
+                }
+                save_reviews(&mut reviews, dry_run)?;
+            } else {
+                let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+                if direct + forwards > 0 {
+                    queue
+                        .save(dry_run)
+                        .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
+                }
+                report.direct_held += direct;
+                report.forwards_held += forwards;
+            }
+            eprintln!(
+                "submitter: mode flipped {} mid-loop: forward evaluations held",
+                gate_now.as_str()
+            );
             break;
         }
         // A testing-held forward — or one whose hold was refused
@@ -7350,6 +7542,7 @@ mod tests {
                 &live(),
                 crate::live_gate::MayAct::resolve(cfg, &live(), false),
                 names.as_ref(),
+                None,
                 &mut report,
             )
             .unwrap();
@@ -9060,6 +9253,66 @@ mod tests {
         assert_eq!(report.direct_held, 1);
         assert_eq!(report.outcomes[0].outcome, "held");
         assert_eq!(queue.sr_slots_remaining(Some(10)), Some(10));
+    }
+
+    #[test]
+    fn direct_testing_flip_on_shared_gate_holds_filing() {
+        // Live snapshot, testing on the shared gate: the
+        // submitter holds the filing instead of filing live
+        // under a testing gate.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let gateway = FakeObsGateway::new();
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Testing,
+        ));
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.direct_filed, 0);
+        assert!(queue.find("foo").unwrap().testing);
+    }
+
+    #[test]
+    fn direct_auth_latch_on_shared_gate_stops_filing() {
+        // A broker auth failure latched the shared state:
+        // the submitter presents nothing further and the
+        // pending filing stands for the breaker probe.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let gateway = FakeObsGateway::new();
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::default());
+        state.trip_auth_latch();
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
     }
 
     #[test]
@@ -19210,6 +19463,7 @@ mod tests {
             &dry,
             crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
+            None,
             &mut report,
         )
         .unwrap();
@@ -19236,6 +19490,7 @@ mod tests {
             None,
             &dry,
             crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+            None,
             None,
             &mut report,
         )
@@ -19265,6 +19520,7 @@ mod tests {
             None,
             &dry,
             crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+            None,
             None,
             &mut report,
         )

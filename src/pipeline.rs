@@ -1474,10 +1474,24 @@ fn collect_runs(
         // Filing can stay cap-held after Podman has confirmed the worker stopped.
         if dry_run.live() && !queue.is_shadow() {
             if !crate::worker_broker::abandon(&spawn.run_id) {
-                eprintln!(
-                    "collect: broker operation for run {} still in flight after the container stopped; the mutation may still land",
-                    spawn.run_id
-                );
+                // Unconfirmed: a broker mutation is still
+                // executing beside the stopped container.
+                // Park with the spawn record standing and
+                // route nothing this cycle; the next collect
+                // retries the quiesce against the same
+                // registry entry instead of routing beside a
+                // mutation still landing.
+                cleared_any |= park_or_escalate(
+                    queue,
+                    entry,
+                    spawn,
+                    &mut report,
+                    now,
+                    dry_run,
+                    max_run_secs,
+                    "broker operation still in flight after the container stopped",
+                )?;
+                continue;
             }
             crate::worker_egress::abandon(&spawn.run_id);
             crate::worker_log::stopped(&spawn.run_id);
@@ -3995,10 +4009,21 @@ pub fn run_pipeline_once_with_state(
     // Acting stages judge by a report-only clone, dispatch
     // and filing by a kill-switch clone, so the flip binds
     // at each stage boundary through the same machinery a
-    // startup safe mode uses.
+    // startup safe mode uses. A Live -> Testing flip is the
+    // other shape: broker mutations stand, but dispatch
+    // stamps testing and the submitter holds filing, so
+    // the cycle never files live under a testing gate.
     let flipped_safe = |config: &Config| {
-        crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()).may_mutate()
-            && !broker_state.gate().may_mutate()
+        crate::live_gate::LiveGate::flipped_safe(
+            crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()),
+            broker_state.gate(),
+        )
+    };
+    let flipped_testing = |config: &Config| {
+        crate::live_gate::LiveGate::flipped_to_testing(
+            crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()),
+            broker_state.gate(),
+        )
     };
     fn acting_config<'a>(config: &'a Config, flipped_safe: bool) -> std::borrow::Cow<'a, Config> {
         if flipped_safe {
@@ -5169,7 +5194,7 @@ pub fn run_pipeline_once_with_state(
     // waiting on a human, and a provably absent write requeues.
     // The pass only reads; it writes nothing to the forge. A
     // failure is logged loudly and the run continues.
-    if config.report_only
+    if (config.report_only || flipped_safe(config))
         && config.review_follow_up_stage
         && review_stage_ready(config, ReviewStage::FollowUp).is_ok()
     {
@@ -5178,7 +5203,13 @@ pub fn run_pipeline_once_with_state(
     let reconcile_timer = crate::review_queue::review_stage_ready(config, ReviewStage::FollowUp)
         .unwrap_or(false)
         .then(|| metrics.timer(STAGE_RECONCILE));
-    match reconcile_parked(config, &own_filings, geectl_http, &mut *queue, dry_run) {
+    match reconcile_parked(
+        acting_config(config, flipped_safe(config)).as_ref(),
+        &own_filings,
+        geectl_http,
+        &mut *queue,
+        dry_run,
+    ) {
         Ok(report) => {
             eprintln!(
                 "review queue: parked records reconciled: {} landed, {} requeued, {} inconclusive, {} skipped (forge down), {} planned (dry-run)",
@@ -5263,6 +5294,11 @@ pub fn run_pipeline_once_with_state(
         dispatch_config = flipped;
         &dispatch_config
     } else {
+        if flipped_testing(config) {
+            eprintln!(
+                "mode flipped to testing mid-cycle: dispatch stamps testing and filing is held; broker mutations stand"
+            );
+        }
         config
     };
     let executor =
@@ -5335,11 +5371,17 @@ pub fn run_pipeline_once_with_state(
     )
     .with_listed_unknowns(listed_before)
     .with_devel_resolutions(devel_resolutions);
-    let dispatcher = Dispatcher::new(&worker, config, dry_run, testing.enabled(), &gate_source)
-        .with_membership(maintained, &gateway)
-        .with_down_set(down_set)
-        .with_maintenance_gitea_alias(maintenance_gitea_alias)
-        .with_filing_alias(filing_alias);
+    let dispatcher = Dispatcher::new(
+        &worker,
+        config,
+        dry_run,
+        testing.enabled() || flipped_testing(config),
+        &gate_source,
+    )
+    .with_membership(maintained, &gateway)
+    .with_down_set(down_set)
+    .with_maintenance_gitea_alias(maintenance_gitea_alias)
+    .with_filing_alias(filing_alias);
     let mut report = {
         let _dispatch_timer = metrics.timer(STAGE_DISPATCH);
         dispatcher
@@ -5371,16 +5413,26 @@ pub fn run_pipeline_once_with_state(
         submitter_config = flipped;
         &submitter_config
     } else {
+        if flipped_testing(config) {
+            eprintln!(
+                "mode flipped to testing mid-cycle: filing held this cycle; broker mutations stand"
+            );
+        }
         config
     };
-    let submitter_report = crate::submitter::run_submitter_in_scope(
+    let submitter_report = crate::submitter::run_submitter_with_state(
         &mut *queue,
         &gateway,
         submitter_config_ref,
         submitter_filing_instance.as_deref(),
         dry_run,
-        crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()),
+        crate::live_gate::MayAct::resolve(
+            config,
+            dry_run,
+            testing.enabled() || flipped_testing(config),
+        ),
         maintained,
+        Some(broker_state),
     )
     .map_err(|e| format!("error: submitter failed: {e}"))?;
     fold_submitter_report(

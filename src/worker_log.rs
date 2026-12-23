@@ -433,14 +433,21 @@ pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
     // process and never passed through this process's clear
     // funnels, so its broker stops here — a cleared run
     // authorizes no further OBS operation.
-    for id in before.keys() {
-        if !crate::worker_broker::abandon(id) {
+    // Only a quiesced run retires its log receiver: an
+    // unconfirmed abandon keeps the receiver (and the
+    // broker registry entry), so the next reconcile retries
+    // the same run instead of retiring beside a mutation
+    // still landing.
+    before.retain(|id, _| {
+        let quiesced = crate::worker_broker::abandon(id);
+        if !quiesced {
             eprintln!(
-                "broker operation for cleared run {id} still in flight; the mutation may still land"
+                "broker operation for cleared run {id} still in flight; keeping its log receiver for the retry"
             );
         }
         crate::worker_egress::abandon(id);
-    }
+        quiesced
+    });
     if !before.is_empty()
         && let Ok(mut runs) = RUNS.lock()
     {

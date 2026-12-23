@@ -4521,17 +4521,13 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     kept
 }
 
-/// Move a dropped duplicate's action intent onto the kept entry
-/// when the kept entry has no intent of its own — entry or lock.
-/// The dropped duplicate may carry its intent on the entry itself
-/// (migrated from its lock on load) or still on its lock; the
-/// entry-level intent is the canonical one, so it wins when both
-/// are set. Without this, the intent on a compact-discarded
-/// duplicate is dropped with the duplicate instead of surviving
-/// onto the kept entry: the load migration runs after compaction
-/// and only moves intents that survived it. The action intent
-/// names both writes; dispatch-intent orphan runs all carry (see
-/// below), because distinct runs are distinct possible orphans.
+/// Merge a dropped duplicate into the kept entry: mode and
+/// testing state union toward safe, every distinct orphan
+/// run and spawn identity carries, the cancellation slot
+/// follows run/generation matching and phase recency, and
+/// every distinct action intent names itself on the kept
+/// record. Nothing a duplicate recorded is discarded as a
+/// duplicate unless an exact record of it already stands.
 fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     // Mode state unions toward safe, never toward live: a
     // testing mark on either duplicate holds the kept entry,
@@ -4545,28 +4541,6 @@ fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
         .min(dropped.testing_graduation_streak);
     if kept.graduation_decision.is_none() {
         kept.graduation_decision = dropped.graduation_decision.clone();
-    }
-    // A cancellation on the dropped duplicate stands: carry
-    // it when the kept entry has none, and let a cancelling
-    // dropped half win over a settled kept phase, so
-    // compaction never resurrects a run being cancelled.
-    match (&kept.cancellation, &dropped.cancellation) {
-        (None, Some(_)) => {
-            kept.cancellation = dropped.cancellation.clone();
-            kept.run_generation = kept.run_generation.max(dropped.run_generation);
-        }
-        (Some(kept_cancel), Some(dropped_cancel))
-            if dropped.cancelling()
-                && !matches!(
-                    kept_cancel.phase,
-                    CancelPhase::Requested | CancelPhase::Uncertain | CancelPhase::NeedsReview
-                ) =>
-        {
-            let _ = dropped_cancel;
-            kept.cancellation = dropped.cancellation.clone();
-            kept.run_generation = kept.run_generation.max(dropped.run_generation);
-        }
-        _ => {}
     }
     // Every distinct orphan run survives compaction: each
     // intent names its own container/handover, so first-wins
@@ -4600,35 +4574,201 @@ fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     // either duplicate) unions into the spawn and clears as
     // its duplicate; a distinct orphan intent stands.
     kept.clear_dispatch_intent_duplicate_of_spawn();
-    let dropped_intent = dropped.action_intent.clone().or_else(|| {
+    merge_compaction_cancellation(kept, dropped.cancellation.clone());
+    merge_compaction_action_intents(kept, dropped);
+}
+
+/// Phase progression for one cancellation identity: a later
+/// phase is the newer fact about the same run, whatever the
+/// stored timestamps say (a kill-progress stamp can touch a
+/// cancelling copy after the settled copy was written).
+fn cancel_phase_rank(phase: CancelPhase) -> u8 {
+    match phase {
+        CancelPhase::Requested => 0,
+        CancelPhase::Uncertain => 1,
+        CancelPhase::NeedsReview => 2,
+        CancelPhase::Escalated
+        | CancelPhase::Completed
+        | CancelPhase::Failed
+        | CancelPhase::Cancelled => 3,
+        CancelPhase::Retried => 4,
+    }
+}
+
+fn cancelling_phase(phase: CancelPhase) -> bool {
+    matches!(
+        phase,
+        CancelPhase::Requested | CancelPhase::Uncertain | CancelPhase::NeedsReview
+    )
+}
+
+fn kill_progress_rank(progress: KillProgress) -> u8 {
+    match progress {
+        KillProgress::Unsent => 0,
+        KillProgress::Attempting => 1,
+        KillProgress::Accepted => 2,
+        KillProgress::ForceAttempting => 3,
+        KillProgress::ForceAccepted => 4,
+    }
+}
+
+/// A cancelling run that does not take the cancellation
+/// slot stands as a dispatch-intent orphan: the guard stops
+/// and resolves it like any distinct orphan, so losing the
+/// slot never loses the run. The backend is unrecorded
+/// here, so resolution checks both container and handover.
+fn park_cancelling_orphan(kept: &mut QueueEntry, cancellation: &Cancellation) {
+    if cancelling_phase(cancellation.phase)
+        && kept
+            .spawn_record
+            .as_ref()
+            .is_none_or(|spawn| spawn.run_id != cancellation.run_id)
+    {
+        kept.add_dispatch_intent(DispatchIntent::new(
+            &cancellation.run_id,
+            &cancellation.requested_at.to_string(),
+        ));
+    }
+}
+
+/// Merge the dropped duplicate's cancellation into the kept
+/// entry by identity and recency, never by duplicate order:
+/// the same run/generation keeps its most advanced phase
+/// (an older cancelling half never overwrites a settled or
+/// retried one); a cancellation from an older generation
+/// than the kept entry's current run never resurrects onto
+/// it; and between distinct runs the slot goes to the run
+/// matching the standing spawn, then the newer generation,
+/// while a losing cancelling run stands as an orphan.
+fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancellation>) {
+    let Some(dropped) = dropped else {
+        return;
+    };
+    let Some(standing) = kept.cancellation.clone() else {
+        let spawn_run = kept
+            .spawn_record
+            .as_ref()
+            .map(|spawn| spawn.run_id.as_str());
+        if dropped.generation < kept.run_generation
+            || spawn_run.is_some_and(|run| run != dropped.run_id)
+        {
+            // Superseded by the kept entry's newer run, or
+            // naming a run beside the standing spawn: the
+            // slot stays empty (a mismatched slot blocks
+            // collection with no path to reconcile it) and a
+            // still-cancelling run parks as an orphan.
+            park_cancelling_orphan(kept, &dropped);
+            return;
+        }
+        kept.run_generation = kept.run_generation.max(dropped.generation);
+        kept.cancellation = Some(dropped);
+        return;
+    };
+    if standing.run_id == dropped.run_id && standing.generation == dropped.generation {
+        // One identity, two copies: the advanced phase wins,
+        // then the newer write, and kill progress never
+        // regresses.
+        let standing_key = (
+            cancel_phase_rank(standing.phase),
+            standing.updated_at,
+            kill_progress_rank(standing.kill),
+        );
+        let dropped_key = (
+            cancel_phase_rank(dropped.phase),
+            dropped.updated_at,
+            kill_progress_rank(dropped.kill),
+        );
+        let (mut winner, loser) = if dropped_key > standing_key {
+            (dropped, standing)
+        } else {
+            (standing, dropped)
+        };
+        if kill_progress_rank(loser.kill) > kill_progress_rank(winner.kill) {
+            winner.kill = loser.kill;
+        }
+        kept.run_generation = kept.run_generation.max(winner.generation);
+        kept.cancellation = Some(winner);
+        return;
+    }
+    // Distinct runs: the slot belongs to the run the standing
+    // spawn names (the collectable one), then the newer
+    // generation, then a still-cancelling run over a settled
+    // one, then the newer write.
+    let spawn_run = kept.spawn_record.as_ref().map(|spawn| spawn.run_id.clone());
+    let score = |cancellation: &Cancellation| {
+        (
+            spawn_run.as_deref() == Some(cancellation.run_id.as_str()),
+            cancellation.generation,
+            cancelling_phase(cancellation.phase),
+            cancellation.updated_at,
+        )
+    };
+    let (winner, loser) = if score(&dropped) > score(&standing) {
+        (dropped, standing)
+    } else {
+        (standing, dropped)
+    };
+    park_cancelling_orphan(kept, &loser);
+    if spawn_run.as_deref().is_none_or(|run| run == winner.run_id) {
+        kept.run_generation = kept.run_generation.max(winner.generation);
+    }
+    kept.cancellation = Some(winner);
+}
+
+/// Merge every action intent the two duplicates carry —
+/// entry and lock on both sides — into the kept entry's
+/// record. Each distinct write names itself once: dedup is
+/// by exact component, never substring (a shorter intent
+/// that happens to be a substring of a standing one is a
+/// distinct write), and the foreign-duplicate marker stays
+/// the suffix the reconcile escalation reads, whichever
+/// component carried it.
+fn merge_compaction_action_intents(kept: &mut QueueEntry, dropped: &QueueEntry) {
+    let sources = [
+        kept.action_intent.take(),
+        kept.lock
+            .as_mut()
+            .and_then(|lock| lock.action_intent.take()),
+        dropped.action_intent.clone(),
         dropped
             .lock
             .as_ref()
-            .and_then(|lock| lock.action_intent.clone())
-    });
-    let Some(dropped_intent) = dropped_intent else {
-        return;
-    };
-    // A second distinct action intent is not discarded as a
-    // duplicate: both writes may have landed unreconciled, so
-    // the kept record names both for reconciliation.
-    if let Some(standing) = &mut kept.action_intent {
-        if standing != &dropped_intent && !standing.contains(&dropped_intent) {
-            standing.push_str("; also unreconciled: ");
-            standing.push_str(&dropped_intent);
+            .and_then(|lock| lock.action_intent.clone()),
+    ];
+    kept.action_intent = merge_action_intent_components(sources);
+}
+
+/// The one action-intent merge: exact-component dedup and
+/// marker-suffix preservation over every source record, so
+/// compaction and the load migration name the same writes
+/// the same way.
+fn merge_action_intent_components(
+    sources: impl IntoIterator<Item = Option<String>>,
+) -> Option<String> {
+    let mut components: Vec<String> = Vec::new();
+    let mut marked = false;
+    for source in sources.into_iter().flatten() {
+        for component in source.split("; also unreconciled: ") {
+            let component = match component.strip_suffix(FOREIGN_DUPLICATE_INTENT_MARKER) {
+                Some(stripped) => {
+                    marked = true;
+                    stripped
+                }
+                None => component,
+            };
+            if !component.is_empty() && !components.iter().any(|named| named == component) {
+                components.push(component.to_string());
+            }
         }
-        return;
     }
-    if let Some(lock) = &mut kept.lock
-        && let Some(standing) = &mut lock.action_intent
-    {
-        if standing != &dropped_intent && !standing.contains(&dropped_intent) {
-            standing.push_str("; also unreconciled: ");
-            standing.push_str(&dropped_intent);
-        }
-        return;
+    if components.is_empty() {
+        return None;
     }
-    kept.action_intent = Some(dropped_intent);
+    let mut intent = components.join("; also unreconciled: ");
+    if marked {
+        intent.push_str(FOREIGN_DUPLICATE_INTENT_MARKER);
+    }
+    Some(intent)
 }
 
 /// One dispatcher decision: the outcome
@@ -6782,8 +6922,9 @@ impl Queue {
         // Migrate lock-carried action intents (older files): the
         // intent moved onto the entry, but an old file's lock may
         // still carry one — a crashed mid-filing entry's guard.
-        // Move it onto the entry (first-wins: an entry intent
-        // already recorded stands); the lock field is never
+        // Merge it onto the entry naming every distinct write
+        // (an entry intent beside a distinct lock intent is two
+        // writes, never first-wins); the lock field is never
         // written again, so the next save drops it from the file.
         for entry in self.entries.iter_mut() {
             if entry
@@ -6800,11 +6941,13 @@ impl Queue {
                     b.url = None;
                 }
             }
-            if let Some(lock) = &mut entry.lock
-                && let Some(intent) = lock.action_intent.take()
-                && entry.action_intent.is_none()
-            {
-                entry.action_intent = Some(intent);
+            let lock_intent = entry
+                .lock
+                .as_mut()
+                .and_then(|lock| lock.action_intent.take());
+            if lock_intent.is_some() {
+                entry.action_intent =
+                    merge_action_intent_components([entry.action_intent.take(), lock_intent]);
             }
         }
         // The same for review records: one record per (instance, ref).
@@ -11681,13 +11824,22 @@ impl Queue {
         // the preview spawn and stops nothing, or previewing a
         // reclaim would kill the live run's broker and socket.
         if dry_run.live() && !self.shadow {
-            if !crate::worker_broker::abandon(&spawn.run_id) {
-                eprintln!(
-                    "broker operation for run {} still in flight after the spawn clear; the mutation may still land",
-                    spawn.run_id
-                );
-            }
+            let broker_quiesced = crate::worker_broker::abandon(&spawn.run_id);
             crate::worker_egress::abandon(&spawn.run_id);
+            if !broker_quiesced {
+                // Unconfirmed: an operation that started after
+                // the pre-take quiesce check is still executing.
+                // Restore the record and fail the take, so no
+                // caller routes or clears beside the mutation;
+                // the next cycle retries the take. The egress
+                // proxy already stopped: cutting egress never
+                // waits on the broker quiesce.
+                let run_id = spawn.run_id.clone();
+                entry.spawn_record = Some(spawn);
+                return Err(QueueError(format!(
+                    "broker operation for run {run_id} still in flight; keeping the spawn record"
+                )));
+            }
         }
         // The taken spawn carries the matching intent's
         // identity unioned in before the intent record drops:
@@ -15180,6 +15332,12 @@ impl Queue {
             );
             return;
         }
+        let captured = self.find_for(package, instance).and_then(|entry| {
+            entry
+                .dispatch_intents()
+                .into_iter()
+                .find(|intent| intent.run_id == run_id)
+        });
         self.clear_dispatch_intent_run_for(package, instance, run_id);
         let stands = self.find_for(package, instance).is_some_and(|entry| {
             entry
@@ -15195,9 +15353,17 @@ impl Queue {
         // shadow clear updates only the preview record.
         if !stands && dry_run.live() && !self.shadow {
             if !crate::worker_broker::abandon(run_id) {
+                // Unconfirmed: restore the intent record and
+                // keep the log receiver, so the retry
+                // resolves the same run instead of clearing
+                // beside a mutation still landing.
                 eprintln!(
-                    "broker operation for run {run_id} still in flight after the intent clear; the mutation may still land"
+                    "broker operation for run {run_id} still in flight; keeping its dispatch intent"
                 );
+                if let Some(intent) = captured {
+                    self.add_dispatch_intent_for(package, instance, intent);
+                }
+                return;
             }
             crate::worker_egress::abandon(run_id);
             crate::worker_log::abandon(run_id);
@@ -16571,45 +16737,7 @@ impl Queue {
     /// it with the old version. A `gitea:` pull-request handle is
     /// not an SR and never counts.
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
-        // Request ids are per-instance: the same numeric id
-        // filed on two instances is two filings against the
-        // cap, so every leg keys on (instance_key, id).
-        let mut ids: std::collections::BTreeSet<(String, String)> =
-            std::collections::BTreeSet::new();
-        for entry in &self.entries {
-            if let Some(id) = &entry.sr_id
-                && let Some(filed_at) = &entry.filed_at
-                && is_obs_sr_id(id)
-                && filed_on_day(filed_at, day)
-            {
-                ids.insert((instance_key(&entry.instance).to_string(), id.clone()));
-            }
-        }
-        for record in &self.reviews {
-            if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at)
-                && is_obs_sr_id(id)
-                && filed_on_day(at, day)
-            {
-                ids.insert((instance_key(&record.instance).to_string(), id.clone()));
-            }
-        }
-        for decision in &self.decisions {
-            if decision.decision == "filed"
-                && let Some(id) = &decision.landed_id
-                && is_obs_sr_id(id)
-                && filed_on_day(&decision.at, day)
-            {
-                // A legacy row names no instance: it is the
-                // audit copy of an entry/record filing, so it
-                // counts only when no entry/record leg already
-                // carries the id that day.
-                if decision.instance.is_empty() && ids.iter().any(|(_, filed_id)| filed_id == id) {
-                    continue;
-                }
-                ids.insert((instance_key(&decision.instance).to_string(), id.clone()));
-            }
-        }
-        ids.len()
+        self.count_filed_srs(|ts| filed_on_day(ts, day))
     }
 
     /// Count SRs filed today (current UTC day). The dispatcher uses this
@@ -16618,9 +16746,22 @@ impl Queue {
     /// clock-skewed `filed_at` must not escape the cap.
     pub fn srs_filed_today(&self) -> usize {
         let today = today_day();
+        self.count_filed_srs(|ts| ts.parse::<u64>().map_or(true, |t| day_of_epoch(t) >= today))
+    }
+
+    /// The one filed-SR counter behind `srs_filed_on_day`
+    /// and `srs_filed_today`: the three legs (entry mark,
+    /// review-record mark, decision ledger) and their
+    /// (instance, id) dedup live here, so the historical
+    /// exact-day count and the cap count can never drift
+    /// apart in what they count, only in which timestamps
+    /// they admit.
+    fn count_filed_srs(&self, counts: impl Fn(&str) -> bool) -> usize {
+        // Request ids are per-instance: the same numeric id
+        // filed on two instances is two filings against the
+        // cap, so every leg keys on (instance_key, id).
         let mut ids: std::collections::BTreeSet<(String, String)> =
             std::collections::BTreeSet::new();
-        let counts = |ts: &str| ts.parse::<u64>().map_or(true, |t| day_of_epoch(t) >= today);
         for entry in &self.entries {
             if let Some(id) = &entry.sr_id
                 && let Some(filed_at) = &entry.filed_at
@@ -16644,6 +16785,10 @@ impl Queue {
                 && is_obs_sr_id(id)
                 && counts(&decision.at)
             {
+                // A legacy row names no instance: it is the
+                // audit copy of an entry/record filing, so it
+                // counts only when no entry/record leg already
+                // carries the id under the predicate.
                 if decision.instance.is_empty() && ids.iter().any(|(_, filed_id)| filed_id == id) {
                     continue;
                 }
@@ -19719,6 +19864,169 @@ mod tests {
         assert_eq!(spawn.container(), Some("renamed-b"));
         spawn.container_name = Some(String::new());
         assert_eq!(spawn.container(), None);
+    }
+
+    #[test]
+    fn compaction_action_intents_preserve_marker_and_every_distinct_intent() {
+        let entry = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        let lock_with = |intent: &str| {
+            let mut lock = ItemLock::new("worker-1", 1000);
+            lock.action_intent = Some(intent.to_string());
+            lock
+        };
+        // Every source stands: kept entry, kept lock, dropped
+        // entry and dropped lock are four distinct writes, and
+        // the foreign-duplicate marker stays the suffix the
+        // reconcile escalation reads.
+        let mut kept = entry();
+        kept.action_intent = Some(mark_intent_foreign_duplicate("file SR 1"));
+        kept.lock = Some(lock_with("comment A"));
+        let mut dropped = entry();
+        dropped.action_intent = Some("file SR 2".to_string());
+        dropped.lock = Some(lock_with("comment B"));
+        carry_lock_intent(&mut kept, &dropped);
+        let intent = kept.action_intent.as_deref().unwrap();
+        for named in ["file SR 1", "comment A", "file SR 2", "comment B"] {
+            assert!(intent.contains(named), "{named} discarded: {intent}");
+        }
+        assert!(
+            intent_escalates_on_reconcile(intent),
+            "marker no longer the suffix: {intent}"
+        );
+        // A substring of a standing intent is a distinct write:
+        // exact-component dedup only, never substring.
+        let mut kept = entry();
+        kept.action_intent = Some("file SR 1401757 for foo".to_string());
+        let mut dropped = entry();
+        dropped.action_intent = Some("file SR 140175".to_string());
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.action_intent.as_deref(),
+            Some("file SR 1401757 for foo; also unreconciled: file SR 140175")
+        );
+        // An exact component already named dedups, whichever
+        // half of the composite it matches.
+        for duplicate in ["file SR 1", "comment A"] {
+            let mut kept = entry();
+            kept.action_intent = Some("file SR 1; also unreconciled: comment A".to_string());
+            let mut dropped = entry();
+            dropped.action_intent = Some(duplicate.to_string());
+            carry_lock_intent(&mut kept, &dropped);
+            assert_eq!(
+                kept.action_intent.as_deref(),
+                Some("file SR 1; also unreconciled: comment A"),
+                "exact duplicate {duplicate} re-appended"
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_cancellation_matches_run_generation_and_recency() {
+        let entry = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        let cancel =
+            |run: &str, generation: u64, phase: CancelPhase, updated_at: u64| Cancellation {
+                run_id: run.to_string(),
+                generation,
+                phase,
+                requested_at: 1000,
+                reconciled_at: None,
+                updated_at,
+                kill: Default::default(),
+            };
+        let spawn =
+            |run: &str| SpawnRecord::new(run, "cid", "renamed", &format!("/srv/work/{run}"));
+        // Same run/generation: an older cancelling half never
+        // overwrites a newer settled or retried phase.
+        for settled in [CancelPhase::Completed, CancelPhase::Retried] {
+            let mut kept = entry();
+            kept.spawn_record = Some(spawn("run-a"));
+            kept.run_generation = 2;
+            kept.cancellation = Some(cancel("run-a", 2, settled, 2000));
+            let mut dropped = entry();
+            dropped.cancellation = Some(cancel("run-a", 2, CancelPhase::Requested, 1000));
+            carry_lock_intent(&mut kept, &dropped);
+            assert_eq!(
+                kept.cancellation.as_ref().unwrap().phase,
+                settled,
+                "older cancelling overwrote {settled:?}"
+            );
+            assert!(!kept.cancelling());
+        }
+        // Kept None at a newer generation: a settled older
+        // cancellation does not resurrect onto the newer run,
+        // and a cancelling older run stands as an orphan
+        // record instead of the slot beside the newer spawn.
+        let mut kept = entry();
+        kept.spawn_record = Some(spawn("run-b"));
+        kept.run_generation = 5;
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-a", 3, CancelPhase::Cancelled, 1000));
+        carry_lock_intent(&mut kept, &dropped);
+        assert!(
+            kept.cancellation.is_none(),
+            "settled older cancellation carried"
+        );
+        assert!(!kept.cancelled());
+        let mut kept = entry();
+        kept.spawn_record = Some(spawn("run-b"));
+        kept.run_generation = 5;
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-a", 3, CancelPhase::Requested, 1000));
+        carry_lock_intent(&mut kept, &dropped);
+        assert!(
+            kept.cancellation.is_none(),
+            "mismatched cancellation took the slot"
+        );
+        assert!(
+            kept.distinct_orphan_intents()
+                .iter()
+                .any(|intent| intent.run_id == "run-a"),
+            "cancelling older run lost: {:?}",
+            kept.dispatch_intents()
+        );
+        // Both cancelling, distinct runs: the run matching the
+        // standing spawn keeps the slot and the other run
+        // stands as an orphan, with or without its own spawn
+        // record on the dropped duplicate.
+        for dropped_spawn in [true, false] {
+            let mut kept = entry();
+            kept.spawn_record = Some(spawn("run-b"));
+            kept.run_generation = 5;
+            kept.cancellation = Some(cancel("run-b", 5, CancelPhase::Requested, 2000));
+            let mut dropped = entry();
+            if dropped_spawn {
+                dropped.spawn_record = Some(spawn("run-a"));
+            }
+            dropped.run_generation = 3;
+            dropped.cancellation = Some(cancel("run-a", 3, CancelPhase::Requested, 1000));
+            carry_lock_intent(&mut kept, &dropped);
+            assert_eq!(kept.cancellation.as_ref().unwrap().run_id, "run-b");
+            assert!(kept.cancelling());
+            assert!(
+                kept.distinct_orphan_intents()
+                    .iter()
+                    .any(|intent| intent.run_id == "run-a"),
+                "second cancelling run lost (dropped_spawn={dropped_spawn})"
+            );
+        }
     }
 
     #[test]
@@ -34201,7 +34509,8 @@ third"
         assert_eq!(q.entries.len(), 1);
         assert_eq!(
             q.find("foo").unwrap().action_intent.as_deref(),
-            Some("file SR 1401757 for foo")
+            Some("file SR 1401757 for foo; also unreconciled: file SR 1401756 for foo"),
+            "entry and lock intents are two writes: both stand"
         );
         drop(q);
         let _ = fs::remove_file(&path);
