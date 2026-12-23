@@ -6250,6 +6250,118 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dispatch_budget_abort_keeps_cursor_before_fresh_beside_guard() {
+        // Fresh A ahead of the residue, throttled budget: A
+        // aborts at the budget check with no outcome recorded,
+        // and the guard candidate behind it still evaluates.
+        // The guard evaluation must not overwrite the cursor
+        // restore: the next cycle resumes before A, not after
+        // the residue, so A does not wait a full rotation for
+        // a bound it never spent.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(entry("a", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        // One unit past the day allowance throttles the first
+        // budget check; the month cap stays wide.
+        let probe = observer_in(dir.path(), 1_000_000, u64::MAX / 2, 0, 0);
+        let allowance = probe.daily_allowance_tokens().unwrap();
+        drop(probe);
+        let mut observer = observer_in(dir.path(), 1_000_000, u64::MAX / 2, allowance + 1, 0);
+        let cfg = config(2, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        assert_eq!(report.parked, 0, "throttled fresh work dispatched");
+        assert_eq!(queue.find("a").unwrap().status, "pending");
+        assert!(queue.find("a").unwrap().spawn_record.is_none());
+        assert_eq!(report.escalated, 1, "residue never reached the guard");
+        assert_eq!(queue.find("held").unwrap().status, "escalated");
+        assert_eq!(
+            queue.scan_cursor(),
+            None,
+            "guard evaluation moved the cursor past the budget-aborted fresh entry"
+        );
+    }
+
+    #[test]
+    fn dispatch_urgent_guard_keeps_routine_prefix_progress_across_scans() {
+        // A cancelling Security residue evaluates in the
+        // urgent head every cycle and skips; beside it a
+        // scope-rejected Routine prefix fills the evaluated
+        // bound (concurrency 2 beside the residue worker:
+        // batch 1, max_evaluated 24; the urgent evaluation
+        // plus 23 rejected Routine entries spend it). The
+        // cursor is Routine rotation state: the urgent guard
+        // evaluation must not overwrite it, and the rejected
+        // prefix progress must save, so the next scan resumes
+        // after the prefix and reaches the Routine tail
+        // instead of resetting rotation to the head forever.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut cfg = config(2, None);
+        for i in 1..=24 {
+            let pkg = format!("x{i}");
+            cfg.exclusions.push(pkg.clone());
+            queue
+                .add(entry(&pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue
+            .add(
+                entry("tail", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        let mut held = entry("held", UpdateKind::Security);
+        held.cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-0".to_string(),
+            generation: 999,
+            phase: crate::queue::CancelPhase::Cancelled,
+            requested_at: 1,
+            reconciled_at: Some(2),
+            updated_at: 2,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let first = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(first.parked, 0, "excluded work dispatched");
+        assert_eq!(queue.find("held").unwrap().status, "pending");
+        assert!(queue.find("tail").unwrap().spawn_record.is_none());
+        assert_eq!(
+            queue.scan_cursor(),
+            Some("x23"),
+            "urgent guard evaluation discarded the Routine prefix progress"
+        );
+        let second = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(
+            second.parked, 1,
+            "Routine tail starved behind the rejected prefix"
+        );
+        assert!(queue.find("tail").unwrap().spawn_record.is_some());
+    }
+
+    #[test]
     fn dispatch_guard_evaluates_residue_when_no_fresh_slots_free() {
         // A full batch still evaluates one residue entry
         // guard-only: concurrency 1 beside one unfinished
