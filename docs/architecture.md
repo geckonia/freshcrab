@@ -1030,13 +1030,17 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   skill-scripts, source_validator, download_files, rpmspec, prep,
   spec-cleaner, changelog-validate, branch-attestation,
   adversarial-audit, build-summary,
-  spec-notices, spec-header, spec-comments, patch-tags.
+  spec-notices, spec-header, spec-comments, patch-tags,
+  source-binaries.
   The list is the skill's `gate.sh` at the merged
   skill state: `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
-  — and `source-binaries` is gone with the gate's `--rpms` flow
-  (a shipped prebuilt binary is refused by the RPM check over the
-  built RPMs). `changes-guard` and `changes-entry` are gone too:
+  — and `source-binaries` is daemon-computed over the exact
+  branch listing: a committed or service-generated prebuilt
+  binary artifact name in the listing reddens the run (archive
+  contents are not listing evidence), a link/aggregate reads
+  UNKNOWN, and a proven pass records the stamp's RPM-check
+  sub-record with proven provenance. `changes-guard` and `changes-entry` are gone too:
   they demanded the branch `.changes` entry match the plan's
   generated template entry, but the executor generates the real
   entry from upstream (`geectl changelog generate`, TODO filled

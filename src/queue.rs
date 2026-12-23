@@ -3231,11 +3231,15 @@ impl GateBuild {
     }
 }
 
-/// The shipped-binary (RPM) check recorded for a stamped tree
-/// (gate.sh `--rpms DIR`).
+/// The shipped-binary check recorded for a stamped tree
+/// (gate.sh `--rpms DIR`). The daemon records it from its
+/// proven `source-binaries` scan of the exact branch listing;
+/// it never saw built RPMs, and the record claims no more
+/// than that scan judged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateRpms {
-    /// The directory the shipped RPMs were checked from.
+    /// What was checked: a local RPM directory, or the
+    /// daemon's `daemon-branch-listing` sentinel.
     pub dir: String,
     /// The tree the check was carried from, when a `.changes`-only
     /// diff carried it (first 12 hex chars of the old tree key).
@@ -15853,10 +15857,10 @@ impl Queue {
     /// build state of the branch tree) and the review is the
     /// executor's adversarial audit, bound by `review_sha256` (the
     /// sha of the audited plan) to the tree's 12-hex prefix. The
-    /// RPM sub-record is not set here: the daemon records no local
-    /// RPM directory, and the shipped-binary check is the
-    /// executor's rpmcrab step, recorded as the run's SpecNotices
-    /// outcome, not as a stamp sub-record. In dry-run, records
+    /// RPM sub-record is set by the gate run itself when its
+    /// proven `source-binaries` scan passes (see
+    /// `record_gate_run`); the executor's rpmcrab step stays the
+    /// run's SpecNotices outcome. In dry-run, records
     /// the would-do and mutates the shadow preview. Returns the
     /// record: Stamped when the tree is stamped (the caller reads the tree back
     /// from the entry), Dropped when the run was RED,

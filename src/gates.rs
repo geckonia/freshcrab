@@ -26,23 +26,28 @@
 //! the runtime capability surface is a geectl item (G-193-1),
 //! not this module.
 //!
-//! The check list is the skill's 14 red-able checks, in `gate.sh`
+//! The check list is the skill's 15 red-able checks, in `gate.sh`
 //! order — `target`, `tracked`, `skill-scripts`, `parse-surface`
 //! (never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags` — plus two
-//! daemon-side checks, `branch-attestation` and
-//! `adversarial-audit`. Sixteen red-able checks in all.
-//! Four checks are absent from the inventory, and the inventory
+//! `spec-header`, `spec-comments`, `patch-tags`,
+//! `source-binaries` — plus two daemon-side checks,
+//! `branch-attestation` and `adversarial-audit`.
+//! Seventeen red-able checks in all.
+//! Three checks are absent from the inventory, and the inventory
 //! is pinned to the merged skill state: `changes-patches` is
 //! not a gate check — the patch-mention rule is rule V4
 //! (`patches-mentioned-in-changelog`)
 //! of `geectl changelog validate`, judged by that leaf with target
-//! args (see [`validate_changelog_snapshots`]) — and `source-binaries` is
-//! covered by the RPM check over the built RPMs: a shipped
-//! prebuilt binary is refused there, which is the stamp's
-//! separable RPM-check sub-record, not a gate check.
+//! args (see [`validate_changelog_snapshots`]). `source-binaries`
+//! is daemon-computed over the exact branch listing: a committed
+//! or service-generated prebuilt binary artifact in the sources
+//! reddens the run, and a proven pass records the stamp's
+//! separable RPM-check sub-record (`record_gate_rpms_stamped`) with
+//! proven provenance. The listing scan judges artifact names in
+//! the exact tree; bytes inside source archives are not daemon
+//! evidence and no claim is made over them.
 //! `changes-guard` and `changes-entry` have no plan-entry match
 //! to judge: the executor generates the real `.changes` entry
 //! from upstream (`geectl changelog generate`, TODO filled in),
@@ -157,6 +162,10 @@ pub enum GateCheck {
     SpecComments,
     /// The patch tags are sound.
     PatchTags,
+    /// No prebuilt binary artifact name sits in the exact
+    /// branch listing the daemon judged. Archive contents and
+    /// renamed/extensionless binaries are not listing evidence.
+    SourceBinaries,
     /// The parse surface (always rc 0, never red).
     ParseSurface,
     /// The changes range (a note, never red).
@@ -183,12 +192,13 @@ impl GateCheck {
             GateCheck::SpecHeader => "spec-header",
             GateCheck::SpecComments => "spec-comments",
             GateCheck::PatchTags => "patch-tags",
+            GateCheck::SourceBinaries => "source-binaries",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
     }
 
-    /// True when the check can turn a run RED: the 16 checks. The
+    /// True when the check can turn a run RED: the 17 checks. The
     /// other two never redden a run — `parse-surface` always
     /// passes, `changes-range` is a note only.
     pub fn is_red_able(&self) -> bool {
@@ -219,6 +229,7 @@ impl GateCheck {
             GateCheck::SpecHeader,
             GateCheck::SpecComments,
             GateCheck::PatchTags,
+            GateCheck::SourceBinaries,
         ]
     }
 }
@@ -373,7 +384,7 @@ impl GateRun {
             .filter(|result| result.check.is_red_able())
             .collect();
         // Exact-once coverage: a missing check duplicated over by
-        // another still counts to sixteen and proves nothing.
+        // another still counts to seventeen and proves nothing.
         let covered = GateCheck::all()
             .iter()
             .filter(|check| check.is_red_able())
@@ -527,6 +538,25 @@ pub fn record_gate_run(
                 // without identity is unknown provenance and
                 // proves no filing.
                 entry.record_gate_identity(&run.identity);
+                // A proven source-binaries pass is the RPM-check
+                // sub-record's production caller: the daemon
+                // scanned the exact listing this stamp binds, so
+                // the sub-record stamps proven, never attested.
+                // Any other shape records nothing.
+                let source_binaries: Vec<&GateOutcome> = run
+                    .results
+                    .iter()
+                    .filter(|result| result.check == GateCheck::SourceBinaries)
+                    .collect();
+                if source_binaries.len() == 1
+                    && source_binaries[0].outcome == CheckOutcome::Pass
+                    && source_binaries[0].provenance == EvidenceProvenance::Proven
+                {
+                    entry.record_gate_rpms_stamped(
+                        "daemon-branch-listing",
+                        EvidenceProvenance::Proven,
+                    );
+                }
                 GateRecord::Stamped
             } else {
                 GateRecord::LeftUntouched
@@ -1378,6 +1408,307 @@ pub fn spec_cleaner_outcome(
     unknown.unwrap_or(CheckOutcome::Pass)
 }
 
+/// Prebuilt-binary artifact suffixes: compiled code,
+/// binary packages, disk/filesystem/firmware images, and
+/// debug artifacts by extension. The exhaustive test
+/// iterates this table, so an addition here is covered
+/// without a second list to keep in sync.
+const PREBUILT_BINARY_SUFFIXES: &[&str] = &[
+    ".rpm",
+    ".deb",
+    ".apk",
+    ".msi",
+    ".dmg",
+    ".ko",
+    ".o",
+    ".obj",
+    ".a",
+    ".lib",
+    ".so",
+    ".dll",
+    ".exe",
+    ".com",
+    ".sys",
+    ".dylib",
+    ".class",
+    ".jar",
+    ".war",
+    ".ear",
+    ".aar",
+    ".dex",
+    ".pyc",
+    ".pyo",
+    ".wasm",
+    ".node",
+    ".pyd",
+    ".whl",
+    ".egg",
+    ".gem",
+    ".nupkg",
+    ".rlib",
+    ".efi",
+    ".elf",
+    ".bin",
+    ".appimage",
+    ".pkg",
+    ".aab",
+    ".ipa",
+    ".msix",
+    ".appx",
+    ".pdb",
+    ".snap",
+    ".flatpak",
+    ".xpi",
+    ".crx",
+    ".vsix",
+    ".phar",
+    ".ipk",
+    ".xbps",
+    ".squashfs",
+    ".iso",
+    ".img",
+    ".qcow2",
+    ".vmdk",
+    ".mo",
+    ".elc",
+    ".beam",
+    ".luac",
+    ".odex",
+    ".oat",
+    ".vdex",
+    ".dwo",
+    ".dwp",
+    ".dbg",
+    ".lo",
+    ".bc",
+    ".ocx",
+    ".scr",
+    ".cpl",
+    ".tlb",
+    ".bundle",
+    ".fw",
+    ".rom",
+    ".cap",
+    ".gmo",
+    ".qm",
+    ".rcc",
+    ".dtb",
+    ".dtbo",
+    ".vdi",
+    ".vhd",
+    ".vhdx",
+    ".ova",
+    ".jmod",
+    ".msixbundle",
+    ".appxbundle",
+    ".snupkg",
+    ".conda",
+    ".sfs",
+    ".cramfs",
+    ".erofs",
+    ".pch",
+    ".gch",
+    ".uf2",
+    ".eopkg",
+    ".tcz",
+    ".cab",
+    ".cpio",
+    ".wim",
+    ".esd",
+    ".swm",
+    ".msp",
+    ".mst",
+    ".msm",
+    ".winmd",
+    ".drv",
+    ".msixupload",
+    ".appxupload",
+    ".ddeb",
+    ".udeb",
+    ".mpkg",
+    ".apex",
+    ".apks",
+    ".apkm",
+    ".xapk",
+    ".obb",
+    ".cdex",
+    ".hpkg",
+    ".gpkg",
+    ".box",
+    ".nar",
+    ".pyz",
+    ".par",
+    ".pex",
+    ".asar",
+    ".oxt",
+    ".jpi",
+    ".hpi",
+    ".rmeta",
+    ".cwasm",
+    ".qmlc",
+    ".eln",
+    ".ez",
+    ".jimage",
+    ".cmi",
+    ".cmo",
+    ".cmx",
+    ".cma",
+    ".cmxa",
+    ".hi",
+    ".dfu",
+    ".itb",
+    ".wic",
+    ".swu",
+    ".raucb",
+    ".jffs2",
+    ".ubi",
+    ".ubifs",
+    ".ext4",
+    ".qcow",
+    ".sparseimage",
+];
+
+/// Compression/archive wrapper suffixes stripped while
+/// judging an artifact name, every stage judged (a bare
+/// cab/cpio archive is itself an artifact, so both also
+/// appear in [`PREBUILT_BINARY_SUFFIXES`]). The exhaustive
+/// test iterates this table like the suffix table.
+const ARTIFACT_WRAPPER_SUFFIXES: &[&str] = &[
+    ".gz",
+    ".xz",
+    ".bz2",
+    ".bz",
+    ".zst",
+    ".zip",
+    ".7z",
+    ".tgz",
+    ".tbz2",
+    ".tbz",
+    ".txz",
+    ".tar",
+    ".tar.zstd",
+    ".tzst",
+    ".rar",
+    ".lzma",
+    ".br",
+    ".zstd",
+    ".lz4",
+    ".z",
+    ".lzo",
+    ".lzop",
+    ".lz",
+    ".sz",
+    ".cpio",
+    ".cab",
+    ".arj",
+    ".taz",
+    ".tlz",
+    ".lha",
+    ".lzh",
+    ".ace",
+    ".zpaq",
+];
+
+/// Whether a listing name is a prebuilt binary artifact: a
+/// compiled-code or binary-package suffix, matched
+/// case-insensitively, plus versioned shared libraries
+/// (`libfoo.so.1`). Bound: mainstream compiled code, binary
+/// packages, disk/filesystem/firmware images, and debug
+/// artifacts by extension. Deliberately excluded as ambiguous
+/// or text: source archives (`.crate`), text descriptors
+/// (`.flatpakref`, `.appinstaller`, `.ovf`), text-encoded
+/// firmware (`.hex`), script installers (`.run`, `.shar`),
+/// signatures, fonts, and media assets. Source archives,
+/// patches, and text are not artifacts; their contents are
+/// not listing evidence.
+fn is_prebuilt_binary_artifact(name: &str) -> bool {
+    // A compressed artifact is still an artifact: strip
+    // wrapper suffixes, judging every stage.
+    let lower = name.to_ascii_lowercase();
+    let mut unwrapped = lower.as_str();
+    loop {
+        if PREBUILT_BINARY_SUFFIXES
+            .iter()
+            .any(|suffix| unwrapped.ends_with(suffix))
+        {
+            return true;
+        }
+        let stripped = ARTIFACT_WRAPPER_SUFFIXES
+            .iter()
+            .find_map(|wrapper| unwrapped.strip_suffix(wrapper));
+        match stripped {
+            Some(inner) => unwrapped = inner,
+            None => break,
+        }
+    }
+    // Versioned shared library: `.so.`/`.dylib.` followed by a
+    // version tail starting with a digit.
+    [".so.", ".dylib."].iter().any(|marker| {
+        unwrapped.rsplit_once(marker).is_some_and(|(_, version)| {
+            // Anchored version tail: digits and dots, optional
+            // single letter (`1a`); `1.bak` is a lookalike.
+            let tail = version
+                .strip_suffix(|c: char| c.is_ascii_alphabetic())
+                .unwrap_or(version);
+            !tail.is_empty()
+                && tail.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+    })
+}
+
+/// The `source-binaries` outcome, computed by the daemon over
+/// the exact branch listing: every entry under its expanded
+/// plain name (a service-generated artifact is still a prebuilt
+/// binary in the sources), `_link`/`_aggregate` excluded like
+/// the other listing legs. A prebuilt artifact is Fail naming
+/// it; an empty listing proves nothing and reads Unknown, and
+/// a metadata-only listing reads Unknown naming the linked
+/// contents the plain listing does not carry.
+fn source_binaries_outcome(listing: &BTreeMap<String, String>) -> CheckOutcome {
+    let mut artifacts = BTreeSet::new();
+    let mut judged = 0usize;
+    // A link/aggregate pulls files from another package into
+    // the expanded tree the stamp binds; the plain listing
+    // names none of them, so a clean plain scan proves
+    // nothing over the linked files.
+    let linked = listing.contains_key("_link") || listing.contains_key("_aggregate");
+    for name in listing.keys() {
+        if name == "_link" || name == "_aggregate" {
+            continue;
+        }
+        judged += 1;
+        let plain = generated_plain_name(name).unwrap_or(name.as_str());
+        if is_prebuilt_binary_artifact(plain) {
+            artifacts.insert(strip_newlines(plain));
+        }
+    }
+    if artifacts.is_empty() && linked {
+        // Checked before the empty case: a metadata-only
+        // listing (`_link`/`_aggregate` alone) also judges
+        // nothing, but its reason is the unavailable linked
+        // contents, not an empty listing.
+        CheckOutcome::Unknown {
+            reason: "branch listing links/aggregates another package: linked files are not in the plain listing to scan"
+                .to_string(),
+        }
+    } else if artifacts.is_empty() && judged == 0 {
+        CheckOutcome::Unknown {
+            reason: "branch listing is empty: no source tree to scan for prebuilt binaries"
+                .to_string(),
+        }
+    } else if artifacts.is_empty() {
+        CheckOutcome::Pass
+    } else {
+        CheckOutcome::Fail {
+            reason: format!(
+                "prebuilt binary artifacts in the sources: {}",
+                artifacts.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+}
+
 /// The gate outcomes for a completed plan, daemon-computed from
 /// the exact checked tree: every leg the daemon can judge reads
 /// Pass only on daemon evidence and carries `proven` provenance,
@@ -1483,6 +1814,10 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::SpecHeader, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::PatchTags, spec_cleaner),
+        GateOutcome::proven(
+            GateCheck::SourceBinaries,
+            guard_siblings(source_binaries_outcome(evidence.listing)),
+        ),
     ]
 }
 
@@ -1988,6 +2323,7 @@ mod tests {
                     | GateCheck::SpecCleaner
                     | GateCheck::ChangelogValidate
                     | GateCheck::BranchAttestation
+                    | GateCheck::SourceBinaries
             ) {
                 match &result.outcome {
                     CheckOutcome::Unknown { reason } => assert!(
@@ -2730,7 +3066,7 @@ mod tests {
         );
         let stamp = entry.gate_stamp.as_ref().unwrap();
         assert_eq!(stamp.provenance, EvidenceProvenance::Attested);
-        assert_eq!(stamp.checks.len(), 16);
+        assert_eq!(stamp.checks.len(), 17);
         assert!(
             stamp
                 .checks
@@ -3052,10 +3388,10 @@ mod tests {
     }
 
     #[test]
-    fn check_list_is_the_skills_sixteen_plus_two() {
+    fn check_list_is_the_skills_seventeen_plus_two() {
         let all = GateCheck::all();
-        assert_eq!(all.len(), 18);
-        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 16);
+        assert_eq!(all.len(), 19);
+        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 17);
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right
@@ -3075,17 +3411,206 @@ mod tests {
                 .unwrap()
                 + 3
         );
-        // Four checks are absent from the inventory:
+        // Three checks are absent from the inventory:
         // `changes-patches` is rule V4 of `changelog-validate`,
-        // `source-binaries` is covered by the RPM check over the
-        // built RPMs, and `changes-guard` / `changes-entry` have
-        // no plan-entry match to judge — `geectl changelog
+        // and `changes-guard` / `changes-entry` have no
+        // plan-entry match to judge — `geectl changelog
         // validate` is the only changelog gate. None of the
-        // names is in the list.
+        // names is in the list; `source-binaries` is present
+        // and red-able.
         assert!(!all.iter().any(|c| c.name() == "changes-patches"));
-        assert!(!all.iter().any(|c| c.name() == "source-binaries"));
+        assert!(GateCheck::SourceBinaries.is_red_able());
         assert!(!all.iter().any(|c| c.name() == "changes-guard"));
         assert!(!all.iter().any(|c| c.name() == "changes-entry"));
+    }
+
+    #[test]
+    fn source_binaries_scan_judges_the_exact_listing() {
+        let listing = |names: &[&str]| -> BTreeMap<String, String> {
+            names
+                .iter()
+                .map(|name| {
+                    (
+                        name.to_string(),
+                        "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+                    )
+                })
+                .collect()
+        };
+        // Clean sources pass: spec, changes, tarball, patch.
+        assert_eq!(
+            source_binaries_outcome(&listing(&[
+                "foo.spec",
+                "foo.changes",
+                "foo-2.0.tar.gz",
+                "fix.patch",
+            ])),
+            CheckOutcome::Pass
+        );
+        // Committed and service-generated artifacts fail, named;
+        // case and versioned sonames count.
+        for name in [
+            "libfoo.so",
+            "libfoo.so.1.2",
+            "libfoo.so.1a",
+            "libfoo.dylib.1",
+            "libfoo.so.gz",
+            "mod.ko.xz",
+            "helper.exe.zip",
+            "helper.EXE",
+            "blob.jar",
+            "built.rpm",
+            "native.node",
+            "pkg.whl",
+            "obj.obj",
+            "boot.efi",
+            "_service:download_files:prebuilt.so",
+        ] {
+            let outcome = source_binaries_outcome(&listing(&["foo.spec", name]));
+            assert!(
+                matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("prebuilt")),
+                "{name}: {outcome:?}"
+            );
+        }
+        // Lookalikes pass: a source file merely containing the
+        // suffix, and a non-numeric soname tail.
+        assert_eq!(
+            source_binaries_outcome(&listing(&[
+                "foo.spec",
+                "notes.so.txt",
+                "libfoo.so.bak",
+                "libfoo.so.1.bak",
+            ])),
+            CheckOutcome::Pass
+        );
+        // Exhaustive sweep over the shared tables: every
+        // suffix and wrapper production judges fails here,
+        // including any future addition to either table.
+        assert!(!PREBUILT_BINARY_SUFFIXES.is_empty());
+        assert!(!ARTIFACT_WRAPPER_SUFFIXES.is_empty());
+        for suffix in PREBUILT_BINARY_SUFFIXES {
+            let name = format!("artifact{suffix}");
+            assert!(
+                matches!(
+                    source_binaries_outcome(&listing(&["foo.spec", &name])),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{name} must fail"
+            );
+        }
+        for wrapper in ARTIFACT_WRAPPER_SUFFIXES {
+            let name = format!("libfoo.so{wrapper}");
+            assert!(
+                matches!(
+                    source_binaries_outcome(&listing(&["foo.spec", &name])),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{name} must fail"
+            );
+        }
+        // Independent representatives, not derived from the
+        // tables: mixed case through stacked wrappers.
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "libfoo.SO.Gz"])),
+            CheckOutcome::Fail { .. }
+        ));
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "libfoo.so.gz.zip"])),
+            CheckOutcome::Fail { .. }
+        ));
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "x.cab.gz"])),
+            CheckOutcome::Fail { .. }
+        ));
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "x.pkg.tar.zst"])),
+            CheckOutcome::Fail { .. }
+        ));
+        // An empty listing proves nothing, and says so.
+        assert!(matches!(
+            source_binaries_outcome(&listing(&[])),
+            CheckOutcome::Unknown { reason } if reason.contains("listing is empty")
+        ));
+        // A metadata-only listing is not empty: the linked
+        // contents are unavailable to scan, and the reason
+        // names that instead of the empty-listing reason.
+        for names in [
+            &["_link"][..],
+            &["_aggregate"][..],
+            &["_link", "_aggregate"][..],
+        ] {
+            assert!(
+                matches!(
+                    source_binaries_outcome(&listing(names)),
+                    CheckOutcome::Unknown { reason }
+                        if reason.contains("links/aggregates another package")
+                            && !reason.contains("empty")
+                ),
+                "{names:?} must read Unknown for unavailable linked contents"
+            );
+        }
+        // Linked files are unjudged: a clean plain listing
+        // beside a link/aggregate reads Unknown, while an
+        // artifact in the plain listing still fails.
+        for link in ["_link", "_aggregate"] {
+            assert!(matches!(
+                source_binaries_outcome(&listing(&["foo.spec", link])),
+                CheckOutcome::Unknown { reason }
+                    if reason.contains("links/aggregates another package")
+            ));
+            assert!(matches!(
+                source_binaries_outcome(&listing(&["foo.spec", link, "libfoo.so"])),
+                CheckOutcome::Fail { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn green_run_records_proven_rpms_subrecord() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &crate::target::Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        let run = evaluate_gate(all_pass());
+        assert_eq!(
+            record_gate_run(&mut entry, gate_files(), &run),
+            GateRecord::Stamped
+        );
+        let rpms = entry
+            .gate_stamp
+            .as_ref()
+            .unwrap()
+            .rpms
+            .as_ref()
+            .expect("proven source-binaries pass records the RPM sub-record");
+        assert_eq!(rpms.provenance, EvidenceProvenance::Proven);
+        assert_eq!(rpms.dir, "daemon-branch-listing");
+        // An attested pass records nothing: only the daemon's
+        // own proven scan stands behind the sub-record.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &crate::target::Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        let mut results = all_pass();
+        for result in &mut results {
+            if result.check == GateCheck::SourceBinaries {
+                result.provenance = EvidenceProvenance::Attested;
+            }
+        }
+        let run = evaluate_gate(results);
+        assert_eq!(
+            record_gate_run(&mut entry, gate_files(), &run),
+            GateRecord::Stamped
+        );
+        assert!(entry.gate_stamp.as_ref().unwrap().rpms.is_none());
     }
 
     fn gate_files() -> BTreeMap<String, String> {
