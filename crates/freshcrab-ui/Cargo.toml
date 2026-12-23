@@ -29,7 +29,7 @@ clap = { version = "4", features = ["derive"] }
 # credentials and token encoding, SHA-256 for the digest
 # compare, HMAC-SHA256 for the stateless signed login CSRF
 # token.
-argon2 = "0.5"
+argon2 = "0.6"
 base64 = "0.23"
 hmac = "0.13"
 cookie = "0.18"
