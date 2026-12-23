@@ -11714,56 +11714,50 @@ impl Queue {
         }
     }
 
-    /// The handover path of the entry's primary run (the spawn
-    /// record's, else the primary dispatch intent's) — a peek,
-    /// not a clear: reclaim resolves the revoke against this
-    /// path before clearing the record, so a finished or
-    /// unreadable run keeps its record for the next collect.
-    /// Per-run paths for distinct orphans go through
-    /// `orphan_handover_path_for`.
-    pub fn spawn_handover_path_for(&self, package: &str, instance: &str) -> Option<String> {
-        let entry = self.find_for(package, instance)?;
-        if let Some(spawn) = &entry.spawn_record {
-            return self.orphan_handover_path_for(package, instance, &spawn.run_id);
-        }
-        let intent = entry.dispatch_intent.as_ref()?;
-        self.orphan_handover_path_for(package, instance, &intent.run_id)
-    }
-
-    /// The handover path for exactly `run_id` on the entry:
-    /// the first of `orphan_handover_paths_for` (a recorded
-    /// path when one stands, else the derived path). A peek
-    /// for read-only checks; a revoke resolves every path
-    /// the plural helper names. `None` when no recorded path
-    /// stands and the derived path cannot be derived (invalid
-    /// run id, unresolvable data dir).
-    pub fn orphan_handover_path_for(
-        &self,
-        package: &str,
-        instance: &str,
-        run_id: &str,
-    ) -> Option<String> {
-        self.orphan_handover_paths_for(package, instance, run_id, None)
-            .into_iter()
-            .next()
-    }
-
     /// Every handover path that may hold `run_id`'s request:
     /// the recorded paths (spawn record, orphan record, and
     /// `extra_recorded` — a refused spawn the entry never
-    /// recorded) plus the derived
-    /// `<data-dir>/handover/<run_id>.json`, deduplicated. The
-    /// one path set every revoke authority (dispatcher,
-    /// reclaim, takeover, refresh retire) resolves, so a
-    /// live file at either location never survives a record
-    /// clearing. Empty only when no recorded path stands and
-    /// the derived path cannot be derived — the caller
+    /// recorded) plus the fallback derived in this store's
+    /// own handover namespace (`handover` live,
+    /// `handover.dry-run` shadow), deduplicated. The one
+    /// path set every revoke authority (dispatcher, reclaim
+    /// and its shadow preview, takeover, refresh retire)
+    /// resolves, so a file at either location never survives
+    /// a record clearing and a shadow preview never reads
+    /// the live fallback as Gone beside an uninspected
+    /// shadow file. Empty only when no recorded path stands
+    /// and the derived path cannot be derived — the caller
     /// treats that as unresolved and keeps the record, never
     /// as "no handover to revoke"; a recorded path standing
     /// alone resolves on it even when the derived path is
     /// underivable. A distinct run's recorded path is never
     /// returned for this run.
     pub fn orphan_handover_paths_for(
+        &self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        extra_recorded: Option<&str>,
+    ) -> Vec<String> {
+        let mut paths = self.recorded_handover_paths_for(package, instance, run_id, extra_recorded);
+        if let Ok(dir) = self.handover_dir()
+            && let Some(path) = crate::handover::derived_handover_path_in(&dir, run_id)
+        {
+            let path = path.to_string_lossy().into_owned();
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
+    /// The separately recorded handover paths for `run_id`
+    /// (spawn record, matching dispatch intent, and
+    /// `extra_recorded`), deduplicated, with no derived
+    /// fallback: the recorded set `orphan_handover_paths_for`
+    /// pairs with the namespace-derived fallback. A distinct
+    /// run's recorded path is never returned for this run.
+    fn recorded_handover_paths_for(
         &self,
         package: &str,
         instance: &str,
@@ -11799,12 +11793,25 @@ impl Queue {
         if let Some(path) = extra_recorded {
             push(path);
         }
-        if let Ok(dir) = self.data_dir()
-            && let Some(path) = crate::handover::derived_handover_path(&dir, run_id)
-        {
-            push(&path.to_string_lossy());
-        }
         paths
+    }
+
+    /// The `orphan_handover_paths_for` set with the resolved
+    /// namespace handover directory itself, for the liveness
+    /// read that pairs with the derived fallback: the
+    /// live-unclaimed predicate and the reclaim backend peek
+    /// share it, so neither pairs a file from one namespace
+    /// with the other namespace's watcher liveness.
+    fn namespace_handover_paths_for(
+        &self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+    ) -> (Vec<String>, Result<std::path::PathBuf, std::io::Error>) {
+        (
+            self.orphan_handover_paths_for(package, instance, run_id, None),
+            self.handover_dir(),
+        )
     }
 
     /// The run id of the entry's live-executor spawn, if one is
@@ -15080,11 +15087,18 @@ impl Queue {
             // the file names the intent run it was derived for.
             let backend = backend.or_else(|| {
                 let intent = dispatch_intents.first()?;
-                let path = self.orphan_handover_path_for(&package, &instance, &intent.run_id)?;
-                crate::handover::HandoverFile::read_from(std::path::Path::new(&path))
-                    .ok()
-                    .filter(|file| file.run_id == intent.run_id)
-                    .map(|file| file.backend)
+                // The same namespace path set the predicate
+                // below reads: an intent-only shadow run
+                // derives its fallback in `handover.dry-run`,
+                // never the live derived file.
+                let (paths, _) =
+                    self.namespace_handover_paths_for(&package, &instance, &intent.run_id);
+                paths.iter().find_map(|path| {
+                    crate::handover::HandoverFile::read_from(std::path::Path::new(path))
+                        .ok()
+                        .filter(|file| file.run_id == intent.run_id)
+                        .map(|file| file.backend)
+                })
             });
             if let Some(backend) = backend
                 && self.handover_is_live_unclaimed_request(
@@ -15314,29 +15328,33 @@ impl Queue {
         // The file must name this entry's run and backend: a
         // file naming another run (replaced, stale, planted)
         // plus fresh watcher liveness must not preserve the
-        // entry indefinitely. Every path in the run's union
-        // recorded+derived set is read: a live request at the
-        // matching intent's recorded path preserves like one
-        // at the spawn's.
+        // entry indefinitely. Every separately recorded path
+        // is read, plus the fallback derived in this store's
+        // own handover namespace — the directory the liveness
+        // signal below is read from — so a shadow store never
+        // pairs a live derived file with shadow liveness: a
+        // live request at the matching intent's recorded path
+        // preserves like one at the spawn's, and a shadow run
+        // with only a derived path preserves on the shadow
+        // file. The derived fallback keeps the run-id
+        // validation; an invalid id derives nothing.
         let Some(expected_run) = self.spawn_run_id_for(package, instance) else {
             return false;
         };
-        let live_request = self
-            .orphan_handover_paths_for(package, instance, &expected_run, None)
-            .iter()
-            .any(|path| {
-                crate::handover::HandoverFile::read_from(std::path::Path::new(path)).is_ok_and(
-                    |handover| {
-                        handover.state == crate::handover::HANDOVER_STATE_REQUESTED
-                            && handover.run_id == expected_run
-                            && handover.backend == backend
-                    },
-                )
-            });
+        let (paths, dir) = self.namespace_handover_paths_for(package, instance, &expected_run);
+        let live_request = paths.iter().any(|path| {
+            crate::handover::HandoverFile::read_from(std::path::Path::new(path)).is_ok_and(
+                |handover| {
+                    handover.state == crate::handover::HANDOVER_STATE_REQUESTED
+                        && handover.run_id == expected_run
+                        && handover.backend == backend
+                },
+            )
+        });
         if !live_request {
             return false;
         }
-        let dir = match self.handover_dir() {
+        let dir = match dir {
             Ok(dir) => dir,
             Err(e) => {
                 eprintln!(
@@ -19564,6 +19582,160 @@ mod tests {
                 3600,
             ),
             "matching live unclaimed handover not preserved"
+        );
+    }
+
+    #[test]
+    fn live_unclaimed_shadow_derived_path_stays_in_shadow_namespace() {
+        // A shadow run with no recorded handover path derives
+        // its fallback in `handover.dry-run`, the namespace its
+        // watcher liveness is read from: a requested file at
+        // the live derived path must not pair with shadow
+        // liveness, and the shadow derived file must preserve.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        let mut spawn =
+            SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work/run-a");
+        spawn.handover_path = None;
+        q.record_spawn_for("foo", "", spawn, &live()).unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        std::fs::copy(&path, dir.path().join("queue.json.dry-run")).unwrap();
+        let shadow = Queue::open(dir.path().join("queue.json.dry-run").to_str().unwrap()).unwrap();
+        assert!(shadow.is_shadow());
+        let live_dir = dir.path().join("handover");
+        let shadow_dir = dir.path().join("handover.dry-run");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&shadow_dir).unwrap();
+        fs::write(shadow_dir.join("muse.alive"), "fresh").unwrap();
+        write_test_handover(
+            dir.path(),
+            "handover/run-a.json",
+            "run-a",
+            crate::handover::HANDOVER_STATE_REQUESTED,
+        );
+        let now = now_unix();
+        assert!(
+            !shadow.handover_is_live_unclaimed_request(
+                "foo",
+                "",
+                crate::config::AgentBackend::Muse,
+                now,
+                3600,
+            ),
+            "live derived handover paired with shadow watcher liveness"
+        );
+        fs::remove_file(live_dir.join("run-a.json")).unwrap();
+        write_test_handover(
+            dir.path(),
+            "handover.dry-run/run-a.json",
+            "run-a",
+            crate::handover::HANDOVER_STATE_REQUESTED,
+        );
+        assert!(
+            shadow.handover_is_live_unclaimed_request(
+                "foo",
+                "",
+                crate::config::AgentBackend::Muse,
+                now,
+                3600,
+            ),
+            "shadow derived handover not preserved by shadow watcher liveness"
+        );
+    }
+
+    #[test]
+    fn shadow_reclaim_preserves_intent_only_derived_handover() {
+        // Intent-only shadow run with no recorded handover
+        // path: the backend peek and the live-unclaimed
+        // predicate both derive in `handover.dry-run`, so a
+        // requested shadow file with fresh shadow liveness
+        // preserves the entry instead of preview-reclaiming
+        // beside it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let now = now_unix();
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", now - 7200, &live())
+            .unwrap();
+        q.record_dispatch_intent_for("foo", "", "run-a", now - 7200, &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        std::fs::copy(&path, dir.path().join("queue.json.dry-run")).unwrap();
+        let mut shadow =
+            Queue::open(dir.path().join("queue.json.dry-run").to_str().unwrap()).unwrap();
+        assert!(shadow.is_shadow());
+        let shadow_dir = dir.path().join("handover.dry-run");
+        fs::create_dir_all(&shadow_dir).unwrap();
+        fs::write(shadow_dir.join("muse.alive"), "fresh").unwrap();
+        write_test_handover(
+            dir.path(),
+            "handover.dry-run/run-a.json",
+            "run-a",
+            crate::handover::HANDOVER_STATE_REQUESTED,
+        );
+        let report = shadow.reclaim_stale(now, &dry(), &|_| 3600).unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = shadow.find("foo").unwrap();
+        assert!(entry.lock.is_some(), "preserved entry lost its lock");
+        assert_eq!(
+            entry.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("run-a"),
+            "preserved entry lost its dispatch intent"
+        );
+    }
+
+    #[test]
+    fn shadow_reclaim_preview_reads_derived_only_completed_handover() {
+        // A shadow spawn with no recorded handover path and a
+        // completed file only at the shadow derived path: the
+        // revoke preview derives in `handover.dry-run`, sees
+        // the finished file, and parks for collect. Deriving
+        // the live fallback instead reads Gone and clears the
+        // record without inspecting the shadow file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let now = now_unix();
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", now - 7200, &live())
+            .unwrap();
+        let mut spawn =
+            SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work/run-a");
+        spawn.handover_path = None;
+        q.record_spawn_for("foo", "", spawn, &live()).unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        std::fs::copy(&path, dir.path().join("queue.json.dry-run")).unwrap();
+        let mut shadow =
+            Queue::open(dir.path().join("queue.json.dry-run").to_str().unwrap()).unwrap();
+        assert!(shadow.is_shadow());
+        let shadow_derived = dir.path().join("handover.dry-run").join("run-a.json");
+        assert_eq!(
+            shadow.orphan_handover_paths_for("foo", "", "run-a", None),
+            vec![shadow_derived.to_string_lossy().into_owned()],
+            "shadow orphan paths must derive in the shadow namespace"
+        );
+        fs::create_dir_all(dir.path().join("handover.dry-run")).unwrap();
+        write_test_handover(
+            dir.path(),
+            "handover.dry-run/run-a.json",
+            "run-a",
+            crate::handover::HANDOVER_STATE_COMPLETED,
+        );
+        let report = shadow.reclaim_stale(now, &dry(), &|_| 3600).unwrap();
+        assert_eq!(report.requeued, 0);
+        let entry = shadow.find("foo").unwrap();
+        assert!(entry.lock.is_some(), "parked entry lost its lock");
+        assert!(
+            entry.spawn_record.is_some(),
+            "completed shadow handover cleared instead of parking for collect"
         );
     }
 

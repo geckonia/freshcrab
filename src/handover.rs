@@ -873,10 +873,14 @@ pub fn derived_container_name(run_id: &str) -> Option<String> {
     valid_run_id(run_id).then(|| format!("freshcrab-worker-{run_id}"))
 }
 
-/// The handover file derived from a run id under `data_dir`,
-/// or `None` when the id is not a valid component.
-pub fn derived_handover_path(data_dir: &Path, run_id: &str) -> Option<PathBuf> {
-    valid_run_id(run_id).then(|| data_dir.join("handover").join(format!("{run_id}.json")))
+/// The handover file derived from a run id in an already
+/// resolved handover directory, or `None` when the id is not
+/// a valid component. The directory names the namespace
+/// (`handover` live, `handover.dry-run` shadow), so a caller
+/// that resolved its namespace derives inside it instead of
+/// re-appending the live name.
+pub fn derived_handover_path_in(handover_dir: &Path, run_id: &str) -> Option<PathBuf> {
+    valid_run_id(run_id).then(|| handover_dir.join(format!("{run_id}.json")))
 }
 
 /// The Muse variant appendix in `worker/brief.md`: the variant
@@ -2079,9 +2083,21 @@ fn remove_run_worktree_target_skip(data_dir: &Path, run_id: &str) -> bool {
 /// resolves the same dir, so it removes the worktree the brief
 /// named even when the queue path is relative.
 pub(crate) fn handover_data_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
-    let dir = queue
-        .data_dir()
-        .map_err(|e| format!("cannot resolve queue data dir: {e}"))?;
+    absolute_queue_dir(
+        queue
+            .data_dir()
+            .map_err(|e| format!("cannot resolve queue data dir: {e}"))?,
+    )
+}
+
+/// Resolve a queue-derived directory to an absolute path:
+/// the one conversion the data dir and the namespace handover
+/// dir share, so a relative queue path and a `current_dir()`
+/// failure are handled in one place. A relative dir resolves
+/// against the current directory; a failure refuses instead
+/// of handing out a path another working directory would
+/// resolve elsewhere.
+pub(crate) fn absolute_queue_dir(dir: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
     if dir.is_absolute() {
         return Ok(dir);
     }
@@ -6054,7 +6070,7 @@ always `null`
         ] {
             assert!(!valid_run_id(bad), "{bad}");
             assert!(derived_container_name(bad).is_none());
-            assert!(derived_handover_path(Path::new("/data"), bad).is_none());
+            assert!(derived_handover_path_in(Path::new("/data/handover"), bad).is_none());
         }
     }
 
