@@ -609,6 +609,17 @@ ui_base_url: ""
 # per-submission branch subprojects (home:<user>:branches:<package>-<version>),
 # one per submission holding only that one package.
 home_project: ""
+
+# Intentional build cycles the build-cycle gate leg may let a
+# submission close: one entry per known cycle, naming every
+# member package comma-separated (a single name is a
+# self-cycle). Empty/absent pre-approves nothing. Malformed
+# or dead entries (duplicate member or entry, an entry
+# contained in another) fail config load. The leg judges the
+# target's standard/x86_64 cell only; other repositories and
+# architectures are not judged.
+#build_cycle_allowlist:
+#  - gcc, glibc
 ```
 
 Mount your copy over the default:

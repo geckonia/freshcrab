@@ -55,6 +55,7 @@
 //! never files inline. The submitter files it, after re-checking
 //! the gate stamp for the filing's exact tree.
 
+use crate::build_cycle::build_cycle_outcome;
 use crate::cve::changelog_names_cve;
 use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
@@ -1627,6 +1628,154 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
     }
 }
 
+/// The build-cycle gate outcome for one completed plan: the
+/// target project's solver-resolved build dependency graph
+/// (`standard`/`x86_64`, the judged cell) with the candidate's
+/// resolved dependencies substituted for the submitted package
+/// (`crate::build_cycle`). The candidate entry is read from the
+/// branch project under the repository the filing builds
+/// against: the specified repository for a maintenance filing,
+/// else the Factory-arm repositories a devel branch carries, in
+/// order — the first read that answers is the evidence, and no
+/// answering repository is Unknown, never an acyclic pass. A
+/// failed target-graph read is likewise Unknown. An auth
+/// failure on either read propagates: it aborts the run, it
+/// does not escalate one package. No branch project names no
+/// candidate evidence: Unknown. The judged cell is
+/// deliberately `standard`/`x86_64` only — other repositories
+/// and architectures are not judged and no claim is made over
+/// them (see `crate::build_cycle` for the bound and why).
+/// `allowlist` is the operator config's intentional cycles.
+fn build_cycle_gate_outcome(
+    gateway: &dyn ObsGateway,
+    plan: &UpdatePlan,
+    maintenance_target: Option<&MaintenanceTarget>,
+    branch_package: &str,
+    allowlist: &[Vec<String>],
+) -> Result<CheckOutcome, GeectlError> {
+    let Some(branch_project) = plan.branch_project.as_deref() else {
+        return Ok(CheckOutcome::Unknown {
+            reason: format!(
+                "no candidate project names build-cycle evidence for {}",
+                plan.package
+            ),
+        });
+    };
+    // The judged graphs: the target project, plus — for an OBS
+    // maintenance filing, whose release project is the `:Update`
+    // project — the base release project under it, so a cycle
+    // through base members is judged, not read as external
+    // leaves. Each graph judges separately; Fail dominates,
+    // then Unknown.
+    let (target_projects, candidate_repositories): (Vec<String>, Vec<String>) =
+        match maintenance_target {
+            Some(_) => {
+                let Some(release_project) = maintenance_release_project(&plan.target) else {
+                    return Ok(CheckOutcome::Unknown {
+                        reason: format!(
+                            "no release project names the build-cycle graph for {}",
+                            plan.package
+                        ),
+                    });
+                };
+                let specified = specified_repository(&release_project);
+                let mut projects = vec![release_project.clone()];
+                if let Some(base) = release_project.strip_suffix(":Update") {
+                    projects.push(base.to_string());
+                }
+                (projects, vec![specified])
+            }
+            None => (
+                vec![plan.target.obs_project()],
+                vec![
+                    "openSUSE_Factory".to_string(),
+                    "openSUSE_Tumbleweed".to_string(),
+                    "standard".to_string(),
+                ],
+            ),
+        };
+    let mut graphs = Vec::new();
+    for target_project in &target_projects {
+        match gateway.build_dependencies(target_project, "standard", "x86_64", None) {
+            Ok(graph) => graphs.push(graph),
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(e) => {
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!(
+                        "daemon build-cycle graph read failed for {target_project}: {e}"
+                    ),
+                });
+            }
+        }
+    }
+    let build_package = match maintenance_target {
+        Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
+        _ => branch_package,
+    };
+    let mut last_error = None;
+    for repository in &candidate_repositories {
+        match gateway.build_dependencies(branch_project, repository, "x86_64", Some(build_package))
+        {
+            Ok(entries) => {
+                let matching: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry.name == build_package)
+                    .collect();
+                let Some(entry) = matching.first() else {
+                    // No entry is not answering evidence (an empty
+                    // builddepinfo parses as an empty list): try
+                    // the next candidate repository.
+                    last_error = Some(GeectlError::new(
+                        ErrorKind::NotFound,
+                        format!(
+                            "candidate build dependencies in {branch_project}/{repository} name no {build_package}"
+                        ),
+                    ));
+                    continue;
+                };
+                if matching.len() > 1 {
+                    return Ok(CheckOutcome::Unknown {
+                        reason: format!(
+                            "candidate build dependencies in {branch_project}/{repository} list {build_package} {} times",
+                            matching.len()
+                        ),
+                    });
+                }
+                let aliases: Vec<String> = if build_package == plan.package {
+                    Vec::new()
+                } else {
+                    vec![build_package.to_string()]
+                };
+                let mut verdict = CheckOutcome::Pass;
+                for graph in &graphs {
+                    match build_cycle_outcome(
+                        graph,
+                        &plan.package,
+                        &entry.dependencies,
+                        &entry.subpackages,
+                        &aliases,
+                        allowlist,
+                    ) {
+                        fail @ CheckOutcome::Fail { .. } => return Ok(fail),
+                        unknown @ CheckOutcome::Unknown { .. } => verdict = unknown,
+                        _ => {}
+                    }
+                }
+                return Ok(verdict);
+            }
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Ok(CheckOutcome::Unknown {
+        reason: format!(
+            "daemon candidate build-dependency read failed for {}: {}",
+            plan.package,
+            last_error.map(|e| e.to_string()).unwrap_or_default()
+        ),
+    })
+}
+
 /// The filing target project the daemon gate's
 /// version-downgrade rule classifies by: the resolved changelog
 /// target's project when one exists; on the Gitea arm, which
@@ -2186,6 +2335,11 @@ pub struct Worker<'a> {
     /// under test support, an injected runner in forged-claim
     /// probes. Never the worker's attested step.
     spec_cleaner: &'a dyn SpecCleanerRunner,
+    /// The operator-configured intentional build cycles the
+    /// `build-cycle` gate leg allows to close
+    /// (`build_cycle_allowlist:` in config.yaml). Empty by
+    /// default: no cycle is pre-approved.
+    build_cycle_allowlist: Vec<Vec<String>>,
 }
 
 impl<'a> Worker<'a> {
@@ -2205,6 +2359,7 @@ impl<'a> Worker<'a> {
             spec_cleaner: &crate::test_support::CLEAN_SPEC_CLEANER,
             #[cfg(not(any(test, feature = "test-support")))]
             spec_cleaner: &crate::gates::SYSTEM_SPEC_CLEANER,
+            build_cycle_allowlist: Vec::new(),
         }
     }
 
@@ -2212,6 +2367,15 @@ impl<'a> Worker<'a> {
     /// existing `Worker::new` call sites don't change.
     pub fn with_spec_cleaner_runner(mut self, runner: &'a dyn SpecCleanerRunner) -> Self {
         self.spec_cleaner = runner;
+        self
+    }
+
+    /// Attach the operator-configured build-cycle allowlist: a
+    /// builder, so the existing `Worker::new` call sites don't
+    /// change. Production wiring passes the loaded config's
+    /// list; a worker without it pre-approves no cycle.
+    pub fn with_build_cycle_allowlist(mut self, allowlist: Vec<Vec<String>>) -> Self {
+        self.build_cycle_allowlist = allowlist;
         self
     }
 
@@ -3984,6 +4148,13 @@ impl<'a> Worker<'a> {
                 changelog,
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
+                build_cycle: build_cycle_gate_outcome(
+                    gateway,
+                    plan,
+                    maintenance_target,
+                    branch_package,
+                    &self.build_cycle_allowlist,
+                )?,
                 sibling_packages: &sibling_packages,
             },
             steps.adversarial_audit,
@@ -12979,6 +13150,261 @@ mod tests {
             cve_regression_test: None,
             dispatch_run_id: None,
         }
+    }
+
+    fn cycle_pkg(name: &str, deps: &[&str]) -> geectl::obs::PackageDeps {
+        geectl::obs::PackageDeps {
+            name: name.to_string(),
+            source: None,
+            dependencies: deps.iter().map(|dep| dep.to_string()).collect(),
+            subpackages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_cycle_gate_fails_a_closing_submission() {
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![cycle_pkg("foo", &["bar"])]),
+        );
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn build_cycle_gate_passes_an_allowlisted_intentional_cycle() {
+        // The operator config names the whole foo-bar cycle:
+        // closing it passes. Naming foo alone never masks bar.
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![cycle_pkg("foo", &["bar"])]),
+        );
+        let whole = vec![vec!["bar".to_string(), "foo".to_string()]];
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &whole).unwrap();
+        assert_eq!(outcome, CheckOutcome::Pass);
+        let partial = vec![vec!["foo".to_string()]];
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &partial).unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn build_cycle_gate_falls_back_past_a_repository_without_the_entry() {
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(Vec::new()),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Tumbleweed".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![cycle_pkg("foo", &[])]),
+        );
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).unwrap();
+        assert_eq!(outcome, CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn build_cycle_gate_propagates_auth_failure_and_defaults_pass() {
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected")),
+        );
+        assert!(build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).is_err());
+        // Unpinned fake evidence passes: an acyclic default graph
+        // and a dependency-free candidate entry.
+        let gateway = FakeObsGateway::new();
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).unwrap();
+        assert_eq!(outcome, CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn build_cycle_gate_fails_a_renamed_candidate_self_dependency() {
+        // The candidate entry is the renamed devel package; its
+        // self-dep token is that name, judged via the alias.
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("python-foo".to_string()),
+            ),
+            Ok(vec![cycle_pkg("python-foo", &["python-foo"])]),
+        );
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "python-foo", &[]).unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn build_cycle_gate_judges_the_maintenance_base_graph() {
+        // OBS maintenance: the Update graph alone is acyclic for
+        // foo; the base Leap graph carries bar -> foo, so the
+        // candidate dep on bar closes a cycle there.
+        let mut plan = factory_plan();
+        plan.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        let target = MaintenanceTarget::Gitea {
+            owner: "pool".to_string(),
+            repo: "foo".to_string(),
+            options: PrCreateOptions::new("me:foo-leap", "slfo-1.2", "foo").unwrap(),
+        };
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Leap:15.6".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Leap_15.6_Update".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![cycle_pkg("foo", &["bar"])]),
+        );
+        let outcome = build_cycle_gate_outcome(&gateway, &plan, Some(&target), "foo", &[]).unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn build_cycle_gate_propagates_candidate_auth_failure() {
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected")),
+        );
+        assert!(build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).is_err());
+    }
+
+    #[test]
+    fn build_cycle_gate_reads_the_dotted_obs_maintenance_entry() {
+        // OBS maintenance arm: the candidate entry is the dotted
+        // source package, judged as an alias of the submitted
+        // package — its self-dependency fails.
+        let mut plan = factory_plan();
+        plan.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        let payload = geectl::obs::MaintenanceIncidentPayload::new(
+            "home:scarabeus_iv",
+            &["foo.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Maintenance",
+            "foo update",
+        )
+        .unwrap();
+        let target = MaintenanceTarget::Obs(payload);
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Leap_15.6_Update".to_string(),
+                "x86_64".to_string(),
+                Some("foo.openSUSE_Leap_15.6_Update".to_string()),
+            ),
+            Ok(vec![cycle_pkg(
+                "foo.openSUSE_Leap_15.6_Update",
+                &["foo.openSUSE_Leap_15.6_Update"],
+            )]),
+        );
+        let outcome = build_cycle_gate_outcome(
+            &gateway,
+            &plan,
+            Some(&target),
+            "foo.openSUSE_Leap_15.6_Update",
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn build_cycle_gate_reads_the_plan_package_on_the_gitea_arm() {
+        // Gitea arm: the candidate entry is keyed by the plan
+        // package, not the (renamed) devel branch package.
+        let mut plan = factory_plan();
+        plan.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        let target = MaintenanceTarget::Gitea {
+            owner: "pool".to_string(),
+            repo: "foo".to_string(),
+            options: PrCreateOptions::new("me:foo-leap", "slfo-1.2", "foo").unwrap(),
+        };
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Leap_16.0".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![cycle_pkg("foo", &["foo"])]),
+        );
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &plan, Some(&target), "python-foo", &[]).unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
     }
 
     #[test]

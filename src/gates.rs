@@ -31,9 +31,18 @@
 //! (never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags` — plus two
-//! daemon-side checks, `branch-attestation` and
-//! `adversarial-audit`. Sixteen red-able checks in all.
+//! `spec-header`, `spec-comments`, `patch-tags` — plus three
+//! daemon-side checks, `branch-attestation`,
+//! `adversarial-audit` and `build-cycle` (the submission must
+//! not close a build dependency cycle in its target project;
+//! see `crate::build_cycle`). Seventeen red-able checks in
+//! all. The inventory is single-source: [`GateCheck::all`]
+//! is the list and [`GateCheck::red_able_count`] derives the
+//! count from it, so a leg landing after this one recounts
+//! by adding its variant and list entry — only the prose
+//! number here recounts by hand; the stamp-length and
+//! inventory expectations derive from the list, never a
+//! second hand-kept count.
 //! Four checks are absent from the inventory, and the inventory
 //! is pinned to the merged skill state: `changes-patches` is
 //! not a gate check — the patch-mention rule is rule V4
@@ -157,6 +166,9 @@ pub enum GateCheck {
     SpecComments,
     /// The patch tags are sound.
     PatchTags,
+    /// The submission closes no build dependency cycle in its
+    /// target project (`crate::build_cycle`).
+    BuildCycle,
     /// The parse surface (always rc 0, never red).
     ParseSurface,
     /// The changes range (a note, never red).
@@ -183,16 +195,25 @@ impl GateCheck {
             GateCheck::SpecHeader => "spec-header",
             GateCheck::SpecComments => "spec-comments",
             GateCheck::PatchTags => "patch-tags",
+            GateCheck::BuildCycle => "build-cycle",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
     }
 
-    /// True when the check can turn a run RED: the 16 checks. The
-    /// other two never redden a run — `parse-surface` always
-    /// passes, `changes-range` is a note only.
+    /// True when the check can turn a run RED. The other two
+    /// never redden a run — `parse-surface` always passes,
+    /// `changes-range` is a note only.
     pub fn is_red_able(&self) -> bool {
         !matches!(self, GateCheck::ParseSurface | GateCheck::ChangesRange)
+    }
+
+    /// How many checks can turn a run RED, derived from the
+    /// inventory itself: the one count every consumer reads,
+    /// so adding a leg recounts mechanically instead of
+    /// chasing hand-kept literals.
+    pub fn red_able_count() -> usize {
+        GateCheck::all().iter().filter(|c| c.is_red_able()).count()
     }
 
     /// The full check list, in the skill's (`gate.sh`) order:
@@ -219,6 +240,7 @@ impl GateCheck {
             GateCheck::SpecHeader,
             GateCheck::SpecComments,
             GateCheck::PatchTags,
+            GateCheck::BuildCycle,
         ]
     }
 }
@@ -373,7 +395,7 @@ impl GateRun {
             .filter(|result| result.check.is_red_able())
             .collect();
         // Exact-once coverage: a missing check duplicated over by
-        // another still counts to sixteen and proves nothing.
+        // another still counts to the inventory size and proves nothing.
         let covered = GateCheck::all()
             .iter()
             .filter(|check| check.is_red_able())
@@ -861,6 +883,11 @@ pub struct DaemonGateEvidence<'a> {
     /// The daemon-run pinned spec-cleaner outcome
     /// ([`spec_cleaner_outcome`]).
     pub spec_cleaner: CheckOutcome,
+    /// The daemon-judged build-cycle outcome
+    /// (`crate::build_cycle::build_cycle_outcome` over the
+    /// target graph and the candidate's resolved dependencies,
+    /// or Unknown when either read failed).
+    pub build_cycle: CheckOutcome,
     /// Filing source packages beyond the branch package this
     /// evidence binds (a multi-package maintenance payload):
     /// their source, download, spec-cleaner, changelog,
@@ -1483,6 +1510,7 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::SpecHeader, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::PatchTags, spec_cleaner),
+        GateOutcome::proven(GateCheck::BuildCycle, guard_siblings(evidence.build_cycle)),
     ]
 }
 
@@ -1793,6 +1821,7 @@ mod tests {
             changelog: CheckOutcome::Pass,
             build,
             spec_cleaner,
+            build_cycle: CheckOutcome::Pass,
             sibling_packages: &[],
         }
     }
@@ -1988,6 +2017,7 @@ mod tests {
                     | GateCheck::SpecCleaner
                     | GateCheck::ChangelogValidate
                     | GateCheck::BranchAttestation
+                    | GateCheck::BuildCycle
             ) {
                 match &result.outcome {
                     CheckOutcome::Unknown { reason } => assert!(
@@ -2730,7 +2760,7 @@ mod tests {
         );
         let stamp = entry.gate_stamp.as_ref().unwrap();
         assert_eq!(stamp.provenance, EvidenceProvenance::Attested);
-        assert_eq!(stamp.checks.len(), 16);
+        assert_eq!(stamp.checks.len(), GateCheck::red_able_count());
         assert!(
             stamp
                 .checks
@@ -3052,10 +3082,21 @@ mod tests {
     }
 
     #[test]
-    fn check_list_is_the_skills_sixteen_plus_two() {
+    fn check_list_inventory_recounts_mechanically() {
         let all = GateCheck::all();
-        assert_eq!(all.len(), 18);
-        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 16);
+        // The total derives from the inventory: the red-able
+        // checks plus the two non-red ones, no hand-kept
+        // literal — a new leg recounts by its list entry.
+        assert_eq!(all.len(), GateCheck::red_able_count() + 2);
+        assert_eq!(
+            all.iter().filter(|c| c.is_red_able()).count(),
+            GateCheck::red_able_count()
+        );
+        let mut names: Vec<&str> = all.iter().map(|c| c.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all.len());
+        assert!(GateCheck::BuildCycle.is_red_able());
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right

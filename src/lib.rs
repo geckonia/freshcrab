@@ -17,6 +17,7 @@
 pub mod api;
 pub mod api_dto;
 pub(crate) mod atomic;
+pub mod build_cycle;
 pub mod cleanup;
 // The clap Subcommand derive in cli generates a large unoptimized
 // stack frame; the enum shape is the CLI surface, not hand-written

@@ -20,7 +20,8 @@ use geectl::maintainership::Maintainership;
 use geectl::obs::{
     AddRepositoryOutcome, BuildResults, ChangeDevelPayload, DeletePayload, FiledRequest,
     HistoryEntry, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole,
-    Owner, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec, SrFiling, SrPayload,
+    Owner, PackageDeps, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec, SrFiling,
+    SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::BTreeMap;
@@ -393,6 +394,20 @@ pub trait ObsGateway {
     /// maintenance incident. A failed read is an error: the
     /// caller fails closed instead of filing unjudged.
     fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError>;
+    /// The solver-resolved build dependency graph of one
+    /// repository/arch cell (`_builddepinfo`, geectl's typed
+    /// `dependson` leaf): the whole table when `package` is
+    /// `None`, else that package's entry. The build-cycle gate
+    /// leg judges the target table with the candidate entry's
+    /// dependencies substituted. A failed read is an error:
+    /// the caller reads Unknown, never an acyclic graph.
+    fn build_dependencies(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: Option<&str>,
+    ) -> Result<Vec<PackageDeps>, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -1706,6 +1721,16 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 },
             )
         })
+    }
+
+    fn build_dependencies(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: Option<&str>,
+    ) -> Result<Vec<PackageDeps>, GeectlError> {
+        crate::error::guarded_geectl(|| self.obs.dependson(project, repository, arch, package))
     }
 
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
