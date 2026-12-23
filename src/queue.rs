@@ -4530,7 +4530,7 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
 /// duplicate is dropped with the duplicate instead of surviving
 /// onto the kept entry: the load migration runs after compaction
 /// and only moves intents that survived it. The action intent
-/// is first-wins; dispatch-intent orphan runs all carry (see
+/// names both writes; dispatch-intent orphan runs all carry (see
 /// below), because distinct runs are distinct possible orphans.
 fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     // Mode state unions toward safe, never toward live: a
@@ -34115,8 +34115,8 @@ third"
         // survives onto the kept entry instead of dropping with
         // the duplicate — whether the duplicate is the older
         // entry the newer one replaces, or the older entry the
-        // newer one keeps out. First-wins: an intent already on
-        // the kept entry stands.
+        // newer one keeps out. A second distinct intent is
+        // named beside the kept one, never discarded.
         let older_with_intent = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"1000","updated_at":"1000","lock":{"locked_by":"worker-1","locked_at":"1000","last_progress_at":"1000","action_intent":"file SR 1401757 for foo"}}"#;
         let newer_without = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"2000","updated_at":"2000"}"#;
         // The duplicate is the older entry, replaced by the newer.
@@ -34143,7 +34143,7 @@ third"
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
-        // An intent already on the kept entry stands (first-wins).
+        // Both intents stand: the kept record names both writes.
         let newer_with_intent = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"2000","updated_at":"2000","action_intent":"file SR 1401758 for foo"}"#;
         let path = tmp_path();
         fs::write(&path, format!("[{newer_with_intent},{older_with_intent}]")).unwrap();
@@ -34151,7 +34151,7 @@ third"
         assert_eq!(q.entries.len(), 1);
         assert_eq!(
             q.find("foo").unwrap().action_intent.as_deref(),
-            Some("file SR 1401758 for foo")
+            Some("file SR 1401758 for foo; also unreconciled: file SR 1401757 for foo")
         );
         drop(q);
         let _ = fs::remove_file(&path);
