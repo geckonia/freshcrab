@@ -6650,6 +6650,20 @@ impl EntryIndex {
     }
 }
 
+/// One pending entry's dispatch-scan decision. `Skipped` is a
+/// rejection on in-memory classification alone, before any
+/// scope read: it spends no evaluation bound and does not
+/// advance the scan cursor, so a classification-rejected
+/// prefix cannot starve an eligible entry behind it.
+/// `Ineligible` paid the scope evaluation and counts toward
+/// the bound like `Eligible`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingScan {
+    Eligible,
+    Ineligible,
+    Skipped,
+}
+
 impl Queue {
     pub(crate) fn report_progress(&self) {
         if let Some(report) = &self.on_progress {
@@ -10743,8 +10757,14 @@ impl Queue {
         urgent_cap: usize,
         eligible: impl Fn(&QueueEntry) -> bool,
     ) -> Vec<&QueueEntry> {
-        self.pending_matching_bounded(config, now, urgent_cap, usize::MAX, usize::MAX, eligible)
-            .0
+        self.pending_matching_bounded(config, now, urgent_cap, usize::MAX, usize::MAX, |entry| {
+            if eligible(entry) {
+                PendingScan::Eligible
+            } else {
+                PendingScan::Ineligible
+            }
+        })
+        .0
     }
 
     /// `pending_matching` with a bound on eligibility
@@ -10756,7 +10776,11 @@ impl Queue {
     /// eligible entries. Returns the eligible entries in scan
     /// order and the last Routine package evaluated, so the
     /// caller can advance the scan cursor past an ineligible
-    /// prefix instead of re-evaluating it every cycle.
+    /// prefix instead of re-evaluating it every cycle. A
+    /// `PendingScan::Skipped` decision is not an evaluation:
+    /// it spends no bound and sets no cursor, so entries the
+    /// caller rejects on classification alone never shut an
+    /// eligible entry behind them out of the scan.
     pub(crate) fn pending_matching_bounded(
         &self,
         config: &crate::config::Config,
@@ -10764,7 +10788,7 @@ impl Queue {
         urgent_cap: usize,
         max_evaluated: usize,
         max_eligible: usize,
-        eligible: impl Fn(&QueueEntry) -> bool,
+        eligible: impl Fn(&QueueEntry) -> PendingScan,
     ) -> (Vec<&QueueEntry>, Option<String>) {
         // A zero cap would invert urgency: every urgent entry
         // would trail Routine (see the split below). The
@@ -10811,9 +10835,13 @@ impl Queue {
                 urgent_tail.push(entry);
                 break;
             }
-            evaluated += 1;
-            if eligible(entry) {
-                urgent_head.push(entry);
+            match eligible(entry) {
+                PendingScan::Eligible => {
+                    evaluated += 1;
+                    urgent_head.push(entry);
+                }
+                PendingScan::Ineligible => evaluated += 1,
+                PendingScan::Skipped => {}
             }
         }
         // Rotated Routine tail next.
@@ -10823,10 +10851,17 @@ impl Queue {
             {
                 break;
             }
-            evaluated += 1;
-            last_routine = Some(entry.package.clone());
-            if eligible(entry) {
-                routine_eligible.push(entry);
+            match eligible(entry) {
+                PendingScan::Eligible => {
+                    evaluated += 1;
+                    last_routine = Some(entry.package.clone());
+                    routine_eligible.push(entry);
+                }
+                PendingScan::Ineligible => {
+                    evaluated += 1;
+                    last_routine = Some(entry.package.clone());
+                }
+                PendingScan::Skipped => {}
             }
         }
         // Remaining urgent entries trail the Routine tail.
@@ -10839,9 +10874,13 @@ impl Queue {
             {
                 break;
             }
-            evaluated += 1;
-            if eligible(entry) {
-                tail_eligible.push(entry);
+            match eligible(entry) {
+                PendingScan::Eligible => {
+                    evaluated += 1;
+                    tail_eligible.push(entry);
+                }
+                PendingScan::Ineligible => evaluated += 1,
+                PendingScan::Skipped => {}
             }
         }
         let mut result = urgent_head;
@@ -12008,6 +12047,10 @@ impl Queue {
             && crate::worker_broker::in_flight(&spawn.run_id)
             && !crate::worker_broker::abandon(&spawn.run_id)
         {
+            // The record stands for the retry, but egress
+            // cuts now, like the post-take deferral below:
+            // cutting egress never waits on the quiesce.
+            crate::worker_egress::abandon(&spawn.run_id);
             return Ok(SpawnTake::BrokerBusy(spawn.run_id.clone()));
         }
         let Some(mut spawn) = entry.spawn_record.take() else {
@@ -15523,6 +15566,9 @@ impl Queue {
             && crate::worker_broker::in_flight(run_id)
             && !crate::worker_broker::abandon(run_id)
         {
+            // Resolution is confirmed, so egress cuts even
+            // though the intent stands for the quiesce retry.
+            crate::worker_egress::abandon(run_id);
             eprintln!(
                 "broker operation for run {run_id} still in flight; keeping its dispatch intent"
             );
@@ -15548,7 +15594,12 @@ impl Queue {
         // The broker/log abandon is a live external action: a
         // shadow clear updates only the preview record.
         if !stands && dry_run.live() && !self.shadow {
-            if !crate::worker_broker::abandon(run_id) {
+            let broker_quiesced = crate::worker_broker::abandon(run_id);
+            // Egress cuts either way, like the pre-quiesce
+            // return above; only the log receiver waits for
+            // the quiesce.
+            crate::worker_egress::abandon(run_id);
+            if !broker_quiesced {
                 // Unconfirmed: restore the intent record and
                 // keep the log receiver, so the retry
                 // resolves the same run instead of clearing
@@ -15561,7 +15612,6 @@ impl Queue {
                 }
                 return;
             }
-            crate::worker_egress::abandon(run_id);
             crate::worker_log::abandon(run_id);
         }
     }
@@ -33078,9 +33128,24 @@ third"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let egress_tmp = crate::test_support::test_tempdir().unwrap();
+        let egress = crate::worker_egress::serve(
+            egress_tmp.path(),
+            busy_run,
+            crate::worker_egress::parse_allowlist(&["api.example.com".to_string()]).unwrap(),
+            "token".to_string(),
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        crate::worker_egress::register(busy_run, &egress);
+        assert!(crate::worker_egress::registered(busy_run));
         let report = q
             .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
             .expect("busy broker must defer, not abort reclaim");
+        assert!(
+            !crate::worker_egress::registered(busy_run),
+            "egress not cut on busy-broker reclaim deferral"
+        );
         assert_eq!(report.requeued, 1, "only the ready entry counts requeued");
         assert!(
             q.find("foo").unwrap().spawn_record.is_some(),
@@ -33093,6 +33158,66 @@ third"
         assert!(caller.join().unwrap().is_ok());
         assert!(crate::worker_broker::abandon(busy_run));
         handle.stop();
+        egress.stop();
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clear_resolved_intent_busy_broker_cuts_egress_and_keeps_intent() {
+        // Reclaim resolution is confirmed (container gone,
+        // revoke resolved) but a broker operation is still in
+        // flight: the intent stands for the retry and the
+        // egress proxy stops anyway — cutting egress never
+        // waits on the broker quiesce.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        let busy_run = "busy-resolved-intent-run-1";
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(busy_run, "1000"));
+        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let (handle, socket, token, started, release) =
+            crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
+        let caller = std::thread::spawn(move || {
+            crate::worker_broker::call_at(&socket, token, &crate::worker_broker::BrokerOp::Branch)
+        });
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "slow broker operation never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let egress_tmp = crate::test_support::test_tempdir().unwrap();
+        let egress = crate::worker_egress::serve(
+            egress_tmp.path(),
+            busy_run,
+            crate::worker_egress::parse_allowlist(&["api.example.com".to_string()]).unwrap(),
+            "token".to_string(),
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        crate::worker_egress::register(busy_run, &egress);
+        assert!(crate::worker_egress::registered(busy_run));
+        q.clear_resolved_dispatch_intent_run_for("foo", "", busy_run, &live());
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .dispatch_intents()
+                .iter()
+                .any(|intent| intent.run_id == busy_run),
+            "busy entry intent stands"
+        );
+        assert!(
+            !crate::worker_egress::registered(busy_run),
+            "egress not cut on busy-broker resolved-intent clear"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(caller.join().unwrap().is_ok());
+        assert!(crate::worker_broker::abandon(busy_run));
+        handle.stop();
+        egress.stop();
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -41070,7 +41195,11 @@ third"
         let calls = std::cell::Cell::new(0usize);
         let (batch, last) = q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| {
             calls.set(calls.get() + 1);
-            entry.package == "eee"
+            if entry.package == "eee" {
+                PendingScan::Eligible
+            } else {
+                PendingScan::Ineligible
+            }
         });
         assert!(batch.is_empty());
         assert_eq!(calls.get(), 2);
@@ -41078,14 +41207,39 @@ third"
         // Advancing the cursor past the evaluated prefix lets
         // the next scan reach the eligible tail.
         q.set_scan_cursor(last);
-        let (batch, _) =
-            q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| entry.package == "eee");
+        let (batch, _) = q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| {
+            if entry.package == "eee" {
+                PendingScan::Eligible
+            } else {
+                PendingScan::Ineligible
+            }
+        });
         assert!(batch.is_empty());
         q.set_scan_cursor(Some("ddd".to_string()));
-        let (batch, _) =
-            q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| entry.package == "eee");
+        let (batch, _) = q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| {
+            if entry.package == "eee" {
+                PendingScan::Eligible
+            } else {
+                PendingScan::Ineligible
+            }
+        });
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].package, "eee");
+        // Classification-skipped entries spend no evaluation:
+        // a skipped prefix longer than the bound still reaches
+        // the eligible tail, and the cursor names only the
+        // evaluated entry.
+        q.set_scan_cursor(None);
+        let (batch, last) = q.pending_matching_bounded(&config, 0, 1, 1, 1, |entry| {
+            if entry.package == "eee" {
+                PendingScan::Eligible
+            } else {
+                PendingScan::Skipped
+            }
+        });
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].package, "eee");
+        assert_eq!(last.as_deref(), Some("eee"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
