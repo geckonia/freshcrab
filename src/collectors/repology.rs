@@ -163,11 +163,15 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
         .iter()
         .filter(|p| RELEASE_STATUSES.contains(&p.status.as_str()))
         .collect();
-    for (tier, stable_only) in [
-        (&newest, true),
-        (&release, true),
-        (&newest, false),
-        (&release, false),
+    // The third tuple element names the tier kind explicitly:
+    // only `newest` tiers can self-confirm. Deriving that from
+    // the tier vector's address would silently disable
+    // multi-source confirmation if a tier were ever copied.
+    for (tier, stable_only, is_newest) in [
+        (&newest, true, true),
+        (&release, true, false),
+        (&newest, false, true),
+        (&release, false, false),
     ] {
         let entries: Vec<&RepologyPackage> = tier
             .iter()
@@ -189,7 +193,7 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
         // `Debian` and `debian` are one repo, not two sources.
         // Only the `newest` tiers can be multi-source; a release
         // fallback candidate never self-confirms.
-        let multi_source = std::ptr::eq(tier, &newest) && {
+        let multi_source = is_newest && {
             let repos: std::collections::HashSet<String> = entries
                 .iter()
                 .filter(|p| versions_equal(&p.version, &best))
@@ -211,13 +215,17 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
 /// An empty version is not a version: it is skipped, like the
 /// other collectors map an empty best to None — an all-empty
 /// newest must never confirm as a self-confirming empty
-/// candidate that shadows real candidates.
+/// candidate that shadows real candidates. Spellings of one
+/// release keep the higher RPM ordering (`2.0.0` over `2.0`);
+/// a compare-equal spelling breaks the tie lexicographically,
+/// the same selection the dump aggregation makes, so the
+/// retained spelling never depends on entry order.
 fn max_version(packages: &[&RepologyPackage]) -> Option<String> {
     packages
         .iter()
         .map(|p| p.version.as_str())
         .filter(|version| !version.is_empty())
-        .max_by(|a, b| compare_versions(a, b))
+        .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
         .map(str::to_string)
 }
 

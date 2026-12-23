@@ -82,7 +82,7 @@ line (the same signal is also on stderr).
 
 | Field | Meaning |
 | --- | --- |
-| `verdict` | `complete` when every source answered for every package; `partial` when a source was lost or a package was determined by no source. |
+| `verdict` | `complete` when every source answered for every package; `partial` when a source was lost, a package was determined by no source, or the sweep was paused before anything was checked (zero checked, no lost or undetermined sources). |
 | `checked` | How many packages the sweep checked. |
 | `failed` | Packages the sweep errored on before probing any source — a spec read that failed outright. A package here was not checked at all. A queue write failure is not per-package: it rides the envelope's separate `save_failed` flag. |
 | `lost_sources` | Collectors that failed for at least one package (`repology`, `anitya`, `pypi`, …). One lost source does not fail the whole sweep: the other collectors still answer. |
