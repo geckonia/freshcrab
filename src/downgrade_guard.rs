@@ -11,9 +11,16 @@
 //! Semantics (see [`crate::version::SpecEvr`] for the EVR
 //! reading itself): every submitted spec is matched against
 //! its base counterpart by file name first, then by the
-//! spec's own `Name:` tag, so a renamed spec still compares.
-//! A submitted spec with no counterpart is new and carries
-//! no downgrade; when no submitted spec matches any base
+//! spec's own `Name:` tag, so a renamed spec still compares;
+//! a file match whose `Name:` matches a different base spec
+//! is ambiguous identity, never the file match alone. An
+//! unmatched submitted spec is genuinely new only when its
+//! own identity parses and every base identity parses —
+//! otherwise it can be a renamed base spec carrying a
+//! downgrade beside a matched spec, and reads Unknown. The
+//! mirror holds for a disappearing base spec: it is simply
+//! removed only when its identity and every submitted
+//! identity parse. When no submitted spec matches any base
 //! spec at all, the comparison never ran and reads Unknown
 //! — a rename must never hide a downgrade. A malformed or
 //! missing deciding input (epoch, version, or the release
@@ -83,32 +90,71 @@ pub fn judge_evr_downgrade(
             .push("the base set carries no .spec file, so no EVR comparison ran".to_string());
         return judgement;
     }
+    // Identity per spec, read once: `None` is an identity
+    // this guard cannot establish (absent, empty, guarded,
+    // duplicated, or malformed Name:), never a name that
+    // simply matches nothing.
+    let new_names: Vec<Option<String>> = new_specs
+        .iter()
+        .map(|(_, text)| parse_spec_name(text))
+        .collect();
+    let base_names: Vec<Option<String>> = base_specs
+        .iter()
+        .map(|(_, text)| parse_spec_name(text))
+        .collect();
     let mut matched_any = false;
-    for (new_file, new_text) in &new_specs {
+    let mut matched_base = vec![false; base_specs.len()];
+    let mut unmatched_new: Vec<usize> = Vec::new();
+    for (new_index, (new_file, new_text)) in new_specs.iter().enumerate() {
         // The base counterpart by file name first, then by
         // the spec's own Name: tag. Two counterparts either
         // way is ambiguous: which base EVR the submission
-        // replaces is not guessed.
-        let by_file: Vec<&(String, String)> = base_specs
+        // replaces is not guessed. A file match whose Name:
+        // matches a different base spec is ambiguous the
+        // same way: the name identity and the file identity
+        // name different packages.
+        let by_file: Vec<usize> = base_specs
             .iter()
-            .copied()
-            .filter(|(base_file, _)| base_file.eq_ignore_ascii_case(new_file))
+            .enumerate()
+            .filter(|(_, (base_file, _))| base_file.eq_ignore_ascii_case(new_file))
+            .map(|(index, _)| index)
             .collect();
-        let counterparts = if !by_file.is_empty() {
-            by_file
-        } else if let Some(name) = parse_spec_name(new_text) {
-            base_specs
+        let by_name: Vec<usize> = match &new_names[new_index] {
+            Some(name) => base_names
                 .iter()
-                .copied()
-                .filter(|(_, base_text)| parse_spec_name(base_text).as_deref() == Some(&name))
-                .collect()
+                .enumerate()
+                .filter(|(_, base_name)| base_name.as_deref() == Some(name.as_str()))
+                .map(|(index, _)| index)
+                .collect(),
+            None => Vec::new(),
+        };
+        let counterparts = if by_file.is_empty() {
+            by_name
+        } else if by_name.is_empty() || by_name == by_file {
+            by_file
         } else {
-            Vec::new()
+            for index in by_file.iter().chain(by_name.iter()) {
+                matched_base[*index] = true;
+            }
+            matched_any = true;
+            judgement.unknowns.push(format!(
+                "{new_file}: its file name and its Name: tag match different base specs, so the EVR comparison is ambiguous"
+            ));
+            continue;
         };
         let base = match counterparts.as_slice() {
-            [] => continue,
-            [base] => *base,
+            [] => {
+                unmatched_new.push(new_index);
+                continue;
+            }
+            [index] => {
+                matched_base[*index] = true;
+                base_specs[*index]
+            }
             many => {
+                for index in many {
+                    matched_base[*index] = true;
+                }
                 matched_any = true;
                 judgement.unknowns.push(format!(
                     "{new_file}: {} base specs match it, so the EVR comparison is ambiguous",
@@ -162,6 +208,40 @@ pub fn judge_evr_downgrade(
             "no shared spec between the submitted and base sets — the specs were renamed, so no EVR comparison ran"
                 .to_string(),
         );
+        return judgement;
+    }
+    // An unmatched submitted spec beside a matched one is
+    // genuinely new only when its identity parses and every
+    // base identity parses: with an unreadable identity on
+    // either side it can be a renamed base spec, and a
+    // rename must never hide a downgrade beside the match.
+    let mut unmatched_unknown = false;
+    for index in unmatched_new {
+        if new_names[index].is_none() || base_names.iter().any(Option::is_none) {
+            unmatched_unknown = true;
+            judgement.unknowns.push(format!(
+                "{}: no base spec matches it and a spec identity cannot be read, so it cannot be established as a genuinely new spec",
+                new_specs[index].0
+            ));
+        }
+    }
+    // The mirror: a disappearing base spec is simply removed
+    // only when its identity and every submitted identity
+    // parse, so an unreadable identity cannot hide which
+    // package went away beside a matched spec. When an
+    // unmatched submitted spec already reported the same
+    // identity gap, it is not reported twice.
+    for (index, (base_file, _)) in base_specs.iter().enumerate() {
+        if unmatched_unknown {
+            break;
+        }
+        if !matched_base[index]
+            && (base_names[index].is_none() || new_names.iter().any(Option::is_none))
+        {
+            judgement.unknowns.push(format!(
+                "{base_file}: no submitted spec matches it and a spec identity cannot be read, so it cannot be established as simply removed"
+            ));
+        }
     }
     judgement
 }
@@ -339,5 +419,101 @@ mod tests {
         let base = pair("foo.spec", spec("foo", None, "1.0", Some("0")));
         let judgement = judge_evr_downgrade(&new, Some(&base));
         assert!(judgement.is_pass(), "{judgement:?}");
+    }
+
+    #[test]
+    fn unmatched_spec_with_unreadable_identity_is_unknown_beside_a_match() {
+        // A renamed spec whose Name: cannot be read beside a
+        // matched spec must not pass as genuinely new: it can
+        // carry the disappearing base spec's downgrade.
+        let base = vec![
+            ("foo.spec".to_string(), spec("foo", None, "1.0", Some("0"))),
+            ("bar.spec".to_string(), spec("bar", None, "2.0", Some("0"))),
+        ];
+        for unreadable in [
+            // Guarded Name:.
+            "%if 1\nName: bar\n%endif\nVersion: 1.0\nRelease: 0\n".to_string(),
+            // Empty Name:.
+            "Name:\nVersion: 1.0\nRelease: 0\n".to_string(),
+            // Duplicated Name:.
+            "Name: bar\nName: bar\nVersion: 1.0\nRelease: 0\n".to_string(),
+            // Absent Name:.
+            "Version: 1.0\nRelease: 0\n".to_string(),
+        ] {
+            let new = vec![
+                ("foo.spec".to_string(), spec("foo", None, "2.0", Some("0"))),
+                ("baz.spec".to_string(), unreadable),
+            ];
+            let judgement = judge_evr_downgrade(&new, Some(&base));
+            assert!(judgement.downgrades.is_empty(), "{judgement:?}");
+            assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
+        }
+        // Mirror: the disappearing base spec's identity is
+        // unreadable, so a readable unmatched submitted spec
+        // cannot be established as genuinely new.
+        let base_unreadable = vec![
+            ("foo.spec".to_string(), spec("foo", None, "1.0", Some("0"))),
+            (
+                "bar.spec".to_string(),
+                "%if 1\nName: bar\n%endif\nVersion: 2.0\nRelease: 0\n".to_string(),
+            ),
+        ];
+        let new = vec![
+            ("foo.spec".to_string(), spec("foo", None, "2.0", Some("0"))),
+            ("baz.spec".to_string(), spec("baz", None, "1.0", Some("0"))),
+        ];
+        let judgement = judge_evr_downgrade(&new, Some(&base_unreadable));
+        assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
+        // A disappearing base spec with unreadable identity
+        // beside a matched spec is unknown even with no
+        // unmatched submitted spec.
+        let new = pair("foo.spec", spec("foo", None, "2.0", Some("0")));
+        let judgement = judge_evr_downgrade(&new, Some(&base_unreadable));
+        assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
+        // Mirror: a readable disappearing base spec beside a
+        // matched submitted spec whose identity is unreadable
+        // cannot be established as simply removed.
+        let new = pair(
+            "foo.spec",
+            "%if 1\nName: foo\n%endif\nVersion: 2.0\nRelease: 0\n".to_string(),
+        );
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
+        // A genuinely new spec does not rescue a readable
+        // disappearing base spec beside a matched submitted
+        // spec whose identity is unreadable.
+        let new = vec![
+            (
+                "foo.spec".to_string(),
+                "%if 1\nName: foo\n%endif\nVersion: 2.0\nRelease: 0\n".to_string(),
+            ),
+            ("baz.spec".to_string(), spec("baz", None, "1.0", Some("0"))),
+        ];
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
+        // Genuinely new beside a matched spec, with a readable
+        // disappearing base spec: every identity parses and
+        // no name matches, so this still passes.
+        let new = vec![
+            ("foo.spec".to_string(), spec("foo", None, "2.0", Some("0"))),
+            ("baz.spec".to_string(), spec("baz", None, "1.0", Some("0"))),
+        ];
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert!(judgement.is_pass(), "{judgement:?}");
+    }
+
+    #[test]
+    fn name_matching_a_different_base_than_the_file_is_unknown() {
+        // The submitted file matches one base spec while its
+        // Name: matches another, disappearing one: which EVR
+        // it replaces is ambiguous, never the file match alone.
+        let base = vec![
+            ("foo.spec".to_string(), spec("foo", None, "1.0", Some("0"))),
+            ("bar.spec".to_string(), spec("bar", None, "9.0", Some("0"))),
+        ];
+        let new = pair("foo.spec", spec("bar", None, "2.0", Some("0")));
+        let judgement = judge_evr_downgrade(&new, Some(&base));
+        assert!(judgement.downgrades.is_empty(), "{judgement:?}");
+        assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
     }
 }
