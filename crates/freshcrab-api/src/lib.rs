@@ -197,6 +197,7 @@ mod tests {
                     "default".to_string(),
                     "github.com".to_string(),
                 ])),
+                stale: false,
                 warning: None,
             },
             efficiency_metrics: EfficiencyMetricsDto {
@@ -330,6 +331,9 @@ mod tests {
             .remove("mutation_token_configured");
         let back: StateDto = serde_json::from_value(json).expect("omitted flag decodes");
         assert!(!back.mutation_token_configured);
+        // An omitted stale flag (a current scan omits it)
+        // decodes as current, never stale.
+        assert!(!back.instances.stale);
         let mut view_json = serde_json::to_value(entry_view()).expect("serialize");
         view_json.as_object_mut().unwrap().remove("decision");
         let view: EntryViewDto =
@@ -342,6 +346,7 @@ mod tests {
         let mut state = state();
         state.instances = InstancesDto {
             present: None,
+            stale: false,
             warning: Some("instance scan unavailable".to_string()),
         };
         state.config_view.config_error = Some("bad yaml".to_string());
@@ -357,6 +362,16 @@ mod tests {
         state.budget.degraded = Some("ledger save failed".to_string());
         assert_eq!(round_trip(&state), state);
         assert_eq!(round_trip(&view), view);
+        // Stale is its own state: last-good data present, no
+        // unavailable warning, and the flag rides the wire.
+        state.instances = InstancesDto {
+            present: Some(BTreeSet::from(["default".to_string()])),
+            stale: true,
+            warning: None,
+        };
+        let json = serde_json::to_value(&state).expect("serialize");
+        assert_eq!(json["instances"]["stale"], true);
+        assert_eq!(round_trip(&state), state);
     }
 
     #[test]

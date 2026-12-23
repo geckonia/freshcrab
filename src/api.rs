@@ -740,46 +740,100 @@ fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue
     });
 }
 
+/// The identity of a config file at one stat: mtime and size,
+/// plus inode and ctime on Unix. Mtime alone misses a rewrite
+/// inside one timestamp tick and a same-mtime replacement; size
+/// catches the first, inode/ctime the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    /// The stamp of the file at `path`, `None` when it cannot
+    /// be stat-ed (missing or unreadable).
+    fn of(path: &std::path::Path) -> Option<FileStamp> {
+        let metadata = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let (inode, ctime, ctime_nsec) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+        };
+        Some(FileStamp {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            inode,
+            #[cfg(unix)]
+            ctime,
+            #[cfg(unix)]
+            ctime_nsec,
+        })
+    }
+
+    /// A synthetic stamp for tests pinning the cache key.
+    #[cfg(test)]
+    fn synthetic(modified: SystemTime, len: u64) -> FileStamp {
+        FileStamp {
+            modified: Some(modified),
+            len,
+            #[cfg(unix)]
+            inode: 0,
+            #[cfg(unix)]
+            ctime: 0,
+            #[cfg(unix)]
+            ctime_nsec: 0,
+        }
+    }
+}
+
 /// The shared reload discipline for the per-request caches: the
-/// mtime at the last good load and the last load failure. A reload
-/// runs only when the file changed since the last load; a
-/// missing/unreadable file has no mtime and reloads on every
+/// file stamp at the last good load and the last load failure. A
+/// reload runs only when the file changed since the last load; a
+/// missing/unreadable file has no stamp and reloads on every
 /// request, with the failure logged once per distinct error
 /// instead of once per request. The gate is the mechanics only:
 /// what a cache serves on failure is its own policy.
 #[derive(Default)]
 pub(crate) struct ReloadGate {
-    mtime: Option<SystemTime>,
+    stamp: Option<FileStamp>,
     last_error: Option<String>,
 }
 
 impl ReloadGate {
-    /// True when `current` is a different mtime from the last good
-    /// load, or when either side has no mtime to compare: without
-    /// a mtime the file cannot be proven unchanged, so the caller
-    /// reloads.
-    fn stale(&self, current: Option<SystemTime>) -> bool {
-        match (current, self.mtime) {
+    /// True when `current` is a different stamp from the last
+    /// good load, or when either side has no stamp to compare:
+    /// without a stamp the file cannot be proven unchanged, so
+    /// the caller reloads.
+    fn stale(&self, current: Option<FileStamp>) -> bool {
+        match (current, self.stamp) {
             (Some(current), Some(last)) => current != last,
             _ => true,
         }
     }
 
-    /// True when `current` matches the mtime of the last good
+    /// True when `current` matches the stamp of the last good
     /// load exactly, including both missing: a successful load
-    /// with no mtime (a missing config file, the default config)
+    /// with no stamp (a missing config file, the default config)
     /// caches like any other unchanged file. The scan cache uses
     /// this; `stale` treats unknown as changed, which is right
     /// for the config failure path but would rescan a
     /// missing-config scan on every request.
-    fn unchanged(&self, current: Option<SystemTime>) -> bool {
-        self.mtime == current
+    fn unchanged(&self, current: Option<FileStamp>) -> bool {
+        self.stamp == current
     }
 
-    /// Record a good load at `mtime`: the gate stops reloading
+    /// Record a good load at `stamp`: the gate stops reloading
     /// until the file changes, and forgets the last failure.
-    fn note_success(&mut self, mtime: Option<SystemTime>) {
-        self.mtime = mtime;
+    fn note_success(&mut self, stamp: Option<FileStamp>) {
+        self.stamp = stamp;
         self.last_error = None;
     }
 
@@ -844,10 +898,8 @@ impl ConfigCache {
     /// loaded, and a cached live config must not serve live
     /// after that.
     pub(crate) fn reload_if_stale(&mut self, path: &str, config: &mut Config) {
-        let mtime = std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        if !self.gate.stale(mtime) {
+        let stamp = FileStamp::of(std::path::Path::new(path));
+        if !self.gate.stale(stamp) {
             self.mode_boundary.enforce(config);
             return;
         }
@@ -855,7 +907,7 @@ impl ConfigCache {
             Ok(mut reloaded) => {
                 self.mode_boundary.clamp_reload(&mut reloaded);
                 *config = reloaded;
-                self.gate.note_success(mtime);
+                self.gate.note_success(stamp);
                 self.config_error = None;
             }
             Err(e) => {
@@ -878,16 +930,21 @@ impl ConfigCache {
 
 /// The per-request instance-scan cache: a reload gate plus the
 /// last scan. The scan runs only when the geectl config file
-/// changed since the last scan; the mtime is compared by equality,
-/// so a missing config file (no mtime, default config) caches like
-/// any other unchanged file, while a file appearing later still
-/// rescans. Last-good on failure: a failed rescan keeps serving
-/// the last scan and rescans on the next request, with the failure
-/// logged once per distinct error instead of once per request,
-/// and a request before any good scan renders the warning.
-/// The scan also reads credentials from the process environment,
-/// which does not change mid-process; the file mtime is what the
-/// cache keys on.
+/// changed since the last scan; the file stamp is compared by
+/// equality, so a missing config file (no stamp, default config)
+/// caches like any other unchanged file, while a file appearing
+/// later still rescans. Last-good on failure: a failed rescan
+/// keeps serving the last scan and rescans on the next request,
+/// with the failure logged once per distinct error instead of
+/// once per request and marked stale (`is_stale`) so the
+/// served scan is never silently stale — the raw error stays
+/// in that log, never on the wire; a file reverting to the
+/// cached stamp (appeared, failed, removed again) clears the
+/// stale mark without a rescan, as the served scan is
+/// current again. A request before any good scan renders the
+/// unavailable warning. The scan also reads
+/// credentials from the process environment, which does not
+/// change mid-process; the file stamp is what the cache keys on.
 #[derive(Default)]
 pub struct ScanCache {
     gate: ReloadGate,
@@ -899,27 +956,38 @@ impl ScanCache {
     /// config file is unchanged since the last scan, a fresh scan
     /// otherwise.
     pub fn current(&mut self) -> Option<Arc<InstanceScan>> {
-        let mtime = geectl_config::config_path()
+        let stamp = geectl_config::config_path()
             .ok()
-            .and_then(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok());
-        self.current_with(mtime)
+            .and_then(|path| FileStamp::of(&path));
+        self.current_with(stamp)
     }
 
-    /// The scan for a given geectl config mtime, so tests pin the
+    /// Whether the served scan is stale: the last rescan
+    /// failed and the last good scan is still serving, so the
+    /// instances shown may lag the config on disk. False
+    /// while the served scan is current, and before any good
+    /// scan (the unavailable warning covers that case). The
+    /// rescan error itself is logged where it failed, never
+    /// served: stale data is not an unavailable scan.
+    pub fn is_stale(&self) -> bool {
+        self.scan.is_some() && self.gate.last_error.is_some()
+    }
+
+    /// The scan for a given geectl config stamp, so tests pin the
     /// caching without touching the real config file.
-    fn current_with(&mut self, mtime: Option<SystemTime>) -> Option<Arc<InstanceScan>> {
+    fn current_with(&mut self, stamp: Option<FileStamp>) -> Option<Arc<InstanceScan>> {
         // Equality, not stale: a missing config file has no
-        // mtime, and a successful scan with mtime None (the
+        // stamp, and a successful scan with stamp None (the
         // default config) caches like any other unchanged file.
         // stale treats unknown as changed, which is right for the
         // ConfigCache failure path but would rescan here on every
         // request.
-        if self.scan.is_some() && self.gate.unchanged(mtime) {
+        if self.scan.is_some() && self.gate.unchanged(stamp) {
             return self.scan.clone();
         }
         match enumerate_instances() {
             Ok(scan) => {
-                self.gate.note_success(mtime);
+                self.gate.note_success(stamp);
                 self.scan = Some(Arc::new(scan));
             }
             Err(e) => {
@@ -6931,10 +6999,12 @@ pub fn state_dto(
                     .into_iter()
                     .collect::<BTreeSet<String>>(),
             ),
+            stale: scan_cache.is_stale(),
             warning: None,
         },
         None => InstancesDto {
             present: None,
+            stale: false,
             warning: Some("instance scan unavailable".to_string()),
         },
     };
@@ -17226,25 +17296,29 @@ mod tests {
     }
 
     #[test]
-    fn reload_gate_is_stale_only_on_a_new_mtime() {
+    fn reload_gate_is_stale_only_on_a_new_stamp() {
         let t0 = SystemTime::UNIX_EPOCH;
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         let mut gate = ReloadGate::default();
-        assert!(gate.stale(Some(t0)));
+        assert!(gate.stale(Some(FileStamp::synthetic(t0, 10))));
         assert!(gate.stale(None));
-        gate.note_success(Some(t0));
-        assert!(!gate.stale(Some(t0)));
-        assert!(gate.stale(Some(t1)));
+        gate.note_success(Some(FileStamp::synthetic(t0, 10)));
+        assert!(!gate.stale(Some(FileStamp::synthetic(t0, 10))));
+        assert!(gate.stale(Some(FileStamp::synthetic(t1, 10))));
+        // Same mtime, different size: a rewrite inside one
+        // timestamp tick is still a change.
+        assert!(gate.stale(Some(FileStamp::synthetic(t0, 11))));
         assert!(gate.stale(None));
     }
 
     #[test]
-    fn reload_gate_unchanged_matches_a_missing_mtime() {
+    fn reload_gate_unchanged_matches_a_missing_stamp() {
         let mut gate = ReloadGate::default();
         assert!(gate.unchanged(None));
-        gate.note_success(Some(SystemTime::UNIX_EPOCH));
+        gate.note_success(Some(FileStamp::synthetic(SystemTime::UNIX_EPOCH, 10)));
         assert!(!gate.unchanged(None));
-        assert!(gate.unchanged(Some(SystemTime::UNIX_EPOCH)));
+        assert!(gate.unchanged(Some(FileStamp::synthetic(SystemTime::UNIX_EPOCH, 10))));
+        assert!(!gate.unchanged(Some(FileStamp::synthetic(SystemTime::UNIX_EPOCH, 11))));
     }
 
     #[test]
@@ -17253,7 +17327,7 @@ mod tests {
         assert!(gate.note_failure("boom"));
         assert!(!gate.note_failure("boom"));
         assert!(gate.note_failure("other"));
-        gate.note_success(Some(SystemTime::UNIX_EPOCH));
+        gate.note_success(Some(FileStamp::synthetic(SystemTime::UNIX_EPOCH, 10)));
         assert!(gate.note_failure("boom"));
     }
 
@@ -17274,10 +17348,7 @@ mod tests {
         let mut config = Config::default();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
         assert_eq!(config.api_port, 9001);
-        assert_eq!(
-            cache.gate.mtime,
-            std::fs::metadata(&path).unwrap().modified().ok()
-        );
+        assert_eq!(cache.gate.stamp, FileStamp::of(&path));
         // A changed file reloads; a missing file keeps the last
         // good config (never the defaults: a broken edit must not
         // silently drop the kill switch or the caps) and records
@@ -17339,7 +17410,9 @@ mod tests {
                          testing: false\nreview_comment_stage: true\n";
         let write_live = |seconds| {
             std::fs::write(&path, live_text).unwrap();
-            std::fs::File::open(&path)
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
                 .unwrap()
                 .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
                 .unwrap();
@@ -17393,7 +17466,9 @@ mod tests {
         let boundary = SharedModeBoundary::new(&live, None, None);
         let mut cache = ConfigCache::with_boundary(boundary.clone());
         std::fs::write(&path, "dry_run: true\nreport_only: true\n").unwrap();
-        std::fs::File::open(&path)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(30))
             .unwrap();
@@ -17506,22 +17581,96 @@ mod tests {
         let second = cache.current_with(None).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         // A config file appearing later still rescans.
-        let third = cache.current_with(Some(SystemTime::UNIX_EPOCH)).unwrap();
+        let third = cache
+            .current_with(Some(FileStamp::synthetic(SystemTime::UNIX_EPOCH, 10)))
+            .unwrap();
         assert!(!Arc::ptr_eq(&first, &third));
     }
 
     #[test]
     fn scan_cache_reuses_the_scan_while_the_config_is_unchanged() {
         let mut cache = ScanCache::default();
-        let first = cache.current_with(Some(SystemTime::UNIX_EPOCH));
+        let stamp = FileStamp::synthetic(SystemTime::UNIX_EPOCH, 10);
+        let first = cache.current_with(Some(stamp));
         assert!(first.is_some(), "the empty geectl config still scans");
         let first = first.unwrap();
-        let second = cache.current_with(Some(SystemTime::UNIX_EPOCH)).unwrap();
+        let second = cache.current_with(Some(stamp)).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         let third = cache
-            .current_with(Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)))
+            .current_with(Some(FileStamp::synthetic(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+                10,
+            )))
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &third));
+        // Same mtime, different size: a rewrite inside one
+        // timestamp tick rescans too.
+        let fourth = cache
+            .current_with(Some(FileStamp::synthetic(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+                11,
+            )))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&third, &fourth));
+    }
+
+    #[test]
+    fn config_cache_reloads_on_a_same_mtime_rewrite() {
+        // A rewrite inside one timestamp tick keeps the mtime:
+        // size (and on Unix inode/ctime) still names the change,
+        // so the new config serves instead of the cached one.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let write_at = |path: &std::path::Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10))
+                .unwrap();
+        };
+        write_at(&path, "api_port: 9001\n");
+        let mut cache = ConfigCache::default();
+        let mut config = Config::default();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(config.api_port, 9001);
+        // Same mtime, longer file.
+        write_at(&path, "api_port: 10001\n");
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(config.api_port, 10001);
+        // Same mtime and size, replaced file (new inode).
+        // Unix only: off Unix the stamp is mtime and length,
+        // which this replacement retains, so the cache cannot
+        // distinguish the two ports there.
+        #[cfg(unix)]
+        {
+            let replacement = dir.path().join("config.yaml.new");
+            write_at(&replacement, "api_port: 10002\n");
+            std::fs::rename(&replacement, &path).unwrap();
+            cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+            assert_eq!(config.api_port, 10002);
+        }
+    }
+
+    #[test]
+    fn scan_cache_marks_a_failed_rescan_stale() {
+        // A failed rescan keeps serving the last good scan,
+        // marked stale instead of presented as current; the
+        // error text itself never leaves the daemon log.
+        // Before any good scan the mark stays off
+        // (unavailable covers that case), and a successful
+        // rescan clears it.
+        let mut cache = ScanCache::default();
+        assert!(!cache.is_stale());
+        let stamp = FileStamp::synthetic(SystemTime::UNIX_EPOCH, 10);
+        assert!(cache.current_with(Some(stamp)).is_some());
+        assert!(!cache.is_stale());
+        cache.gate.note_failure("config exploded\nforged line");
+        assert!(cache.is_stale());
+        let next = FileStamp::synthetic(SystemTime::UNIX_EPOCH + Duration::from_secs(1), 10);
+        assert!(cache.current_with(Some(next)).is_some());
+        assert!(!cache.is_stale());
     }
 
     /// One posted action at an epoch timestamp, for the activity
