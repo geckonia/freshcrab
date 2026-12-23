@@ -97,18 +97,42 @@ impl<E: crate::worker::UpdateExecutor> crate::worker::UpdateExecutor for FakeCon
     }
 }
 
-/// Per-check provenance for a fixture gate stamp: every red-able
-/// check attested, matching a completed executor run.
+/// Per-check provenance for a fixture gate stamp: the shape a
+/// daemon-graded GREEN run stamps — adversarial-audit proven
+/// with its evidence digest, spec-notices attested with its
+/// bound-metrics digest, every other red-able check attested.
+/// The digests are fixture values; tests that re-bind a verdict
+/// to a stamp build their stamp through the worker gate or
+/// name the same digest on both sides.
 pub fn attested_gate_checks() -> Vec<crate::queue::GateCheckProvenance> {
     crate::queue::GateCheck::all()
         .into_iter()
         .filter(|check| check.is_red_able())
-        .map(|check| crate::queue::GateCheckProvenance {
-            check: check.name().to_string(),
-            provenance: crate::provenance::EvidenceProvenance::Attested,
+        .map(|check| {
+            let (provenance, evidence_digest) = match check.name() {
+                "adversarial-audit" => (
+                    crate::provenance::EvidenceProvenance::Proven,
+                    Some(TEST_GRADER_EVIDENCE_DIGEST.to_string()),
+                ),
+                "spec-notices" => (
+                    crate::provenance::EvidenceProvenance::Attested,
+                    Some("f".repeat(64)),
+                ),
+                _ => (crate::provenance::EvidenceProvenance::Attested, None),
+            };
+            crate::queue::GateCheckProvenance {
+                check: check.name().to_string(),
+                provenance,
+                evidence_digest,
+            }
         })
         .collect()
 }
+
+/// The evidence digest the clean test grader binds and the
+/// fixture stamp's adversarial-audit check carries.
+pub const TEST_GRADER_EVIDENCE_DIGEST: &str =
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 /// A credentialed OBS client over `http` for tests: geectl
 /// builds no client without credentials, so suites build one
@@ -2430,10 +2454,20 @@ pub struct FakeObsGateway {
     /// `source_file`: tests that need distinct branch vs target
     /// content pin it here instead of the single canned file.
     pub source_file_by_key: BTreeMap<(String, String, String), String>,
+    /// File errors by (project, package, file), checked before
+    /// `source_file_by_key`: tests that need one side's read to
+    /// fail (a target read erroring beside a readable branch)
+    /// pin the error here.
+    pub source_file_err_by_key: BTreeMap<(String, String, String), GeectlError>,
     pub display_listings: BTreeMap<(String, String), geectl::obs::DirectoryListing>,
     pub public_files: BTreeMap<String, Vec<u8>>,
     pub display_calls: std::cell::Cell<usize>,
     pub gitea_branch_files: Result<BTreeMap<String, String>, GeectlError>,
+    /// Tree listings by (owner, repo, branch), checked before
+    /// `gitea_branch_files`: tests that need the pool base
+    /// listing to differ from the fix branch listing pin the
+    /// base here instead of the single canned listing.
+    pub gitea_branch_files_by_key: BTreeMap<(String, String, String), BTreeMap<String, String>>,
     pub gitea_file: Result<String, GeectlError>,
     /// File contents by (owner, repo, branch, path), checked before
     /// `gitea_file`: tests that need distinct spec vs changes
@@ -2619,10 +2653,12 @@ impl FakeObsGateway {
             source_file_revs: std::cell::RefCell::new(Vec::new()),
             source_file_failures: std::cell::RefCell::new(0),
             source_file_by_key: BTreeMap::new(),
+            source_file_err_by_key: BTreeMap::new(),
             display_listings: BTreeMap::new(),
             public_files: BTreeMap::new(),
             display_calls: std::cell::Cell::new(0),
             gitea_branch_files: Ok(BTreeMap::new()),
+            gitea_branch_files_by_key: BTreeMap::new(),
             gitea_file: Err(GeectlError::new(
                 ErrorKind::NotFound,
                 "no gitea file canned",
@@ -3162,6 +3198,13 @@ impl ObsGateway for FakeObsGateway {
                 return Err(GeectlError::new(ErrorKind::ServerError, "flaky read"));
             }
         }
+        if let Some(err) = self.source_file_err_by_key.get(&(
+            project.to_string(),
+            package.to_string(),
+            file.to_string(),
+        )) {
+            return Err(err.clone());
+        }
         if let Some(text) = self.source_file_by_key.get(&(
             project.to_string(),
             package.to_string(),
@@ -3239,10 +3282,17 @@ impl ObsGateway for FakeObsGateway {
 
     fn gitea_branch_files(
         &self,
-        _owner: &str,
-        _repo: &str,
-        _branch: &str,
+        owner: &str,
+        repo: &str,
+        branch: &str,
     ) -> Result<BTreeMap<String, String>, GeectlError> {
+        if let Some(listing) = self.gitea_branch_files_by_key.get(&(
+            owner.to_string(),
+            repo.to_string(),
+            branch.to_string(),
+        )) {
+            return Ok(listing.clone());
+        }
         self.gitea_branch_files.clone()
     }
 
@@ -4682,6 +4732,179 @@ impl crate::gates::SpecCleanerRunner for CleanSpecCleaner {
 
 /// The shared clean spec-cleaner test double.
 pub static CLEAN_SPEC_CLEANER: CleanSpecCleaner = CleanSpecCleaner;
+
+/// Test double for the daemon grader: a clean GO bound to the
+/// request's exact tree and evidence, so gate tests that are
+/// not about grading do not spawn a container. Forged-claim
+/// probes inject their own grader through
+/// `Worker::with_daemon_grader`.
+pub struct CleanGrader;
+
+impl crate::grader::DaemonGrader for CleanGrader {
+    fn grade(&self, request: &crate::grader::GraderRequest<'_>) -> crate::grader::GradeOutcome {
+        let evidence = crate::grader::DaemonGraderEvidence {
+            tree: request.tree.clone(),
+            evidence_digest: request.evidence_digest(),
+            tree_digest: crate::grader::evidence_tree_digest(
+                &request.tree,
+                request.identity,
+                request.files,
+            ),
+            grader: "daemon-grader:test".to_string(),
+            tool: "test grader".to_string(),
+            model: "test/model".to_string(),
+        };
+        crate::grader::GradeOutcome::spawned(
+            crate::worker::OcrVerdict::go(
+                request.tree.clone(),
+                "daemon-grader:test".to_string(),
+                Some("test/model".to_string()),
+                "2026-12-23T00:00:00Z".to_string(),
+            )
+            .and_then(|verdict| verdict.with_daemon_evidence(evidence)),
+        )
+    }
+
+    fn model(&self) -> Option<&str> {
+        Some("test/model")
+    }
+}
+
+/// The shared clean daemon-grader test double.
+pub static CLEAN_GRADER: CleanGrader = CleanGrader;
+
+/// Daemon-grader double returning GO with one nit, bound like
+/// [`CleanGrader`].
+pub struct NitsGrader;
+
+impl crate::grader::DaemonGrader for NitsGrader {
+    fn grade(&self, request: &crate::grader::GraderRequest<'_>) -> crate::grader::GradeOutcome {
+        let evidence = crate::grader::DaemonGraderEvidence {
+            tree: request.tree.clone(),
+            evidence_digest: request.evidence_digest(),
+            tree_digest: crate::grader::evidence_tree_digest(
+                &request.tree,
+                request.identity,
+                request.files,
+            ),
+            grader: "daemon-grader:test".to_string(),
+            tool: "test grader".to_string(),
+            model: "test/model".to_string(),
+        };
+        crate::grader::GradeOutcome::spawned(
+            crate::worker::OcrVerdict::go_with_nits(
+                request.tree.clone(),
+                "daemon-grader:test".to_string(),
+                Some("test/model".to_string()),
+                "2026-12-23T00:00:00Z".to_string(),
+                vec![crate::worker::OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 3,
+                    evidence: "trailing whitespace".to_string(),
+                    grade: crate::worker::OcrGrade::Nit,
+                }],
+            )
+            .and_then(|verdict| verdict.with_daemon_evidence(evidence)),
+        )
+    }
+
+    fn model(&self) -> Option<&str> {
+        Some("test/model")
+    }
+}
+
+pub static NITS_GRADER: NitsGrader = NitsGrader;
+
+/// A daemon-proven GO verdict bound to `entry`'s gate stamp:
+/// the fixture shape the worker gate + dispatcher record, for
+/// submitter/status tests that file a stamped filing.
+pub fn daemon_go_verdict(entry: &crate::queue::QueueEntry) -> crate::worker::OcrVerdict {
+    daemon_verdict(entry, Vec::new())
+}
+
+/// A daemon-proven GO-with-nits verdict bound to the stamp.
+pub fn daemon_nits_verdict(entry: &crate::queue::QueueEntry) -> crate::worker::OcrVerdict {
+    daemon_verdict(
+        entry,
+        vec![crate::worker::OcrFinding {
+            file: "foo.changes".to_string(),
+            line: 3,
+            evidence: "trailing whitespace".to_string(),
+            grade: crate::worker::OcrGrade::Nit,
+        }],
+    )
+}
+
+fn daemon_verdict(
+    entry: &crate::queue::QueueEntry,
+    findings: Vec<crate::worker::OcrFinding>,
+) -> crate::worker::OcrVerdict {
+    let stamp = entry.gate_stamp.as_ref().expect("stamped entry");
+    let evidence = crate::grader::DaemonGraderEvidence {
+        tree: stamp.tree.clone(),
+        evidence_digest: stamp
+            .adversarial_evidence_digest()
+            .unwrap_or(TEST_GRADER_EVIDENCE_DIGEST)
+            .to_string(),
+        tree_digest: crate::grader::evidence_tree_digest(
+            &stamp.tree,
+            &stamp.identity(),
+            &stamp.files,
+        ),
+        grader: "daemon-grader:test".to_string(),
+        tool: "test grader".to_string(),
+        model: "test/model".to_string(),
+    };
+    crate::worker::OcrVerdict::go_with_nits(
+        stamp.tree.clone(),
+        "daemon-grader:test".to_string(),
+        Some("test/model".to_string()),
+        "2026-12-23T00:00:00Z".to_string(),
+        findings,
+    )
+    .expect("daemon verdict")
+    .with_daemon_evidence(evidence)
+    .expect("bound daemon verdict")
+}
+
+/// A daemon-proven-shaped clean GO for `tree` with no stamp
+/// binding: the forged/claimed shape. Proof classification
+/// and graduation require stamp binding, so this fixture
+/// classifies attested wherever it is recorded.
+pub fn daemon_go_for_tree(tree: &str) -> crate::worker::OcrVerdict {
+    let evidence = crate::grader::DaemonGraderEvidence {
+        tree: tree.to_string(),
+        evidence_digest: TEST_GRADER_EVIDENCE_DIGEST.to_string(),
+        tree_digest: "d".repeat(64),
+        grader: "daemon-grader:test".to_string(),
+        tool: "test grader".to_string(),
+        model: "test/model".to_string(),
+    };
+    crate::worker::OcrVerdict::go(
+        tree.to_string(),
+        "daemon-grader:test".to_string(),
+        Some("test/model".to_string()),
+        "2026-12-23T00:00:00Z".to_string(),
+    )
+    .expect("daemon verdict")
+    .with_daemon_evidence(evidence)
+    .expect("bound daemon verdict")
+}
+
+/// Clean rpmcrab counters for completion fixtures.
+pub fn clean_rpmcrab_metrics() -> crate::api_dto::RpmcrabMetricsDto {
+    crate::api_dto::RpmcrabMetricsDto {
+        checks_run: 10,
+        checks_skipped: 0,
+        packages_parsed: 1,
+        specfiles_parsed: 1,
+        parse_failures: 0,
+        findings_error: 0,
+        findings_warning: 0,
+        findings_info: 0,
+        findings_filtered: 0,
+    }
+}
 
 #[cfg(test)]
 mod tests {

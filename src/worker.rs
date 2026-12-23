@@ -60,13 +60,14 @@ use crate::cve::changelog_names_cve;
 use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
 use crate::gates::{
-    CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, SpecCleanerRunner,
-    build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file, is_text_file,
-    spec_cleaner_outcome, validate_changelog_snapshots,
+    CheckOutcome, DaemonGateEvidence, GateCheck, GateRecord, GateVerdict, LegEvidence,
+    SpecCleanerRunner, build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file,
+    is_text_file, spec_cleaner_outcome, spec_notices_evidence, validate_changelog_snapshots,
 };
+use crate::grader::{DaemonGrader, GraderRequest};
 pub use crate::live_executor::CompletionFile;
 use crate::live_executor::{VERDICT_FILE, WorkdirReadError, read_workdir_file};
-use crate::metrics::{Metrics, STAGE_SPAWN};
+use crate::metrics::{Metrics, STAGE_DAEMON_GRADER, STAGE_SPAWN};
 use crate::obs_gateway::{ObsGateway, is_missing_gitea_arm};
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{
@@ -190,14 +191,20 @@ pub enum Execution {
     /// before verdicts became mandatory still reaches the submitter
     /// and drops as Stale for want of a verdict. The completion is
     /// a claim, not evidence: the gate recomputes every
-    /// daemon-judgeable leg from the exact checked tree, and the
-    /// claimed steps decide only the two attested legs
-    /// (adversarial audit, rpmcrab spec notices) — a bare
-    /// Completed with no attested steps leaves those Unknown, so
-    /// the run stays NOT-PROVEN however clean the daemon legs
-    /// read, and a forged GREEN claim recomputes RED or
-    /// NOT-PROVEN on daemon evidence.
-    Completed(CompletedSteps, OcrVerdict),
+    /// daemon-judgeable leg from the exact checked tree; the
+    /// adversarial leg is the daemon grader's bound verdict and
+    /// only the attested spec-notices leg reads a claimed step
+    /// (rpmcrab, beside its bound counters) — a bare
+    /// Completed with no attested steps leaves spec-notices
+    /// Unknown, so the run stays NOT-PROVEN however clean the
+    /// daemon legs read, and a forged GREEN claim recomputes
+    /// RED or NOT-PROVEN on daemon evidence. The reported verdict is
+    /// only a blocking signal (a NO-GO blocks): live filing
+    /// rests on the daemon-run grader's verdict over the exact
+    /// checked tree (see `crate::grader`), never on this claim.
+    /// The evidence carries the bound rpmcrab counters the
+    /// spec-notices leg judges.
+    Completed(CompletedSteps, OcrVerdict, CompletedEvidence),
     /// Live: the update was handed to an agent backend, which
     /// runs the steps asynchronously. The spawn record carries
     /// the run id and the handover path (Muse) or the container
@@ -207,14 +214,94 @@ pub enum Execution {
     Started { spawn: crate::queue::SpawnRecord },
 }
 
+/// Extra grader files: branch and target text maps, or the
+/// unavailable reason when the daemon cannot stage them.
+type GraderExtraFiles = Result<GraderStagedFiles, String>;
+
+/// Why recording a gate run did not hand over a filing: a
+/// daemon read/gate failure the caller escalates as a gate
+/// failure, or the daemon grader's NO-GO verdict — already
+/// recorded on the entry by the gate recorder — which the
+/// caller escalates with the `ocr-review` handoff, exactly
+/// like a worker NO-GO in collect. A NO-GO is never folded
+/// into a gate error string: the verdict, its findings and
+/// the streak reset are the record.
+enum GateRecordFailure {
+    Error(GeectlError),
+    DaemonNoGo(Box<OcrVerdict>),
+}
+
+impl From<GeectlError> for GateRecordFailure {
+    fn from(error: GeectlError) -> Self {
+        GateRecordFailure::Error(error)
+    }
+}
+
+/// The staged grader evidence beyond the snapshots: the
+/// extra branch/target text, the target listing the diff
+/// base names, and the changed files whose contents are not
+/// staged, named for the grader brief.
+#[derive(Debug, Default)]
+pub struct GraderStagedFiles {
+    pub extra_local: BTreeMap<String, String>,
+    pub extra_target: BTreeMap<String, String>,
+    /// The target listing (stamped-file filter applied), or
+    /// `None` when the target names no package: a new package
+    /// grades against an absent base, stated in the brief.
+    pub base_files: Option<BTreeMap<String, String>>,
+    /// Added/changed/deleted files whose contents are not
+    /// staged, one `name (added|changed|deleted)` line each,
+    /// plus changed files whose target side is not staged,
+    /// named as such — never silently new.
+    pub unstaged_changes: Vec<String>,
+}
+
+/// The bound evidence an executor reports beside its steps:
+/// the rpmcrab counters and tool identity the `spec-notices`
+/// leg judges. The counters are a claim, but a bound one —
+/// the gate digests them with the tool identity over the
+/// exact tree and reads missing or dirty counters
+/// NOT-PROVEN; a bare attested boolean proves nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompletedEvidence {
+    pub rpmcrab_metrics: Option<crate::api_dto::RpmcrabMetricsDto>,
+    /// The rpmcrab tool identity the counters came from
+    /// (`rpmcrab <version>`, the program/version the JSON
+    /// report names), or `None` when the completion carries
+    /// none: counters without a tool identity prove nothing.
+    pub rpmcrab_tool: Option<String>,
+}
+
+impl CompletedEvidence {
+    /// Clean rpmcrab counters: the test executors' premise,
+    /// like [`CompletedSteps::all`].
+    pub fn clean() -> Self {
+        Self {
+            rpmcrab_tool: Some("rpmcrab 0.4.7".to_string()),
+            rpmcrab_metrics: Some(crate::api_dto::RpmcrabMetricsDto {
+                checks_run: 10,
+                checks_skipped: 0,
+                packages_parsed: 1,
+                specfiles_parsed: 1,
+                parse_failures: 0,
+                findings_error: 0,
+                findings_warning: 0,
+                findings_info: 0,
+                findings_filtered: 0,
+            }),
+        }
+    }
+}
+
 /// The update steps an executor attests it performed (see
 /// [`Execution::Completed`]): branch, bump, spec-cleaner, OBS
 /// build, rpmcrab, and the adversarial audit — the step list the
-/// [`UpdateExecutor`] trait promises. The claim decides only
-/// the two attested gate legs (adversarial audit gates
-/// AdversarialAudit, rpmcrab gates SpecNotices); every other
-/// leg is daemon-computed from the exact tree, so an unattested
-/// or forged step neither proves nor blocks those legs.
+/// [`UpdateExecutor`] trait promises. The claim decides no
+/// gate leg by itself: the adversarial leg is the daemon-run
+/// grader's bound verdict and the spec-notices leg judges the
+/// bound rpmcrab counters in [`CompletedEvidence`]; every
+/// other leg is daemon-computed from the exact tree, so an
+/// unattested or forged step neither proves nor blocks them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletedSteps {
@@ -250,9 +337,12 @@ impl CompletedSteps {
 
 /// The independent OCR verdict on the exact final diff: the grader's
 /// verdict, bound to the gate-stamp tree key it judged. The executor
-/// reports it with its [`CompletedSteps`] through the executor return
-/// (see [`Execution::Completed`]); the worker carries it in
-/// [`WorkerOutcome::ReadyToFile`]. The construction invariant
+/// reports its claim with its [`CompletedSteps`] through the executor
+/// return (see [`Execution::Completed`]) — a NO-GO claim blocks
+/// before daemon grading or stamping, a GO claim proves
+/// nothing — and [`WorkerOutcome::ReadyToFile`] carries the
+/// daemon grader's verdict (deferred grading: the GO claim
+/// capped attested, held only). The construction invariant
 /// (Tom, option A): a GO verdict carries zero lows — nits allowed
 /// (see [`OcrVerdict::go_with_nits`]) — and a NO-GO verdict
 /// carries at least one low (see [`OcrVerdict::no_go`]). The
@@ -282,6 +372,15 @@ pub struct OcrVerdict {
     /// when recorded (see `Queue::record_ocr_verdict`).
     #[serde(default)]
     provenance: EvidenceProvenance,
+    /// The daemon grader evidence this verdict judged, present
+    /// only on a verdict the daemon itself ran and recorded
+    /// through `Queue::record_daemon_ocr_verdict`: the tree,
+    /// evidence digest, grader identity, tool and model. A
+    /// worker-written verdict carrying this field is a forged
+    /// claim — the attested recording path strips it and caps
+    /// provenance, so it never files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon_evidence: Option<crate::grader::DaemonGraderEvidence>,
 }
 
 /// The OCR verdict: GO (file) or NO-GO (refuse).
@@ -382,7 +481,15 @@ impl OcrSummary {
             },
             model: source.model().map(|m| clip(m, 256)),
             at: clip(source.at(), 128),
-            provenance: source.provenance(),
+            // Display only: a summary never carries the daemon
+            // evidence that makes a verdict proven, so it can
+            // never supply filing proof.
+            provenance: if source.provenance() == EvidenceProvenance::Proven {
+                EvidenceProvenance::Attested
+            } else {
+                source.provenance()
+            },
+            daemon_evidence: None,
         };
         Self { verdict, truncated }
     }
@@ -439,6 +546,7 @@ impl OcrVerdict {
             model,
             at,
             provenance: EvidenceProvenance::Attested,
+            daemon_evidence: None,
         };
         verdict.validate()?;
         Ok(verdict)
@@ -462,6 +570,7 @@ impl OcrVerdict {
             model,
             at,
             provenance: EvidenceProvenance::Attested,
+            daemon_evidence: None,
         };
         verdict.validate()?;
         Ok(verdict)
@@ -488,6 +597,7 @@ impl OcrVerdict {
             model,
             at,
             provenance: EvidenceProvenance::Attested,
+            daemon_evidence: None,
         };
         verdict.validate()?;
         Ok(verdict)
@@ -525,7 +635,64 @@ impl OcrVerdict {
                 }
             }
         }
+        // Proven means the daemon ran the grader: the evidence
+        // record must be present, well-formed, and name this
+        // verdict's tree and grader. Evidence without proven
+        // provenance is a claim dressing itself as proof and
+        // is refused wherever it is read; the attested
+        // recording path strips it before storage.
+        match (&self.daemon_evidence, self.provenance) {
+            (Some(evidence), EvidenceProvenance::Proven) => {
+                evidence.validate()?;
+                if evidence.tree != self.tree || evidence.grader != self.grader {
+                    return Err(
+                        "daemon grader evidence does not name this verdict's tree and grader"
+                            .to_string(),
+                    );
+                }
+            }
+            (Some(_), _) => {
+                return Err(
+                    "daemon grader evidence without proven provenance proves nothing".to_string(),
+                );
+            }
+            (None, EvidenceProvenance::Proven) => {
+                return Err("a proven OCR verdict carries its daemon grader evidence".to_string());
+            }
+            (None, _) => {}
+        }
         Ok(())
+    }
+
+    /// The daemon grader evidence, on a daemon-run verdict.
+    pub fn daemon_evidence(&self) -> Option<&crate::grader::DaemonGraderEvidence> {
+        self.daemon_evidence.as_ref()
+    }
+
+    /// True only for a verdict the daemon itself graded:
+    /// proven provenance with bound evidence naming this
+    /// tree and grader. The one filing-proof predicate.
+    pub fn is_daemon_proven(&self) -> bool {
+        self.provenance == EvidenceProvenance::Proven
+            && self.daemon_evidence.as_ref().is_some_and(|evidence| {
+                evidence.validate().is_ok()
+                    && evidence.tree == self.tree
+                    && evidence.grader == self.grader
+            })
+    }
+
+    /// This verdict bound to the daemon grader evidence that
+    /// produced it: stamps `proven`. Only the daemon grader
+    /// path calls this, on a verdict read from the staging
+    /// workdir it created.
+    pub(crate) fn with_daemon_evidence(
+        mut self,
+        evidence: crate::grader::DaemonGraderEvidence,
+    ) -> Result<Self, String> {
+        self.daemon_evidence = Some(evidence);
+        self.provenance = EvidenceProvenance::Proven;
+        self.validate()?;
+        Ok(self)
     }
 
     /// The verdict kind: GO or NO-GO.
@@ -569,6 +736,12 @@ impl OcrVerdict {
     /// stamp `proven`, through a recording path that proves it.
     pub(crate) fn with_provenance(mut self, provenance: EvidenceProvenance) -> Self {
         self.provenance = provenance;
+        if provenance != EvidenceProvenance::Proven {
+            // Capping provenance strips the daemon evidence: a
+            // worker-written verdict claiming proven evidence
+            // records as the attested claim it is.
+            self.daemon_evidence = None;
+        }
         self
     }
 }
@@ -1415,6 +1588,8 @@ struct OcrVerdictShape {
     at: String,
     #[serde(default)]
     provenance: EvidenceProvenance,
+    #[serde(default)]
+    daemon_evidence: Option<crate::grader::DaemonGraderEvidence>,
 }
 
 impl TryFrom<OcrVerdictShape> for OcrVerdict {
@@ -1429,6 +1604,7 @@ impl TryFrom<OcrVerdictShape> for OcrVerdict {
             model: shape.model,
             at: shape.at,
             provenance: shape.provenance,
+            daemon_evidence: shape.daemon_evidence,
         };
         verdict.validate()?;
         Ok(verdict)
@@ -1494,9 +1670,10 @@ fn ocr_no_go_evidence(verdict: &OcrVerdict) -> String {
 /// in Completed — an executor that ran no grader reports no
 /// Completed, it errors instead. The completion is a claim: the
 /// gate recomputes every daemon-judgeable leg from the exact
-/// tree and reads the claim only for the two attested legs
-/// (adversarial audit, rpmcrab spec notices). A plan alone
-/// files nothing.
+/// tree; the adversarial leg is the daemon grader's bound
+/// verdict and only the attested spec-notices leg reads a
+/// claimed step (rpmcrab, beside its bound counters). A plan
+/// alone files nothing.
 pub trait UpdateExecutor {
     /// Execute the update steps for `plan`. Returns [`Execution::Planned`]
     /// in dry-run (steps logged, nothing executed) or
@@ -1504,7 +1681,10 @@ pub trait UpdateExecutor {
     /// when the update is really done, and the OCR verdict it reported
     /// for the exact final diff — mandatory in Completed; an
     /// executor that ran no grader errors instead of completing.
-    /// Err when the update cannot be performed (with the reason).
+    /// A reported NO-GO blocks (recorded, `ocr-review`
+    /// handoff, streak reset) before any daemon grading or
+    /// stamping; a reported GO proves nothing. Err when the
+    /// update cannot be performed (with the reason).
     ///
     /// `report` is the progress surface: the executor calls it at
     /// every step boundary it reaches, with the step name (branch,
@@ -2336,8 +2516,12 @@ pub enum WorkerOutcome {
     /// gate stamp's tree. The worker never files inline; the
     /// dispatcher records the filing as pending and the submitter
     /// files it after re-checking the stamp for the exact tree.
-    /// `ocr_verdict` is the OCR verdict the executor reported for
-    /// the exact tree (mandatory). Boxed: the verdict is a
+    /// `ocr_verdict` is the daemon grader's verdict on the
+    /// exact tree — or, when grading is deferred (dry/report/
+    /// drain), the worker GO claim capped attested for the
+    /// held filing. A claimed NO-GO never reaches this
+    /// outcome: the finish judged it before grading/stamping.
+    /// Boxed: the verdict is a
     /// heap record, and inline it makes this variant trip
     /// `clippy::large_enum_variant` — the filing is boxed for the
     /// same reason.
@@ -2414,6 +2598,72 @@ pub struct Worker<'a> {
     /// (`build_cycle_allowlist:` in config.yaml). Empty by
     /// default: no cycle is pre-approved.
     build_cycle_allowlist: Vec<Vec<String>>,
+    /// The daemon-run grader for the adversarial leg: the
+    /// separate container the pipeline wires from the agent
+    /// config in production, a clean test double under test
+    /// support, unavailable otherwise — never the worker's
+    /// attested verdict.
+    grader: &'a dyn DaemonGrader,
+    /// Whether this run may spend the daemon grader: testing
+    /// and live collect/dispatch grade; dry-run and drain
+    /// (report-only/kill) collect defer grading, so those
+    /// modes are unaffected — the held/planned filing carries
+    /// the attested claim and live filing refuses it until a
+    /// grading collect replaces it.
+    grader_enabled: bool,
+    /// Daemon grader outcomes this worker produced, drained
+    /// by the pipeline/dispatcher into the observer ledger:
+    /// the grader container reports no tokens, so a spawned
+    /// run meters at the observer's action-unit estimate,
+    /// attributed to the package under the grader model, and
+    /// a definite pre-launch failure releases it unspent.
+    grader_spends: std::cell::RefCell<Vec<GraderSpend>>,
+    /// The budget decision for this entry's fresh grader,
+    /// taken by the pipeline/dispatcher (which owns the
+    /// observer) before the worker runs: a reservation to
+    /// commit on spawn and release without one, or a denial
+    /// that leaves the leg NOT-PROVEN without launching the
+    /// grader. Cached verdict reuse never consults it, so
+    /// reuse stays free even on an exhausted budget.
+    grader_budget: std::cell::RefCell<GraderBudget>,
+}
+
+/// One daemon grader outcome to settle in the observer
+/// ledger: `spawned` commits the estimate (the run started,
+/// whatever it later did), not-spawned releases the
+/// reservation with no charge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraderSpend {
+    pub package: String,
+    pub model: String,
+    /// The observer reservation taken before the fresh
+    /// grade, when the caller reserved one.
+    pub reservation: Option<u64>,
+    pub spawned: bool,
+}
+
+/// The per-entry grader budget decision (see the worker
+/// field): set by the caller that owns the observer before
+/// each collect/dispatch entry, consumed by the first fresh
+/// grade, and drained after the entry so an unused
+/// reservation (cached reuse, other legs red, deferred,
+/// staging failure before the request) releases unspent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraderBudget {
+    /// No observer reservation: the grade proceeds and a
+    /// spawned run drains for metering, as before.
+    Unchecked,
+    /// The estimate is reserved under this observer
+    /// reservation id.
+    Reserved(u64),
+    /// The budget check refused (exhausted, throttled, or
+    /// the ledger cannot account the estimate): a fresh
+    /// grader must not launch.
+    Denied(String),
+    /// This entry's reservation was already consumed by a
+    /// fresh grade: a second fresh grade in the same entry
+    /// has no reservation and must not launch unreserved.
+    Spent,
 }
 
 impl<'a> Worker<'a> {
@@ -2434,7 +2684,31 @@ impl<'a> Worker<'a> {
             #[cfg(not(any(test, feature = "test-support")))]
             spec_cleaner: &crate::gates::SYSTEM_SPEC_CLEANER,
             build_cycle_allowlist: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            grader: &crate::test_support::CLEAN_GRADER,
+            #[cfg(not(any(test, feature = "test-support")))]
+            grader: &crate::grader::UNAVAILABLE_GRADER,
+            grader_enabled: true,
+            grader_spends: std::cell::RefCell::new(Vec::new()),
+            grader_budget: std::cell::RefCell::new(GraderBudget::Unchecked),
         }
+    }
+
+    /// Attach the daemon grader: a builder, so the existing
+    /// `Worker::new` call sites don't change. The pipeline
+    /// wires the container grader from the agent config;
+    /// forged-claim probes inject unavailable/NO-GO graders.
+    pub fn with_daemon_grader(mut self, grader: &'a dyn DaemonGrader) -> Self {
+        self.grader = grader;
+        self
+    }
+
+    /// Whether this run may spend the daemon grader (see the
+    /// field docs): the pipeline disables it for dry-run and
+    /// drain collect.
+    pub fn with_daemon_grader_enabled(mut self, enabled: bool) -> Self {
+        self.grader_enabled = enabled;
+        self
     }
 
     /// Attach the daemon spec-cleaner runner: a builder, so the
@@ -2469,6 +2743,38 @@ impl<'a> Worker<'a> {
     /// worker instead of the worker recording on every attempt.
     pub(crate) fn metrics(&self) -> Option<&Metrics> {
         self.metrics
+    }
+
+    /// Drain the daemon grader outcomes this worker
+    /// produced, for the caller to settle in the observer
+    /// ledger.
+    pub(crate) fn take_grader_spends(&self) -> Vec<GraderSpend> {
+        std::mem::take(&mut *self.grader_spends.borrow_mut())
+    }
+
+    /// The model a fresh grader run would spend on, for the
+    /// caller's budget reservation: `None` when no grader
+    /// can spawn, so nothing reserves.
+    pub(crate) fn grader_model(&self) -> Option<&str> {
+        self.grader_enabled.then(|| self.grader.model()).flatten()
+    }
+
+    /// Set this entry's grader budget decision, taken by
+    /// the caller against the observer before the worker
+    /// runs (see [`GraderBudget`]).
+    pub(crate) fn set_grader_budget(&self, budget: GraderBudget) {
+        *self.grader_budget.borrow_mut() = budget;
+    }
+
+    /// Drain this entry's unconsumed grader budget decision
+    /// after the entry, so the caller releases a reservation
+    /// no fresh grade consumed. Resets to `Unchecked` for
+    /// the next entry.
+    pub(crate) fn take_grader_budget(&self) -> GraderBudget {
+        std::mem::replace(
+            &mut *self.grader_budget.borrow_mut(),
+            GraderBudget::Unchecked,
+        )
     }
 
     /// Stop the worker container for a spawn that never landed:
@@ -2539,6 +2845,52 @@ impl<'a> Worker<'a> {
             ));
         }
         None
+    }
+
+    /// Judge a claimed NO-GO verdict: record it on the entry
+    /// first — a NO-GO resets the graduation streak and clears
+    /// a stale approve for the tree — then escalate with the
+    /// verdict as the handoff unknown: the `ocr-review` step
+    /// with the tree as the question, so the fingerprint is
+    /// `ocr-review:<tree>` and the re-spawned agent receives
+    /// the verdict as context. The per-fingerprint cap counts
+    /// re-spawns on this tree: a NO-GO on a new tree is a new
+    /// unknown with a fresh budget. `None` for a GO claim: it
+    /// proves nothing and the daemon grader decides the leg.
+    /// Shared by collect and both finishes, so a NO-GO blocks
+    /// on every path that carries a claimed verdict — before
+    /// any daemon grading or gate stamping, never beside a
+    /// daemon GO or a deferred GREEN stamp. `step` names the
+    /// record-failure escalation for the calling path.
+    fn judge_claimed_no_go(
+        &self,
+        entry: &QueueEntry,
+        queue: &mut Queue,
+        verdict: &OcrVerdict,
+        branch_project: &str,
+        step: &str,
+    ) -> Option<WorkerOutcome> {
+        if verdict.kind() != OcrVerdictKind::NoGo {
+            return None;
+        }
+        if let Err(e) = queue.record_ocr_verdict(
+            &entry.package,
+            &entry.instance,
+            verdict.clone(),
+            verdict.tree(),
+            self.dry_run,
+        ) {
+            return Some(self.escalate(
+                entry,
+                step,
+                format!("cannot record OCR verdict for {}: {e}", entry.package),
+                Some(branch_project),
+            ));
+        }
+        Some(WorkerOutcome::Escalated {
+            reason: no_go_reason(verdict),
+            handoff: Some(ocr_no_go_handoff(entry, verdict, branch_project)),
+        })
     }
 
     pub(crate) fn handover_alias(&self, instance: &str) -> Result<String, GeectlError> {
@@ -2737,40 +3089,16 @@ impl<'a> Worker<'a> {
                 Some(completion.branch_project.as_str()),
             );
         }
-        // A NO-GO is not a filing: record the verdict on the
-        // entry first — a NO-GO resets the graduation streak
-        // and clears a stale approve for the tree — then
-        // escalate with the verdict as the handoff unknown: the
-        // `ocr-review` step with the tree as the question, so
-        // the fingerprint is `ocr-review:<tree>` and the
-        // re-spawned agent receives the verdict as context.
-        // The per-fingerprint cap counts re-spawns on this tree:
-        // a NO-GO on a new tree is a new unknown with a fresh
-        // budget.
-        if verdict.kind() == OcrVerdictKind::NoGo {
-            if let Err(e) = queue.record_ocr_verdict(
-                &entry.package,
-                &entry.instance,
-                verdict.clone(),
-                verdict.tree(),
-                self.dry_run,
-            ) {
-                return self.escalate(
-                    entry,
-                    "collect",
-                    format!("cannot record OCR verdict for {}: {e}", entry.package),
-                    Some(completion.branch_project.as_str()),
-                );
-            }
-            let reason = no_go_reason(verdict);
-            return WorkerOutcome::Escalated {
-                reason,
-                handoff: Some(ocr_no_go_handoff(
-                    entry,
-                    verdict,
-                    completion.branch_project.as_str(),
-                )),
-            };
+        // A NO-GO is not a filing: judged here, before either
+        // finish grades or stamps anything.
+        if let Some(outcome) = self.judge_claimed_no_go(
+            entry,
+            queue,
+            verdict,
+            completion.branch_project.as_str(),
+            "collect",
+        ) {
+            return outcome;
         }
         if entry.target.is_leap() {
             let maint = match self.resolve_maintenance_plan(entry) {
@@ -2798,6 +3126,10 @@ impl<'a> Worker<'a> {
                 maint.instance.as_ref(),
                 &completion.steps,
                 verdict.clone(),
+                &CompletedEvidence {
+                    rpmcrab_metrics: completion.rpmcrab_metrics.clone(),
+                    rpmcrab_tool: completion.rpmcrab_tool.clone(),
+                },
                 Some(completion),
             );
         }
@@ -2818,6 +3150,10 @@ impl<'a> Worker<'a> {
             factory.devel_package,
             &completion.steps,
             verdict.clone(),
+            &CompletedEvidence {
+                rpmcrab_metrics: completion.rpmcrab_metrics.clone(),
+                rpmcrab_tool: completion.rpmcrab_tool.clone(),
+            },
             Some(completion),
         )
     }
@@ -3112,8 +3448,21 @@ impl<'a> Worker<'a> {
         devel_package: String,
         steps: &CompletedSteps,
         verdict: OcrVerdict,
+        evidence: &CompletedEvidence,
         completion: Option<&CompletionFile>,
     ) -> WorkerOutcome {
+        // A claimed NO-GO blocks before any daemon grading or
+        // stamping (collect judged its own already; the live
+        // Completed path reaches here unjudged).
+        if let Some(outcome) = self.judge_claimed_no_go(
+            entry,
+            queue,
+            &verdict,
+            plan.branch_project.as_deref().unwrap_or_default(),
+            "gate",
+        ) {
+            return outcome;
+        }
         let Some(branch_project) = plan.branch_project.clone() else {
             return self.escalate(
                 entry,
@@ -3150,10 +3499,12 @@ impl<'a> Worker<'a> {
                 );
             }
         };
-        let (tree, pin) = match self.record_gate_for_completed(
+        let (tree, pin, daemon_verdict) = match self.record_gate_for_completed(
             queue,
             &plan,
             steps,
+            evidence,
+            &verdict,
             resolved_target
                 .as_ref()
                 .map(|(project, package)| (project.as_str(), package.as_str())),
@@ -3161,7 +3512,13 @@ impl<'a> Worker<'a> {
             completion.map(stamp_identity_of),
         ) {
             Ok(recorded) => recorded,
-            Err(e) => {
+            Err(GateRecordFailure::DaemonNoGo(verdict)) => {
+                return WorkerOutcome::Escalated {
+                    reason: no_go_reason(&verdict),
+                    handoff: Some(ocr_no_go_handoff(entry, &verdict, &branch_project)),
+                };
+            }
+            Err(GateRecordFailure::Error(e)) => {
                 return self.escalate_failure(
                     entry,
                     &e,
@@ -3222,10 +3579,14 @@ impl<'a> Worker<'a> {
                 plan.branch_project.as_deref(),
             );
         }
+        // The filing carries the daemon grader's verdict, not
+        // the worker's claim: a claimed NO-GO was judged at
+        // the finish entry and never reaches here, and only
+        // the daemon-run verdict proves the adversarial leg.
         WorkerOutcome::ReadyToFile {
             plan,
             filing: Box::new(filing),
-            ocr_verdict: Box::new(verdict),
+            ocr_verdict: Box::new(daemon_verdict),
         }
     }
 
@@ -3249,8 +3610,21 @@ impl<'a> Worker<'a> {
         instance: Option<&MaintainedInstance>,
         steps: &CompletedSteps,
         verdict: OcrVerdict,
+        evidence: &CompletedEvidence,
         completion: Option<&CompletionFile>,
     ) -> WorkerOutcome {
+        // A claimed NO-GO blocks before any daemon grading or
+        // stamping (collect judged its own already; the live
+        // Completed path reaches here unjudged).
+        if let Some(outcome) = self.judge_claimed_no_go(
+            entry,
+            queue,
+            &verdict,
+            plan.branch_project.as_deref().unwrap_or_default(),
+            "gate",
+        ) {
+            return outcome;
+        }
         // A Gitea filing without a candidate build project can
         // never acquire candidate build evidence: escalate
         // instead of handing the submitter a filing it defers
@@ -3377,16 +3751,28 @@ impl<'a> Worker<'a> {
         let changelog_target = resolved_target
             .as_ref()
             .map(|(project, package)| (project.as_str(), package.as_str()));
-        let (tree, pin) = match self.record_gate_for_completed(
+        let (tree, pin, daemon_verdict) = match self.record_gate_for_completed(
             queue,
             &plan,
             steps,
+            evidence,
+            &verdict,
             changelog_target,
             Some(&target),
             completion.map(stamp_identity_of),
         ) {
             Ok(recorded) => recorded,
-            Err(e) => {
+            Err(GateRecordFailure::DaemonNoGo(verdict)) => {
+                return WorkerOutcome::Escalated {
+                    reason: no_go_reason(&verdict),
+                    handoff: Some(ocr_no_go_handoff(
+                        entry,
+                        &verdict,
+                        plan.branch_project.as_deref().unwrap_or_default(),
+                    )),
+                };
+            }
+            Err(GateRecordFailure::Error(e)) => {
                 // The forge follows the arm: the Gitea arm reads
                 // ran against Gitea, the OBS arm reads against
                 // OBS, so the auth outcome names the right token
@@ -3589,10 +3975,14 @@ impl<'a> Worker<'a> {
                 plan.branch_project.as_deref(),
             );
         }
+        // The filing carries the daemon grader's verdict, not
+        // the worker's claim: a claimed NO-GO was judged at
+        // the finish entry and never reaches here, and only
+        // the daemon-run verdict proves the adversarial leg.
         WorkerOutcome::ReadyToFile {
             plan,
             filing: Box::new(filing),
-            ocr_verdict: Box::new(verdict),
+            ocr_verdict: Box::new(daemon_verdict),
         }
     }
 
@@ -3690,7 +4080,7 @@ impl<'a> Worker<'a> {
                 plan,
                 payload: payload.map(FilingPayload::Submit),
             },
-            Execution::Completed(steps, verdict) => {
+            Execution::Completed(steps, verdict, evidence) => {
                 // Dry-run never records a gate run or hands a filing
                 // to the submitter: a completed executor in dry-run
                 // stays Planned, like the executor's own Planned.
@@ -3723,6 +4113,7 @@ impl<'a> Worker<'a> {
                     devel_package,
                     &steps,
                     verdict,
+                    &evidence,
                     None,
                 )
             }
@@ -3846,7 +4237,7 @@ impl<'a> Worker<'a> {
                 plan,
                 payload: target.map(FilingPayload::Maintenance),
             },
-            Execution::Completed(steps, verdict) => {
+            Execution::Completed(steps, verdict, evidence) => {
                 // Dry-run never records a gate run or hands a filing
                 // to the submitter: a completed executor in dry-run
                 // stays Planned, like the executor's own Planned.
@@ -3875,6 +4266,7 @@ impl<'a> Worker<'a> {
                     instance.as_ref(),
                     &steps,
                     verdict,
+                    &evidence,
                     None,
                 )
             }
@@ -3915,19 +4307,24 @@ impl<'a> Worker<'a> {
     /// evidence the daemon computed itself from the exact tree —
     /// the expanded listing view, the hash-verified snapshot of
     /// every spec/changes in it, the pinned spec-cleaner, the
-    /// OBS build-state read — except the two named attested legs
-    /// (adversarial audit, rpmcrab spec notices), which read the
-    /// executor's claim. A check with no daemon evidence reads
-    /// Unknown or a note, never Pass.
+    /// OBS build-state read. The adversarial leg is the
+    /// daemon-run grader's bound verdict over the exact tree
+    /// (unavailable reads Unknown, never an attested fallback);
+    /// spec-notices judges the bound rpmcrab counters and stays
+    /// attested. A check with no daemon evidence reads Unknown,
+    /// never Pass.
+    #[allow(clippy::too_many_arguments)]
     fn record_gate_for_completed(
         &self,
         queue: &mut Queue,
         plan: &UpdatePlan,
         steps: &CompletedSteps,
+        evidence: &CompletedEvidence,
+        claimed_verdict: &OcrVerdict,
         changelog_target: Option<(&str, &str)>,
         maintenance_target: Option<&MaintenanceTarget>,
         stamp_identity: Option<StampIdentity>,
-    ) -> Result<(String, CheckedPin), GeectlError> {
+    ) -> Result<(String, CheckedPin, OcrVerdict), GateRecordFailure> {
         // The gate tree and changelog reads go through the plan's
         // instance client; the Gitea arm reads through the same
         // view and fails closed when it carries no Gitea client.
@@ -3996,13 +4393,13 @@ impl<'a> Worker<'a> {
                 ..
             }) => {
                 let Some((login, branch)) = options.head.split_once(':') else {
-                    return Err(GeectlError::new(
+                    return Err(GateRecordFailure::Error(GeectlError::new(
                         ErrorKind::InternalError,
                         format!(
                             "cannot record the gate run for {}: malformed Gitea head {:?}",
                             plan.package, options.head
                         ),
-                    ));
+                    )));
                 };
                 let branch_tree = gateway
                     .gitea_branch_tree(login, repo, branch)
@@ -4013,13 +4410,13 @@ impl<'a> Worker<'a> {
                         )
                     })?;
                 if !crate::obs_gateway::is_commit_sha(&branch_tree.head_sha) {
-                    return Err(GeectlError::new(
+                    return Err(GateRecordFailure::Error(GeectlError::new(
                         ErrorKind::InternalError,
                         format!(
                             "cannot record the gate run for {}: the fork branch head {:?} is not a commit SHA to pin",
                             plan.package, branch_tree.head_sha
                         ),
-                    ));
+                    )));
                 }
                 let pin = CheckedPin::Gitea(branch_tree.head_sha.clone());
                 let files = branch_tree.files;
@@ -4112,13 +4509,13 @@ impl<'a> Worker<'a> {
                     CheckedPin::Gitea(head) => StampIdentity::gitea(head),
                 };
                 if identity.is_empty() {
-                    return Err(GeectlError::new(
+                    return Err(GateRecordFailure::Error(GeectlError::new(
                         ErrorKind::InternalError,
                         format!(
                             "gate stamp identity missing for {}: the completion carries no gate stamp identity, so the checked expansion is unknown provenance",
                             plan.package
                         ),
-                    ));
+                    )));
                 }
                 if !identity.agrees_with(&expected)
                     || identity
@@ -4130,13 +4527,13 @@ impl<'a> Worker<'a> {
                         .as_deref()
                         .is_some_and(|head| !crate::obs_gateway::is_commit_sha(head))
                 {
-                    return Err(GeectlError::new(
+                    return Err(GateRecordFailure::Error(GeectlError::new(
                         ErrorKind::InternalError,
                         format!(
                             "gate stamp identity for {} does not match the captured checked identity: the expansion moved between the gate stamp and the freeze",
                             plan.package
                         ),
-                    ));
+                    )));
                 }
                 identity
             }
@@ -4153,8 +4550,10 @@ impl<'a> Worker<'a> {
         // repository only for a maintenance incident — the
         // spec legs run the pinned spec-cleaner over the
         // verified snapshot, and the typed validators judge
-        // the exact listing. The worker's claimed steps decide
-        // only the two attested legs. An auth failure on the
+        // the exact listing. Only the attested spec-notices
+        // leg reads a claimed step (rpmcrab, beside its bound
+        // counters); the adversarial leg is the daemon
+        // grader's. An auth failure on the
         // build read propagates: it aborts the run, it does
         // not escalate one package.
         let build = match plan.branch_project.as_deref() {
@@ -4178,7 +4577,7 @@ impl<'a> Worker<'a> {
                         context,
                         specified.as_deref(),
                     ),
-                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e.into()),
                     Err(e) => CheckOutcome::Unknown {
                         reason: format!("daemon build-state read failed for {}: {e}", plan.package),
                     },
@@ -4213,6 +4612,25 @@ impl<'a> Worker<'a> {
             }
             _ => Vec::new(),
         };
+        // The stamped listing and tree the evidence binds: the
+        // stamp drops `_link`/`_service:*`, so the grader and
+        // the spec-notices digest judge the same file set the
+        // stamp records.
+        let stamped_files: BTreeMap<String, String> = files
+            .iter()
+            .filter(|(name, _)| name.as_str() != "_link" && !name.starts_with("_service:"))
+            .map(|(name, hash)| (name.clone(), hash.clone()))
+            .collect();
+        let tree = QueueEntry::gate_tree_key(&stamped_files);
+        let spec_notices = spec_notices_evidence(
+            steps.rpmcrab,
+            evidence.rpmcrab_metrics.as_ref(),
+            evidence.rpmcrab_tool.as_deref(),
+            &tree,
+            &identity,
+            &stamped_files,
+        );
+        let spec_cleaner = spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref());
         // The build-cycle and rdeps legs judge one candidate
         // graph evidence read; an unread graph or candidate
         // entry reads Unknown on both, never a pass.
@@ -4224,22 +4642,213 @@ impl<'a> Worker<'a> {
                 ),
                 CandidateGraphEvidenceOutcome::Unknown(unknown) => (unknown.clone(), unknown),
             };
-        let outcomes = daemon_gate_outcomes(
-            DaemonGateEvidence {
-                listing: &files,
-                local: local_snapshot.as_ref(),
-                target: target_snapshot.as_ref(),
-                target_project: gate_target_project.as_deref(),
-                changelog,
-                build,
-                spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
-                build_cycle,
-                rdeps,
-                sibling_packages: &sibling_packages,
-            },
-            steps.adversarial_audit,
-            steps.rpmcrab,
-        );
+        let outcomes_with = |adversarial: &LegEvidence| {
+            daemon_gate_outcomes(
+                DaemonGateEvidence {
+                    listing: &files,
+                    local: local_snapshot.as_ref(),
+                    target: target_snapshot.as_ref(),
+                    target_project: gate_target_project.as_deref(),
+                    changelog: changelog.clone(),
+                    build: build.clone(),
+                    spec_cleaner: spec_cleaner.clone(),
+                    build_cycle: build_cycle.clone(),
+                    rdeps: rdeps.clone(),
+                    sibling_packages: &sibling_packages,
+                },
+                adversarial,
+                &spec_notices,
+            )
+        };
+        // The daemon grader over the exact checked tree: extra
+        // text files (patches and the like) are read by the
+        // daemon and verified against the listing before
+        // staging; anything the daemon cannot stage completely
+        // leaves the leg NOT-PROVEN instead of grading a
+        // partial tree. The worker's attested adversarial step
+        // decides nothing here and its GO claim proves
+        // nothing — a NO-GO claim was judged at the finish
+        // entry, before grading. The grader is
+        // an agent run with real spend and a bounded collect
+        // wait, so it grades only when every other leg passes:
+        // a gate that cannot stamp GREEN spends no grader.
+        let other_legs_green = outcomes_with(&LegEvidence::grader_unavailable(
+            "daemon grader pending".to_string(),
+        ))
+        .iter()
+        .filter(|result| result.check.is_red_able() && result.check != GateCheck::AdversarialAudit)
+        .all(|result| result.outcome == CheckOutcome::Pass);
+        let (adversarial, daemon_verdict) = if !self.grader_enabled {
+            // Deferred grading carries the worker GO claim
+            // capped attested with any claimed daemon evidence
+            // stripped: a forged proven verdict records as the
+            // claim it is, never daemon-proven. A NO-GO claim
+            // never reaches here — the finish judged it before
+            // grading, so no held GREEN stamps beside it.
+            (
+                LegEvidence::grader_deferred(),
+                Some(
+                    claimed_verdict
+                        .clone()
+                        .with_provenance(crate::provenance::EvidenceProvenance::Attested),
+                ),
+            )
+        } else if !other_legs_green {
+            (
+                LegEvidence::grader_unavailable(
+                    "daemon grader not run: other gate legs are not green".to_string(),
+                ),
+                None,
+            )
+        } else {
+            match self.grader_extra_files(
+                gateway,
+                plan,
+                maintenance_target,
+                changelog_target,
+                branch_package,
+                &stamped_files,
+                local_snapshot.as_ref(),
+                target_snapshot.as_ref(),
+            )? {
+                Ok(staged) => {
+                    let request = GraderRequest {
+                        package: &plan.package,
+                        tree: tree.clone(),
+                        identity: &identity,
+                        files: &stamped_files,
+                        base_files: staged.base_files.as_ref(),
+                        local: local_snapshot.as_ref(),
+                        target: target_snapshot.as_ref(),
+                        extra_local: &staged.extra_local,
+                        extra_target: &staged.extra_target,
+                        unstaged_changes: &staged.unstaged_changes,
+                        description: &plan.description,
+                        changes_entry: &plan.changes_entry,
+                    };
+                    // A recorded daemon verdict bound to this
+                    // exact evidence set grades the tree
+                    // already: reuse it instead of spending a
+                    // second grader run on a re-collect.
+                    let reused = queue
+                        .find_for(&plan.package, &plan.instance)
+                        .and_then(|entry| entry.ocr_verdict.clone())
+                        .filter(|verdict| {
+                            verdict.is_daemon_proven()
+                                && verdict.tree() == tree
+                                && verdict.daemon_evidence().is_some_and(|evidence| {
+                                    evidence.evidence_digest == request.evidence_digest()
+                                })
+                        });
+                    let graded = match reused {
+                        // Cached reuse is free: it never
+                        // consults the budget decision, so an
+                        // exhausted budget still reuses the
+                        // recorded verdict and the caller's
+                        // drain releases the unused reservation.
+                        Some(verdict) => Ok(verdict),
+                        None => {
+                            // Consume the decision: a reserved
+                            // estimate covers one fresh grade
+                            // (a second would launch
+                            // unreserved), a denial stands for
+                            // every fresh grade this entry, and
+                            // the unreserved regime stays
+                            // unreserved for callers that take
+                            // no reservation.
+                            let budget = self.grader_budget.borrow().clone();
+                            match budget {
+                                GraderBudget::Denied(reason) => Err(format!(
+                                    "daemon grader not run: {reason}"
+                                )),
+                                GraderBudget::Spent => Err(
+                                    "daemon grader not run: this entry already consumed its grader budget reservation"
+                                        .to_string(),
+                                ),
+                                GraderBudget::Unchecked | GraderBudget::Reserved(_) => {
+                                    let reservation = match budget {
+                                        GraderBudget::Reserved(id) => {
+                                            *self.grader_budget.borrow_mut() =
+                                                GraderBudget::Spent;
+                                            Some(id)
+                                        }
+                                        _ => None,
+                                    };
+                                    let _timer = self
+                                        .metrics
+                                        .map(|metrics| metrics.timer(STAGE_DAEMON_GRADER));
+                                    let outcome = self.grader.grade(&request);
+                                    // Spend records on a launched
+                                    // spawn, including a run that
+                                    // later times out or an
+                                    // uncertain startup reconciled
+                                    // to launched; a definite
+                                    // pre-launch failure queues only
+                                    // the reservation release.
+                                    if outcome.spawned || reservation.is_some() {
+                                        self.grader_spends.borrow_mut().push(GraderSpend {
+                                            package: plan.package.clone(),
+                                            model: self
+                                                .grader
+                                                .model()
+                                                .unwrap_or_default()
+                                                .to_string(),
+                                            reservation,
+                                            spawned: outcome.spawned,
+                                        });
+                                    }
+                                    outcome.verdict
+                                }
+                            }
+                        }
+                    };
+                    match graded {
+                    Ok(verdict)
+                        if verdict.is_daemon_proven()
+                            && verdict.tree() == tree
+                            && verdict
+                                .daemon_evidence()
+                                .is_some_and(|e| e.evidence_digest == request.evidence_digest()) =>
+                    {
+                        let digest = verdict
+                            .daemon_evidence()
+                            .expect("daemon-proven verdict carries evidence")
+                            .evidence_digest
+                            .clone();
+                        let leg = match verdict.kind() {
+                            OcrVerdictKind::Go => LegEvidence::daemon_go(digest),
+                            OcrVerdictKind::NoGo => LegEvidence::daemon_no_go(
+                                digest,
+                                format!(
+                                    "daemon grader NO-GO on tree {tree}: {}",
+                                    verdict
+                                        .findings()
+                                        .iter()
+                                        .map(|f| format!(
+                                            "{}:{} ({:?}) {}",
+                                            f.file, f.line, f.grade, f.evidence
+                                        ))
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                ),
+                            ),
+                        };
+                        (leg, Some(verdict))
+                    }
+                    Ok(_) => (
+                        LegEvidence::grader_unavailable(
+                            "daemon grader returned a verdict not bound to the exact checked tree"
+                                .to_string(),
+                        ),
+                        None,
+                    ),
+                    Err(reason) => (LegEvidence::grader_unavailable(reason), None),
+                }
+                }
+                Err(reason) => (LegEvidence::grader_unavailable(reason), None),
+            }
+        };
+        let outcomes = outcomes_with(&adversarial);
         let mut run = evaluate_gate(outcomes);
         run.identity = identity;
         let record = queue.stamp_gate_run_for(
@@ -4250,6 +4859,32 @@ impl<'a> Worker<'a> {
             &audit_sha_for_plan(plan),
             self.dry_run,
         );
+        // A daemon NO-GO records on the entry — after the red
+        // run dropped the stamp (the drop clears any recorded
+        // verdict), so the record stands: the streak resets, a
+        // stale approve clears, and a re-collect of identical
+        // evidence reuses this verdict instead of re-grading.
+        // The caller escalates it with the `ocr-review`
+        // handoff, mirroring the worker NO-GO in collect; it
+        // is never dropped into a gate error string.
+        if let Some(verdict) = &daemon_verdict
+            && verdict.kind() == OcrVerdictKind::NoGo
+            && verdict.is_daemon_proven()
+        {
+            if let Err(e) = queue.record_daemon_ocr_verdict(
+                &plan.package,
+                &plan.instance,
+                verdict.clone(),
+                &tree,
+                self.dry_run,
+            ) {
+                return Err(GateRecordFailure::Error(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot record daemon OCR verdict for {}: {e}", plan.package),
+                )));
+            }
+            return Err(GateRecordFailure::DaemonNoGo(Box::new(verdict.clone())));
+        }
         match record {
             GateRecord::Stamped => {
                 let entry = queue.find_for(&plan.package, &plan.instance);
@@ -4272,17 +4907,491 @@ impl<'a> Worker<'a> {
                         format!("gate stamped for {} but no stamp reads back", plan.package),
                     )
                 })?;
-                Ok((tree, pin))
+                let verdict = daemon_verdict.ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "gate stamped GREEN for {} without a daemon grader verdict",
+                            plan.package
+                        ),
+                    )
+                })?;
+                Ok((tree, pin, verdict))
             }
-            _ => Err(GeectlError::new(
+            _ => Err(GateRecordFailure::Error(GeectlError::new(
                 ErrorKind::InternalError,
                 format!(
-                    "gate {} for {}",
+                    "gate {} for {}: {}",
                     gate_verdict_reason(&run.verdict),
-                    plan.package
+                    plan.package,
+                    run.results
+                        .iter()
+                        .filter_map(|result| match &result.outcome {
+                            CheckOutcome::Fail { reason } | CheckOutcome::Unknown { reason } => {
+                                Some(format!("{}: {reason}", result.check.name()))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ),
-            )),
+            ))),
         }
+    }
+
+    /// The extra evidence the daemon grader stages beyond
+    /// the spec/changes snapshots, with the target snapshot
+    /// verified against the target listing it is staged
+    /// beside: patches and other text in
+    /// the exact listing, read by the daemon from the branch
+    /// and verified against the listing hash, the same names
+    /// read from the target as the diff base, deleted text
+    /// files staged on the base side, the target listing
+    /// itself, and every added/changed/deleted file whose
+    /// contents are not staged, named. A deletion or a
+    /// non-allowlist change is visible to the grader, never
+    /// silently absent from both sides. `Ok(Err)` is
+    /// grader-unavailable (a text file the daemon cannot
+    /// read, verify, or stage within bounds — the leg stays
+    /// NOT-PROVEN rather than grading a partial tree); an
+    /// auth failure propagates as `Err`, aborting the run
+    /// like every other daemon read.
+    #[allow(clippy::too_many_arguments)]
+    fn grader_extra_files(
+        &self,
+        gateway: &dyn ObsGateway,
+        plan: &UpdatePlan,
+        maintenance_target: Option<&MaintenanceTarget>,
+        changelog_target: Option<(&str, &str)>,
+        branch_package: &str,
+        stamped_files: &BTreeMap<String, String>,
+        local_snapshot: Option<&PackageSnapshot>,
+        target_snapshot: Option<&PackageSnapshot>,
+    ) -> Result<GraderExtraFiles, GeectlError> {
+        const MAX_FILES: usize = 64;
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        // The snapshots stage as text beside the extra files,
+        // so the same binary check applies: a spec/changes
+        // snapshot carrying NUL leaves the grader unavailable
+        // instead of staging as text on either side.
+        for (side, snapshot) in [("branch", local_snapshot), ("target", target_snapshot)] {
+            if let Some(snapshot) = snapshot {
+                for (name, text) in &snapshot.files {
+                    if text.contains('\0') {
+                        return Ok(Err(format!(
+                            "daemon grader cannot stage {side} snapshot file {name:?} as text: binary content"
+                        )));
+                    }
+                }
+            }
+        }
+        let names: Vec<&String> = stamped_files
+            .keys()
+            .filter(|name| {
+                !local_snapshot.is_some_and(|snapshot| snapshot.files.contains_key(*name))
+                    && grader_text_file(name)
+            })
+            .collect();
+        if names.len() > MAX_FILES {
+            return Ok(Err(format!(
+                "daemon grader cannot stage {} extra text files (bound {MAX_FILES})",
+                names.len()
+            )));
+        }
+        // The branch and target readers for this arm.
+        enum Source<'a> {
+            Obs {
+                branch_project: &'a str,
+                branch_package: &'a str,
+                target: Option<(&'a str, &'a str)>,
+            },
+            Gitea {
+                login: String,
+                repo: &'a str,
+                branch: String,
+                base_owner: &'a str,
+                base_branch: &'a str,
+            },
+        }
+        let source = match maintenance_target {
+            Some(MaintenanceTarget::Gitea {
+                owner,
+                repo,
+                options,
+            }) => {
+                let Some((login, branch)) = options.head.split_once(':') else {
+                    return Ok(Err(format!(
+                        "daemon grader cannot stage a malformed Gitea head {:?}",
+                        options.head
+                    )));
+                };
+                Source::Gitea {
+                    login: login.to_string(),
+                    repo,
+                    branch: branch.to_string(),
+                    base_owner: owner,
+                    base_branch: &options.base,
+                }
+            }
+            _ => {
+                let Some(branch_project) = plan.branch_project.as_deref() else {
+                    return Ok(Err(
+                        "daemon grader cannot stage without a branch project".to_string()
+                    ));
+                };
+                Source::Obs {
+                    branch_project,
+                    branch_package,
+                    target: changelog_target,
+                }
+            }
+        };
+        let read_branch = |name: &str| -> Result<String, GeectlError> {
+            match &source {
+                Source::Obs {
+                    branch_project,
+                    branch_package,
+                    ..
+                } => gateway.source_file(branch_project, branch_package, name, None),
+                Source::Gitea {
+                    login,
+                    repo,
+                    branch,
+                    ..
+                } => gateway.gitea_file(login, repo, branch, name),
+            }
+        };
+        let read_target = |name: &str| -> Result<Option<String>, GeectlError> {
+            let read = match &source {
+                Source::Obs { target, .. } => match target {
+                    Some((project, package)) => gateway.source_file(project, package, name, None),
+                    None => return Ok(None),
+                },
+                Source::Gitea {
+                    repo,
+                    base_owner,
+                    base_branch,
+                    ..
+                } => gateway.gitea_file(base_owner, repo, base_branch, name),
+            };
+            match read {
+                Ok(text) => Ok(Some(text)),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        let hash = match &source {
+            Source::Obs { .. } => obs_content_md5 as fn(&str) -> String,
+            Source::Gitea { .. } => gitea_blob_sha as fn(&str) -> String,
+        };
+        // The target listing: the diff base the grader judges
+        // additions, changes and deletions against. A target
+        // naming no package is an absent base (a new package),
+        // stated as such; any other failed read leaves the
+        // leg NOT-PROVEN instead of grading without a base.
+        let base_read = match &source {
+            Source::Obs { target, .. } => target
+                .as_ref()
+                .map(|(project, package)| gateway.source_files(project, package)),
+            Source::Gitea {
+                repo,
+                base_owner,
+                base_branch,
+                ..
+            } => Some(gateway.gitea_branch_files(base_owner, repo, base_branch)),
+        };
+        let base_files: Option<BTreeMap<String, String>> = match base_read {
+            None => None,
+            Some(Ok(files)) => Some(
+                files
+                    .into_iter()
+                    .filter(|(name, _)| name.as_str() != "_link" && !name.starts_with("_service:"))
+                    .collect(),
+            ),
+            Some(Err(e)) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Some(Err(e)) if e.kind() == ErrorKind::NotFound => None,
+            Some(Err(e)) => {
+                return Ok(Err(format!(
+                    "daemon grader cannot read the target listing: {e}"
+                )));
+            }
+        };
+        // The target snapshot stages as the diff base beside
+        // the base listing, so it verifies against that
+        // listing before any request is built: snapshot bytes
+        // that do not hash to their listing entry, a snapshot
+        // file beside no listing entry or beside an absent
+        // base, and a branch spec/changes the listing carries
+        // but the snapshot lacks are an unverified base, and
+        // grading against it would judge a diff that is not
+        // the filing's.
+        if let Some(reason) =
+            target_snapshot_mismatch(target_snapshot, local_snapshot, base_files.as_ref(), hash)
+        {
+            return Ok(Err(reason));
+        }
+        let mut extra_local = BTreeMap::new();
+        let mut extra_target = BTreeMap::new();
+        let mut unstaged_changes: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        let stage_bytes = |total: &mut usize, text: &str| -> Result<(), String> {
+            *total += text.len();
+            if *total > MAX_BYTES {
+                return Err(format!(
+                    "daemon grader cannot stage extra text over {MAX_BYTES} bytes"
+                ));
+            }
+            Ok(())
+        };
+        for name in names {
+            let listed = &stamped_files[name];
+            if listed == "-" {
+                return Ok(Err(format!(
+                    "daemon grader cannot verify branch file {name:?}: the listing carries no hash"
+                )));
+            }
+            let text = match read_branch(name) {
+                Ok(text) => text,
+                Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                Err(e) => {
+                    return Ok(Err(format!(
+                        "daemon grader cannot read branch file {name:?}: {e}"
+                    )));
+                }
+            };
+            if hash(&text) != *listed {
+                return Ok(Err(format!(
+                    "branch file {name:?} moved between the tree read and the grader staging read"
+                )));
+            }
+            if text.contains('\0') {
+                return Ok(Err(format!(
+                    "daemon grader cannot stage branch file {name:?} as text: binary content"
+                )));
+            }
+            if let Err(reason) = stage_bytes(&mut total, &text) {
+                return Ok(Err(reason));
+            }
+            extra_local.insert(name.clone(), text);
+            // The target side verifies against the base
+            // listing like the branch side verifies against
+            // the stamped listing: a target read that does not
+            // hash to its listing entry — or a present target
+            // beside no listing entry, or a missing target
+            // beside one — is an unverified base, and grading
+            // against it (or reading the file as new) would
+            // judge a diff that is not the filing's.
+            match read_target(name) {
+                Ok(Some(text)) => {
+                    let verified = base_files
+                        .as_ref()
+                        .and_then(|base| base.get(name))
+                        .is_some_and(|base_hash| hash(&text) == *base_hash);
+                    if !verified {
+                        return Ok(Err(format!(
+                            "daemon grader cannot verify target file {name:?} against the target listing"
+                        )));
+                    }
+                    if text.contains('\0') {
+                        return Ok(Err(format!(
+                            "daemon grader cannot stage target file {name:?} as text: binary content"
+                        )));
+                    }
+                    if !target_snapshot.is_some_and(|snapshot| snapshot.files.contains_key(name)) {
+                        if let Err(reason) = stage_bytes(&mut total, &text) {
+                            return Ok(Err(reason));
+                        }
+                        extra_target.insert(name.clone(), text);
+                    }
+                }
+                Ok(None) => {
+                    if base_files
+                        .as_ref()
+                        .is_some_and(|base| base.contains_key(name))
+                    {
+                        return Ok(Err(format!(
+                            "daemon grader cannot verify target file {name:?} against the target listing: the listing carries it but the read is absent"
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                Err(e) => {
+                    return Ok(Err(format!(
+                        "daemon grader cannot read target file {name:?}: {e}"
+                    )));
+                }
+            }
+        }
+        // Deletions and non-allowlist changes, judged against
+        // the base listing. Deleted text stages on the base
+        // side; a changed file outside the text allowlist
+        // stages when its bytes read as verified text, and
+        // otherwise names itself in `unstaged_changes` for
+        // the brief's Low rule. Nothing changed is invisible.
+        if let Some(base) = &base_files {
+            let mut deleted_text = 0usize;
+            for (name, base_hash) in base {
+                if stamped_files.contains_key(name)
+                    || target_snapshot.is_some_and(|snapshot| snapshot.files.contains_key(name))
+                {
+                    continue;
+                }
+                if grader_text_file(name) || is_text_file(name) {
+                    deleted_text += 1;
+                    if deleted_text > MAX_FILES {
+                        return Ok(Err(format!(
+                            "daemon grader cannot stage {deleted_text} deleted text files (bound {MAX_FILES})"
+                        )));
+                    }
+                    match read_target(name) {
+                        Ok(Some(text)) if hash(&text) == *base_hash => {
+                            if text.contains('\0') {
+                                return Ok(Err(format!(
+                                    "daemon grader cannot stage deleted file {name:?} as text: binary content"
+                                )));
+                            }
+                            if let Err(reason) = stage_bytes(&mut total, &text) {
+                                return Ok(Err(reason));
+                            }
+                            extra_target.insert(name.clone(), text);
+                        }
+                        Ok(_) => {
+                            return Ok(Err(format!(
+                                "daemon grader cannot verify deleted file {name:?} against the target listing"
+                            )));
+                        }
+                        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                        Err(e) => {
+                            return Ok(Err(format!(
+                                "daemon grader cannot read deleted file {name:?}: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    unstaged_changes.push(format!("{name} (deleted)"));
+                }
+            }
+        }
+        for (name, listed) in stamped_files {
+            if extra_local.contains_key(name)
+                || local_snapshot.is_some_and(|snapshot| snapshot.files.contains_key(name))
+                || grader_text_file(name)
+            {
+                continue;
+            }
+            let base_hash = base_files.as_ref().and_then(|base| base.get(name));
+            if base_hash == Some(listed) {
+                continue;
+            }
+            let change = if base_hash.is_some() {
+                "changed"
+            } else {
+                "added"
+            };
+            // Stage verified text whatever its extension; a
+            // binary or unverifiable read names the change
+            // instead of pretending the file is unchanged.
+            // Known archive/binary names are not read at all:
+            // downloading a source tarball to prove it is not
+            // text spends the forge read for nothing.
+            let lower = name.to_ascii_lowercase();
+            let binary_name = [
+                ".tar", ".tgz", ".tbz2", ".txz", ".zip", ".gz", ".bz2", ".xz", ".zst", ".lzma",
+                ".7z", ".rpm", ".deb", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".woff",
+                ".woff2", ".ttf", ".otf", ".so", ".a", ".o", ".bin",
+            ]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+                || lower.contains(".tar.");
+            let staged = !binary_name
+                && match read_branch(name) {
+                    // A read that succeeds but hashes to other
+                    // bytes than the stamped listing disagrees
+                    // with the tree being graded: fail the
+                    // grade, as the allowlist and target paths
+                    // do, instead of naming it unstaged like a
+                    // binary or oversized file.
+                    Ok(text) if listed != "-" && hash(&text) != *listed => {
+                        return Ok(Err(format!(
+                            "branch file {name:?} moved between the tree read and the grader staging read"
+                        )));
+                    }
+                    Ok(text)
+                        if listed != "-"
+                            && !text.contains('\0')
+                            && total + text.len() <= MAX_BYTES =>
+                    {
+                        total += text.len();
+                        extra_local.insert(name.clone(), text);
+                        true
+                    }
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    _ => false,
+                };
+            if staged {
+                // The target side of a staged change is never
+                // silently absent: absent beside a staged
+                // branch file reads as a new file, so a
+                // changed file whose target cannot stage as
+                // verified text either fails closed (read
+                // error, missing or hash-mismatched against
+                // the base listing — an unverified base) or
+                // names itself unstaged (binary or over the
+                // staging bound — a legitimate content shape
+                // the brief's Low rule judges). An added file
+                // verifies the other way: a present target
+                // beside no listing entry is unverified.
+                match (base_hash, read_target(name)) {
+                    (_, Err(e)) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    (_, Ok(_))
+                        if target_snapshot
+                            .is_some_and(|snapshot| snapshot.files.contains_key(name)) => {}
+                    (None, Ok(None)) => {}
+                    (None, Ok(Some(_))) => {
+                        return Ok(Err(format!(
+                            "daemon grader cannot verify target file {name:?} against the target listing"
+                        )));
+                    }
+                    (Some(base_hash), Ok(Some(text))) if hash(&text) != *base_hash => {
+                        return Ok(Err(format!(
+                            "daemon grader cannot verify target file {name:?} against the target listing"
+                        )));
+                    }
+                    (Some(_), Ok(Some(text))) if text.contains('\0') => {
+                        unstaged_changes
+                            .push(format!("{name} (changed; target side not staged: binary)"));
+                    }
+                    (Some(_), Ok(Some(text))) if total + text.len() > MAX_BYTES => {
+                        unstaged_changes.push(format!(
+                            "{name} (changed; target side not staged: over the staging bound)"
+                        ));
+                    }
+                    (Some(_), Ok(Some(text))) => {
+                        total += text.len();
+                        extra_target.insert(name.clone(), text);
+                    }
+                    (Some(_), Ok(None)) => {
+                        return Ok(Err(format!(
+                            "daemon grader cannot verify target file {name:?} against the target listing: the listing carries it but the read is absent"
+                        )));
+                    }
+                    (_, Err(e)) => {
+                        return Ok(Err(format!(
+                            "daemon grader cannot read target file {name:?}: {e}"
+                        )));
+                    }
+                }
+            } else {
+                unstaged_changes.push(format!("{name} ({change})"));
+            }
+        }
+        unstaged_changes.sort();
+        Ok(Ok(GraderStagedFiles {
+            extra_local,
+            extra_target,
+            base_files,
+            unstaged_changes,
+        }))
     }
 
     /// The validate options for the daemon's changelog checks: the
@@ -5426,9 +6535,6 @@ fn filing_for_maintenance_gitea(
     }
 }
 
-/// The sha of the audited plan: the executor's adversarial audit
-/// is the daemon's change review, and the review sub-record binds
-/// it by this sha (the plan it reviewed) to the tree's prefix.
 /// The OBS source md5 of file content: the listing's per-file hash.
 pub(crate) fn obs_content_md5(content: &str) -> String {
     format!("{:x}", md5::compute(content.as_bytes()))
@@ -5445,6 +6551,47 @@ pub(crate) fn gitea_blob_sha(content: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Whether a listing file is text the daemon grader stages:
+/// patches and the other plain-text package files whose
+/// contents the audit judges. Binary/source archives are not
+/// staged — the listing manifest carries their name and hash,
+/// and a claim depending on unstaged contents is a grader
+/// Low, never a silent pass.
+fn grader_text_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let extension = lower.rsplit('.').next().unwrap_or("");
+    matches!(
+        extension,
+        "patch"
+            | "diff"
+            | "txt"
+            | "md"
+            | "sh"
+            | "py"
+            | "pl"
+            | "service"
+            | "timer"
+            | "socket"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "json"
+            | "xml"
+            | "desktop"
+            | "rules"
+            | "conf"
+            | "cfg"
+            | "ini"
+            | "sysusers"
+            | "tmpfiles"
+            | "preset"
+            | "rpmlintrc"
+            | "c"
+            | "h"
+            | "rs"
+    ) || !lower.contains('.')
 }
 
 /// The plain spec/changes names in a branch listing: every
@@ -5519,6 +6666,72 @@ fn snapshot_mismatch(
     None
 }
 
+/// Why the target snapshot cannot stage beside the base
+/// listing, or `None` when every staged base byte verifies:
+/// a snapshot file beside an absent base or beside no listing
+/// entry is phantom, bytes that do not hash to the listing
+/// entry (or an entry carrying no hash) are unverified, an
+/// empty snapshot is no snapshot at all, and a branch file
+/// the listing carries but the snapshot lacks is missing —
+/// the snapshot read names every branch snapshot file, so
+/// its absence beside a listing entry means the base moved
+/// between the reads. No snapshot beside an absent base is
+/// the new package; no snapshot beside a listing carrying
+/// none of the branch snapshot's files is a base with
+/// nothing to compare.
+fn target_snapshot_mismatch(
+    target: Option<&PackageSnapshot>,
+    local: Option<&PackageSnapshot>,
+    base: Option<&BTreeMap<String, String>>,
+    hash: fn(&str) -> String,
+) -> Option<String> {
+    if let Some(snapshot) = target {
+        if snapshot.files.is_empty() {
+            return Some(
+                "daemon grader cannot verify the target snapshot against the target listing: the snapshot is empty"
+                    .to_string(),
+            );
+        }
+        for (name, content) in &snapshot.files {
+            match base.and_then(|base| base.get(name)) {
+                Some(listed) if listed != "-" && hash(content) == *listed => {}
+                Some(_) => {
+                    return Some(format!(
+                        "daemon grader cannot verify target snapshot file {name:?} against the target listing"
+                    ));
+                }
+                None if base.is_some() => {
+                    return Some(format!(
+                        "daemon grader cannot verify target snapshot file {name:?} against the target listing: the listing carries no such file"
+                    ));
+                }
+                None => {
+                    return Some(format!(
+                        "daemon grader cannot verify target snapshot file {name:?} against the target listing: the target listing is absent"
+                    ));
+                }
+            }
+        }
+    }
+    if let (Some(base), Some(local)) = (base, local) {
+        for name in local.files.keys() {
+            if base.contains_key(name)
+                && !target.is_some_and(|snapshot| snapshot.files.contains_key(name))
+            {
+                return Some(format!(
+                    "daemon grader cannot verify target snapshot file {name:?} against the target listing: the listing carries it but the snapshot lacks it"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The sha of the audited plan: the review sub-record binds
+/// an attested (deferred-grading) review by this sha — the
+/// plan the worker claim reviewed — to the tree's prefix. A
+/// daemon-proven review binds by the grader evidence digest
+/// instead (see `Queue::stamp_gate_run_for`).
 fn audit_sha_for_plan(plan: &UpdatePlan) -> String {
     let mut hasher = Sha256::new();
     for part in [
@@ -5787,6 +7000,27 @@ mod tests {
     }
 
     #[test]
+    fn target_snapshot_mismatch_dash_and_empty_never_verify() {
+        // A base listing entry carrying no hash proves nothing
+        // about the snapshot bytes beside it, and an empty
+        // snapshot is no snapshot: both fail closed.
+        let snapshot = PackageSnapshot {
+            files: BTreeMap::from([("foo.spec".to_string(), "spec".to_string())]),
+        };
+        let listing = BTreeMap::from([("foo.spec".to_string(), "-".to_string())]);
+        let reason =
+            target_snapshot_mismatch(Some(&snapshot), None, Some(&listing), obs_content_md5)
+                .expect("dash listing entry is unverified");
+        assert!(reason.contains("foo.spec"), "{reason}");
+        let empty = PackageSnapshot {
+            files: BTreeMap::new(),
+        };
+        let reason = target_snapshot_mismatch(Some(&empty), None, Some(&listing), obs_content_md5)
+            .expect("empty snapshot is unverified");
+        assert!(reason.contains("empty"), "{reason}");
+    }
+
+    #[test]
     fn changelog_validate_options_threads_the_submitter_identity() {
         let options = Worker::changelog_validate_options();
         assert_eq!(options.expected_author, Some(CHANGELOG_AUTHOR));
@@ -5940,6 +7174,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         let listing = gate_tree_files_for(&changelog_spec("1.9"), &changelog_target_changes());
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
@@ -6018,6 +7253,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_leap_base_listing(&mut gateway);
         let listing = gate_tree_files_for(&branch_spec, &branch_changes);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
@@ -6086,6 +7322,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         let listing = gate_tree_files_for(&branch_spec, &branch_changes);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
@@ -6159,6 +7396,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         let listing = gate_tree_files_for(&branch_spec, &branch_changes);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
@@ -6719,10 +7957,11 @@ mod tests {
 
     #[test]
     fn run_live_missing_audit_escalates_naming_adversarial_audit() {
-        // A completed executor that attests everything except
-        // the adversarial audit: the run stays NOT-PROVEN and
-        // escalates naming the unattested check — the audit
-        // guarantee survives the template match going away.
+        // A completed executor attesting a clean GO cannot file
+        // live when the daemon grader is unavailable: the
+        // adversarial-audit leg stays NOT-PROVEN and the run
+        // escalates naming it — a forged or self-attested GO
+        // never substitutes for the daemon-run grader.
         struct NoAuditExecutor;
         impl UpdateExecutor for NoAuditExecutor {
             fn execute(
@@ -6740,6 +7979,7 @@ mod tests {
                         ..CompletedSteps::all()
                     },
                     test_verdict(),
+                    CompletedEvidence::clean(),
                 ))
             }
 
@@ -6792,8 +8032,11 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         let executor = NoAuditExecutor;
-        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let unavailable = crate::grader::UnavailableGrader::new("test: no grader");
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_daemon_grader(&unavailable);
         let mut queue = test_queue();
         queue
             .add(entry("foo"), DedupChecks::none(), &dry)
@@ -6802,7 +8045,7 @@ mod tests {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("adversarial-audit"),
-                    "escalation names the unattested audit: {reason}"
+                    "escalation names the unproven audit leg: {reason}"
                 );
             }
             other => panic!("expected Escalated on the missing audit, got {other:?}"),
@@ -6826,7 +8069,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -6876,6 +8123,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut queue = test_queue();
@@ -6907,7 +8155,11 @@ mod tests {
             _handoff: Option<&HandoffRecord>,
             _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
-            Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            Ok(Execution::Completed(
+                CompletedSteps::all(),
+                test_verdict(),
+                CompletedEvidence::clean(),
+            ))
         }
 
         fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -7564,7 +8816,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -7607,7 +8863,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -7691,7 +8951,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -7793,10 +9057,41 @@ mod tests {
         )
     }
 
+    /// The devel base listing for the canned `foo` target
+    /// snapshot (spec 1.9, target changes), keyed apart from
+    /// the branch listing: the grader verifies the target
+    /// snapshot against it.
+    fn can_devel_base_listing(gateway: &mut FakeObsGateway) {
+        gateway.source_files_by_key.insert(
+            ("devel:languages:python".to_string(), "foo".to_string()),
+            gate_tree_files_for(&changelog_spec("1.9"), &changelog_target_changes()),
+        );
+    }
+
+    /// The Leap update base listing for the canned `foo`
+    /// target snapshot, keyed apart from the branch listing.
+    fn can_leap_base_listing(gateway: &mut FakeObsGateway) {
+        gateway.source_files_by_key.insert(
+            ("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()),
+            gate_tree_files_for(&changelog_spec("1.9"), &changelog_target_changes()),
+        );
+    }
+
     /// The pool base snapshot the Gitea arm validates against:
     /// the base branch's spec and .changes for the fix branch's
     /// package.
     fn can_gitea_base_target(gateway: &mut FakeObsGateway) {
+        // The pool base listing, keyed apart from the fix
+        // branch listing: the grader verifies the base
+        // snapshot against it.
+        gateway.gitea_branch_files_by_key.insert(
+            (
+                "pool".to_string(),
+                "foo".to_string(),
+                "slfo-1.2".to_string(),
+            ),
+            gitea_tree_files_for(&changelog_spec("1.9"), &changelog_target_changes()),
+        );
         gateway.gitea_file_by_key.insert(
             (
                 "pool".to_string(),
@@ -7907,7 +9202,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -7959,6 +9258,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // The gate run stamps the queue entry, like the dispatcher
@@ -8004,7 +9304,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -8056,6 +9360,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
@@ -8095,7 +9400,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -8159,7 +9468,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -8230,6 +9543,18 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        gateway.source_files_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+            ),
+            tree_files_for(
+                "foo-renamed",
+                &changelog_spec("1.9"),
+                &changelog_target_changes(),
+                obs_content_md5,
+            ),
+        );
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // The gate run stamps the queue entry, like the dispatcher
@@ -8270,7 +9595,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -8338,6 +9667,18 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        gateway.source_files_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+            ),
+            tree_files_for(
+                "foo-renamed",
+                &changelog_spec("1.9"),
+                &changelog_target_changes(),
+                obs_content_md5,
+            ),
+        );
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
@@ -8377,7 +9718,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -8432,14 +9777,15 @@ mod tests {
             ),
             changelog_branch_changes(None),
         );
+        let target_spec = "Name:           foo-renamed\nVersion:        1.9\nRelease:        0\nSummary:        foo-renamed test package\nLicense:        MIT\nSource0:        foo-renamed-1.9.tar.gz\n\n%description\nfoo-renamed test package.\n\n%changelog\n"
+            .to_string();
         gateway.source_file_by_key.insert(
             (
                 "devel:languages:python".to_string(),
                 "foo-renamed".to_string(),
                 "foo-renamed.spec".to_string(),
             ),
-            "Name:           foo-renamed\nVersion:        1.9\nRelease:        0\nSummary:        foo-renamed test package\nLicense:        MIT\nSource0:        foo-renamed-1.9.tar.gz\n\n%description\nfoo-renamed test package.\n\n%changelog\n"
-                .to_string(),
+            target_spec.clone(),
         );
         gateway.source_file_by_key.insert(
             (
@@ -8448,6 +9794,18 @@ mod tests {
                 "foo-renamed.changes".to_string(),
             ),
             changelog_target_changes(),
+        );
+        gateway.source_files_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+            ),
+            tree_files_for(
+                "foo-renamed",
+                &target_spec,
+                &changelog_target_changes(),
+                obs_content_md5,
+            ),
         );
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
@@ -8704,7 +10062,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -9128,7 +10490,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -9192,6 +10558,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_leap_base_listing(&mut gateway);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = leap_entry("foo");
@@ -9233,7 +10600,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -9292,6 +10663,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_leap_base_listing(&mut gateway);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = leap_entry("foo");
@@ -9325,10 +10697,10 @@ mod tests {
         // the submitter once the gate is GREEN: the branch entry
         // carries the plan backport line verbatim, the branch spec
         // keeps the Leap version, so the changelog check passes and
-        // the branch-entry check matches. The verdict the executor
-        // reported rides the filing outcome, boxed, for the
-        // submitter to file with — the worker threads it, it does
-        // not drop it.
+        // the branch-entry check matches. The daemon grader's
+        // verdict rides the filing outcome, boxed, for the
+        // submitter to file with — the executor's GO claim
+        // proves nothing and is not what files.
         struct VerdictExecutor {
             verdict: OcrVerdict,
         }
@@ -9345,6 +10717,7 @@ mod tests {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
                     self.verdict.clone(),
+                    CompletedEvidence::clean(),
                 ))
             }
 
@@ -9401,6 +10774,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_leap_base_listing(&mut gateway);
         let executor = VerdictExecutor {
             verdict: test_verdict(),
         };
@@ -9431,7 +10805,9 @@ mod tests {
                 assert_eq!(plan.package, "foo");
                 assert_eq!(filing.kind, "maintenance-obs");
                 let verdict = ocr_verdict;
-                assert_eq!(*verdict, test_verdict());
+                assert!(verdict.is_daemon_proven(), "daemon verdict: {verdict:?}");
+                assert_eq!(verdict.tree(), filing.tree);
+                assert_eq!(verdict.grader(), "daemon-grader:test");
             }
             other => panic!("expected ReadyToFile, got {other:?}"),
         }
@@ -9446,6 +10822,1022 @@ mod tests {
             "maintenance build read key: {:?}",
             gateway.build_results_calls.borrow()
         );
+    }
+
+    #[test]
+    fn deferred_grading_strips_a_forged_proven_claim() {
+        // Dry/report collect defers grading: the held filing
+        // carries the worker claim capped attested with any
+        // claimed daemon evidence stripped, and the stamp is
+        // inconsistent for live filing. A forged proven verdict
+        // for the exact tree never records daemon-proven and
+        // never counts toward graduation.
+        struct ForgedExecutor {
+            verdict: OcrVerdict,
+        }
+        impl UpdateExecutor for ForgedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    self.verdict.clone(),
+                    CompletedEvidence::clean(),
+                ))
+            }
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let tree = QueueEntry::gate_tree_key(&gate_tree_files_for(
+            &changelog_spec("1.9"),
+            &changelog_branch_changes_backport(),
+        ));
+        let forged = crate::test_support::daemon_go_for_tree(&tree);
+        assert!(forged.is_daemon_proven());
+        let executor = ForgedExecutor { verdict: forged };
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_daemon_grader_enabled(false);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::ReadyToFile {
+                filing,
+                ocr_verdict,
+                ..
+            } => {
+                assert_eq!(filing.tree, tree);
+                assert_eq!(
+                    ocr_verdict.provenance(),
+                    crate::provenance::EvidenceProvenance::Attested
+                );
+                assert!(ocr_verdict.daemon_evidence().is_none());
+                assert!(!ocr_verdict.is_daemon_proven());
+            }
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+        let stamp = queue
+            .find("foo")
+            .expect("entry")
+            .gate_stamp
+            .as_ref()
+            .expect("deferred stamp");
+        assert!(!stamp.provenance_consistent(), "deferred stamp: {stamp:?}");
+        assert!(stamp.adversarial_evidence_digest().is_none());
+    }
+
+    #[test]
+    fn grader_is_not_spent_when_another_leg_is_not_green() {
+        // The daemon grader is an agent run: it grades only
+        // when every other leg passes. Missing rpmcrab metrics
+        // leave spec-notices NOT-PROVEN, so no grader spend and
+        // no stamp.
+        struct CountingGrader {
+            calls: std::cell::Cell<usize>,
+        }
+        impl crate::grader::DaemonGrader for CountingGrader {
+            fn grade(
+                &self,
+                _request: &crate::grader::GraderRequest<'_>,
+            ) -> crate::grader::GradeOutcome {
+                self.calls.set(self.calls.get() + 1);
+                crate::grader::GradeOutcome::not_spawned("counting grader must not run".to_string())
+            }
+        }
+        struct NoMetricsExecutor;
+        impl UpdateExecutor for NoMetricsExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::default(),
+                ))
+            }
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let grader = CountingGrader {
+            calls: std::cell::Cell::new(0),
+        };
+        let executor = NoMetricsExecutor;
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_daemon_grader(&grader);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("spec-notices"), "{reason}");
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert_eq!(grader.calls.get(), 0, "grader spent on a non-green gate");
+    }
+
+    #[test]
+    fn daemon_no_go_is_recorded_with_ocr_review_handoff_and_reused() {
+        // A daemon grader NO-GO is a verdict, not a gate string:
+        // it records on the entry (streak reset, daemon-proven),
+        // escalates with the `ocr-review` handoff carrying the
+        // findings like a worker NO-GO, and a re-collect of the
+        // same evidence reuses it instead of re-grading.
+        struct CountingNoGoGrader {
+            calls: std::cell::Cell<usize>,
+        }
+        impl crate::grader::DaemonGrader for CountingNoGoGrader {
+            fn grade(
+                &self,
+                request: &crate::grader::GraderRequest<'_>,
+            ) -> crate::grader::GradeOutcome {
+                self.calls.set(self.calls.get() + 1);
+                let evidence = crate::grader::DaemonGraderEvidence {
+                    tree: request.tree.clone(),
+                    evidence_digest: request.evidence_digest(),
+                    tree_digest: crate::grader::evidence_tree_digest(
+                        &request.tree,
+                        request.identity,
+                        request.files,
+                    ),
+                    grader: "daemon-grader:test".to_string(),
+                    tool: "test grader".to_string(),
+                    model: "test/model".to_string(),
+                };
+                crate::grader::GradeOutcome::spawned(
+                    OcrVerdict::no_go(
+                        request.tree.clone(),
+                        "daemon-grader:test".to_string(),
+                        Some("test/model".to_string()),
+                        "2026-12-23T00:00:00Z".to_string(),
+                        vec![OcrFinding {
+                            file: "foo.spec".to_string(),
+                            line: 3,
+                            evidence: "daemon low finding".to_string(),
+                            grade: OcrGrade::Low,
+                        }],
+                    )
+                    .and_then(|verdict| verdict.with_daemon_evidence(evidence)),
+                )
+            }
+            fn model(&self) -> Option<&str> {
+                Some("test/model")
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let tree = QueueEntry::gate_tree_key(&gate_tree_files_for(
+            &changelog_spec("1.9"),
+            &changelog_branch_changes_backport(),
+        ));
+        let grader = CountingNoGoGrader {
+            calls: std::cell::Cell::new(0),
+        };
+        let executor = CompletedExecutor;
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_daemon_grader(&grader);
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        entry.testing_graduation_streak = 2;
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, handoff } => {
+                assert_eq!(reason, format!("OCR NO-GO on tree {tree}"));
+                let record = handoff.expect("daemon NO-GO carries a handoff record");
+                assert_eq!(record.step, "ocr-review");
+                assert_eq!(record.fingerprint, format!("ocr-review:{tree}"));
+                assert!(
+                    record.evidence.contains("daemon low finding"),
+                    "handoff evidence carries the finding: {}",
+                    record.evidence
+                );
+                assert!(
+                    record.evidence.contains("daemon-grader:test"),
+                    "handoff evidence names the grader: {}",
+                    record.evidence
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        let stored = queue.find("foo").unwrap();
+        let verdict = stored
+            .ocr_verdict
+            .as_ref()
+            .expect("daemon NO-GO recorded on the entry");
+        assert_eq!(verdict.kind(), OcrVerdictKind::NoGo);
+        assert!(verdict.is_daemon_proven(), "recorded verdict: {verdict:?}");
+        assert_eq!(verdict.tree(), tree);
+        assert_eq!(
+            stored.testing_graduation_streak, 0,
+            "NO-GO resets the streak"
+        );
+        assert!(stored.gate_stamp.is_none(), "red run stamps nothing");
+        assert_eq!(grader.calls.get(), 1);
+        assert_eq!(worker.take_grader_spends().len(), 1, "one grader spend");
+        // Re-collect of identical evidence reuses the recorded
+        // NO-GO: no second grader spend, same handoff. Reuse
+        // is free even when the budget decision denies a
+        // fresh grader.
+        worker.set_grader_budget(GraderBudget::Denied("month token budget spent".to_string()));
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, handoff } => {
+                assert_eq!(reason, format!("OCR NO-GO on tree {tree}"));
+                assert_eq!(
+                    handoff.expect("handoff").fingerprint,
+                    format!("ocr-review:{tree}")
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert_eq!(
+            grader.calls.get(),
+            1,
+            "recorded NO-GO reused, not re-graded"
+        );
+        assert!(
+            worker.take_grader_spends().is_empty(),
+            "reuse spends nothing"
+        );
+    }
+
+    #[test]
+    fn completed_no_go_claim_blocks_before_daemon_grading_and_deferred_stamping() {
+        // A live synchronous executor reporting Completed with a
+        // NO-GO claim is judged like a collect NO-GO: recorded
+        // attested on the entry (streak reset), escalated with
+        // the `ocr-review` handoff, and never graded over or
+        // stamped beside — neither by a daemon grader GO nor by
+        // deferred grading's held GREEN stamp.
+        struct CountingGoGrader {
+            calls: std::cell::Cell<usize>,
+        }
+        impl crate::grader::DaemonGrader for CountingGoGrader {
+            fn grade(
+                &self,
+                request: &crate::grader::GraderRequest<'_>,
+            ) -> crate::grader::GradeOutcome {
+                self.calls.set(self.calls.get() + 1);
+                let evidence = crate::grader::DaemonGraderEvidence {
+                    tree: request.tree.clone(),
+                    evidence_digest: request.evidence_digest(),
+                    tree_digest: crate::grader::evidence_tree_digest(
+                        &request.tree,
+                        request.identity,
+                        request.files,
+                    ),
+                    grader: "daemon-grader:test".to_string(),
+                    tool: "test grader".to_string(),
+                    model: "test/model".to_string(),
+                };
+                crate::grader::GradeOutcome::spawned(
+                    OcrVerdict::go(
+                        request.tree.clone(),
+                        "daemon-grader:test".to_string(),
+                        Some("test/model".to_string()),
+                        "2026-12-23T00:00:00Z".to_string(),
+                    )
+                    .and_then(|verdict| verdict.with_daemon_evidence(evidence)),
+                )
+            }
+            fn model(&self) -> Option<&str> {
+                Some("test/model")
+            }
+        }
+        struct NoGoExecutor {
+            verdict: OcrVerdict,
+        }
+        impl UpdateExecutor for NoGoExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    self.verdict.clone(),
+                    CompletedEvidence::clean(),
+                ))
+            }
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let tree = QueueEntry::gate_tree_key(&gate_tree_files_for(
+            &changelog_spec("1.9"),
+            &changelog_branch_changes_backport(),
+        ));
+        let claim = OcrVerdict::no_go(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-23T00:00:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 3,
+                evidence: "worker low finding".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .unwrap();
+        let executor = NoGoExecutor { verdict: claim };
+        let leap_entry = |streak: u32| {
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Leap {
+                    version: "15.6".to_string(),
+                },
+                UpdateKind::Routine,
+            );
+            entry.testing_graduation_streak = streak;
+            entry
+        };
+        // Live grading: the daemon GO never gets to file over
+        // the claimed NO-GO — the grader is not even spent.
+        let grader = CountingGoGrader {
+            calls: std::cell::Cell::new(0),
+        };
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_daemon_grader(&grader);
+        let entry = leap_entry(2);
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, handoff } => {
+                assert_eq!(reason, format!("OCR NO-GO on tree {tree}"));
+                let record = handoff.expect("claimed NO-GO carries a handoff record");
+                assert_eq!(record.step, "ocr-review");
+                assert_eq!(record.fingerprint, format!("ocr-review:{tree}"));
+                assert!(
+                    record.evidence.contains("worker low finding"),
+                    "handoff evidence carries the finding: {}",
+                    record.evidence
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert_eq!(grader.calls.get(), 0, "grader spent beside a claimed NO-GO");
+        assert!(worker.take_grader_spends().is_empty());
+        let stored = queue.find("foo").unwrap();
+        let verdict = stored
+            .ocr_verdict
+            .as_ref()
+            .expect("claimed NO-GO recorded on the entry");
+        assert_eq!(verdict.kind(), OcrVerdictKind::NoGo);
+        assert_eq!(verdict.tree(), tree);
+        assert!(
+            !verdict.is_daemon_proven(),
+            "worker claim records attested, never daemon-proven: {verdict:?}"
+        );
+        assert_eq!(
+            stored.testing_graduation_streak, 0,
+            "NO-GO resets the streak"
+        );
+        assert!(
+            stored.gate_stamp.is_none(),
+            "no stamp beside a claimed NO-GO"
+        );
+        // Deferred grading: no held GREEN stamp beside the
+        // attested NO-GO either — the same escalation.
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_daemon_grader_enabled(false);
+        let entry = leap_entry(2);
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, handoff } => {
+                assert_eq!(reason, format!("OCR NO-GO on tree {tree}"));
+                assert_eq!(
+                    handoff.expect("handoff").fingerprint,
+                    format!("ocr-review:{tree}")
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(
+            stored.ocr_verdict.as_ref().map(|verdict| verdict.kind()),
+            Some(OcrVerdictKind::NoGo)
+        );
+        assert_eq!(
+            stored.testing_graduation_streak, 0,
+            "NO-GO resets the streak"
+        );
+        assert!(
+            stored.gate_stamp.is_none(),
+            "deferred grading stamps no GREEN beside a claimed NO-GO"
+        );
+    }
+
+    #[test]
+    fn completed_no_go_claim_blocks_the_factory_finish() {
+        // The Factory finish judges the claimed NO-GO the same
+        // way: recorded, streak reset, `ocr-review` handoff, no
+        // stamp and no ReadyToFile for the daemon GO to file.
+        struct NoGoExecutor {
+            verdict: OcrVerdict,
+        }
+        impl UpdateExecutor for NoGoExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    self.verdict.clone(),
+                    CompletedEvidence::clean(),
+                ))
+            }
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = forged_claim_gateway();
+        can_devel_base_listing(&mut gateway);
+        let tree = QueueEntry::gate_tree_key(&gate_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes(None),
+        ));
+        let claim = OcrVerdict::no_go(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-23T00:00:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 3,
+                evidence: "worker low finding".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .unwrap();
+        let executor = NoGoExecutor { verdict: claim };
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut entry = entry("foo");
+        entry.testing_graduation_streak = 2;
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, handoff } => {
+                assert_eq!(reason, format!("OCR NO-GO on tree {tree}"));
+                let record = handoff.expect("claimed NO-GO carries a handoff record");
+                assert_eq!(record.step, "ocr-review");
+                assert_eq!(record.fingerprint, format!("ocr-review:{tree}"));
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(
+            stored.ocr_verdict.as_ref().map(|verdict| verdict.kind()),
+            Some(OcrVerdictKind::NoGo)
+        );
+        assert_eq!(
+            stored.testing_graduation_streak, 0,
+            "NO-GO resets the streak"
+        );
+        assert!(
+            stored.gate_stamp.is_none(),
+            "no stamp beside a claimed NO-GO"
+        );
+    }
+
+    #[test]
+    fn grader_target_snapshot_is_verified_against_the_base_listing() {
+        // The target spec/changes snapshot is staged as the
+        // grader's diff base, so it verifies against the base
+        // listing like every other staged base file: bytes that
+        // do not hash to their listing entry (mismatch), a file
+        // the listing carries but the snapshot lacks beside a
+        // branch file of the same name (missing), and a snapshot
+        // file beside no listing entry or beside an absent base
+        // (phantom) all leave the grader unavailable instead of
+        // grading against an unverified base. Both arms, spec
+        // and changes.
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let plan = factory_plan();
+        let local = PackageSnapshot {
+            files: BTreeMap::from([
+                ("foo.spec".to_string(), "branch spec".to_string()),
+                ("foo.changes".to_string(), "branch changes".to_string()),
+            ]),
+        };
+        let base_contents: &[(&str, &str)] =
+            &[("foo.spec", "base spec"), ("foo.changes", "base changes")];
+        let snapshot = |files: &[(&str, &str)]| PackageSnapshot {
+            files: files
+                .iter()
+                .map(|(name, text)| (name.to_string(), text.to_string()))
+                .collect(),
+        };
+        // One arm's staging call: the base listing and target
+        // snapshot under test, everything else verified-clean.
+        // `base: None` is an absent base (the listing read
+        // NotFound); `target: None` is no target snapshot.
+        let stage_obs =
+            |base: Option<&[(&str, &str)]>, target: Option<&PackageSnapshot>| -> GraderExtraFiles {
+                let mut gateway = gateway_for_foo("1.9", false);
+                match base {
+                    Some(files) => {
+                        gateway.source_files_by_key.insert(
+                            ("devel:languages:python".to_string(), "foo".to_string()),
+                            files
+                                .iter()
+                                .map(|(name, text)| (name.to_string(), obs_content_md5(text)))
+                                .collect(),
+                        );
+                    }
+                    None => {
+                        gateway.source_files_err_by_key.insert(
+                            ("devel:languages:python".to_string(), "foo".to_string()),
+                            GeectlError::new(ErrorKind::NotFound, "no such package"),
+                        );
+                    }
+                }
+                let stamped: BTreeMap<String, String> = local
+                    .files
+                    .iter()
+                    .map(|(name, text)| (name.clone(), obs_content_md5(text)))
+                    .collect();
+                let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+                worker
+                    .grader_extra_files(
+                        &gateway,
+                        &plan,
+                        None,
+                        Some(("devel:languages:python", "foo")),
+                        "foo",
+                        &stamped,
+                        Some(&local),
+                        target,
+                    )
+                    .expect("no auth error")
+            };
+        let stage_gitea =
+            |base: Option<&[(&str, &str)]>, target: Option<&PackageSnapshot>| -> GraderExtraFiles {
+                let mut gateway = gateway_for_leap_16_foo();
+                match base {
+                    Some(files) => {
+                        gateway.gitea_branch_files_by_key.insert(
+                            (
+                                "pool".to_string(),
+                                "foo".to_string(),
+                                "slfo-1.2".to_string(),
+                            ),
+                            files
+                                .iter()
+                                .map(|(name, text)| (name.to_string(), gitea_blob_sha(text)))
+                                .collect(),
+                        );
+                    }
+                    None => {
+                        gateway.gitea_branch_files =
+                            Err(GeectlError::new(ErrorKind::NotFound, "no such branch"));
+                    }
+                }
+                let target_arm = MaintenanceTarget::Gitea {
+                    owner: "pool".to_string(),
+                    repo: "foo".to_string(),
+                    options: PrCreateOptions::new(
+                        "scarabeus_iv:foo-leap-16.0",
+                        "slfo-1.2",
+                        "Update foo to 2.0",
+                    )
+                    .unwrap(),
+                };
+                let stamped: BTreeMap<String, String> = local
+                    .files
+                    .iter()
+                    .map(|(name, text)| (name.clone(), gitea_blob_sha(text)))
+                    .collect();
+                let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+                worker
+                    .grader_extra_files(
+                        &gateway,
+                        &plan,
+                        Some(&target_arm),
+                        None,
+                        "foo",
+                        &stamped,
+                        Some(&local),
+                        target,
+                    )
+                    .expect("no auth error")
+            };
+        type Stage<'a> =
+            &'a dyn Fn(Option<&[(&str, &str)]>, Option<&PackageSnapshot>) -> GraderExtraFiles;
+        for (arm, stage) in [
+            ("obs", &stage_obs as Stage<'_>),
+            ("gitea", &stage_gitea as Stage<'_>),
+        ] {
+            // Verified snapshot beside its listing stages.
+            let staged = stage(Some(base_contents), Some(&snapshot(base_contents)))
+                .unwrap_or_else(|reason| panic!("{arm}: verified target snapshot: {reason}"));
+            assert!(staged.base_files.is_some(), "{arm}: base listing staged");
+            assert!(
+                staged.extra_target.is_empty(),
+                "{arm}: snapshot files stage via the request, not extra: {:?}",
+                staged.extra_target
+            );
+            for (index, (name, _)) in base_contents.iter().enumerate() {
+                let other = base_contents[1 - index];
+                // Mismatch: snapshot bytes moved past the listing.
+                let moved = snapshot(&[(*name, "moved base bytes"), other]);
+                let err = stage(Some(base_contents), Some(&moved))
+                    .expect_err("mismatched target snapshot never stages");
+                assert!(
+                    err.contains(name) && err.contains("target snapshot"),
+                    "{arm} mismatch {name}: {err}"
+                );
+                // Missing: the listing and the branch carry the
+                // file, the snapshot lacks it.
+                let missing = snapshot(&[other]);
+                let err = stage(Some(base_contents), Some(&missing))
+                    .expect_err("missing target snapshot file never stages");
+                assert!(
+                    err.contains(name) && err.contains("target snapshot"),
+                    "{arm} missing {name}: {err}"
+                );
+                // Phantom: the snapshot carries a file the base
+                // listing does not.
+                let phantom = snapshot(base_contents);
+                let err = stage(Some(&[other]), Some(&phantom))
+                    .expect_err("phantom target snapshot file never stages");
+                assert!(
+                    err.contains(name) && err.contains("target snapshot"),
+                    "{arm} phantom {name}: {err}"
+                );
+            }
+            // No snapshot beside a listing that carries the
+            // branch's spec/changes is missing, not a new package.
+            let err = stage(Some(base_contents), None)
+                .expect_err("absent snapshot beside a base listing never stages");
+            assert!(
+                err.contains("target snapshot"),
+                "{arm} absent snapshot: {err}"
+            );
+            // A snapshot beside an absent base is phantom; no
+            // snapshot beside an absent base is the new package.
+            let err = stage(None, Some(&snapshot(base_contents)))
+                .expect_err("snapshot beside an absent base never stages");
+            assert!(err.contains("target snapshot"), "{arm} phantom base: {err}");
+            let staged = stage(None, None)
+                .unwrap_or_else(|reason| panic!("{arm}: absent base, no snapshot: {reason}"));
+            assert!(staged.base_files.is_none(), "{arm}: absent base stated");
+        }
+    }
+
+    #[test]
+    fn grader_target_staging_is_hash_verified_and_never_silently_new() {
+        // Target-side staging: an allowlist target file is
+        // hash-verified against the base listing (mismatch,
+        // missing beside a listing entry, or present beside no
+        // listing entry all leave the grader unavailable), and
+        // a changed non-allowlist file whose target side cannot
+        // stage as verified text is named unstaged or fails
+        // closed — never staged local-only as if it were new.
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let plan = factory_plan();
+        let stage = |gateway: &FakeObsGateway,
+                     stamped: &BTreeMap<String, String>|
+         -> Result<GraderExtraFiles, GeectlError> {
+            let worker = Worker::new(gateway, &executor, "home:scarabeus_iv", &dry);
+            worker.grader_extra_files(
+                gateway,
+                &plan,
+                None,
+                Some(("devel:languages:python", "foo")),
+                "foo",
+                stamped,
+                None,
+                None,
+            )
+        };
+        let branch = ("home:scarabeus_iv", "foo");
+        let target = ("devel:languages:python", "foo");
+        let can = |gateway: &mut FakeObsGateway, side: (&str, &str), name: &str, text: &str| {
+            gateway.source_file_by_key.insert(
+                (side.0.to_string(), side.1.to_string(), name.to_string()),
+                text.to_string(),
+            );
+        };
+        let base_listing = |gateway: &mut FakeObsGateway, files: &[(&str, &str)]| {
+            gateway.source_files_by_key.insert(
+                (target.0.to_string(), target.1.to_string()),
+                files
+                    .iter()
+                    .map(|(name, text)| (name.to_string(), obs_content_md5(text)))
+                    .collect(),
+            );
+        };
+        // Allowlist target hash mismatch against the base listing.
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "foo.patch", "new patch");
+        can(&mut gateway, target, "foo.patch", "old patch");
+        base_listing(&mut gateway, &[("foo.patch", "different patch")]);
+        let stamped = BTreeMap::from([("foo.patch".to_string(), obs_content_md5("new patch"))]);
+        let err = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect_err("unverified allowlist target never stages");
+        assert!(err.contains("foo.patch"), "{err}");
+        // Allowlist target missing beside a base listing entry.
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "foo.patch", "new patch");
+        base_listing(&mut gateway, &[("foo.patch", "old patch")]);
+        let err = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect_err("missing allowlist target never reads as new");
+        assert!(err.contains("foo.patch"), "{err}");
+        // Allowlist target present beside no base listing entry.
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "foo.patch", "new patch");
+        can(&mut gateway, target, "foo.patch", "old patch");
+        base_listing(&mut gateway, &[]);
+        let err = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect_err("target beside no listing entry is unverified");
+        assert!(err.contains("foo.patch"), "{err}");
+        // Verified allowlist target stages on the base side.
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "foo.patch", "new patch");
+        can(&mut gateway, target, "foo.patch", "old patch");
+        base_listing(&mut gateway, &[("foo.patch", "old patch")]);
+        let staged = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect("verified target stages");
+        assert_eq!(
+            staged.extra_target.get("foo.patch").map(String::as_str),
+            Some("old patch")
+        );
+        assert!(
+            staged.unstaged_changes.is_empty(),
+            "{:?}",
+            staged.unstaged_changes
+        );
+        // Changed non-allowlist file, binary target: named
+        // unstaged, never silently new.
+        let stamped = BTreeMap::from([("foo.dat".to_string(), obs_content_md5("new data"))]);
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "foo.dat", "new data");
+        can(&mut gateway, target, "foo.dat", "old\0data");
+        base_listing(&mut gateway, &[("foo.dat", "old\0data")]);
+        let staged = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect("binary target names itself unstaged");
+        assert!(staged.extra_local.contains_key("foo.dat"));
+        assert!(!staged.extra_target.contains_key("foo.dat"));
+        assert!(
+            staged
+                .unstaged_changes
+                .iter()
+                .any(|line| line.contains("foo.dat") && line.contains("target")),
+            "unstaged names the target side: {:?}",
+            staged.unstaged_changes
+        );
+        // Changed non-allowlist file, target hash mismatch:
+        // fail closed.
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "foo.dat", "new data");
+        can(&mut gateway, target, "foo.dat", "old data");
+        base_listing(&mut gateway, &[("foo.dat", "different data")]);
+        let err = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect_err("unverified non-allowlist target never stages");
+        assert!(err.contains("foo.dat"), "{err}");
+        // Changed non-allowlist file, target read error:
+        // fail closed; an auth error propagates as an abort.
+        for (kind, auth) in [
+            (ErrorKind::ServerError, false),
+            (ErrorKind::AuthFailed, true),
+        ] {
+            let mut gateway = gateway_for_foo("1.9", false);
+            can(&mut gateway, branch, "foo.dat", "new data");
+            gateway.source_file_err_by_key.insert(
+                (
+                    target.0.to_string(),
+                    target.1.to_string(),
+                    "foo.dat".to_string(),
+                ),
+                GeectlError::new(kind, "target read failed"),
+            );
+            base_listing(&mut gateway, &[("foo.dat", "old data")]);
+            match stage(&gateway, &stamped) {
+                Err(e) => {
+                    assert!(auth, "non-auth target error is grader-unavailable: {e}");
+                    assert_eq!(e.kind(), ErrorKind::AuthFailed);
+                }
+                Ok(Err(reason)) => {
+                    assert!(!auth, "auth target error must abort, not degrade: {reason}");
+                    assert!(reason.contains("foo.dat"), "{reason}");
+                }
+                Ok(Ok(staged)) => panic!(
+                    "target read error silently staged as new: {:?}",
+                    staged.unstaged_changes
+                ),
+            }
+        }
+        // Changed non-allowlist file, over-budget target:
+        // named unstaged.
+        let big = "x".repeat(2 * 1024 * 1024 + 1);
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "foo.dat", "new data");
+        can(&mut gateway, target, "foo.dat", &big);
+        base_listing(&mut gateway, &[("foo.dat", &big)]);
+        let staged = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect("over-budget target names itself unstaged");
+        assert!(!staged.extra_target.contains_key("foo.dat"));
+        assert!(
+            staged
+                .unstaged_changes
+                .iter()
+                .any(|line| line.contains("foo.dat") && line.contains("target")),
+            "unstaged names the target side: {:?}",
+            staged.unstaged_changes
+        );
+        // Allowlisted binary content never stages as text: an
+        // extensionless branch file whose matching-hash bytes
+        // carry NUL leaves the grader unavailable, like the
+        // non-allowlist branch rejects NUL.
+        let stamped = BTreeMap::from([("LICENSE".to_string(), obs_content_md5("new\0text"))]);
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "LICENSE", "new\0text");
+        base_listing(&mut gateway, &[]);
+        let err = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect_err("binary allowlisted branch file never stages as text");
+        assert!(err.contains("LICENSE"), "{err}");
+        // The same check on the allowlisted target side.
+        let stamped = BTreeMap::from([("foo.patch".to_string(), obs_content_md5("new patch"))]);
+        let mut gateway = gateway_for_foo("1.9", false);
+        can(&mut gateway, branch, "foo.patch", "new patch");
+        can(&mut gateway, target, "foo.patch", "old\0patch");
+        base_listing(&mut gateway, &[("foo.patch", "old\0patch")]);
+        let err = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect_err("binary allowlisted target file never stages as text");
+        assert!(err.contains("foo.patch"), "{err}");
+        // And on a deleted target file, allowlisted or
+        // spec/changes alike.
+        for name in ["LICENSE", "foo.spec"] {
+            let stamped = BTreeMap::new();
+            let mut gateway = gateway_for_foo("1.9", false);
+            can(&mut gateway, target, name, "old\0text");
+            base_listing(&mut gateway, &[(name, "old\0text")]);
+            let err = stage(&gateway, &stamped)
+                .expect("no auth error")
+                .expect_err("binary deleted file never stages as text");
+            assert!(err.contains(name), "{err}");
+        }
+        // Snapshot spec/changes are staged text too: a
+        // matching-hash branch or target snapshot carrying NUL
+        // leaves the grader unavailable, never stages as text.
+        for (label, local_files, base_files, target_files) in [
+            ("branch", vec![("foo.spec", "branch\0spec")], vec![], None),
+            (
+                "target",
+                vec![("foo.spec", "branch spec")],
+                vec![("foo.spec", "base\0spec")],
+                Some(vec![("foo.spec", "base\0spec")]),
+            ),
+        ] {
+            let local = PackageSnapshot {
+                files: local_files
+                    .iter()
+                    .map(|(name, text)| (name.to_string(), text.to_string()))
+                    .collect(),
+            };
+            let target_snapshot = target_files.map(|files| PackageSnapshot {
+                files: files
+                    .iter()
+                    .map(|(name, text)| (name.to_string(), text.to_string()))
+                    .collect(),
+            });
+            let stamped: BTreeMap<String, String> = local
+                .files
+                .iter()
+                .map(|(name, text)| (name.clone(), obs_content_md5(text)))
+                .collect();
+            let mut gateway = gateway_for_foo("1.9", false);
+            base_listing(&mut gateway, &base_files);
+            let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+            let err = worker
+                .grader_extra_files(
+                    &gateway,
+                    &plan,
+                    None,
+                    Some(("devel:languages:python", "foo")),
+                    "foo",
+                    &stamped,
+                    Some(&local),
+                    target_snapshot.as_ref(),
+                )
+                .expect("no auth error")
+                .expect_err("binary snapshot never stages as text");
+            assert!(err.contains("foo.spec"), "{label}: {err}");
+        }
+        // A changed non-allowlisted file whose branch read
+        // succeeds but hashes to other bytes than the stamped
+        // listing fails the grade: the read disagrees with the
+        // tree being graded, it is not an unstaged binary.
+        for base in [vec![("foo.dat", "old data")], vec![]] {
+            let stamped = BTreeMap::from([("foo.dat".to_string(), obs_content_md5("new data"))]);
+            let mut gateway = gateway_for_foo("1.9", false);
+            can(&mut gateway, branch, "foo.dat", "moved data");
+            base_listing(&mut gateway, &base);
+            let err = stage(&gateway, &stamped)
+                .expect("no auth error")
+                .expect_err("digest-mismatched branch read never stages unstaged");
+            assert!(err.contains("foo.dat"), "{err}");
+        }
     }
 
     #[test]
@@ -9664,6 +12056,7 @@ mod tests {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
                     self.verdict.clone(),
+                    CompletedEvidence::clean(),
                 ))
             }
 
@@ -9733,7 +12126,12 @@ mod tests {
                     QueueEntry::gate_tree_key(&listing),
                     "the stamp binds the validated fixture tree"
                 );
-                assert_eq!(*ocr_verdict, test_verdict());
+                assert!(
+                    ocr_verdict.is_daemon_proven(),
+                    "daemon verdict: {ocr_verdict:?}"
+                );
+                assert_eq!(ocr_verdict.tree(), filing.tree);
+                assert_eq!(ocr_verdict.grader(), "daemon-grader:test");
             }
             other => panic!("expected ReadyToFile, got {other:?}"),
         }
@@ -9819,7 +12217,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -9911,7 +12313,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -9988,7 +12394,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -10034,7 +12444,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -10083,7 +12497,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -10144,7 +12562,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -10486,7 +12908,11 @@ mod tests {
                 _handoff: Option<&HandoffRecord>,
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    test_verdict(),
+                    CompletedEvidence::clean(),
+                ))
             }
 
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -10587,7 +13013,11 @@ mod tests {
             _handoff: Option<&HandoffRecord>,
             _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
-            Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            Ok(Execution::Completed(
+                CompletedSteps::all(),
+                test_verdict(),
+                CompletedEvidence::clean(),
+            ))
         }
 
         fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -10651,6 +13081,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_leap_base_listing(gateway);
     }
 
     /// The shared fixed timestamp for the collect round-trips:
@@ -10687,7 +13118,8 @@ mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
-            rpmcrab_metrics: None,
+            rpmcrab_metrics: Some(crate::test_support::clean_rpmcrab_metrics()),
+            rpmcrab_tool: Some("rpmcrab 0.4.7".to_string()),
             log_tail: vec![],
         }
     }
@@ -11361,6 +13793,7 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         gateway
     }
 
@@ -11451,9 +13884,11 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        can_devel_base_listing(&mut gateway);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_daemon_grader(&crate::test_support::NITS_GRADER);
         let entry = entry("foo");
         let mut queue = test_queue();
         queue
@@ -11463,10 +13898,11 @@ mod tests {
         let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
             panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
         };
-        // A GO carrying only nits is still a GO: collect files
-        // it with the verdict attached (the waiver, if one is
-        // needed, is the submitter's `ocr_nits_waived` check —
-        // collect does not hold a GO for its nits).
+        // A daemon GO carrying only nits is still a GO: collect
+        // files it with the daemon verdict attached (the waiver,
+        // if one is needed, is the submitter's `ocr_nits_waived`
+        // check — collect does not hold a GO for its nits). The
+        // worker's attested nits verdict is not what files.
         assert!(
             filing.changes_entry.contains("Sun Dec 6 12:00:00 UTC 2026"),
             "the filing carries the shared fixed timestamp: {}",
@@ -11576,6 +14012,7 @@ mod tests {
             finished_at: 1_797_069_600,
             model: None,
             rpmcrab_metrics: None,
+            rpmcrab_tool: None,
             log_tail: vec!["done".to_string()],
         }
     }
@@ -11599,6 +14036,7 @@ mod tests {
             "finished_at": 1797069600,
             "model": null,
             "rpmcrab_metrics": null,
+            "rpmcrab_tool": null,
             "log_tail": ["done"]
         })
     }
@@ -13165,6 +15603,7 @@ mod tests {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
                     self.verdict.clone(),
+                    CompletedEvidence::clean(),
                 ))
             }
 
@@ -13202,7 +15641,7 @@ mod tests {
             verdict: test_verdict(),
         };
         match executor.execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None) {
-            Ok(Execution::Completed(steps, verdict)) => {
+            Ok(Execution::Completed(steps, verdict, _)) => {
                 assert_eq!(steps, CompletedSteps::all());
                 assert_eq!(verdict, test_verdict());
             }

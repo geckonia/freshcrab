@@ -2676,12 +2676,13 @@ pub struct QueueEntry {
     pub(crate) comparison_id: Option<String>,
     #[serde(skip)]
     pub(crate) comparison: Option<std::sync::Arc<crate::filing_diff::Record>>,
-    /// The OCR verdict recorded beside the filing:
-    /// the independent verdict on the exact final diff, bound to
-    /// the gate-stamp tree key it judged. None until the dispatcher
-    /// records the worker's verdict with the filing; a tree move
-    /// clears it with the stamp it judged. Queue files without an
-    /// `ocr_verdict` field load with `None`.
+    /// The OCR verdict recorded on the entry: the daemon
+    /// grader's verdict on the exact final diff, bound to the
+    /// gate-stamp tree key it judged — or a claimed verdict
+    /// recorded attested (a NO-GO block, a deferred GO claim
+    /// beside a held filing). None until a verdict records; a
+    /// tree move clears it with the stamp it judged. Queue
+    /// files without an `ocr_verdict` field load with `None`.
     #[serde(default)]
     pub ocr_verdict: Option<OcrVerdict>,
     /// Last blocked collection without a filing. Never consulted by the submitter.
@@ -3058,15 +3059,26 @@ pub struct GateCheckProvenance {
     /// Who stands behind this check's Pass.
     #[serde(default)]
     pub provenance: EvidenceProvenance,
+    /// The evidence digest binding an evidence-bound leg
+    /// (`adversarial-audit`, `spec-notices`) to the exact tree
+    /// and evidence it judged. Absent on other checks and on
+    /// legacy stamps — which prove nothing for those legs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_digest: Option<String>,
 }
 
 impl GateStamp {
     /// True when the stamp's provenance is self-consistent: known,
     /// the check list covers every red-able check exactly once,
-    /// and the overall provenance is the weakest check's. A stamp
-    /// claiming stronger provenance than its weakest check, or
-    /// carrying an incomplete/duplicated check list, is
-    /// inconsistent and proves nothing wherever it is read — the
+    /// the overall provenance is the weakest check's, and the
+    /// evidence-bound legs carry their binding — the
+    /// adversarial audit daemon-proven with its grader evidence
+    /// digest, spec-notices attested (or proven) with its
+    /// bound-metrics digest. A stamp claiming stronger
+    /// provenance than its weakest check, carrying an
+    /// incomplete/duplicated check list, or resting a leg on a
+    /// bare attested boolean (a legacy stamp) is inconsistent
+    /// and proves nothing wherever it is read — the
     /// submitter's stored leg and the pool-stamp derivation share
     /// this one rule.
     pub fn provenance_consistent(&self) -> bool {
@@ -3078,6 +3090,20 @@ impl GateStamp {
             .filter(|check| check.is_red_able())
             .map(|check| check.name())
             .collect();
+        let bound = |name: &str, proven_only: bool| {
+            self.checks.iter().any(|recorded| {
+                recorded.check == name
+                    && recorded
+                        .evidence_digest
+                        .as_deref()
+                        .is_some_and(|digest| crate::digest::is_hex_digest(digest, 64))
+                    && if proven_only {
+                        recorded.provenance == EvidenceProvenance::Proven
+                    } else {
+                        recorded.provenance.is_known()
+                    }
+            })
+        };
         self.checks.len() == red_able.len()
             && red_able.iter().all(|name| {
                 self.checks
@@ -3089,6 +3115,49 @@ impl GateStamp {
             && EvidenceProvenance::weakest_of(
                 self.checks.iter().map(|recorded| recorded.provenance),
             ) == self.provenance
+            && bound("adversarial-audit", true)
+            && bound("spec-notices", false)
+    }
+
+    /// The adversarial-audit check's evidence digest: the
+    /// daemon grader evidence this stamp's review judged.
+    pub fn adversarial_evidence_digest(&self) -> Option<&str> {
+        self.checks
+            .iter()
+            .find(|recorded| recorded.check == "adversarial-audit")
+            .and_then(|recorded| recorded.evidence_digest.as_deref())
+    }
+
+    /// True when `verdict`'s daemon grader evidence is bound to
+    /// this stamp: the stamp is provenance-consistent (its
+    /// unique adversarial-audit record proven with its digest,
+    /// never merely carrying a matching digest at attested
+    /// provenance), names the verdict's tree, its
+    /// adversarial-audit check and review sub-record carry the
+    /// verdict's evidence digest at proven provenance, and the
+    /// verdict's tree digest recomputes from this stamp's tree,
+    /// identity and listing. The one stamp-binding rule: a
+    /// verdict with daemon-proven shape whose evidence binds
+    /// another stamp (or a deferred stamp carrying no
+    /// adversarial digest) proves nothing here, however
+    /// well-formed its shape reads.
+    pub fn verdict_evidence_bound(&self, verdict: &OcrVerdict) -> bool {
+        self.provenance_consistent()
+            && verdict.is_daemon_proven()
+            && self.tree == verdict.tree()
+            && verdict.daemon_evidence().is_some_and(|evidence| {
+                self.adversarial_evidence_digest() == Some(evidence.evidence_digest.as_str())
+                    && self.review.as_ref().is_some_and(|review| {
+                        review.sha256 == evidence.evidence_digest
+                            && review.provenance == EvidenceProvenance::Proven
+                    })
+                    && evidence.tree_digest
+                        == crate::grader::evidence_tree_digest(
+                            &self.tree,
+                            &self.identity(),
+                            &self.files,
+                        )
+            })
     }
 
     /// Who stands behind this stamp's evidence as a whole: the
@@ -3183,8 +3252,10 @@ impl GateStamp {
 pub struct GateReview {
     /// Always `PASS`: the own-change review is binary.
     pub verdict: String,
-    /// Who stands behind the review: the adversarial audit is
-    /// executor-attested until the daemon runs the grader itself.
+    /// Who stands behind the review: `proven` only when the
+    /// daemon-run grader judged the exact tree (its evidence
+    /// digest is the review sha); an executor-attested review
+    /// stamps `attested` and proves no live filing.
     #[serde(default)]
     pub provenance: EvidenceProvenance,
     /// sha256 of the review file as recorded.
@@ -3256,11 +3327,30 @@ pub struct GateRpms {
 /// filing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictProof {
-    /// A clean GO verdict for this tree: zero findings.
+    /// A daemon-proven clean GO verdict for this tree: zero
+    /// findings, bound grader evidence. The only clean GO
+    /// that files live.
     CleanGo,
-    /// A GO verdict for this tree carrying only nits: the filing
-    /// waits for the fix loop instead of filing.
+    /// A daemon-proven GO verdict for this tree carrying only
+    /// nits: the filing waits for the fix loop (or a waiver of
+    /// those exact nits) instead of filing.
     GoWithNits,
+    /// A GO verdict for this tree that no daemon grader stands
+    /// behind — worker/delegate/skill-attested, clean or with
+    /// nits (`nits` says which). It blocks nothing and proves
+    /// nothing: live filing refuses and escalates, a waiver
+    /// cannot waive it, and only a daemon grader verdict
+    /// replaces it.
+    AttestedGo { nits: bool },
+    /// A daemon-proven-shaped GO verdict for this tree whose
+    /// evidence does not bind to this entry's gate stamp
+    /// (the stamp moved or was rebuilt after grading, or the
+    /// record was never bound): the explicit policy is
+    /// rebuild, not escalation — the filing drops as stale
+    /// to be rebuilt graded, and only a verdict bound to the
+    /// rebuilt stamp files. It earns no waiver and no
+    /// graduation credit.
+    UnboundDaemonGo { nits: bool },
     /// A NO-GO verdict for this tree: the filing is refused.
     NoGo,
     /// No verdict recorded at all.
@@ -3732,9 +3822,11 @@ impl QueueEntry {
 
     /// Classify the recorded OCR verdict for `filing`'s tree. The
     /// submitter's verdict leg and the held-filings
-    /// listing share this classification: a clean GO files, a GO
-    /// with nits waits, a NO-GO refuses, and no verdict — or a
-    /// verdict for another tree — leaves the filing unproved.
+    /// listing share this classification: a daemon-proven clean
+    /// GO files, a daemon-proven GO with nits waits, an
+    /// attested GO proves nothing, a NO-GO refuses, and no
+    /// verdict — or a verdict for another tree — leaves the
+    /// filing unproved.
     pub fn ocr_verdict_proof(&self, filing: &PendingFiling) -> VerdictProof {
         match self.ocr_verdict.as_ref() {
             None => VerdictProof::NoVerdict,
@@ -3743,6 +3835,30 @@ impl QueueEntry {
                 if verdict.kind() == OcrVerdictKind::Go && !verdict.provenance().is_known() =>
             {
                 VerdictProof::UnknownProvenance
+            }
+            Some(verdict)
+                if verdict.kind() == OcrVerdictKind::Go
+                    && !self
+                        .gate_stamp
+                        .as_ref()
+                        .is_some_and(|stamp| stamp.verdict_evidence_bound(verdict)) =>
+            {
+                // The single explicit unbound policy, split by
+                // who stands behind the GO: daemon-proven shape
+                // bound to no stamp on this entry rebuilds
+                // (the filing drops to be rebuilt graded);
+                // attested shape escalates at live filing.
+                // Neither is a clean GO, a waiver target, or a
+                // graduation step.
+                if verdict.is_daemon_proven() {
+                    VerdictProof::UnboundDaemonGo {
+                        nits: !verdict.findings().is_empty(),
+                    }
+                } else {
+                    VerdictProof::AttestedGo {
+                        nits: !verdict.findings().is_empty(),
+                    }
+                }
             }
             Some(verdict)
                 if verdict.kind() == OcrVerdictKind::Go && verdict.findings().is_empty() =>
@@ -12204,16 +12320,72 @@ impl Queue {
         tree: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        // The daemon stamps provenance at record time, capped at
+        // attested: a verdict file claiming `proven` (or carrying
+        // daemon evidence) records as the grader-reported claim
+        // it is, evidence stripped. Only the daemon grader path
+        // records proven, through `record_daemon_ocr_verdict`.
+        let verdict = verdict.with_provenance(EvidenceProvenance::Attested);
+        self.record_ocr_verdict_inner(package, instance, verdict, tree, dry_run)
+    }
+
+    /// Record a verdict the daemon itself graded: proven
+    /// provenance with evidence bound to the entry's gate
+    /// stamp, or the record refuses. The worker cannot reach
+    /// this path — its verdicts record through
+    /// `record_ocr_verdict`, which strips evidence and caps
+    /// provenance — and shape alone does not reach it either:
+    /// a GO whose evidence binds no stamp on the entry (a
+    /// deferred dry/report stamp, a forged record) refuses
+    /// here, so a stored proven GO is one the daemon grader
+    /// produced over the exact stamped tree. A daemon NO-GO
+    /// carries no stamp to bind (the red run drops it), so its
+    /// shape is the record; it blocks, it never files.
+    pub fn record_daemon_ocr_verdict(
+        &mut self,
+        package: &str,
+        instance: &str,
+        verdict: OcrVerdict,
+        tree: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !verdict.is_daemon_proven() {
+            return Err(QueueError(format!(
+                "daemon OCR verdict for {package} carries no bound grader evidence"
+            )));
+        }
+        if verdict.kind() == OcrVerdictKind::Go && self.namespace_matches(dry_run) {
+            let bound = self
+                .entries
+                .iter()
+                .find(|e| e.matches_identity(package, instance))
+                .is_some_and(|entry| {
+                    entry
+                        .gate_stamp
+                        .as_ref()
+                        .is_some_and(|stamp| stamp.verdict_evidence_bound(&verdict))
+                });
+            if !bound {
+                return Err(QueueError(format!(
+                    "daemon OCR verdict for {package} is not bound to the gate stamp's evidence"
+                )));
+            }
+        }
+        self.record_ocr_verdict_inner(package, instance, verdict, tree, dry_run)
+    }
+
+    fn record_ocr_verdict_inner(
+        &mut self,
+        package: &str,
+        instance: &str,
+        verdict: OcrVerdict,
+        tree: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !self.state_allowed(dry_run, &format!("record OCR verdict for {package}")) {
             return Ok(());
         }
         verdict.validate().map_err(QueueError)?;
-        // The daemon stamps provenance at record time, capped at
-        // attested: a verdict file claiming `proven` (or carrying
-        // no provenance) records as the grader-reported claim it
-        // is. Only a grader the daemon itself ran could stamp
-        // proven, through a recording path that proves it.
-        let verdict = verdict.with_provenance(EvidenceProvenance::Attested);
         let entry = self
             .entries
             .iter_mut()
@@ -15853,8 +16025,11 @@ impl Queue {
     /// run is GREEN, bind the build and review sub-records for the
     /// stamped tree: the build kind is `obs` (the daemon-read OBS
     /// build state of the branch tree) and the review is the
-    /// executor's adversarial audit, bound by `review_sha256` (the
-    /// sha of the audited plan) to the tree's 12-hex prefix. The
+    /// daemon grader's adversarial audit, bound by its evidence
+    /// digest to the tree's 12-hex prefix when the adversarial
+    /// leg is a daemon-proven Pass; an attested (deferred)
+    /// review binds by `review_sha256` (the sha of the audited
+    /// plan) instead and proves no live filing. The
     /// RPM sub-record is not set here: the daemon records no local
     /// RPM directory, and the shipped-binary check is the
     /// executor's rpmcrab step, recorded as the run's SpecNotices
@@ -15904,9 +16079,11 @@ impl Queue {
             // run's build-summary leg is a daemon-proven Pass (the
             // daemon read OBS build state itself); a run whose
             // build leg rests on attestation stamps attested. The
-            // adversarial audit is the grader's attested step: the
-            // daemon did not run the grader, so the review
-            // sub-record stamps attested, never proven.
+            // review sub-record stamps proven only when the
+            // adversarial leg is the daemon grader's bound Pass,
+            // and its sha is that evidence digest; any other
+            // review stamps attested on the caller's sha and
+            // proves no live filing.
             let build_provenance = run
                 .results
                 .iter()
@@ -15914,11 +16091,23 @@ impl Queue {
                 .filter(|result| result.outcome == crate::gates::CheckOutcome::Pass)
                 .map_or(EvidenceProvenance::Attested, |result| result.provenance);
             entry.record_gate_build_stamped("obs", build_provenance);
-            entry.record_gate_review_stamped(
-                &tree[..12],
-                review_sha256,
-                EvidenceProvenance::Attested,
-            );
+            let adversarial = run.results.iter().find(|result| {
+                result.check == crate::gates::GateCheck::AdversarialAudit
+                    && result.outcome == crate::gates::CheckOutcome::Pass
+            });
+            let (review_sha, review_provenance) = match adversarial {
+                Some(result)
+                    if result.provenance == EvidenceProvenance::Proven
+                        && result.evidence_digest.is_some() =>
+                {
+                    (
+                        result.evidence_digest.clone().expect("checked"),
+                        EvidenceProvenance::Proven,
+                    )
+                }
+                _ => (review_sha256.to_string(), EvidenceProvenance::Attested),
+            };
+            entry.record_gate_review_stamped(&tree[..12], &review_sha, review_provenance);
         }
         record
     }
@@ -25288,8 +25477,15 @@ mod tests {
         filing.tree = tree.to_string();
         q.record_pending_filing("foo", filing, &live())
             .expect("next filing records");
-        q.record_ocr_verdict("foo", "", verdict(tree), tree, &live())
-            .expect("verdict records");
+        let verdict = verdict(tree);
+        if verdict.kind() == OcrVerdictKind::Go && verdict.findings().is_empty() {
+            let bound = stamp_bound_clean_go(q, tree);
+            q.record_daemon_ocr_verdict("foo", "", bound, tree, &live())
+                .expect("verdict records");
+        } else {
+            q.record_ocr_verdict("foo", "", verdict, tree, &live())
+                .expect("verdict records");
+        }
         let fingerprint = q
             .find("foo")
             .unwrap()
@@ -25345,7 +25541,8 @@ mod tests {
             .expect("filing present")
             .tree
             .clone();
-        q.record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+        let bound = stamp_bound_clean_go(&mut q, &tree);
+        q.record_daemon_ocr_verdict("foo", "", bound, &tree, &live())
             .expect("verdict records");
         q.record_handoff_decision(
             "foo",
@@ -25377,6 +25574,44 @@ mod tests {
         assert!(!entry.has_recorded_approve_for("fp"));
         entry.handoff_decision = None;
         assert!(!entry.has_recorded_approve_for("fp"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn daemon_go_binds_only_to_a_proven_audit_stamp() {
+        // Changing only the adversarial-audit record's
+        // provenance to attested — digests and the proven
+        // review untouched — unbinds the daemon GO: the stamp
+        // is inconsistent and recording the GO refuses.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let tree = "a".repeat(64);
+        let bound = stamp_bound_clean_go(&mut q, &tree);
+        let stamp = q.find("foo").unwrap().gate_stamp.clone().unwrap();
+        assert!(stamp.provenance_consistent());
+        assert!(stamp.verdict_evidence_bound(&bound));
+        let entry = q
+            .entries
+            .iter_mut()
+            .find(|entry| entry.package == "foo")
+            .expect("foo entry");
+        for check in &mut entry.gate_stamp.as_mut().unwrap().checks {
+            if check.check == "adversarial-audit" {
+                check.provenance = EvidenceProvenance::Attested;
+            }
+        }
+        let stamp = q.find("foo").unwrap().gate_stamp.clone().unwrap();
+        assert!(!stamp.provenance_consistent());
+        assert!(
+            !stamp.verdict_evidence_bound(&bound),
+            "an attested audit record binds no daemon GO"
+        );
+        assert!(
+            q.record_daemon_ocr_verdict("foo", "", bound, &tree, &live())
+                .is_err(),
+            "the GO refuses beside an attested audit record"
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -25459,7 +25694,8 @@ mod tests {
             .expect("filing present")
             .tree
             .clone();
-        q.record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+        let bound = stamp_bound_clean_go(&mut q, &tree);
+        q.record_daemon_ocr_verdict("foo", "", bound, &tree, &live())
             .expect("verdict records");
         q.record_handoff_decision(
             "foo",
@@ -25532,7 +25768,8 @@ mod tests {
             .expect("filing present")
             .tree
             .clone();
-        q.record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+        let bound = stamp_bound_clean_go(&mut q, &tree);
+        q.record_daemon_ocr_verdict("foo", "", bound, &tree, &live())
             .expect("verdict records");
         q.record_handoff_decision(
             "foo",
@@ -25619,7 +25856,8 @@ mod tests {
         assert_eq!(entry.testing_graduation_streak, 0);
         assert!(entry.handoff_decision.is_none());
         assert!(!entry.testing_review_approved());
-        q.record_ocr_verdict("foo", "", go_verdict(&tree), &tree, &live())
+        let bound = stamp_bound_clean_go(&mut q, &tree);
+        q.record_daemon_ocr_verdict("foo", "", bound, &tree, &live())
             .expect("GO records");
         let fingerprint = q
             .find("foo")
@@ -32617,7 +32855,12 @@ third"
         .collect();
         assert!(entry.stored_stamp_proves_tree(&filing));
         assert_eq!(entry.evidence_provenance(), EvidenceProvenance::Attested);
-        assert_eq!(entry.ocr_verdict_proof(&filing), VerdictProof::CleanGo);
+        // The stamp legs prove, but an attested GO is not a
+        // filing proof: only a daemon grader verdict is.
+        assert_eq!(
+            entry.ocr_verdict_proof(&filing),
+            VerdictProof::AttestedGo { nits: false }
+        );
     }
 
     #[test]
@@ -32680,20 +32923,24 @@ third"
 
     #[test]
     fn verdict_file_claiming_proven_records_as_attested() {
-        let path = tmp_path();
-        let mut q = Queue::open(&path).unwrap();
-        add_foo(&mut q);
+        // Proven without daemon evidence does not even load;
+        // proven with forged evidence loads as a claim and the
+        // attested recording path strips it.
         let tree = "a".repeat(64);
-        let claimed: OcrVerdict = serde_json::from_value(serde_json::json!({
+        let bare: Result<OcrVerdict, _> = serde_json::from_value(serde_json::json!({
             "verdict": "Go",
             "findings": [],
             "tree": tree,
-            "grader": "ocr-run-1",
+            "grader": "daemon-grader:forged",
             "model": null,
             "at": "2026-12-09T17:30:00Z",
             "provenance": "proven"
-        }))
-        .unwrap();
+        }));
+        assert!(bare.is_err(), "proven without evidence must not load");
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let claimed = crate::test_support::daemon_go_for_tree(&tree);
         assert_eq!(claimed.provenance(), EvidenceProvenance::Proven);
         q.record_ocr_verdict("foo", "", claimed, &tree, &live())
             .unwrap();
@@ -32707,6 +32954,58 @@ third"
             EvidenceProvenance::Attested,
             "a verdict file cannot upgrade itself to proven"
         );
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .ocr_verdict
+                .as_ref()
+                .unwrap()
+                .daemon_evidence()
+                .is_none(),
+            "forged daemon evidence is stripped at record time"
+        );
+    }
+
+    #[test]
+    fn forged_proven_shape_without_stamp_binding_is_not_clean_go() {
+        // A verdict with daemon-proven shape whose evidence is
+        // not bound to this entry's gate stamp (the deferred
+        // dry/report stamp carries no adversarial digest) is an
+        // unbound daemon GO for classification and graduation:
+        // the shape alone never counts as a clean GO, and the
+        // filing rebuilds graded instead of escalating.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let fingerprint = add_testing_held(&mut q);
+        let tree = q
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .expect("filing present")
+            .tree
+            .clone();
+        let forged = crate::test_support::daemon_go_for_tree(&tree);
+        assert!(forged.is_daemon_proven());
+        q.entries
+            .iter_mut()
+            .find(|entry| entry.package == "foo")
+            .expect("foo entry")
+            .ocr_verdict = Some(forged);
+        let entry = q.find("foo").unwrap();
+        let filing = entry.pending_filing.clone().expect("filing present");
+        assert_eq!(
+            entry.ocr_verdict_proof(&filing),
+            VerdictProof::UnboundDaemonGo { nits: false }
+        );
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live(),
+        )
+        .expect("approve records");
+        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 0);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn go_verdict(tree: &str) -> OcrVerdict {
@@ -32751,6 +33050,37 @@ third"
         .expect("a GO with nits only is valid")
     }
 
+    /// Stamp `foo` for `tree` with the daemon-graded shape and
+    /// return the clean GO bound to that stamp: the verdict a
+    /// grading collect records beside a held filing.
+    fn stamp_bound_clean_go(q: &mut Queue, tree: &str) -> OcrVerdict {
+        let entry = q
+            .entries
+            .iter_mut()
+            .find(|entry| entry.package == "foo")
+            .expect("foo entry");
+        assert!(entry.record_gate_green_stamped(
+            BTreeMap::from([
+                ("foo.spec".to_string(), "a".repeat(32)),
+                ("foo.changes".to_string(), "b".repeat(32)),
+            ]),
+            EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks(),
+        ));
+        entry.gate_stamp.as_mut().expect("stamp").tree = tree.to_string();
+        assert!(entry.record_gate_identity(&StampIdentity::obs(
+            "foo",
+            crate::test_support::TEST_SOURCE_SRCMD5,
+        )));
+        assert!(entry.record_gate_build_stamped("obs", EvidenceProvenance::Attested));
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+            EvidenceProvenance::Proven,
+        ));
+        crate::test_support::daemon_go_verdict(entry)
+    }
+
     /// Build a testing-held entry for `foo`, record the verdict
     /// built from its filing's tree, then approve the held filing.
     /// Returns the entry's graduation streak after the approve.
@@ -32764,8 +33094,15 @@ third"
             .expect("filing present")
             .tree
             .clone();
-        q.record_ocr_verdict("foo", "", verdict(&tree), &tree, &live())
-            .expect("verdict records");
+        let verdict = verdict(&tree);
+        if verdict.kind() == OcrVerdictKind::Go && verdict.findings().is_empty() {
+            let bound = stamp_bound_clean_go(q, &tree);
+            q.record_daemon_ocr_verdict("foo", "", bound, &tree, &live())
+                .expect("verdict records");
+        } else {
+            q.record_ocr_verdict("foo", "", verdict, &tree, &live())
+                .expect("verdict records");
+        }
         q.record_handoff_decision(
             "foo",
             HandoffDecision::new(&fingerprint, "approve", "tom", None, None),

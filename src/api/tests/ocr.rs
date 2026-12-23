@@ -109,7 +109,10 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
     ));
     let (json, html) = detail(&entry);
     assert_eq!(json["ocr"]["tree"], tree);
-    assert_eq!(json["ocr"]["verdict"], "GO · attested");
+    assert_eq!(
+        json["ocr"]["verdict"],
+        "GO · attested · daemon grader required"
+    );
     assert_eq!(json["item"], serde_json::to_value(&entry).unwrap());
     assert!(html.contains("Stored stamp matches"));
     let panel = html.split_once("</article>").unwrap().0;
@@ -124,7 +127,10 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
         ],
     );
     let (json, html) = detail(&entry);
-    assert_eq!(json["ocr"]["verdict"], "GO · attested · outstanding nits");
+    assert_eq!(
+        json["ocr"]["verdict"],
+        "GO · attested · daemon grader required"
+    );
     assert_eq!(json["ocr"]["findings"][1]["line"], 42);
     assert_eq!(html.matches("Line 42").count(), 2);
     assert_eq!(html.matches("a&lt;b&gt;.spec</code>").count(), 1);
@@ -137,7 +143,7 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
     assert!(!html.contains("<script>"));
     assert_eq!(
         entry.ocr_verdict_proof(entry.pending_filing.as_ref().unwrap()),
-        VerdictProof::GoWithNits
+        VerdictProof::AttestedGo { nits: true }
     );
     entry.handoff_decision = Some(HandoffDecision::new(
         &entry.ocr_review_fingerprint().unwrap(),
@@ -146,9 +152,11 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
         None,
         None,
     ));
+    // A waiver cannot waive the daemon grader: an attested
+    // GO with nits stays qualified even when waived.
     assert_eq!(
         detail(&entry).0["ocr"]["verdict"],
-        "GO · attested · nits waived"
+        "GO · attested · daemon grader required"
     );
     entry.pending_filing.as_mut().unwrap().tree = "replacement".into();
     let (json, html) = detail(&entry);
@@ -179,7 +187,7 @@ fn unbound_go_is_qualified_even_when_the_ocr_leg_matches() {
     assert_unproved(&active);
     assert_eq!(
         active.ocr_verdict_proof(active.pending_filing.as_ref().unwrap()),
-        VerdictProof::CleanGo
+        VerdictProof::AttestedGo { nits: false }
     );
 
     let mut invalid = entry.clone();
@@ -201,7 +209,10 @@ fn unbound_go_is_qualified_even_when_the_ocr_leg_matches() {
     assert_unproved(&entry);
     let filing = entry.pending_filing.take().unwrap();
     assert!(entry.ocr_nits_waived(&filing));
-    assert_eq!(entry.ocr_verdict_proof(&filing), VerdictProof::GoWithNits);
+    assert_eq!(
+        entry.ocr_verdict_proof(&filing),
+        VerdictProof::AttestedGo { nits: true }
+    );
     assert_unproved(&entry);
 }
 

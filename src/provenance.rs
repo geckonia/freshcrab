@@ -1,11 +1,14 @@
 //! Evidence provenance: who stands behind a recorded claim.
 //!
 //! `Proven` is evidence the daemon itself verified (a read through
-//! the gateway, a validator it ran, a fact true by construction).
-//! `Attested` is evidence an executor or grader reported and the
-//! daemon recorded without independently verifying it: the steps
-//! a worker claims it ran, the build and review it claims, the
-//! OCR verdict it hands over. `Unknown` is evidence with no
+//! the gateway, a validator it ran, a fact true by construction,
+//! or the daemon-spawned grader's verdict bound to the exact
+//! tree and evidence digest it judged).
+//! `Attested` is evidence an executor reported and the daemon
+//! recorded without independently verifying it: the steps a
+//! worker claims it ran, the build and review it claims, the
+//! OCR verdict it hands over, and the rpmcrab counters it
+//! reports (bound to the tree by digest, still attested). `Unknown` is evidence with no
 //! recorded provenance — a legacy store record, or a caller that
 //! recorded a claim without saying who stands behind it. Unknown
 //! is never proof: a filing whose stamp, build, review or verdict
@@ -14,7 +17,12 @@
 //!
 //! Provenance is a classification the daemon stamps when it
 //! records evidence, not a signature: it does not make a
-//! forgeable claim unforgeable. It stops attested and
+//! forgeable claim unforgeable. The daemon grader verdict is
+//! proven because the daemon spawned the grader itself over
+//! staged evidence in a workdir the worker never mounts and
+//! bound the result to that evidence; a worker file claiming
+//! proven provenance or daemon evidence records as attested
+//! with the evidence stripped. Provenance stops attested and
 //! unattributed claims being read, displayed or filed as if the
 //! daemon had proven them.
 

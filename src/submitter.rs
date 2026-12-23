@@ -1345,6 +1345,18 @@ fn file_pending_filing(
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             return FileOutcome::Fatal { reason };
         }
+        Ok(StampProof::AttestedGo { reason, nits }) => {
+            if dry_run.live() {
+                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+                return FileOutcome::Fatal { reason };
+            }
+            if nits {
+                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+                restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
+                return FileOutcome::WaitNits { reason };
+            }
+            // Dry-run clean attested GO: plan as before.
+        }
         Err(err) => {
             return tree_reread_failure(queue, entry, filing, err, lock_fresh, dry_run);
         }
@@ -1560,6 +1572,11 @@ enum StampProof {
     /// The recorded verdict is NO-GO: the filing is refused and
     /// escalates with the findings.
     NoGo(String),
+    /// The recorded GO is attested only — no daemon grader
+    /// stands behind it. Live filing refuses and escalates;
+    /// dry-run plans (clean) or waits (nits), like the modes
+    /// that produced it.
+    AttestedGo { reason: String, nits: bool },
 }
 
 /// Why a filing's checked-revision pins prove nothing by
@@ -1822,8 +1839,26 @@ fn stamp_proves_tree(
     // The verdict leg: the filing files only on a
     // recorded verdict for this tree. A verdict on another tree
     // never binds this filing — the worker rebuilds it next cycle.
+    // A daemon-proven verdict must re-bind to this stamp: the
+    // evidence digest the stamp's adversarial check and review
+    // sub-record carry, and the tree digest recomputed from
+    // the stamp's tree, identity and listing. The
+    // classification (`ocr_verdict_proof`) already splits the
+    // unbound shapes: an unbound daemon GO rebuilds, an
+    // attested GO escalates at live filing.
     Ok(match entry.ocr_verdict_proof(filing) {
+        VerdictProof::UnboundDaemonGo { .. } => StampProof::Unproved(format!(
+            "the daemon grader verdict for {} is not bound to this gate stamp's evidence: dropping it to be rebuilt graded",
+            entry.package
+        )),
         VerdictProof::CleanGo => StampProof::Proved,
+        VerdictProof::AttestedGo { nits } => StampProof::AttestedGo {
+            reason: format!(
+                "the recorded OCR verdict for {} is attested only: live filing requires a daemon grader verdict over the exact checked tree",
+                entry.package
+            ),
+            nits,
+        },
         VerdictProof::GoWithNits => {
             // A waived GO-with-nits proves the tree: a
             // human approved the exact nits on this tree, so the
@@ -6899,8 +6934,8 @@ mod tests {
         );
         assert!(entry.record_gate_review_stamped(
             &tree[..12],
-            &"0123456789abcdef".repeat(4),
-            crate::provenance::EvidenceProvenance::Attested
+            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+            crate::provenance::EvidenceProvenance::Proven
         ));
         entry
     }
@@ -7194,8 +7229,8 @@ mod tests {
         );
         assert!(entry.record_gate_review_stamped(
             &tree[..12],
-            &"0123456789abcdef".repeat(4),
-            crate::provenance::EvidenceProvenance::Attested
+            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+            crate::provenance::EvidenceProvenance::Proven
         ));
         entry
     }
@@ -7217,13 +7252,27 @@ mod tests {
         tree: &str,
         dry: &DryRun,
     ) {
-        queue
-            .record_ocr_verdict(package, "", verdict, tree, dry)
-            .expect("record verdict");
+        if verdict.is_daemon_proven() {
+            queue
+                .record_daemon_ocr_verdict(package, "", verdict, tree, dry)
+                .expect("record daemon verdict");
+        } else {
+            queue
+                .record_ocr_verdict(package, "", verdict, tree, dry)
+                .expect("record verdict");
+        }
     }
 
     fn record_go_verdict(queue: &mut Queue, package: &str, tree: &str, dry: &DryRun) {
-        record_verdict(queue, package, go_verdict(tree), tree, dry);
+        // The stamped filing's verdict is the daemon grader's,
+        // bound to the stamp — the shape the dispatcher records.
+        let entry = queue.find(package).expect("entry").clone();
+        let verdict = crate::test_support::daemon_go_verdict(&entry);
+        record_verdict(queue, package, verdict, tree, dry);
+    }
+
+    fn daemon_nits(queue: &Queue, package: &str) -> OcrVerdict {
+        crate::test_support::daemon_nits_verdict(queue.find(package).expect("entry"))
     }
 
     fn add_stamped_entry(queue: &mut Queue) -> String {
@@ -8293,6 +8342,7 @@ mod tests {
                         "2026-12-09T17:30:00Z".to_string(),
                     )
                     .expect("grader names the OCR run"),
+                    crate::worker::CompletedEvidence::clean(),
                 ))
             }
 
@@ -8329,7 +8379,7 @@ mod tests {
         let target_changes = "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n".to_string();
         for (owner, branch, changes) in [
             ("scarabeus_iv", "foo-leap-16.0", branch_changes.clone()),
-            ("pool", "slfo-1.2", target_changes),
+            ("pool", "slfo-1.2", target_changes.clone()),
         ] {
             gateway.gitea_file_by_key.insert(
                 (
@@ -8361,6 +8411,27 @@ mod tests {
                 crate::worker::gitea_blob_sha("tarball"),
             ),
         ]));
+        // The pool base listing, keyed apart from the fix
+        // branch listing: the grader verifies the base
+        // snapshot against it.
+        gateway.gitea_branch_files_by_key.insert(
+            (
+                "pool".to_string(),
+                "foo".to_string(),
+                "slfo-1.2".to_string(),
+            ),
+            BTreeMap::from([
+                ("foo.spec".to_string(), crate::worker::gitea_blob_sha(&spec)),
+                (
+                    "foo.changes".to_string(),
+                    crate::worker::gitea_blob_sha(&target_changes),
+                ),
+                (
+                    "foo-1.9.tar.gz".to_string(),
+                    crate::worker::gitea_blob_sha("tarball"),
+                ),
+            ]),
+        );
         let executor = CompletedExecutor;
         let worker = crate::worker::Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let filing = match worker.run(&entry, &mut queue) {
@@ -8787,11 +8858,12 @@ mod tests {
         let mut entry = stamped_entry();
         entry.instance = "suse".to_string();
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let verdict = crate::test_support::daemon_go_verdict(&entry);
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("add entry");
         queue
-            .record_ocr_verdict("foo", "suse", go_verdict(&tree), &tree, &dry)
+            .record_daemon_ocr_verdict("foo", "suse", verdict, &tree, &dry)
             .expect("record verdict");
         queue
             .record_pending_filing_for("foo", "suse", submit_filing(tree), &dry)
@@ -9114,6 +9186,7 @@ mod tests {
             StampProof::Proved => panic!("a NO-GO must not prove the tree"),
             StampProof::Unproved(_) => panic!("a NO-GO is not a failed leg"),
             StampProof::WaitNits(_) => panic!("a NO-GO is not a GO with nits"),
+            StampProof::AttestedGo { .. } => panic!("a NO-GO is not an attested GO"),
         }
     }
 
@@ -9174,19 +9247,7 @@ mod tests {
         let dry = live();
         let mut queue = test_queue();
         let tree = add_unjudged_entry(&mut queue);
-        let verdict = OcrVerdict::go_with_nits(
-            tree.clone(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-            vec![OcrFinding {
-                file: "foo.changes".to_string(),
-                line: 3,
-                evidence: "trailing whitespace".to_string(),
-                grade: OcrGrade::Nit,
-            }],
-        )
-        .expect("nits-only GO builds");
+        let verdict = daemon_nits(&queue, "foo");
         record_verdict(&mut queue, "foo", verdict, &tree, &dry);
         let entry = queue
             .entries()
@@ -9203,6 +9264,7 @@ mod tests {
             StampProof::Proved => panic!("a GO with nits must not prove the tree"),
             StampProof::Unproved(_) => panic!("a GO with nits is not a failed leg"),
             StampProof::NoGo(_) => panic!("a GO with nits is not a NO-GO"),
+            StampProof::AttestedGo { .. } => panic!("daemon nits are not an attested GO"),
         }
     }
 
@@ -9453,7 +9515,9 @@ mod tests {
                     assert_ne!(label, "matching", "the matching pin must prove");
                     assert!(reason.contains(needle), "{label}: {reason}");
                 }
-                StampProof::WaitNits(reason) | StampProof::NoGo(reason) => {
+                StampProof::WaitNits(reason)
+                | StampProof::NoGo(reason)
+                | StampProof::AttestedGo { reason, .. } => {
                     panic!("{label}: verdict leg answered a pin case: {reason}")
                 }
             }
@@ -9540,7 +9604,9 @@ mod tests {
                     );
                     assert!(reason.contains(needle), "{label}: {reason}");
                 }
-                StampProof::WaitNits(reason) | StampProof::NoGo(reason) => {
+                StampProof::WaitNits(reason)
+                | StampProof::NoGo(reason)
+                | StampProof::AttestedGo { reason, .. } => {
                     panic!("{label}: verdict leg answered a pin case: {reason}")
                 }
             }
@@ -10569,19 +10635,7 @@ mod tests {
         // WaitNits: a GO with nits waits instead of filing.
         let mut queue = test_queue();
         let tree = add_unjudged_entry(&mut queue);
-        let verdict = OcrVerdict::go_with_nits(
-            tree.clone(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-            vec![OcrFinding {
-                file: "foo.changes".to_string(),
-                line: 3,
-                evidence: "trailing whitespace".to_string(),
-                grade: OcrGrade::Nit,
-            }],
-        )
-        .expect("nits-only GO builds");
+        let verdict = daemon_nits(&queue, "foo");
         record_verdict(&mut queue, "foo", verdict, &tree, &dry);
         queue
             .record_pending_filing("foo", submit_filing(tree), &dry)
@@ -13741,19 +13795,7 @@ mod tests {
         // nit: the WaitNits trigger, shared by the fix-loop tests.
         let mut queue = test_queue();
         let tree = add_unjudged_entry(&mut queue);
-        let verdict = OcrVerdict::go_with_nits(
-            tree.clone(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-            vec![OcrFinding {
-                file: "foo.changes".to_string(),
-                line: 3,
-                evidence: "trailing whitespace".to_string(),
-                grade: OcrGrade::Nit,
-            }],
-        )
-        .expect("nits-only GO builds");
+        let verdict = daemon_nits(&queue, "foo");
         record_verdict(&mut queue, "foo", verdict, &tree, dry);
         queue
             .record_pending_filing("foo", submit_filing(tree.clone()), dry)
@@ -13836,6 +13878,137 @@ mod tests {
     }
 
     #[test]
+    fn attested_go_never_proves_a_live_filing() {
+        // A worker-attested clean GO over a daemon-graded stamp
+        // is AttestedGo, never Proved: live filing refuses and
+        // only the daemon grader can prove the tree. The same
+        // holds for attested nits even when waived.
+        let dry = live();
+        for nits in [false, true] {
+            let mut queue = test_queue();
+            let tree = add_unjudged_entry(&mut queue);
+            let verdict = if nits {
+                OcrVerdict::go_with_nits(
+                    tree.clone(),
+                    "ocr-run-1".to_string(),
+                    None,
+                    "2026-12-09T17:30:00Z".to_string(),
+                    vec![crate::worker::OcrFinding {
+                        file: "foo.changes".to_string(),
+                        line: 3,
+                        evidence: "trailing whitespace".to_string(),
+                        grade: crate::worker::OcrGrade::Nit,
+                    }],
+                )
+                .unwrap()
+            } else {
+                go_verdict(&tree)
+            };
+            record_verdict(&mut queue, "foo", verdict, &tree, &dry);
+            let filing = submit_filing(tree.clone());
+            if nits {
+                // Waive the nits for real: an approval recorded
+                // for the filing's ocr-review fingerprint, so
+                // the waiver the comment claims is effective —
+                // and still cannot prove an attested GO.
+                let entry = queue.find("foo").unwrap().clone();
+                let handoff = HandoffRecord::from_entry(
+                    &entry,
+                    HandoffKind::Llm,
+                    OCR_REVIEW_STEP,
+                    vec![],
+                    &tree,
+                    "foo.changes:3 (Nit)",
+                    Some("devel:languages:python"),
+                );
+                let fingerprint = handoff.fingerprint.clone();
+                queue
+                    .record_stuck_handoff_for("foo", "", handoff, &dry)
+                    .unwrap();
+                queue
+                    .record_pending_filing("foo", filing.clone(), &dry)
+                    .expect("record filing");
+                queue
+                    .record_handoff_decision(
+                        "foo",
+                        HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                        &dry,
+                    )
+                    .unwrap();
+                assert!(
+                    queue.find("foo").unwrap().ocr_nits_waived(&filing),
+                    "the recorded approval waives the nits"
+                );
+            }
+            let entry = queue.find("foo").unwrap().clone();
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+                StampProof::AttestedGo { reason, nits: got } => {
+                    assert_eq!(got, nits);
+                    assert!(reason.contains("daemon grader"), "{reason}");
+                }
+                _ => panic!("attested GO must not prove"),
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_go_with_mismatched_evidence_digest_does_not_prove() {
+        // A daemon-proven GO whose evidence digest does not
+        // match the stamp's adversarial-audit digest proves
+        // nothing: the verdict and stamp must name the same
+        // graded evidence.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let entry = queue.find("foo").unwrap().clone();
+        let mut verdict = crate::test_support::daemon_go_verdict(&entry);
+        // Rebind with a different evidence digest via a fresh
+        // verdict carrying forged-but-shaped evidence.
+        let evidence = crate::grader::DaemonGraderEvidence {
+            evidence_digest: "9".repeat(64),
+            ..verdict.daemon_evidence().unwrap().clone()
+        };
+        verdict = OcrVerdict::go(
+            tree.clone(),
+            evidence.grader.clone(),
+            Some("test/model".to_string()),
+            "2026-12-23T00:00:00Z".to_string(),
+        )
+        .unwrap()
+        .with_daemon_evidence(evidence)
+        .unwrap();
+        // Recording refuses the unbound GO outright.
+        assert!(
+            queue
+                .record_daemon_ocr_verdict("foo", "", verdict.clone(), &tree, &dry)
+                .is_err(),
+            "unbound daemon GO must not record as proven"
+        );
+        // Standing on the entry beside a stamp it does not
+        // bind (the stamp moved after grading), the explicit
+        // policy is rebuild: Unproved, dropping the filing to
+        // be rebuilt graded — never the attested-GO fatal
+        // escalation, and never Proved.
+        let mut entry = entry;
+        entry.ocr_verdict = Some(verdict);
+        let filing = submit_filing(tree);
+        assert_eq!(
+            entry.ocr_verdict_proof(&filing),
+            crate::queue::VerdictProof::UnboundDaemonGo { nits: false }
+        );
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+            StampProof::Unproved(reason) => {
+                assert!(reason.contains("rebuilt graded"), "{reason}");
+            }
+            _ => panic!("unbound daemon GO must rebuild, not prove or escalate"),
+        }
+    }
+
+    #[test]
     fn direct_stamp_proves_tree_waived_nits_prove_the_tree() {
         // A human approval for the exact ocr-review
         // fingerprint waives the GO-with-nits verdict — the filing
@@ -13911,19 +14084,7 @@ mod tests {
         let dry = live();
         let mut queue = test_queue();
         let tree = add_unjudged_entry(&mut queue);
-        let verdict = OcrVerdict::go_with_nits(
-            tree.clone(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-            vec![OcrFinding {
-                file: "foo.changes".to_string(),
-                line: 3,
-                evidence: "trailing whitespace".to_string(),
-                grade: OcrGrade::Nit,
-            }],
-        )
-        .expect("nits-only GO builds");
+        let verdict = daemon_nits(&queue, "foo");
         record_verdict(&mut queue, "foo", verdict, &tree, &dry);
         queue
             .record_pending_filing("foo", submit_filing(tree), &dry)

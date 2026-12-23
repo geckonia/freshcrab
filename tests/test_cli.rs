@@ -2480,7 +2480,6 @@ fn held_foo_store(
     use freshcrab::dry_run::DryRun;
     use freshcrab::queue::{DedupChecks, PendingFiling, Queue, QueueEntry, UpdateKind};
     use freshcrab::target::Target;
-    use freshcrab::worker::OcrVerdict;
     use std::collections::BTreeMap;
     let dir =
         freshcrab::test_support::test_tmp_fixture_dir(&format!("freshcrab-test-cli-held-{tag}"))
@@ -2524,8 +2523,8 @@ fn held_foo_store(
     );
     assert!(entry.record_gate_review_stamped(
         &tree[..12],
-        &"0123456789abcdef".repeat(4),
-        freshcrab::provenance::EvidenceProvenance::Attested
+        freshcrab::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+        freshcrab::provenance::EvidenceProvenance::Proven
     ));
     queue.add(entry, DedupChecks::none(), &dry).unwrap();
     queue
@@ -2561,17 +2560,12 @@ fn held_foo_store(
         )
         .unwrap();
     queue.mark_testing_for("foo", "", &dry).unwrap();
+    let entry = queue.find("foo").unwrap().clone();
     queue
-        .record_ocr_verdict(
+        .record_daemon_ocr_verdict(
             "foo",
             "",
-            OcrVerdict::go(
-                tree.clone(),
-                "ocr-run-1".to_string(),
-                None,
-                "2026-12-09T17:30:00Z".to_string(),
-            )
-            .expect("grader names the OCR run"),
+            freshcrab::test_support::daemon_go_verdict(&entry),
             &tree,
             &dry,
         )

@@ -243,8 +243,7 @@ contract; the daemon validates them, it does not guess:
   `adversarial_audit`. Attest only what you ran: a step you did
   not run stays `false` and collection refuses the incomplete
   claim; the daemon recomputes its gate legs from the exact tree
-  regardless of the claim, and only the adversarial-audit and
-  rpmcrab spec-notices legs read the attested step.
+  regardless of the claim; no attested step proves a leg.
 - `gate_stamp_tree` — the tree key from step 7 (the skill's gate.sh stamp).
 - `gate_stamp_source_revs` — the gate stamp identity from step 7 (`{<source package>: <expanded srcmd5>}` on the OBS arms; `{}` on `maintenance-gitea`).
 - `gate_stamp_gitea_head_sha` — the gate stamp identity from step 7 (the fork head commit on `maintenance-gitea`; `null` on the OBS arms). A completion without its stamp identity escalates at collect: the checked expansion is unknown provenance.
@@ -276,7 +275,7 @@ contract; the daemon validates them, it does not guess:
   write your own verdict, never upgrade a NO-GO, never drop a
   finding. A GO carries zero lows (nits allowed); a NO-GO carries
   at least one low. A verdict on any other tree, or a missing
-  verdict, is not a filing — it escalates.
+  verdict, is not a filing — it escalates. Daemon grader alone proves live filing.
 - `tokens_input` — your metered uncached input tokens for this
   run, or `null` when your backend does not report them. Uncached
   means NOT including cached tokens: providers disagree on whether
@@ -292,10 +291,10 @@ contract; the daemon validates them, it does not guess:
   as epoch seconds, for duration accounting.
 - `model` — your own model (the agent model, not the grading
   model).
-- `rpmcrab_metrics` — the `summary.metrics` object from the
-  validate run's `rpmcrab --format json` output, copied verbatim
-  (all nine counters), or `null` when rpmcrab reported no
-  metrics. Never invent or recompute the counters.
+- `rpmcrab_metrics`/`rpmcrab_tool` — the validate run's
+  `summary.metrics` (all nine counters, verbatim) and
+  `rpmcrab <version>` from its `program`/`version`; `null`
+  when unreported, never invented (null/dirty blocks filing).
 - `log_tail` — the last 100 lines of your log, as an array of
   strings.
 
@@ -513,7 +512,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 
 - `run_id` — the run id from the context file (the same id as this brief).
 - `package` — the package name.
-- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim, and only the adversarial-audit and rpmcrab spec-notices legs read the attested step.
+- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim; no attested step proves a leg.
 - `gate_stamp_tree` — the tree key from step 7 (the skill's gate.sh stamp).
 - `gate_stamp_source_revs` — the gate stamp identity from step 7 (`{<source package>: <expanded srcmd5>}` on the OBS arms; `{}` on `maintenance-gitea`).
 - `gate_stamp_gitea_head_sha` — the gate stamp identity from step 7 (the fork head commit on `maintenance-gitea`; `null` on the OBS arms). A completion without its stamp identity escalates at collect: the checked expansion is unknown provenance.
@@ -523,7 +522,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 - `tokens_input`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — always `null`. A Muse worker cannot meter its own Hatch usage; the daemon commits the observer's estimate instead. Never invent numbers.
 - `started_at`, `finished_at` — when this run started and finished, as epoch seconds, for duration accounting.
 - `model` — always `null`. The Muse worker's model is not metered or priced.
-- `rpmcrab_metrics` — the `summary.metrics` object from the validate run's `rpmcrab --format json` output, copied verbatim (all nine counters), or `null` when rpmcrab reported no metrics. Never invent or recompute the counters.
+- `rpmcrab_metrics`/`rpmcrab_tool` — the validate run's `summary.metrics` (all nine counters, verbatim) and `rpmcrab <version>` from its `program`/`version`; `null` when unreported, never invented (null/dirty blocks filing).
 - `log_tail` — the last 100 lines of your log, as an array of strings.
 
 ## External variant (external backend only)
@@ -564,7 +563,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 
 - `run_id` — the run id from the context file (the same id as this brief).
 - `package` — the package name.
-- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim, and only the adversarial-audit and rpmcrab spec-notices legs read the attested step.
+- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim; no attested step proves a leg.
 - `gate_stamp_tree` — the tree key from step 7 (gate.sh `key()`).
 - `gate_stamp_source_revs` — the gate stamp identity from step 7 (`{<source package>: <expanded srcmd5>}` on the OBS arms; `{}` on `maintenance-gitea`).
 - `gate_stamp_gitea_head_sha` — the gate stamp identity from step 7 (the fork head commit on `maintenance-gitea`; `null` on the OBS arms). A completion without its stamp identity escalates at collect: the checked expansion is unknown provenance.
@@ -574,5 +573,5 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 - `tokens_input`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — your metered token counts for this run, or `null` when your backend does not report them. Uncached means NOT including cached tokens: providers disagree on whether input includes cached tokens, so the uncached meaning is pinned here — never fold cache reads or writes into this number. Never invent numbers: report what your backend metered, nothing else.
 - `started_at`, `finished_at` — when this run started and finished, as epoch seconds, for duration accounting.
 - `model` — your own model (the agent model, not the grading model), or `null` when your backend does not report one.
-- `rpmcrab_metrics` — the `summary.metrics` object from the validate run's `rpmcrab --format json` output, copied verbatim (all nine counters), or `null` when rpmcrab reported no metrics. Never invent or recompute the counters.
+- `rpmcrab_metrics`/`rpmcrab_tool` — the validate run's `summary.metrics` (all nine counters, verbatim) and `rpmcrab <version>` from its `program`/`version`; `null` when unreported, never invented (null/dirty blocks filing).
 - `log_tail` — the last 100 lines of your log, as an array of strings.
