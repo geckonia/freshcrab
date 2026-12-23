@@ -17512,6 +17512,46 @@ mod tests {
     }
 
     #[test]
+    fn api_reload_between_daemon_read_and_reset_still_binds_brokers() {
+        // The daemon reads the boundary, then an API reload
+        // clamps and publishes DryRun, then the daemon cycle
+        // reset stores its stale Live read: a broker
+        // authorizing after the reset must still see DryRun,
+        // with no window where the reset overwrote the clamp.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "dry_run: true\n").unwrap();
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            kill_switch: false,
+            testing: false,
+            ..Config::default()
+        };
+        let boundary = SharedModeBoundary::new(&live, None, None);
+        let state = Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let mut cache = ConfigCache::with_boundary_and_state(boundary.clone(), Arc::clone(&state));
+        // The daemon's boundary read, before the reload.
+        assert_eq!(boundary.gate(), crate::live_gate::LiveGate::Live);
+        let mut config = live.clone();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::DryRun);
+        // The cycle reset stores the cycle gate resolved
+        // from the stale snapshot, as the daemon loop does;
+        // the clamp stands at every instant after it.
+        state.set_gate(crate::live_gate::LiveGate::resolve(
+            &live,
+            &crate::dry_run::DryRun::new(false),
+            false,
+        ));
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::DryRun);
+        state.tighten_gate(boundary.gate());
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::DryRun);
+    }
+
+    #[test]
     fn scope_apply_reset_preserves_the_shared_broker_state() {
         // After a scope apply the cache resets, but later
         // API reloads still publish to the daemon-shared

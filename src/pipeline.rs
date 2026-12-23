@@ -1084,9 +1084,10 @@ pub(crate) fn collect_finished_runs(
     worker: &Worker<'_>,
     inspector: &dyn ContainerInspector,
     now: u64,
+    gate: crate::live_gate::LiveGate,
 ) -> Result<DispatchReport, String> {
     collect_runs(
-        queue, observer, config, dry_run, testing, worker, inspector, now, false,
+        queue, observer, config, dry_run, testing, worker, inspector, now, false, gate,
     )
 }
 
@@ -1101,6 +1102,7 @@ fn collect_runs(
     inspector: &dyn ContainerInspector,
     now: u64,
     cancellations_only: bool,
+    gate: crate::live_gate::LiveGate,
 ) -> Result<DispatchReport, String> {
     let mut report = DispatchReport {
         dispatched: 0,
@@ -3780,22 +3782,33 @@ pub(crate) fn reconcile_cancellations_only(
     dry: &DryRun,
     testing: bool,
     metrics: &Metrics,
+    gate: crate::live_gate::LiveGate,
+    broker_state: &crate::worker_broker::BrokerState,
 ) -> Result<bool, String> {
     if !crate::live_gate::MayAct::resolve(config, dry, testing).live_run()
         || !cancellation_work(queue)
     {
         return Ok(true);
     }
+    // A safe flip published after the cycle snapshot binds
+    // cancellation collection too: under the brake the
+    // cancellation stands for the drain path, never reaching
+    // `cancellation::inspect` under the stale live snapshot.
+    let binding = collect_binding(config, gate, broker_state);
+    if binding.flipped_safe {
+        return Ok(true);
+    }
     collect_only(
         geectl_http,
         obs,
-        config,
+        binding.config.as_ref(),
         queue,
         observer,
         dry,
         testing,
         metrics,
         true,
+        binding.gate,
     )
 }
 
@@ -3841,6 +3854,7 @@ fn collect_only(
     testing: bool,
     metrics: &Metrics,
     cancellations_only: bool,
+    gate: crate::live_gate::LiveGate,
 ) -> Result<bool, String> {
     queue.confirm_run_sync().map_err(|e| e.to_string())?;
     let mut clients = Vec::new();
@@ -3916,8 +3930,10 @@ fn poll_or_reconcile<T>(
     worker: &Worker<'_>,
     inspector: &dyn ContainerInspector,
     now: u64,
+    broker_state: &crate::worker_broker::BrokerState,
 ) -> Result<T, String> {
-    let active = crate::live_gate::MayAct::resolve(config, dry_run, testing).live_run();
+    let gate = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
+    let active = gate.may_mutate();
     if active {
         queue.confirm_run_sync().map_err(|e| e.to_string())?;
     }
@@ -3927,12 +3943,30 @@ fn poll_or_reconcile<T>(
         && active
         && cancellation_work(queue)
     {
-        queue.reset_sr_reservations();
-        let _collect_timer = worker.metrics().map(|metrics| metrics.timer(STAGE_COLLECT));
-        collect_runs(
-            queue, observer, config, dry_run, testing, worker, inspector, now, true,
-        )
-        .map_err(|e| format!("{error}; cancellation collection failed: {e}"))?;
+        // Recheck the shared gate after the failed poll: a
+        // flip toward safe during discovery binds this
+        // cancellation collection, which otherwise reaches
+        // `cancellation::inspect` and kills a container under
+        // the stale live snapshot. A Live -> Testing flip
+        // still collects, under the effective gate.
+        let binding = collect_binding(config, gate, broker_state);
+        if !binding.flipped_safe {
+            queue.reset_sr_reservations();
+            let _collect_timer = worker.metrics().map(|metrics| metrics.timer(STAGE_COLLECT));
+            collect_runs(
+                queue,
+                observer,
+                binding.config.as_ref(),
+                dry_run,
+                testing,
+                worker,
+                inspector,
+                now,
+                true,
+                binding.gate,
+            )
+            .map_err(|e| format!("{error}; cancellation collection failed: {e}"))?;
+        }
     }
     result
 }
@@ -4006,6 +4040,50 @@ fn drain_config<'a>(config: &'a Config, flipped_safe: bool) -> std::borrow::Cow<
         std::borrow::Cow::Owned(flipped)
     } else {
         std::borrow::Cow::Borrowed(config)
+    }
+}
+
+/// One collection boundary's effective mode, bound from the
+/// cycle snapshot gate and the shared gate at that
+/// boundary: a safe flip drains through the kill-switch
+/// clone and gate, and a Live -> Testing flip carries the
+/// effective testing gate into collection (a non-graduated
+/// result holds instead of reserving an SR slot or
+/// cap-stopping before the submitter sees the hold). Every
+/// collection entry that starts from a live snapshot binds
+/// through this one decision; the drain entries already
+/// judge a draining snapshot.
+struct CollectBinding<'a> {
+    config: std::borrow::Cow<'a, Config>,
+    gate: crate::live_gate::LiveGate,
+    flipped_safe: bool,
+}
+
+fn collect_binding<'a>(
+    config: &'a Config,
+    snapshot: crate::live_gate::LiveGate,
+    broker_state: &crate::worker_broker::BrokerState,
+) -> CollectBinding<'a> {
+    let current = broker_state.gate();
+    let flipped_safe = crate::live_gate::LiveGate::flipped_safe(snapshot, current);
+    let effective = crate::live_gate::LiveGate::most_restrictive(snapshot, current);
+    CollectBinding {
+        config: drain_config(config, flipped_safe),
+        // The drain clone's gate on a safe flip, so collect
+        // error handling and the cap pre-check judge the
+        // drain decision, never the stale snapshot. A
+        // draining snapshot keeps its drain decision under a
+        // DryRun restriction (dry outranks report-only in
+        // resolution, but DryRun does not drain): the brake
+        // the cycle started under still parks, never kills.
+        gate: if flipped_safe {
+            crate::live_gate::LiveGate::KillSwitch
+        } else if snapshot.drains() && !effective.drains() {
+            snapshot
+        } else {
+            effective
+        },
+        flipped_safe,
     }
 }
 
@@ -4197,6 +4275,7 @@ pub fn run_pipeline_once_with_state(
         &collect_worker,
         &PodmanInspector,
         now_unix(),
+        broker_state,
     )?;
     let maintained = maintained.as_ref();
     if packages.is_none() && config.packages.is_empty() && !config.watch_all_packages {
@@ -4729,8 +4808,12 @@ pub fn run_pipeline_once_with_state(
         // binds collect too: the drain clone parks a running
         // worker into the hold instead of reaching
         // `kill_force` under the stale live snapshot, and a
-        // drain collect failure stays non-fatal below.
-        let collect_config = drain_config(config, flipped_safe(config));
+        // drain collect failure stays non-fatal below. A
+        // Live -> Testing flip binds through the effective
+        // gate, so collection holds the result instead of
+        // reserving or cap-stopping it.
+        let binding = collect_binding(config, gate, broker_state);
+        let collect_config = &binding.config;
         let collect_result = {
             let _collect_timer = metrics.timer(STAGE_COLLECT);
             collect_finished_runs(
@@ -4742,18 +4825,12 @@ pub fn run_pipeline_once_with_state(
                 &collect_worker,
                 &PodmanInspector,
                 now,
+                binding.gate,
             )
         };
         let collect = match collect_result {
             Ok(collect) => collect,
-            Err(e)
-                if crate::live_gate::LiveGate::resolve(
-                    collect_config.as_ref(),
-                    dry_run,
-                    testing.enabled(),
-                )
-                .drains() =>
-            {
+            Err(e) if binding.gate.drains() => {
                 // A drain collect failure must not take the
                 // report-only feed / paused cycle down.
                 eprintln!("collect drain failed: {e}");
@@ -5344,8 +5421,8 @@ pub fn run_pipeline_once_with_state(
         }
         config
     };
-    let executor =
-        match executor_for_dispatch_with_state(config, queue, dry_run, now, broker_state) {
+    let executor = match executor_for_dispatch_with_state(config, queue, dry_run, now, broker_state)
+    {
         Ok(executor) => executor,
         Err(e) => {
             if let Some(reason) = crate::error::take_auth_rejection() {
@@ -25228,10 +25305,10 @@ pub(crate) mod tests {
             &mut None,
             &test_config(),
             &dry,
-            false,
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::Live,
         )
         .expect("busy broker must defer, not abort collect");
         assert!(
@@ -25712,6 +25789,118 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn collect_testing_flip_holds_ready_result_past_exhausted_cap() {
+        // The cycle snapshot is live and the SR cap is
+        // exhausted; the shared gate flips Live -> Testing
+        // before collect. Collection judges the effective
+        // gate, so the non-graduated result holds
+        // instead of cap-stopping (or reserving a slot)
+        // before the submitter sees the hold.
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("collect-testing-flip");
+        write_completion(&workdir, &completion);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let config = Config {
+            report_only: false,
+            kill_switch: false,
+            daily_sr_cap: Some(0),
+            ..test_config()
+        };
+        let broker_state = crate::worker_broker::BrokerState::new(crate::live_gate::LiveGate::Live);
+        broker_state.tighten_gate(crate::live_gate::LiveGate::Testing);
+        let binding = collect_binding(&config, crate::live_gate::LiveGate::Live, &broker_state);
+        assert!(!binding.flipped_safe);
+        assert_eq!(
+            binding.gate,
+            crate::live_gate::LiveGate::Testing,
+            "the flip carries into collection"
+        );
+        assert!(!binding.config.kill_switch);
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            binding.config.as_ref(),
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            binding.gate,
+        )
+        .unwrap();
+        assert_eq!(report.cap_stopped, 0, "held filing is never cap-stopped");
+        let entry = queue.find("foo").unwrap();
+        assert!(entry.spawn_record.is_none(), "result routed, not parked");
+        assert!(
+            entry.pending_filing.is_some() && entry.testing,
+            "filing recorded under the testing hold"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collect_report_only_snapshot_under_dry_restriction_still_drains() {
+        // A report-only cycle, then an API reload flips
+        // dry-run on: the boundary gate resolves DryRun (dry
+        // outranks report-only) and publishes it as the
+        // restriction. Collection must keep the snapshot's
+        // drain decision — DryRun does not drain, so judging
+        // the most-restrictive gate alone would kill a
+        // still-running worker under the brake.
+        let (dir, mut queue, dry, _workdir) = crashed_setup("collect-report-dry");
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let config = Config {
+            report_only: true,
+            kill_switch: false,
+            ..test_config()
+        };
+        let broker_state =
+            crate::worker_broker::BrokerState::new(crate::live_gate::LiveGate::ReportOnly);
+        broker_state.tighten_gate(crate::live_gate::LiveGate::DryRun);
+        let binding = collect_binding(
+            &config,
+            crate::live_gate::LiveGate::ReportOnly,
+            &broker_state,
+        );
+        assert!(!binding.flipped_safe);
+        assert_eq!(binding.gate, crate::live_gate::LiveGate::ReportOnly);
+        assert!(binding.gate.drains());
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            binding.config.as_ref(),
+            &dry,
+            &worker,
+            &inspector,
+            now_unix() + 3600,
+            binding.gate,
+        )
+        .unwrap();
+        assert!(
+            inspector.killed.borrow().is_empty() && inspector.forced.borrow().is_empty(),
+            "drain collect killed a running worker"
+        );
+        assert!(
+            queue.find("foo").unwrap().spawn_record.is_some(),
+            "spawn kept parked"
+        );
+        // A kill restriction over the same snapshot still
+        // tightens the binding gate to the kill switch.
+        broker_state.tighten_gate(crate::live_gate::LiveGate::KillSwitch);
+        let binding = collect_binding(
+            &config,
+            crate::live_gate::LiveGate::ReportOnly,
+            &broker_state,
+        );
+        assert_eq!(binding.gate, crate::live_gate::LiveGate::KillSwitch);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn collect_safe_flip_between_handover_and_collect_parks_running_worker() {
         // The cycle snapshot is live; the shared gate flips
         // to kill/report/dry after handover dispatch, before
@@ -25733,14 +25922,15 @@ pub(crate) mod tests {
                 kill_switch: false,
                 ..test_config()
             };
-            let snapshot = crate::live_gate::LiveGate::resolve(&config, &dry, false);
-            let collect_config = drain_config(
-                &config,
-                crate::live_gate::LiveGate::flipped_safe(snapshot, gate),
-            );
+            let broker_state =
+                crate::worker_broker::BrokerState::new(crate::live_gate::LiveGate::Live);
+            broker_state.tighten_gate(gate);
+            let binding = collect_binding(&config, crate::live_gate::LiveGate::Live, &broker_state);
+            assert!(binding.flipped_safe, "{gate:?}");
+            let collect_config = &binding.config;
             assert!(collect_config.kill_switch, "{gate:?}");
             assert!(
-                crate::live_gate::LiveGate::resolve(collect_config.as_ref(), &dry, false).drains(),
+                binding.gate.drains(),
                 "{gate:?}: collect error handling judges the drain decision"
             );
             collect_finished_runs(
@@ -25748,10 +25938,10 @@ pub(crate) mod tests {
                 &mut None,
                 collect_config.as_ref(),
                 &dry,
-                false,
                 &worker,
                 &inspector,
                 now_unix() + 3600,
+                binding.gate,
             )
             .unwrap();
             assert!(
@@ -27701,6 +27891,7 @@ pub(crate) mod tests {
             let evidence = std::fs::read(&handover).unwrap();
             for _ in 0..2 {
                 if auth_stop {
+                    let broker_state = crate::worker_broker::BrokerState::default();
                     let err = poll_or_reconcile::<()>(
                         |_| {
                             crate::error::note_auth_rejection("rejected".into());
@@ -27715,6 +27906,7 @@ pub(crate) mod tests {
                         &worker,
                         &inspector,
                         now_unix(),
+                        &broker_state,
                     )
                     .unwrap_err();
                     assert!(crate::error::auth_rejection_reason(&err).is_some());
@@ -27857,6 +28049,7 @@ pub(crate) mod tests {
                     }
                     return;
                 }
+                let broker_state = crate::worker_broker::BrokerState::default();
                 let err = poll_or_reconcile::<()>(
                     |_| Err::<(), String>(MAINTAINED_PACKAGES_LOOKUP_FAILED.into()),
                     queue,
@@ -27867,6 +28060,7 @@ pub(crate) mod tests {
                     &worker,
                     &inspector,
                     now_unix(),
+                    &broker_state,
                 )
                 .unwrap_err();
                 if let Some(reason) = failure.get() {
@@ -28083,6 +28277,7 @@ pub(crate) mod tests {
         for dry in [DryRun::new(true), live] {
             let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
             let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, &dry);
+            let broker_state = crate::worker_broker::BrokerState::default();
             let err = poll_or_reconcile(
                 |queue| {
                     crate::error::note_auth_rejection("rejected".into());
@@ -28108,6 +28303,7 @@ pub(crate) mod tests {
                 &worker,
                 &FakeInspector::new(),
                 now_unix(),
+                &broker_state,
             )
             .unwrap_err();
             assert!(crate::error::auth_rejection_reason(&err).is_some());
@@ -28122,6 +28318,57 @@ pub(crate) mod tests {
                 dry.live()
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn poll_failure_after_safe_flip_skips_cancellation_collection() {
+        // Discovery flips the shared gate to report-only and
+        // then fails: the cancellation fallback rechecks the
+        // gate and stands down instead of reaching
+        // `cancellation::inspect` under the live snapshot
+        // `poll_or_reconcile` computed before discovery.
+        let gateway = leap_gateway();
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-poll-flip", 1000);
+        request_cancel(&mut queue, &dry);
+        let before = queue.find("foo").unwrap().clone();
+        let config = Config {
+            report_only: false,
+            kill_switch: false,
+            ..test_config()
+        };
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let broker_state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip = std::sync::Arc::clone(&broker_state);
+        let err = poll_or_reconcile::<()>(
+            |_| {
+                flip.tighten_gate(crate::live_gate::LiveGate::ReportOnly);
+                Err("discovery failed".to_string())
+            },
+            &mut queue,
+            &mut None,
+            &config,
+            &dry,
+            false,
+            &worker,
+            &FakeInspector::new(),
+            now_unix(),
+            &broker_state,
+        )
+        .unwrap_err();
+        assert_eq!(err, "discovery failed");
+        assert!(path.exists(), "handover not revoked under the brake");
+        assert_eq!(queue.find("foo").unwrap(), &before);
+        assert!(
+            Queue::open_read(queue.path())
+                .unwrap()
+                .find("foo")
+                .unwrap()
+                .needs_cancel_collection(),
+            "cancellation stands for the drain path"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -28145,6 +28392,7 @@ pub(crate) mod tests {
             let worker =
                 Worker::new(&gateway, &DryRunExecutor, "home:test", dry).with_metrics(&metrics);
             let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, dry);
+            let broker_state = crate::worker_broker::BrokerState::default();
             let err = poll_or_reconcile(
                 |queue| {
                     discover_updates(
@@ -28169,6 +28417,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 now_unix(),
+                &broker_state,
             )
             .expect_err("auth rejection must propagate");
             assert!(crate::error::auth_rejection_reason(&err).is_some(), "{err}");
@@ -28218,6 +28467,7 @@ pub(crate) mod tests {
                 };
                 let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", dry);
                 let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, dry);
+                let broker_state = crate::worker_broker::BrokerState::default();
                 let err = poll_or_reconcile(
                     |queue| {
                         discover_updates(
@@ -28242,6 +28492,7 @@ pub(crate) mod tests {
                     &worker,
                     &inspector,
                     now,
+                    &broker_state,
                 )
                 .expect_err("discovery error must propagate");
                 if broad {
