@@ -742,8 +742,11 @@ fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue
 
 /// The identity of a config file at one stat: mtime and size,
 /// plus inode and ctime on Unix. Mtime alone misses a rewrite
-/// inside one timestamp tick and a same-mtime replacement; size
-/// catches the first, inode/ctime the second.
+/// inside one timestamp tick and a same-mtime replacement;
+/// size catches the tick rewrite only when the length
+/// changes, and inode/ctime catch the replacement on Unix.
+/// Off Unix, a same-length rewrite inside one tick carries
+/// the same stamp and is not proven changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     modified: Option<SystemTime>,
@@ -830,6 +833,17 @@ impl ReloadGate {
         self.stamp == current
     }
 
+    /// Forget the last failure: the current stamp matches the
+    /// last good load again — an intervening changed file that
+    /// failed to load has reverted (for example it appeared,
+    /// failed, and was removed) — so the served value is
+    /// current, and a warning naming that failure would never
+    /// clear on its own: the unchanged early return runs no
+    /// load to clear it.
+    fn note_unchanged(&mut self) {
+        self.last_error = None;
+    }
+
     /// Record a good load at `stamp`: the gate stops reloading
     /// until the file changes, and forgets the last failure.
     fn note_success(&mut self, stamp: Option<FileStamp>) {
@@ -900,6 +914,8 @@ impl ConfigCache {
     pub(crate) fn reload_if_stale(&mut self, path: &str, config: &mut Config) {
         let stamp = FileStamp::of(std::path::Path::new(path));
         if !self.gate.stale(stamp) {
+            self.gate.note_unchanged();
+            self.config_error = None;
             self.mode_boundary.enforce(config);
             return;
         }
@@ -983,6 +999,7 @@ impl ScanCache {
         // ConfigCache failure path but would rescan here on every
         // request.
         if self.scan.is_some() && self.gate.unchanged(stamp) {
+            self.gate.note_unchanged();
             return self.scan.clone();
         }
         match enumerate_instances() {
@@ -17671,6 +17688,51 @@ mod tests {
         let next = FileStamp::synthetic(SystemTime::UNIX_EPOCH + Duration::from_secs(1), 10);
         assert!(cache.current_with(Some(next)).is_some());
         assert!(!cache.is_stale());
+    }
+
+    #[test]
+    fn scan_cache_stale_mark_clears_on_appear_fail_remove() {
+        // Appear-fail-remove: a missing geectl config scans good
+        // (stamp None), a config file appears and the rescan
+        // fails, then the file is removed again and the stamp
+        // reverts to the cached None. The unchanged early return
+        // serves the same scan — current again for the missing
+        // config — so the stale mark must clear there; no
+        // rescan runs to clear it. The failed rescan is noted
+        // directly: `enumerate_instances` reads the real geectl
+        // config, so a test cannot stage its failure.
+        let mut cache = ScanCache::default();
+        let first = cache.current_with(None).unwrap();
+        cache.gate.note_failure("config exploded");
+        assert!(cache.is_stale());
+        let again = cache.current_with(None).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(!cache.is_stale());
+        assert!(cache.gate.last_error.is_none());
+    }
+
+    #[test]
+    fn config_cache_error_clears_on_revert_to_the_cached_stamp() {
+        // The ConfigCache sibling of appear-fail-remove: an
+        // intervening broken edit failed to load, then the file
+        // is back at the cached stamp, so the unchanged early
+        // return serves the last good config as current and the
+        // recorded error must clear there. The failure is noted
+        // directly: an exact stamp revert cannot be staged
+        // through the filesystem, where ctime moves on restore.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "api_port: 9001\n").unwrap();
+        let mut cache = ConfigCache::default();
+        let mut config = Config::default();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(config.api_port, 9001);
+        cache.gate.note_failure("config exploded");
+        cache.config_error = Some("config exploded".to_string());
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(config.api_port, 9001);
+        assert!(cache.config_error().is_none());
+        assert!(cache.gate.last_error.is_none());
     }
 
     /// One posted action at an epoch timestamp, for the activity
