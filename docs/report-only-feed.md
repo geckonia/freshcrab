@@ -140,8 +140,9 @@ with the envelope already printed.
 ### Paused
 
 When the kill switch is on, the run prints the envelope with
-`paused: true`, empty `entries`, and `coverage` complete with
-`checked: 0` — never a checked-empty feed. The human message
+`paused: true`, empty `entries`, and `coverage` partial with
+`checked: 0` — nothing was checked, so the verdict never reads
+as a checked-empty complete sweep. The human message
 goes to stderr.
 
 ## Scoping

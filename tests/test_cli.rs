@@ -1215,7 +1215,7 @@ fn paused_pipeline_ignores_invalid_packages() {
     assert_eq!(feed["schema_version"], 1);
     assert_eq!(feed["paused"], true);
     assert_eq!(feed["entries"], serde_json::json!([]));
-    assert_eq!(feed["coverage"]["verdict"], "complete");
+    assert_eq!(feed["coverage"]["verdict"], "partial");
     assert_eq!(feed["coverage"]["checked"], 0);
     assert!(
         !stderr.contains("invalid --packages entry"),
