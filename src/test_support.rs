@@ -3257,6 +3257,9 @@ impl ObsGateway for FakeObsGateway {
                 // subpackage list as unread, never as a pass.
                 subpackages: vec![package.unwrap_or("fake-graph-root").to_string()],
             }]),
+        }
+    }
+
     fn binary_abi(
         &self,
         project: &str,

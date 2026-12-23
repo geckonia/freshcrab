@@ -31,14 +31,16 @@
 //! (a note, never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags` — plus four
-//! daemon-side checks, `branch-attestation`,
-//! `adversarial-audit`, `build-cycle` (the submission must
-//! not close a build dependency cycle in its target project;
-//! see `crate::build_cycle`) and `rdeps` (the submission must
-//! not drop a binary/subpackage name other packages still
-//! build-require; see `crate::rdeps`). Eighteen red-able
-//! checks in all. The inventory is single-source: [`GateCheck::all`]
+//! `spec-header`, `spec-comments`, `patch-tags`,
+//! `source-binaries` — plus eight daemon-side checks,
+//! `branch-attestation`, `adversarial-audit`, `build-cycle`
+//! (the submission must not close a build dependency cycle
+//! in its target project; see `crate::build_cycle`), `rdeps`
+//! (the submission must not drop a binary/subpackage name
+//! other packages still build-require; see `crate::rdeps`),
+//! `ownership`, `soname-abi`, `duplicated-binaries` and
+//! `installcheck`. Twenty-three red-able checks in all,
+//! twenty-five with the two non-red ones. The inventory is single-source: [`GateCheck::all`]
 //! is the list and [`GateCheck::red_able_count`] derives the
 //! count from it, so a leg landing after this one recounts
 //! by adding its variant and list entry — only the prose
