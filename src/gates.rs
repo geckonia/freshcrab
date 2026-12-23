@@ -1899,10 +1899,11 @@ pub enum PersonLookup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupLookup {
     /// The group exists with this many members, at least one
-    /// of them active. The count is never zero: an empty
-    /// group is [`GroupLookup::Empty`], so `Members` always
-    /// proves a live holder.
-    Members(usize),
+    /// of them active. The count is `NonZeroUsize`: an empty
+    /// group is [`GroupLookup::Empty`], and a zero-member
+    /// live holder is unrepresentable at every match site,
+    /// so `Members` always proves a live holder.
+    Members(std::num::NonZeroUsize),
     /// The group exists and has no members: no live holder
     /// behind it.
     Empty,
@@ -5461,7 +5462,10 @@ mod tests {
             bugowners: vec![person_holder("alice", PersonLookup::Active)],
             maintainers: vec![
                 person_holder("alice", PersonLookup::Active),
-                group_holder("team", GroupLookup::Members(3)),
+                group_holder(
+                    "team",
+                    GroupLookup::Members(std::num::NonZeroUsize::new(3).unwrap()),
+                ),
             ],
         };
         assert_eq!(ownership_outcome(&read), CheckOutcome::Pass);
@@ -5530,7 +5534,13 @@ mod tests {
                 "stale-team",
             ),
             (person_holder("", PersonLookup::Active), "empty"),
-            (group_holder("  ", GroupLookup::Members(2)), "empty"),
+            (
+                group_holder(
+                    "  ",
+                    GroupLookup::Members(std::num::NonZeroUsize::new(2).unwrap()),
+                ),
+                "empty",
+            ),
         ] {
             // The sole holder is broken: no live holder holds
             // the role, so the filing refuses naming it.
@@ -5608,7 +5618,10 @@ mod tests {
                 group_holder("gone-team", GroupLookup::Missing),
             ],
             maintainers: vec![
-                group_holder("team", GroupLookup::Members(2)),
+                group_holder(
+                    "team",
+                    GroupLookup::Members(std::num::NonZeroUsize::new(2).unwrap()),
+                ),
                 person_holder(
                     "unread-ancestor",
                     PersonLookup::Unread {
