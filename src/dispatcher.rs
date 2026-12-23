@@ -1945,7 +1945,7 @@ impl<'a> Dispatcher<'a> {
         // the evaluated bound.
         let fresh_taken = std::cell::Cell::new(0usize);
         let guard_taken = std::cell::Cell::new(false);
-        let (batch, last_evaluated) = queue.pending_matching_bounded(
+        let scan = queue.pending_matching_bounded(
             self.config,
             now,
             PendingScanBounds {
@@ -1983,22 +1983,35 @@ impl<'a> Dispatcher<'a> {
                 PendingScan::Eligible
             },
         );
-        let batch: Vec<_> = batch.into_iter().cloned().collect();
+        let last_evaluated = scan.last_routine;
+        let batch: Vec<_> = scan
+            .batch
+            .into_iter()
+            .map(|scanned| (scanned.entry.clone(), scanned.behind_routine_gap))
+            .collect();
         // The cursor advances over the contiguous evaluated
         // Routine prefix, not to the batch tail: a batch-full /
         // cap-exhausted / budget break leaves the tail
         // unevaluated, and resuming after it would skip those
-        // entries for a cycle. The cursor is set per
-        // Routine-phase entry below, once the entry has passed
-        // the break checks, so the per-outcome saves persist
-        // it as the scan proceeds; a completed scan then saves
-        // the queue scan's evaluated-prefix end
-        // (`last_evaluated`), so a scope-rejected prefix beside
-        // an urgent-only batch still makes progress instead of
-        // resetting rotation to the head every cycle. The
-        // end-of-run save persists it finally. In dry-run the
-        // save lands on the shadow queue, so the preview cursor
-        // moves and the live cursor does not.
+        // entries for a cycle. The queue scan marks every
+        // batch entry behind its own Routine gap — a
+        // classification-skipped or bound-walked Routine
+        // entry ahead of it — and evaluating a marked entry
+        // never advances the cursor over that gap. The cursor
+        // is set per unmarked Routine-phase entry below, once
+        // the entry has passed the break checks, so the
+        // per-outcome saves persist it as the scan proceeds; a
+        // completed scan then saves the queue scan's
+        // evaluated-prefix end (`last_evaluated`), so a
+        // scope-rejected prefix beside an urgent-only batch
+        // still makes progress instead of resetting rotation
+        // to the head every cycle, and a prefix end before a
+        // queue-scan gap rotates the gap in next scan. A
+        // `None` prefix end saves nothing: the standing
+        // cursor already sits before the gap. The end-of-run
+        // save persists it finally. In dry-run the save lands
+        // on the shadow queue, so the preview cursor moves and
+        // the live cursor does not.
         // The cap counts the filings this run will hand over: each
         // ReadyToFile handoff below reserves one in the store gate
         // (the submitter files it in the same pipeline run, and
@@ -2043,25 +2056,30 @@ impl<'a> Dispatcher<'a> {
         // below still runs, as it reserves no budget.
         let mut budget_stopped = false;
         // A Routine-phase fresh entry skipped or aborted at a
-        // bound closes the contiguous evaluated prefix the
-        // scan cursor may advance over, like the queue scan's
-        // prefix rule: the guard candidate behind it still
-        // evaluates, but no later entry in this batch moves
-        // the cursor past the skipped fresh entry, so the next
-        // cycle resumes before it instead of after the
-        // residue. An urgent entry never closes the prefix
-        // and never advances the cursor: urgent entries do
-        // not rotate, so the cursor (Routine rotation state)
-        // passing Routine entries cannot skip one, and an
-        // urgent cursor would reset Routine rotation to the
-        // head. Phase is the shared `is_routine_phase`
-        // classification the queue scan partitions by.
+        // bound in this loop closes the contiguous evaluated
+        // prefix the scan cursor may advance over, like the
+        // queue scan's prefix rule: the guard candidate
+        // behind it still evaluates, but no later entry in
+        // this batch moves the cursor past the skipped fresh
+        // entry, so the next cycle resumes before it instead
+        // of after the residue. A queue-scan gap ahead of an
+        // entry is the entry's own `behind_routine_gap` mark,
+        // checked at the advance below, so prefix entries
+        // ahead of that gap still advance the cursor to the
+        // prefix end. An urgent entry never closes the
+        // prefix and never advances the cursor: urgent
+        // entries do not rotate, so the cursor (Routine
+        // rotation state) passing Routine entries cannot skip
+        // one, and an urgent cursor would reset Routine
+        // rotation to the head. Phase is the shared
+        // `is_routine_phase` classification the queue scan
+        // partitions by.
         let priority_overrides = self.config.prepare_priority_overrides();
-        let mut routine_gap = false;
+        let mut dispatch_gap = false;
         // A break leaves batch entries unevaluated, so the
         // evaluated-prefix end must not save past them.
         let mut scan_completed = true;
-        for entry in batch.iter() {
+        for (entry, behind_routine_gap) in batch.iter() {
             if crate::error::auth_rejection_noted() {
                 scan_completed = false;
                 break;
@@ -2086,7 +2104,7 @@ impl<'a> Dispatcher<'a> {
                     || (outage_active && report.dispatched > 0))
             {
                 if is_routine_phase(&priority_overrides, entry) {
-                    routine_gap = true;
+                    dispatch_gap = true;
                 }
                 continue;
             }
@@ -2096,19 +2114,21 @@ impl<'a> Dispatcher<'a> {
             // later break in this iteration leaves the cursor on
             // the last entry actually evaluated, never on an
             // unevaluated tail — unless a Routine fresh entry
-            // ahead of it was skipped or aborted at a bound
-            // (`routine_gap`), or this entry is urgent: then the
-            // cursor stays where the Routine prefix left it,
-            // however this evaluation ends. The cursor before
-            // the advance is kept: an abort below (budget, auth)
-            // restores it, so the next run retries this entry —
-            // it recorded no outcome — instead of resuming after
-            // it and making it wait a full cycle. A gated,
-            // waiting, or skipped Routine entry keeps the
-            // advanced cursor: its outcome is recorded, and
-            // rotation moves on.
+            // ahead of it was skipped or aborted at a bound in
+            // this loop (`dispatch_gap`), the queue scan left a
+            // Routine gap ahead of it (`behind_routine_gap`),
+            // or this entry is urgent: then the cursor stays
+            // where the Routine prefix left it, however this
+            // evaluation ends. The cursor before the advance is
+            // kept: an abort below (budget, auth) restores it,
+            // so the next run retries this entry — it recorded
+            // no outcome — instead of resuming after it and
+            // making it wait a full cycle. A gated, waiting, or
+            // skipped Routine entry keeps the advanced cursor:
+            // its outcome is recorded, and rotation moves on.
             let prev_cursor = queue.scan_cursor().map(str::to_string);
-            if !routine_gap && is_routine_phase(&priority_overrides, entry) {
+            if !dispatch_gap && !behind_routine_gap && is_routine_phase(&priority_overrides, entry)
+            {
                 queue.set_scan_cursor(Some(entry.package.clone()));
             }
             // Fix-work entries: a Hotfix entry is
@@ -2881,7 +2901,7 @@ impl<'a> Dispatcher<'a> {
                         // guard evaluation behind it cannot
                         // move the cursor past it.
                         if is_routine_phase(&priority_overrides, entry) {
-                            routine_gap = true;
+                            dispatch_gap = true;
                         }
                         continue;
                     }
@@ -2895,7 +2915,7 @@ impl<'a> Dispatcher<'a> {
                         // guard evaluation behind it cannot
                         // move the cursor past it.
                         if is_routine_phase(&priority_overrides, entry) {
-                            routine_gap = true;
+                            dispatch_gap = true;
                         }
                         continue;
                     }
@@ -3849,15 +3869,19 @@ impl<'a> Dispatcher<'a> {
                 break;
             }
         }
-        // A completed scan with no Routine gap evaluated the
-        // whole contiguous Routine prefix the queue scan
-        // walked: save its end, so rejected-prefix progress
-        // beside an urgent-only batch (or past the last
-        // eligible Routine entry) is not re-walked every
-        // cycle. A gap or a break leaves the per-entry cursor
-        // standing before the unevaluated entry.
+        // A completed scan with no dispatcher-side gap
+        // evaluated the whole contiguous Routine prefix the
+        // queue scan walked: save its end, so
+        // rejected-prefix progress beside an urgent-only
+        // batch (or past the last eligible Routine entry) is
+        // not re-walked every cycle, and a prefix end before
+        // a queue-scan gap rotates that gap in next scan. A
+        // dispatcher-side gap or a break leaves the per-entry
+        // cursor standing before the unevaluated entry; a
+        // `None` prefix end leaves the standing cursor
+        // before a gap at the head of the Routine list.
         if scan_completed
-            && !routine_gap
+            && !dispatch_gap
             && let Some(last) = last_evaluated
         {
             queue.set_scan_cursor(Some(last));
@@ -6543,18 +6567,30 @@ pub(crate) mod tests {
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].package, "held");
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(queue.find("r1").unwrap().attempts, 0);
+        assert_eq!(queue.find("r1").unwrap().status, "pending");
+        assert_eq!(
+            queue.scan_cursor(),
+            None,
+            "guard evaluation jumped the cursor over the bound-walked Routine entry"
+        );
+        // The guard lock attempts held, so attempted-first
+        // ordering puts held ahead of r1 next scan: held is
+        // then the evaluated prefix end, and a cursor on
+        // held resumes at r1 in the rotated order. The scan
+        // after that walks r1 past the spent bound ahead of
+        // held again and the cursor stands on held, before
+        // r1 in rotation, instead of jumping it.
         for _ in 0..2 {
             let report = dispatcher.dispatch(&mut queue, None).unwrap();
             assert_eq!(report.outcomes.len(), 1);
             assert_eq!(report.outcomes[0].package, "held");
-            assert_eq!(report.outcomes[0].outcome, "skipped");
             assert_eq!(queue.find("r1").unwrap().attempts, 0);
-            assert_eq!(queue.find("r1").unwrap().status, "pending");
-            assert_eq!(
-                queue.scan_cursor(),
-                None,
-                "guard evaluation jumped the cursor over the bound-walked Routine entry"
-            );
+            assert_eq!(queue.scan_cursor(), Some("held"));
         }
     }
 
