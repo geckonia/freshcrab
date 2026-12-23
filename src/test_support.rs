@@ -3625,7 +3625,12 @@ impl ObsGateway for FakeObsGateway {
         // Canned file contents imply the listing that carries
         // them, like production: a fixture that cans
         // `alias.spec` for Factory/alias lists that spec, not
-        // the default package's. Explicit listings above win.
+        // the default package's. Explicit per-key listings
+        // above win; the pinned `source_files` field wins
+        // when it names every canned file (fixtures pin real
+        // content hashes there for the stamp binding), and
+        // the mirror wins when the pinned listing names a
+        // different package's files.
         let canned: Vec<String> = self
             .source_file_by_key
             .keys()
@@ -3633,6 +3638,16 @@ impl ObsGateway for FakeObsGateway {
             .map(|(_, _, file)| file.clone())
             .collect();
         if !canned.is_empty() {
+            match &self.source_files {
+                Ok(listing)
+                    if !listing.is_empty()
+                        && canned.iter().all(|file| listing.contains_key(file)) =>
+                {
+                    return Ok(listing.clone());
+                }
+                Err(err) => return Err(err.clone()),
+                _ => {}
+            }
             return Ok(canned
                 .into_iter()
                 .map(|file| (file, TEST_SOURCE_SRCMD5.to_string()))

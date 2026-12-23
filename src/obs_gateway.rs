@@ -5544,7 +5544,7 @@ mod tests {
     fn downgrade_force_wiring_reads_source_at_the_pin() {
         // The gateway wiring behind the pure decision: the
         // source specs read at the payload's pinned revision,
-        // the target current; a failed read or an unparseable
+        // the target current; a failed read or a bad
         // pin forces nothing.
         let entry = DowngradeOverride {
             package: "foo".to_string(),
