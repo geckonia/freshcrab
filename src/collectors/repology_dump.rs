@@ -660,36 +660,44 @@ struct NewestAgg {
     multi_source: bool,
 }
 
+/// Whether `version`'s spelling replaces `best` as a tier's
+/// retained spelling: the higher RPM ordering wins (`2.0.0`
+/// over `2.0`, though the two name one release), and a
+/// compare-equal spelling breaks the tie lexicographically —
+/// the same selection the API's `max_version` makes, so the
+/// retained spelling never depends on row order.
+fn spelling_wins(version: &str, best: &str) -> bool {
+    match compare_versions(version, best) {
+        Ordering::Greater => true,
+        Ordering::Equal => version > best,
+        Ordering::Less => false,
+    }
+}
+
 impl NewestAgg {
     fn add(&mut self, repo: String, version: String) {
-        match &self.best {
+        let Some(best) = &self.best else {
+            self.best = Some(version);
+            self.repo = Some(repo);
+            return;
+        };
+        if versions_equal(&version, best) || compare_versions(&version, best) == Ordering::Equal {
             // `2.0` and `2.0.0` are one release, however RPM
-            // order ranks the spellings.
-            Some(best) if versions_equal(&version, best) => {
-                if matches!(&self.repo, Some(first) if !first.eq_ignore_ascii_case(&repo)) {
-                    self.multi_source = true;
-                }
+            // order ranks the spellings: a second distinct repo
+            // proves multi-source, and the higher spelling is
+            // retained without dropping that proof — row order
+            // must not choose the spelling, matching the API.
+            let wins = spelling_wins(&version, best);
+            if matches!(&self.repo, Some(first) if !first.eq_ignore_ascii_case(&repo)) {
+                self.multi_source = true;
             }
-            Some(best) => match compare_versions(&version, best) {
-                Ordering::Greater => {
-                    self.best = Some(version);
-                    self.repo = Some(repo);
-                    self.multi_source = false;
-                }
-                Ordering::Equal => {
-                    // A best version always carries its first
-                    // repo; a second distinct repo proves
-                    // multi-source.
-                    if matches!(&self.repo, Some(first) if !first.eq_ignore_ascii_case(&repo)) {
-                        self.multi_source = true;
-                    }
-                }
-                Ordering::Less => {}
-            },
-            None => {
+            if wins {
                 self.best = Some(version);
-                self.repo = Some(repo);
             }
+        } else if compare_versions(&version, best) == Ordering::Greater {
+            self.best = Some(version);
+            self.repo = Some(repo);
+            self.multi_source = false;
         }
     }
 }
@@ -721,6 +729,14 @@ impl ProjectAgg {
     /// keeps its strings instead of copying them and dropping
     /// the originals.
     fn add(&mut self, repo: String, version: String, versionclass: i64) {
+        // Known classes outside newest and the release classes
+        // discard their classification: skip before
+        // normalizing the version or lowercasing it for the
+        // prerelease-shape check, so the dump scan pays no
+        // allocation for rows it throws away.
+        if versionclass != VERSIONCLASS_NEWEST && !RELEASE_CLASSES.contains(&versionclass) {
+            return;
+        }
         // Normalized once, at aggregation entry, like the
         // API parse: `v2.0` and `2.0` name one release, and
         // the raw compare would never count the two repos
@@ -737,12 +753,12 @@ impl ProjectAgg {
                 && self
                     .release_stable_best
                     .as_ref()
-                    .is_none_or(|best| compare_versions(&version, best) == Ordering::Greater)
+                    .is_none_or(|best| spelling_wins(&version, best))
             {
                 self.release_stable_best = Some(version.clone());
             }
             let better = match &self.release_best {
-                Some(best) => compare_versions(&version, best) == Ordering::Greater,
+                Some(best) => spelling_wins(&version, best),
                 None => true,
             };
             if better {
@@ -1817,6 +1833,78 @@ mod tests {
         let candidate = agg.candidate().unwrap().unwrap();
         assert_eq!(candidate.version, "2.1");
         assert!(candidate.multi_source);
+    }
+
+    #[test]
+    fn retained_spelling_is_row_order_independent_like_the_api() {
+        // Two newest repos spelling one release `2.0` and
+        // `2.0.0`: the dump keeps the higher spelling in both
+        // row orders, exactly as the API's `max_version` does,
+        // and the distinct-repo proof survives the spelling
+        // upgrade. A compare-equal spelling pair (`1-0`/`1_0`)
+        // breaks the tie the same way on both paths.
+        for (first, second, expected) in [
+            ("2.0", "2.0.0", "2.0.0"),
+            ("2.0.0", "2.0", "2.0.0"),
+            ("1-0", "1_0", "1_0"),
+            ("1_0", "1-0", "1_0"),
+        ] {
+            let mut agg = ProjectAgg::default();
+            agg.add("debian".to_string(), first.to_string(), VERSIONCLASS_NEWEST);
+            agg.add(
+                "fedora".to_string(),
+                second.to_string(),
+                VERSIONCLASS_NEWEST,
+            );
+            let dump = agg.candidate().unwrap().unwrap();
+            let body = format!(
+                r#"[{{"repo":"debian","version":"{first}","status":"newest"}},{{"repo":"fedora","version":"{second}","status":"newest"}}]"#
+            );
+            let api = crate::collectors::repology::parse_repology_response(&body)
+                .unwrap()
+                .unwrap();
+            assert_eq!(dump.version, expected, "{first} then {second}");
+            assert_eq!(dump.version, api.version, "{first} then {second}");
+            assert!(dump.multi_source, "{first} then {second}");
+            assert!(api.multi_source, "{first} then {second}");
+        }
+        // The proof is retained when the higher spelling
+        // arrives after two repos already proved the release,
+        // and when it arrives first.
+        for rows in [
+            [("debian", "2.0"), ("fedora", "2.0"), ("arch", "2.0.0")],
+            [("arch", "2.0.0"), ("debian", "2.0"), ("fedora", "2.0")],
+        ] {
+            let mut agg = ProjectAgg::default();
+            for (repo, version) in rows {
+                agg.add(repo.to_string(), version.to_string(), VERSIONCLASS_NEWEST);
+            }
+            let candidate = agg.candidate().unwrap().unwrap();
+            assert_eq!(candidate.version, "2.0.0", "{rows:?}");
+            assert!(candidate.multi_source, "{rows:?}");
+        }
+        // The release tiers retain the same spelling in both
+        // orders, and a known class outside newest/release
+        // (devel) contributes no candidate.
+        for (first, second) in [("2.0", "2.0.0"), ("2.0.0", "2.0")] {
+            let mut agg = ProjectAgg::default();
+            agg.add(
+                "debian".to_string(),
+                first.to_string(),
+                VERSIONCLASS_OUTDATED,
+            );
+            agg.add(
+                "fedora".to_string(),
+                second.to_string(),
+                VERSIONCLASS_OUTDATED,
+            );
+            let candidate = agg.candidate().unwrap().unwrap();
+            assert_eq!(candidate.version, "2.0.0", "{first} then {second}");
+            assert!(!candidate.multi_source);
+        }
+        let mut agg = ProjectAgg::default();
+        agg.add("debian".to_string(), "9.9".to_string(), 5);
+        assert!(agg.candidate().is_none());
     }
 
     #[test]

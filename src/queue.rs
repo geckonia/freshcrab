@@ -17158,7 +17158,7 @@ mod tests {
     }
 
     #[test]
-    fn devel_auth_failure_propagates_and_is_not_represented() {
+    fn devel_auth_failure_propagates_and_blocks_second_presentation() {
         // An AuthFailed devel check propagates out of `add`
         // (the caller stops the loop), and once the rejection
         // is noted the next candidate's check is refused

@@ -785,12 +785,15 @@ impl<'a> SourceRegistry<'a> {
                             // forge's credential: it was never
                             // presented, and the rejection may
                             // have come from another stage.
+                            // The cause only: the daemon renders
+                            // "was not polled ({reason})", so a
+                            // "not polled:" prefix here would
+                            // repeat the status.
                             reason: match crate::error::peek_auth_rejection() {
-                                Some(noted) => format!(
-                                    "not polled: auth rejection already noted this cycle ({noted})"
-                                ),
-                                None => "not polled: auth rejection already noted this cycle"
-                                    .to_string(),
+                                Some(noted) => {
+                                    format!("auth rejection already noted this cycle ({noted})")
+                                }
+                                None => "auth rejection already noted this cycle".to_string(),
                             },
                         },
                     });
@@ -1372,12 +1375,14 @@ mod tests {
                 .all(|outcome| matches!(outcome.outcome, PollOutcome::SkippedAuthRejected { .. }))
         );
         // The skip reason names the noted rejection, not a
-        // forge credential that was never presented.
+        // forge credential that was never presented — and it is
+        // the cause only, with no "not polled" prefix: the
+        // daemon renders "was not polled ({reason})".
         assert!(
             report.outcomes.iter().all(|outcome| matches!(
                 &outcome.outcome,
                 PollOutcome::SkippedAuthRejected { reason }
-                    if reason.contains("rejected earlier")
+                    if reason == "auth rejection already noted this cycle (rejected earlier)"
             )),
             "{:?}",
             report.outcomes

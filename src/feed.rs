@@ -32,8 +32,10 @@ pub const FEED_SCHEMA_VERSION: u32 = 1;
 
 /// The coverage verdict of one sweep, as the feed reports it:
 /// `complete` when every source answered for every package,
-/// `partial` when a source was lost or a package was determined
-/// by no source.
+/// `partial` when a source was lost, a package was determined
+/// by no source, or the sweep was paused before anything was
+/// checked — a paused sweep is `partial` with zero checked
+/// packages and no lost or undetermined sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FeedCoverageVerdict {
