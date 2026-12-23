@@ -20,11 +20,13 @@
 //! so it does not confirm on its own), at least two collectors agree on
 //! the same version, or the direct upstream check confirms it. A
 //! Distrowatch-only candidate is never confirmed on its own.
-//! Candidates are tried newest first: a stale primary collector does
-//! not suppress a newer version the other collectors confirm, and an
-//! unconfirmed newer candidate does not veto a confirmed older one.
-//! An upstream error on a newer candidate rides back with the
-//! confirmed older one, never silently dropped.
+//! Candidates are tried stable first, then newest first within
+//! each class: a prerelease-shaped candidate never outranks a
+//! stable release, a stale primary collector does not suppress
+//! a newer version the other collectors confirm, and an
+//! unconfirmed newer candidate does not veto a confirmed older
+//! one. An upstream error on a newer candidate rides back with
+//! the confirmed older one, never silently dropped.
 //!
 //! When `Source0` is served by a package registry (PyPI, npm,
 //! crates.io), that registry decides: its latest stable is the
@@ -438,9 +440,9 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     // still tried, and it rides back in the Confirmation whether
     // or not an older candidate confirms.
     let mut deferred_error: Option<HttpError> = None;
-    // The newest tag-rejected candidate: candidates are tried
-    // newest first, so the first rejection recorded is the one
-    // worth naming.
+    // The first tag-rejected candidate in tried order (stable
+    // first, then newest): the first rejection recorded is the
+    // one worth naming.
     let mut tag_rejected: Option<Candidate> = None;
 
     for candidate in ordered {
@@ -568,20 +570,24 @@ pub fn pypi_name(package: &str) -> Option<String> {
 /// spelling rules the non-registry collectors share: a hyphen
 /// suffix carrying a word (`2.0-rc1`, `2.0-alpha`), a known
 /// prerelease marker as a separated or attached segment
-/// (`1.0rc1`, `1.0_beta2`, `1.0.preview1`, `1.0a1`), or a tilde
-/// segment (`2.0~rc1`, which RPM order already sorts before the
-/// release). This is a shape test, not a grammar: the registries
-/// classify by their own grammar (`is_prerelease_version` for
-/// PEP 440, `is_semver_prerelease_version` for SemVer) and never
+/// (`1.0rc1`, `1.0_beta2`, `1.0.preview1`, `1.0a1`, `1.0m1`,
+/// `1.0nightly`), or a tilde segment (`2.0~rc1`, which RPM
+/// order already sorts before the release). This is a shape
+/// test, not a grammar: the registries classify by their own
+/// grammar (`is_prerelease_version` for PEP 440,
+/// `is_semver_prerelease_version` for SemVer) and never
 /// candidate a prerelease, while Repology, Anitya and
 /// Distrowatch report upstream spellings with no grammar at
 /// all — a `newest` or `stable_versions` entry can still name
 /// a release candidate. A numeric hyphen suffix is a
 /// post-release, not a prerelease (`1.0-1` is PEP 440 post),
-/// as are `-post`/`-final`/`-stable`/`-release`/`-ga`
-/// suffixes; a bare trailing letter is a letter release
-/// (`3.8a`), and build metadata after `+` carries no
-/// prerelease meaning (`1.0+beta`).
+/// as are the stable hyphen suffixes (`-post`, `-final`,
+/// `-stable`, `-release`, `-ga`, `-lts`, `-sp1`, `-patch1`,
+/// `-hotfix1`, `-bugfix1`, `-r1`, `-rev2`); a bare trailing
+/// letter is a letter release (`3.8a`, `1.0m`), and build
+/// metadata after `+` carries no prerelease meaning
+/// (`1.0+beta`). A stable suffix never hides a later
+/// prerelease segment (`1.0-lts-rc1`).
 pub(crate) fn is_prerelease_shaped_version(version: &str) -> bool {
     const MARKERS: &[&str] = &[
         "alpha",
@@ -590,11 +596,15 @@ pub(crate) fn is_prerelease_shaped_version(version: &str) -> bool {
         "snapshot",
         "prerelease",
         "milestone",
+        "nightly",
         "rc",
         "dev",
         "pre",
     ];
-    const STABLE_SUFFIXES: &[&str] = &["post", "final", "stable", "release", "ga"];
+    const STABLE_SUFFIXES: &[&str] = &[
+        "post", "final", "stable", "release", "ga", "lts", "sp", "patch", "hotfix", "bugfix", "r",
+        "rev",
+    ];
     let version = strip_version_prefix(version.trim());
     // An epoch (`1:2.0`, `1!2.0`) is not part of the shape.
     let version = match version.split_once([':', '!']) {
@@ -621,34 +631,31 @@ pub(crate) fn is_prerelease_shaped_version(version: &str) -> bool {
             return true;
         }
     }
-    // Separated marker segments: `1.0_beta2`, `1.0.preview1`,
-    // `1.0-rc.1` (the hyphen rule above already covers it).
+    // Marker segments, separated or attached: every letter
+    // run in a segment is read (`1.0_beta2`, `1.0.preview1`,
+    // `1.0rc1`, `1.0nightly`, `1.0-patch1rc1`), so a marker
+    // behind a stable suffix or a digit run is not hidden.
+    // The single-letter markers (`a`/`b`/`c` alpha/beta/
+    // candidate, `m` milestone) need a following digit:
+    // a bare trailing letter (`3.8a`, `1.0m`) is a letter
+    // release.
     for segment in version.split(['.', '_', '-']) {
-        let word: String = segment
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic())
-            .collect();
-        let rest = &segment[word.len()..];
-        if MARKERS.contains(&word.as_str())
-            && (rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return true;
-        }
-        // Attached marker: digits, then a marker, then digits
-        // or nothing (`1.0rc1`, `2.0alpha`, `1.0a1`). A bare
-        // trailing letter with no digit (`3.8a`) is a letter
-        // release, so the single-letter markers need the digit.
-        let digits = segment.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0 && digits < segment.len() {
-            let tail = &segment[digits..];
-            let tail_word: String = tail
-                .chars()
-                .take_while(|c| c.is_ascii_alphabetic())
-                .collect();
-            let tail_rest = &tail[tail_word.len()..];
-            let marker = MARKERS.contains(&tail_word.as_str())
-                || (matches!(tail_word.as_str(), "a" | "b" | "c") && !tail_rest.is_empty());
-            if marker && tail_rest.bytes().all(|b| b.is_ascii_digit()) {
+        let bytes = segment.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if !bytes[index].is_ascii_alphabetic() {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                index += 1;
+            }
+            let word = &segment[start..index];
+            let followed_by_digit = index < bytes.len() && bytes[index].is_ascii_digit();
+            if MARKERS.contains(&word)
+                || (matches!(word, "a" | "b" | "c" | "m") && followed_by_digit)
+            {
                 return true;
             }
         }
@@ -817,13 +824,55 @@ mod tests {
             "1.0a1",
             "2.0~rc1",
             "v2.1-dev",
+            // Attached/separated milestone and nightly markers
+            // are prereleases, like the spelled-out forms.
+            "1.0m1",
+            "1.0.0M1",
+            "1.0.m1",
+            "1.0.a1",
+            "1.0nightly",
+            "1.0.nightly20240101",
+            "1.0-nightly",
+            // A stable hyphen suffix does not hide a later
+            // prerelease segment.
+            "1.0-lts-rc1",
+            "1.0-patch1-beta",
+            "1.0-patch1rc1",
+            "1.0-r1-rc1",
+            "3.8b1",
         ] {
             assert!(is_prerelease_shaped_version(version), "{version}");
         }
         // A numeric hyphen suffix is a PEP 440 post-release, a
         // bare trailing letter a letter release, and build
         // metadata carries no prerelease meaning.
-        for version in ["2.0", "1.0-1", "1.0.post1", "3.8a", "1.0+beta", "1!2.0"] {
+        for version in [
+            "2.0",
+            "1.0-1",
+            "1.0.post1",
+            "3.8a",
+            "1.0+beta",
+            "1!2.0",
+            // Stable hyphen suffixes are post/final-class
+            // releases, not prereleases.
+            "1.0-lts",
+            "1.0-lts.1",
+            "1.0-sp1",
+            "1.0-patch1",
+            "1.0-hotfix1",
+            "1.0-bugfix1",
+            "1.0-r1",
+            "1.0-rev2",
+            "1.0-final",
+            "1.0-ga",
+            // Bare trailing letters stay letter releases.
+            "1.0m",
+            "1.0.m",
+            "3.8b",
+            "1.0-lts1",
+            "1.0-sp1.2",
+            "1.0+nightly",
+        ] {
             assert!(!is_prerelease_shaped_version(version), "{version}");
         }
     }

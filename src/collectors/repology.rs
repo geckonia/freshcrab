@@ -56,10 +56,13 @@ pub const REPOLOGY_API: &str = "https://repology.org/api/v1";
 /// Statuses that denote a real release (used for the fallback max).
 const RELEASE_STATUSES: &[&str] = &["newest", "unique", "outdated", "legacy", "rolling"];
 
-/// Every status Repology reports. A status outside this set is
-/// a shape change: the entry could be a new release class the
-/// candidate rules do not know, so the read is Lost instead of
-/// silently ignoring it (or counting it).
+/// Every status Repology reports. A present status outside
+/// this set is a shape change: the entry could be a new
+/// release class the candidate rules do not know, so the read
+/// is Lost instead of silently ignoring it (or counting it).
+/// A missing, null, or empty status is a missing field, like
+/// a missing version: the entry drops out and the usable
+/// entries still read.
 const KNOWN_STATUSES: &[&str] = &[
     "newest",
     "devel",
@@ -95,6 +98,9 @@ struct RepologyPackage {
     // `max_version` like an empty version.
     #[serde(default, deserialize_with = "null_as_default")]
     version: String,
+    // Defaulted like `version`: a missing, null, or empty
+    // status drops the entry out of every tier instead of
+    // failing the whole read as an unknown status.
     #[serde(default, deserialize_with = "null_as_default")]
     status: String,
 }
@@ -128,10 +134,9 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
     if packages.is_empty() {
         return Ok(None);
     }
-    if let Some(package) = packages
-        .iter()
-        .find(|package| !KNOWN_STATUSES.contains(&package.status.as_str()))
-    {
+    if let Some(package) = packages.iter().find(|package| {
+        !package.status.is_empty() && !KNOWN_STATUSES.contains(&package.status.as_str())
+    }) {
         return Err(HttpError::Other(format!(
             "invalid Repology response: unknown status {:?}",
             package.status
@@ -497,6 +502,34 @@ mod tests {
             {"repo": "debian_12", "version": "2.1", "status": "beta"}
         ]"#;
         assert!(parse_repology_response(body).is_err());
+    }
+
+    #[test]
+    fn missing_status_entry_does_not_poison_the_read() {
+        // A missing, null, or empty status is a missing field,
+        // like a missing version: the entry drops out and the
+        // usable entries still read. Only a present-but-unknown
+        // status is a shape change (above).
+        for entry in [
+            r#"{"repo": "arch", "version": "9.9"}"#,
+            r#"{"repo": "arch", "version": "9.9", "status": null}"#,
+            r#"{"repo": "arch", "version": "9.9", "status": ""}"#,
+            r#"{"repo": "arch", "version": "9.9", "status": " "}"#,
+        ] {
+            let body = format!(
+                r#"[
+                    {entry},
+                    {{"repo": "fedora_41", "version": "2.0", "status": "newest"}},
+                    {{"repo": "debian_12", "version": "2.0", "status": "newest"}}
+                ]"#
+            );
+            let candidate = parse_repology_response(&body).unwrap().unwrap();
+            assert_eq!(candidate.version, "2.0", "{entry}");
+            assert!(candidate.multi_source, "{entry}");
+        }
+        // All entries missing status: no usable entry, None.
+        let body = r#"[{"repo": "arch", "version": "9.9"}]"#;
+        assert_eq!(parse_repology_response(body).unwrap(), None);
     }
 
     #[test]

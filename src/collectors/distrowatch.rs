@@ -384,17 +384,27 @@ fn check_table_shape(sink: &PageSink) -> Result<(), HttpError> {
 /// target row is not a hit, and an unlisted package on a complete
 /// page reads a clean miss, never Lost.
 pub fn parse_distrowatch_page(html: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
-    Ok(candidate(&parse_versions(html)?, package))
+    candidate(&parse_versions(html)?, package)
 }
 
-type Versions = HashMap<String, String>;
+/// The page's versions by package name. A name whose duplicate
+/// rows disagree carries the disagreement as its entry, scoped
+/// to that name (the Anitya duplicate rule): the page is shared
+/// by the whole sweep, so one package's contradictory rows read
+/// Lost for that package only, never for every package the page
+/// answers.
+type Versions = HashMap<String, Result<String, HttpError>>;
 
-fn candidate(versions: &Versions, package: &str) -> Option<Candidate> {
-    versions.get(package).map(|version| Candidate {
-        collector: "distrowatch",
-        version: version.clone(),
-        multi_source: false,
-    })
+fn candidate(versions: &Versions, package: &str) -> Result<Option<Candidate>, HttpError> {
+    match versions.get(package) {
+        Some(Ok(version)) => Ok(Some(Candidate {
+            collector: "distrowatch",
+            version: version.clone(),
+            multi_source: false,
+        })),
+        Some(Err(error)) => Err(error.clone()),
+        None => Ok(None),
+    }
 }
 
 fn parse_versions(html: &str) -> Result<Versions, HttpError> {
@@ -420,20 +430,26 @@ fn parse_versions(html: &str) -> Result<Versions, HttpError> {
             let version = crate::collectors::trim_owned(cells.next().unwrap_or_default());
             if !version.is_empty() {
                 // A duplicate row naming a different version is
-                // contradictory evidence and reads Lost, like
-                // Anitya's disagreeing duplicates: first-wins
-                // silently picked one. Agreement is by version
-                // order (`2.0` and `2.0.0` are one release).
+                // contradictory evidence for that package and
+                // reads Lost when it is queried, like Anitya's
+                // disagreeing duplicates: first-wins silently
+                // picked one, and a page-wide failure poisoned
+                // every other package on the shared page.
+                // Agreement is by version equality (`2.0` and
+                // `2.0.0` are one release).
                 let name = crate::collectors::trim_owned(name);
                 match versions.get(&name) {
-                    Some(existing) if !versions_equal(existing, &version) => {
-                        return Err(HttpError::Other(format!(
-                            "distrowatch page lists {name} twice with different versions"
-                        )));
+                    Some(Ok(existing)) if !versions_equal(existing, &version) => {
+                        versions.insert(
+                            name.clone(),
+                            Err(HttpError::Other(format!(
+                                "distrowatch page lists {name} twice with different versions"
+                            ))),
+                        );
                     }
                     Some(_) => {}
                     None => {
-                        versions.insert(name, version);
+                        versions.insert(name, Ok(version));
                     }
                 }
             }
@@ -488,7 +504,7 @@ impl DistrowatchSweep {
         let mut page = self.lock();
         if let Some(answer) = page.as_ref() {
             return match answer {
-                Ok(versions) => Ok(candidate(versions, package)),
+                Ok(versions) => candidate(versions, package),
                 Err(error) => Err(error.clone()),
             };
         }
@@ -496,9 +512,13 @@ impl DistrowatchSweep {
             .and_then(|body| parse_versions(&body));
         match result {
             Ok(versions) => {
+                // Cache the page even when this package's
+                // duplicate rows disagree: the disagreement
+                // is scoped to that package, and later
+                // packages read the settled page.
                 let hit = candidate(&versions, package);
                 *page = Some(Ok(versions));
-                Ok(hit)
+                hit
             }
             Err(error) => {
                 if error.is_transient_transport() || error.is_forbidden() || error.is_rate_limited()
@@ -620,6 +640,43 @@ mod tests {
                 .version,
             "2.0"
         );
+        // A disagreeing duplicate for another package does not
+        // poison the queried package (the Anitya scoping): the
+        // page is shared, so only the queried name's duplicate
+        // disagreement reads Lost.
+        let page = "<table><tr><td>foo</td><td>2.0</td></tr>\
+                    <tr><td>bar</td><td>1.0</td></tr>\
+                    <tr><td>bar</td><td>3.0</td></tr></table>";
+        assert_eq!(
+            parse_distrowatch_page(page, "foo")
+                .unwrap()
+                .unwrap()
+                .version,
+            "2.0"
+        );
+        assert!(parse_distrowatch_page(page, "bar").is_err());
+        assert_eq!(parse_distrowatch_page(page, "missing").unwrap(), None);
+        // The sweep caches the page, not a page-wide failure:
+        // an unrelated package reads fine before and after the
+        // disagreeing package reads Lost, with one fetch.
+        let http = crate::http::FakeHttpClient::new().with(DISTROWATCH_URL, page);
+        let sweep = DistrowatchSweep::default();
+        for (package, version) in [
+            ("foo", Some("2.0")),
+            ("missing", None),
+            ("foo", Some("2.0")),
+        ] {
+            let hit = DistrowatchCollector::for_sweep(&http, &sweep)
+                .latest_version(package)
+                .unwrap();
+            assert_eq!(hit.as_candidate().map(|c| c.version.as_str()), version);
+        }
+        assert!(
+            DistrowatchCollector::for_sweep(&http, &sweep)
+                .latest_version("bar")
+                .is_err()
+        );
+        assert_eq!(http.gets(), [DISTROWATCH_URL]);
     }
 
     #[test]

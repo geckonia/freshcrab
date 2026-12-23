@@ -92,14 +92,26 @@ pub fn auth_rejection_noted() -> bool {
     NOTED_AUTH_REJECTION.with(|slot| slot.borrow().is_some())
 }
 
+/// The noted auth rejection's reason, without draining it:
+/// a stop message names the rejection that stopped the work,
+/// never the credential that was never presented.
+pub fn peek_auth_rejection() -> Option<String> {
+    NOTED_AUTH_REJECTION.with(|slot| slot.borrow().clone())
+}
+
 /// The refusal a credential-presenting call answers with once
 /// a rejection is noted: the credential is not presented again
 /// this cycle, so no sequence of calls can repeat a rejected
 /// presentation within an item.
 pub fn auth_guard_error() -> geectl::error::GeectlError {
+    let noted = peek_auth_rejection()
+        .map(|reason| format!(" ({reason})"))
+        .unwrap_or_default();
     geectl::error::GeectlError::new(
         geectl::error::ErrorKind::AuthFailed,
-        auth_rejected_error("credentials already rejected this cycle; not presenting them again"),
+        auth_rejected_error(&format!(
+            "credentials already rejected this cycle{noted}; not presenting them again"
+        )),
     )
 }
 

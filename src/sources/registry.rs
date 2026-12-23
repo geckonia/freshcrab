@@ -781,8 +781,17 @@ impl<'a> SourceRegistry<'a> {
                         forge: description.kind,
                         instance: description.instance,
                         outcome: PollOutcome::SkippedAuthRejected {
-                            reason: "not polled: credentials already rejected this cycle"
-                                .to_string(),
+                            // Name the noted rejection, not this
+                            // forge's credential: it was never
+                            // presented, and the rejection may
+                            // have come from another stage.
+                            reason: match crate::error::peek_auth_rejection() {
+                                Some(noted) => format!(
+                                    "not polled: auth rejection already noted this cycle ({noted})"
+                                ),
+                                None => "not polled: auth rejection already noted this cycle"
+                                    .to_string(),
+                            },
                         },
                     });
                 }
@@ -1361,6 +1370,17 @@ mod tests {
                 .outcomes
                 .iter()
                 .all(|outcome| matches!(outcome.outcome, PollOutcome::SkippedAuthRejected { .. }))
+        );
+        // The skip reason names the noted rejection, not a
+        // forge credential that was never presented.
+        assert!(
+            report.outcomes.iter().all(|outcome| matches!(
+                &outcome.outcome,
+                PollOutcome::SkippedAuthRejected { reason }
+                    if reason.contains("rejected earlier")
+            )),
+            "{:?}",
+            report.outcomes
         );
         assert!(crate::error::take_auth_rejection().is_some());
     }

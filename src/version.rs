@@ -100,13 +100,19 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 /// (`2.0` and `2.0.0` are one release — RPM order alone puts
 /// `2.0.0` after `2.0`, so an equality check on the order
 /// read duplicate sources spelling it differently as a
-/// disagreement). Segments compare the way `rpmvercmp`
-/// splits them (digit and letter runs, separators skipped,
-/// leading zeros ignored, `~`/`^` kept as segments), with
-/// letter case folded; epochs must match.
+/// disagreement). A leading `v`/`V` tag prefix is not part
+/// of the version (`v2.0` is `2.0`, whichever side carries
+/// it). Segments compare the way `rpmvercmp` splits them
+/// (digit and letter runs, separators skipped, leading zeros
+/// ignored, `~`/`^` kept as segments), with letter case
+/// folded; epochs must match (an absent epoch is epoch 0,
+/// and a huge epoch saturates like `parse_epoch`). An empty
+/// spelling is not the zero release: `""` never equals
+/// `"0"`, while `"0"` equals `"0.0"`.
 pub fn versions_equal(a: &str, b: &str) -> bool {
     fn segments(version: &str) -> (u64, Vec<String>) {
-        let (epoch, rest) = parse_epoch(version);
+        let (epoch, rest) = parse_epoch(strip_version_prefix(version));
+        let rest = strip_version_prefix(rest);
         let mut segments: Vec<String> = Vec::new();
         let mut current = String::new();
         let mut current_is_digit: Option<bool> = None;
@@ -146,7 +152,10 @@ pub fn versions_equal(a: &str, b: &str) -> bool {
                 };
             }
         }
-        while segments.last().is_some_and(|segment| segment == "0") {
+        // Trailing zeros drop, but one segment always stays:
+        // popping the last zero would read the zero release
+        // as the empty spelling.
+        while segments.len() > 1 && segments.last().is_some_and(|segment| segment == "0") {
             segments.pop();
         }
         (epoch, segments)
@@ -1714,6 +1723,16 @@ mod tests {
         assert!(!versions_equal("2.0", "2.1"));
         assert!(!versions_equal("1:2.0", "2.0"));
         assert!(!versions_equal("2.0~rc1", "2.0rc1"));
+        // A tag prefix names the same release on either side.
+        assert!(versions_equal("v2.0", "2.0"));
+        assert!(versions_equal("2.0", "V2.0.0"));
+        assert!(versions_equal("1:v2.0", "1:2.0"));
+        // An empty spelling is not the zero release, and a
+        // zero release still equals its trailing-zero form.
+        assert!(!versions_equal("", "0"));
+        assert!(!versions_equal("-", "0.0"));
+        assert!(versions_equal("0", "0.0"));
+        assert!(versions_equal("", ""));
     }
 
     #[test]

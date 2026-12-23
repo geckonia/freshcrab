@@ -3,13 +3,14 @@
 //! Anitya tracks upstream releases (GitHub, GitLab, PyPI, ...). Endpoint:
 //! `GET /api/v2/projects/?name=<name>&items_per_page=250` returns a JSON
 //! object with an `items` array and a `total_items` count; each item
-//! carries `stable_versions`, newest first. The candidate is the first
-//! stable version: the item's `version` field may name a prerelease, so
-//! it never decides. No authentication is needed for these read-only
-//! queries.
+//! carries `stable_versions`, newest first. The candidate is the
+//! first stable-shaped entry: the item's `version` field may name
+//! a prerelease, so it never decides. No authentication is
+//! needed for these read-only queries.
 
 use crate::collectors::{
     Candidate, Collector, VersionOutcome, encode_query, is_prerelease_shaped_version,
+    sane_candidate_version,
 };
 use crate::http::{HttpClient, HttpError};
 use crate::version::{strip_version_prefix, versions_equal};
@@ -45,35 +46,50 @@ struct AnityaProject {
 
 impl AnityaProject {
     /// The project's candidate version: its first
-    /// stable-shaped stable version. An empty first entry is a
-    /// shape change, not a version, and reads Lost instead of
-    /// falling through to the next entry. A prerelease-shaped
-    /// entry (`2.0-rc1` in `stable_versions`) never outranks a
-    /// stable one later in the list; with no stable-shaped
-    /// entry at all the first entry is the candidate, demoted
-    /// downstream in `confirmed_candidate`.
+    /// stable-shaped stable version. Every entry is
+    /// shape-validated first: an empty or garbage entry
+    /// (`""`, `foo`) anywhere in the list is a shape change
+    /// and reads Lost, never silently skipped for a later
+    /// entry and never picked as the stable candidate. A
+    /// prerelease-shaped entry (`2.0-rc1` in
+    /// `stable_versions`) never outranks a stable one later
+    /// in the list; with no stable-shaped entry at all the
+    /// first entry is the candidate, demoted downstream in
+    /// `confirmed_candidate`.
     fn candidate_version(&self) -> Result<Option<String>, HttpError> {
         let Some(versions) = self.stable_versions.as_deref() else {
             return Ok(None);
         };
-        let Some(first) = versions.first() else {
+        if versions.is_empty() {
             return Ok(None);
-        };
-        if first.trim().is_empty() {
-            return Err(HttpError::Other(
-                "invalid Anitya response: empty stable version".to_string(),
-            ));
         }
         // Normalized like the other collectors: `v2.0`
         // and `2.0` name one release, so duplicate
         // projects spelling it differently agree instead
         // of reading as a disagreement.
-        let normalized = |version: &str| strip_version_prefix(version.trim()).to_string();
-        let stable = versions
+        let normalized: Vec<String> = versions
             .iter()
-            .map(|version| normalized(version))
-            .find(|version| !version.is_empty() && !is_prerelease_shaped_version(version));
-        Ok(Some(stable.unwrap_or_else(|| normalized(first))))
+            .map(|version| strip_version_prefix(version.trim()).to_string())
+            .collect();
+        // A version entry starts with a digit (an epoch or a
+        // release number) and carries only version
+        // characters: `foo`, `vfoo`, and an empty entry are
+        // garbage, not versions, however sane their
+        // characters are on their own.
+        if normalized.iter().any(|version| {
+            !version.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                || !sane_candidate_version(version)
+        }) {
+            return Err(HttpError::Other(
+                "invalid Anitya response: stable version entry is not a version".to_string(),
+            ));
+        }
+        let stable = normalized
+            .iter()
+            .find(|version| !is_prerelease_shaped_version(version));
+        Ok(Some(
+            stable.cloned().unwrap_or_else(|| normalized[0].clone()),
+        ))
     }
 }
 
@@ -350,6 +366,36 @@ mod tests {
         ] {
             assert!(parse_anitya_response(body, "foo").is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn later_stable_version_entries_are_shape_validated() {
+        // Every entry is validated, not only the first or the
+        // picked one: an empty or garbage later entry is a
+        // shape change, never silently skipped for a stable
+        // entry after it, and a garbage entry is never picked
+        // as the stable candidate.
+        for body in [
+            r#"{"items": [{"name": "foo", "stable_versions": ["2.0-rc1", "", "2.0"]}]}"#,
+            r#"{"items": [{"name": "foo", "stable_versions": ["2.0", ""]}]}"#,
+            r#"{"items": [{"name": "foo", "stable_versions": ["2.0", "foo"]}]}"#,
+            r#"{"items": [{"name": "foo", "stable_versions": ["foo"]}]}"#,
+            r#"{"items": [{"name": "foo", "stable_versions": ["2.0-rc1", "foo"]}]}"#,
+            r#"{"items": [{"name": "foo", "stable_versions": ["  ", "2.0"]}]}"#,
+            r#"{"items": [{"name": "foo", "stable_versions": ["vfoo", "2.0"]}]}"#,
+        ] {
+            assert!(parse_anitya_response(body, "foo").is_err(), "{body}");
+        }
+        // A garbage entry on another project does not poison
+        // the queried one.
+        let body = r#"{"items": [
+            {"name": "bar", "stable_versions": ["foo"]},
+            {"name": "foo", "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
     }
 
     #[test]

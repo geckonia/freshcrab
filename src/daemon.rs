@@ -2190,8 +2190,22 @@ fn poll_and_ingest_with_tokens(
         })
         .collect();
     if !rejected.is_empty() {
+        // Only a forge that itself rejected the credentials
+        // points at the forge token: a poll skipped on a
+        // rejection noted by an earlier stage never presented
+        // a forge credential, and its reason names that
+        // rejection instead.
+        let forge_rejected = report
+            .outcomes
+            .iter()
+            .any(|outcome| matches!(outcome.outcome, PollOutcome::AuthRejected { .. }));
+        let remedy = if forge_rejected {
+            "refresh the forge token and retry"
+        } else {
+            "fix the noted rejection and retry"
+        };
         return Err(PollError::AuthRejected(format!(
-            "{}: refresh the forge token and retry; nothing was ingested from this poll",
+            "{}: {remedy}; nothing was ingested from this poll",
             rejected.join("; ")
         )));
     }
