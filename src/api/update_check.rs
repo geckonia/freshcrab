@@ -29,6 +29,7 @@ pub(super) fn handle(
     testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
+    broker_state: &crate::worker_broker::BrokerState,
 ) -> Response {
     handle_with(
         request,
@@ -43,6 +44,7 @@ pub(super) fn handle(
         testing_override,
         remote,
         mutation_token,
+        broker_state,
         checks::current_instance,
     )
 }
@@ -61,6 +63,7 @@ fn handle_with(
     testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
+    broker_state: &crate::worker_broker::BrokerState,
     resolve: impl FnMut() -> Option<String>,
 ) -> Response {
     let response = post(
@@ -76,6 +79,7 @@ fn handle_with(
         testing_override,
         remote,
         mutation_token,
+        broker_state,
         resolve,
     );
     crate::api::audit_log_outcome(
@@ -121,6 +125,7 @@ fn post(
     testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
+    broker_state: &crate::worker_broker::BrokerState,
     mut resolve: impl FnMut() -> Option<String>,
 ) -> Response {
     // Loopback-only: a loopback peer with no credential, or
@@ -188,6 +193,12 @@ fn post(
             return Response::service_unavailable(true, "Cannot verify the current configuration");
         };
         boundary.clamp_reload(&mut config);
+        // Publish a safe flip this attempt observed to
+        // running brokers now, before the resolve and
+        // queue I/O below: the router reload published
+        // what it observed, this per-attempt reload may
+        // observe a newer flip.
+        broker_state.tighten_gate(boundary.gate());
         let resolved = resolve();
         // Dry-run manual checks queue into the shadow fork and
         // run discovery there; the disk fork follows the mode.
@@ -391,6 +402,7 @@ mod tests {
                 None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
+                &crate::worker_broker::BrokerState::default(),
                 || Some(INSTANCE.into()),
             );
             crate::api::audit_request_end();
@@ -419,6 +431,7 @@ mod tests {
             None,
             Some("127.0.0.1:1234".parse().unwrap()),
             None,
+            &crate::worker_broker::BrokerState::default(),
             || Some("obs/https/other.example".into()),
         );
         crate::api::audit_request_end();
@@ -581,6 +594,7 @@ mod tests {
                 None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
+                &crate::worker_broker::BrokerState::default(),
                 || Some(INSTANCE.to_string()),
             )
         };
@@ -677,6 +691,7 @@ mod tests {
                 None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
+                &crate::worker_broker::BrokerState::default(),
                 || Some(INSTANCE.to_string()),
             )
         };
@@ -784,6 +799,7 @@ mod tests {
                 None,
                 Some(peer.parse().unwrap()),
                 token,
+                &crate::worker_broker::BrokerState::default(),
                 || Some(resolved.get().into()),
             )
         };
@@ -1087,6 +1103,7 @@ mod attestation_tests {
                 None,
                 Some(remote),
                 Some(token),
+                &crate::worker_broker::BrokerState::default(),
                 || Some(INSTANCE_FOR_TEST.into()),
             )
         };

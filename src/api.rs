@@ -6692,6 +6692,16 @@ fn handle_connection(
             }
             let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
             let remote = peer;
+            // Scope routes read the config file themselves:
+            // clamp a copy and publish any safe flip first,
+            // so a running broker does not authorize against
+            // the previous gate during scope I/O. The served
+            // config and cache stay untouched: a rejected
+            // apply must not force a reload.
+            if let Ok(mut on_disk) = load_config(&state.config_path) {
+                state.mode_boundary.clamp_reload(&mut on_disk);
+            }
+            state.broker_state.tighten_gate(state.mode_boundary.gate());
             let mut replaced = false;
             let response = scope::handle(
                 &request,
@@ -6869,6 +6879,7 @@ fn route_connection(
         state.testing_override,
         stream.peer_addr().ok(),
         state.mutation_token.as_deref(),
+        &state.broker_state,
     ))
 }
 
@@ -7153,6 +7164,7 @@ pub fn route_api(
     testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
+    broker_state: &crate::worker_broker::BrokerState,
 ) -> Response {
     if request.path == update_check::PATH {
         return update_check::handle(
@@ -7168,6 +7180,7 @@ pub fn route_api(
             testing_override,
             remote,
             mutation_token,
+            broker_state,
         );
     }
     let snapshot = &dashboard.snapshot;
@@ -7384,6 +7397,7 @@ mod tests {
             None,
             remote,
             None,
+            &crate::worker_broker::BrokerState::default(),
         )
     }
 
@@ -17709,6 +17723,7 @@ mod tests {
                 testing_override,
                 None,
                 None,
+                &crate::worker_broker::BrokerState::default(),
             );
             assert_eq!(response.status, 200);
             let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
@@ -17758,6 +17773,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &crate::worker_broker::BrokerState::default(),
             );
             assert_eq!(response.status, 200);
             let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
@@ -18898,6 +18914,7 @@ mod tests {
             None,
             None,
             None,
+            &crate::worker_broker::BrokerState::default(),
         );
         assert_eq!(response.status, 200);
         let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
@@ -18970,6 +18987,7 @@ mod tests {
             None,
             None,
             None,
+            &crate::worker_broker::BrokerState::default(),
         );
         assert_eq!(response.status, 200);
         for marker in [
@@ -19168,6 +19186,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &crate::worker_broker::BrokerState::default(),
             );
             assert_eq!(response.status, 200, "{path}");
             assert_eq!(response.content_type, "application/json", "{path}");
@@ -19189,6 +19208,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &crate::worker_broker::BrokerState::default(),
             );
             assert_eq!(response.status, 404, "{path}");
             assert_eq!(response.content_type, "application/json", "{path}");
@@ -19221,6 +19241,7 @@ mod tests {
             None,
             Some(remote_addr()),
             None,
+            &crate::worker_broker::BrokerState::default(),
         );
         assert_eq!(response.status, 403);
     }
