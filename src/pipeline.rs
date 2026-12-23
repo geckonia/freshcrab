@@ -3917,7 +3917,6 @@ fn poll_or_reconcile<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
     http: &dyn crate::http::HttpClient,

@@ -1199,6 +1199,7 @@ pub fn serve_with_state(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     stream: UnixStream,
     scope: &BrokerScope,
