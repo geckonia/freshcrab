@@ -2387,10 +2387,12 @@ impl SpawnRecord {
         // spawn may still have the derived container: the
         // marker keeps the union container-bearing, like
         // the spawn-side union, so no single-identity
-        // resolver clears the pair beside it.
-        if matches!(intent.backend, IntentBackend::Named(backend) if backend.container_bearing())
-            && !self.container_bearing()
-        {
+        // resolver clears the pair beside it. The backend
+        // predicate counts unknown evidence (a legacy intent
+        // with no recorded container identity) as bearing,
+        // exactly as `DispatchIntent::container_bearing`
+        // reads it before the intent clears in this union.
+        if intent.backend.container_bearing() && !self.container_bearing() {
             self.extra_container_targets
                 .push(derived_container_marker(&self.run_id));
         }
@@ -10816,6 +10818,18 @@ impl Queue {
     /// beside entry. Non-beside entries past a bound are not
     /// evaluated at all: the scan walks them in memory only
     /// to reach the beside candidate.
+    ///
+    /// The returned cursor advances only over the contiguous
+    /// processed Routine prefix: an entry the scan walked
+    /// past unevaluated (a bound spent ahead of it) closes
+    /// the prefix, and a beside evaluation behind that gap
+    /// never moves the cursor over it. The empty-batch
+    /// caller saves the cursor, so a cursor on a rejected
+    /// guard past the bound would keep the gap at the tail
+    /// of every rotation; on the prefix end, repeated scans
+    /// walk the gap instead. Classification-skipped entries
+    /// are processed in memory at no bound cost, so they do
+    /// not close the prefix.
     pub(crate) fn pending_matching_bounded(
         &self,
         config: &crate::config::Config,
@@ -10858,6 +10872,10 @@ impl Queue {
             None => routine,
         };
         let mut evaluated = 0usize;
+        // A Routine entry walked past unevaluated closes the
+        // contiguous processed prefix the cursor may advance
+        // over (see the doc above).
+        let mut routine_gap = false;
         // Eligible entries inside the bounds; the beside
         // candidate is not one of them and spends no bound.
         let mut eligible_total = 0usize;
@@ -10887,14 +10905,14 @@ impl Queue {
                             if beside(entry) {
                                 beside_done = true;
                             }
-                            if $phase == 1 {
+                            if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
                             }
                             $bucket.push(entry);
                         }
                         PendingScan::Ineligible => {
                             evaluated += 1;
-                            if $phase == 1 {
+                            if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
                             }
                         }
@@ -10905,13 +10923,13 @@ impl Queue {
                     match eligible(entry) {
                         PendingScan::Eligible => {
                             beside_done = true;
-                            if $phase == 1 {
+                            if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
                             }
                             beside_eligible = Some(($phase, entry));
                         }
                         PendingScan::Ineligible => {
-                            if $phase == 1 {
+                            if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
                             }
                         }
@@ -10919,6 +10937,9 @@ impl Queue {
                     }
                     true
                 } else {
+                    if $phase == 1 {
+                        routine_gap = true;
+                    }
                     false
                 }
             }};
@@ -35612,10 +35633,8 @@ third"
         }
         // A no-spawn intent beside a handover spawn names no
         // container and adds no marker.
-        let no_spawn =
-            DispatchIntent::new("run-1", "1000").with_backend(None);
-        let mut spawn =
-            SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work");
+        let no_spawn = DispatchIntent::new("run-1", "1000").with_backend(None);
+        let mut spawn = SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work");
         spawn.union_intent_identity(&no_spawn);
         assert!(!spawn.container_bearing());
         assert!(spawn.extra_container_targets.is_empty());
@@ -41442,7 +41461,9 @@ third"
         );
         assert_eq!(names(&batch), vec!["held"]);
         assert_eq!(*calls.borrow(), vec!["s1", "s2", "held"]);
-        assert_eq!(last.as_deref(), Some("held"));
+        // r1 was walked past unevaluated ahead of the beside
+        // entry, so the cursor does not advance over it.
+        assert_eq!(last.as_deref(), None);
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

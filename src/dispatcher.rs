@@ -2042,6 +2042,14 @@ impl<'a> Dispatcher<'a> {
         // for the rest of the batch; the guard evaluation
         // below still runs, as it reserves no budget.
         let mut budget_stopped = false;
+        // A fresh entry skipped at a bound closes the
+        // contiguous evaluated prefix the scan cursor may
+        // advance over, like the queue scan's prefix rule:
+        // the guard candidate behind it still evaluates, but
+        // no later entry in this batch moves the cursor past
+        // the skipped fresh entry, so the next cycle resumes
+        // before it instead of after the residue.
+        let mut fresh_gap = false;
         for entry in batch.iter() {
             if crate::error::auth_rejection_noted() {
                 break;
@@ -2065,6 +2073,7 @@ impl<'a> Dispatcher<'a> {
                     // only counts entries that reached it).
                     || (outage_active && report.dispatched > 0))
             {
+                fresh_gap = true;
                 continue;
             }
             // This entry is evaluated from here on: the gate, the
@@ -2072,15 +2081,21 @@ impl<'a> Dispatcher<'a> {
             // outcome for it. Advance the cursor to it now, so a
             // later break in this iteration leaves the cursor on
             // the last entry actually evaluated, never on an
-            // unevaluated tail. The cursor before the advance is
-            // kept: an abort below (budget, auth) restores it, so
-            // the next run retries this entry — it recorded no
-            // outcome — instead of resuming after it and making
-            // it wait a full cycle. A gated, waiting, or skipped
-            // entry keeps the advanced cursor: its outcome is
-            // recorded, and rotation moves on.
+            // unevaluated tail — unless a fresh entry ahead of it
+            // was skipped at a bound (`fresh_gap`): then the
+            // cursor stays before that entry, however this
+            // guard-only evaluation ends. The cursor before the
+            // advance is kept: an abort below (budget, auth)
+            // restores it, so the next run retries this entry —
+            // it recorded no outcome — instead of resuming after
+            // it and making it wait a full cycle. A gated,
+            // waiting, or skipped entry keeps the advanced
+            // cursor: its outcome is recorded, and rotation
+            // moves on.
             let prev_cursor = queue.scan_cursor().map(str::to_string);
-            queue.set_scan_cursor(Some(entry.package.clone()));
+            if !fresh_gap {
+                queue.set_scan_cursor(Some(entry.package.clone()));
+            }
             // Fix-work entries: a Hotfix entry is
             // LLM work, not a version bump — the deterministic
             // worker never runs it. The entry carries the handoff

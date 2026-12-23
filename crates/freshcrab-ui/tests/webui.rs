@@ -14,7 +14,7 @@ use freshcrab::api::{
     ApiState, BudgetPanel, BudgetTake, DashboardSnapshot, HttpRequest, ListQuery, PublishedState,
     QueueRow, QueueSnapshot, Response, ScanCache, item_log, parse_query, route_api, state_dto,
 };
-use freshcrab::config::Config;
+use freshcrab::config::{Config, SharedModeBoundary};
 use freshcrab::daemon::{PollAttempt, PollState, PollSummary};
 use freshcrab::dispatcher::ForgeDispatchCounts;
 use freshcrab::dry_run::DryRun;
@@ -65,6 +65,7 @@ fn route_test_with_budget(
             None,
             None,
             &freshcrab::worker_broker::BrokerState::default(),
+            &SharedModeBoundary::default(),
         );
     }
     let state = if request.path == "/activity" {
@@ -132,6 +133,7 @@ fn route_decide_published_test(
         remote,
         state.mutation_token.as_deref(),
         &state.broker_state,
+        &state.mode_boundary,
     )
 }
 

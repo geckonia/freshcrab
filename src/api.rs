@@ -6880,6 +6880,7 @@ fn route_connection(
         stream.peer_addr().ok(),
         state.mutation_token.as_deref(),
         &state.broker_state,
+        &state.mode_boundary,
     ))
 }
 
@@ -7165,6 +7166,7 @@ pub fn route_api(
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
     broker_state: &crate::worker_broker::BrokerState,
+    mode_boundary: &SharedModeBoundary,
 ) -> Response {
     if request.path == update_check::PATH {
         return update_check::handle(
@@ -7174,13 +7176,13 @@ pub fn route_api(
             published,
             dashboard,
             config_path,
-            config,
             config_error,
             dry_run_override,
             testing_override,
             remote,
             mutation_token,
             broker_state,
+            mode_boundary,
         );
     }
     let snapshot = &dashboard.snapshot;
@@ -7398,6 +7400,7 @@ mod tests {
             remote,
             None,
             &crate::worker_broker::BrokerState::default(),
+            &SharedModeBoundary::default(),
         )
     }
 
@@ -17724,6 +17727,7 @@ mod tests {
                 None,
                 None,
                 &crate::worker_broker::BrokerState::default(),
+                &SharedModeBoundary::default(),
             );
             assert_eq!(response.status, 200);
             let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
@@ -17774,6 +17778,7 @@ mod tests {
                 None,
                 None,
                 &crate::worker_broker::BrokerState::default(),
+                &SharedModeBoundary::default(),
             );
             assert_eq!(response.status, 200);
             let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
@@ -18915,6 +18920,7 @@ mod tests {
             None,
             None,
             &crate::worker_broker::BrokerState::default(),
+            &SharedModeBoundary::default(),
         );
         assert_eq!(response.status, 200);
         let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
@@ -18988,6 +18994,7 @@ mod tests {
             None,
             None,
             &crate::worker_broker::BrokerState::default(),
+            &SharedModeBoundary::default(),
         );
         assert_eq!(response.status, 200);
         for marker in [
@@ -19187,6 +19194,7 @@ mod tests {
                 None,
                 None,
                 &crate::worker_broker::BrokerState::default(),
+                &SharedModeBoundary::default(),
             );
             assert_eq!(response.status, 200, "{path}");
             assert_eq!(response.content_type, "application/json", "{path}");
@@ -19209,6 +19217,7 @@ mod tests {
                 None,
                 None,
                 &crate::worker_broker::BrokerState::default(),
+                &SharedModeBoundary::default(),
             );
             assert_eq!(response.status, 404, "{path}");
             assert_eq!(response.content_type, "application/json", "{path}");
@@ -19242,6 +19251,7 @@ mod tests {
             Some(remote_addr()),
             None,
             &crate::worker_broker::BrokerState::default(),
+            &SharedModeBoundary::default(),
         );
         assert_eq!(response.status, 403);
     }
