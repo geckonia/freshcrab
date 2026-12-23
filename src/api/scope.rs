@@ -74,6 +74,12 @@ fn override_reasons(rule: &crate::config::PackageOverride) -> ScopeOverrideReaso
         if let Some(partner) = &rule.lockstep_with {
             reasons.push(format!("Updates only with {partner}"));
         }
+        if !rule.source_binaries_allow.is_empty() {
+            reasons.push(format!(
+                "Source binaries allowed: {}",
+                rule.source_binaries_allow.join(", ")
+            ));
+        }
     }
     ScopeOverrideReasonDto {
         package: rule.package.clone(),

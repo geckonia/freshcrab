@@ -3779,8 +3779,9 @@ fn collect_only(
         alias,
         None,
     );
-    let worker =
-        Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry).with_metrics(metrics);
+    let worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry)
+        .with_metrics(metrics)
+        .with_source_binaries_allowlist(&config.package_overrides);
     queue.reset_sr_reservations();
     let _timer = metrics.timer(STAGE_COLLECT);
     let report = collect_runs(
@@ -3945,8 +3946,9 @@ pub fn run_pipeline_once(
         )
         .with_obs_url(filing_url.clone())
     };
-    let collect_worker =
-        Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run).with_metrics(metrics);
+    let collect_worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run)
+        .with_metrics(metrics)
+        .with_source_binaries_allowlist(&config.package_overrides);
     queue.retry_scope.clear();
     // The sweep is the caller's, never inferred from the
     // observer: both paths carry a budget observer now, and a
@@ -5052,7 +5054,8 @@ pub fn run_pipeline_once(
     // was built before collect above, so both halves resolve
     // through the same views.
     let worker = Worker::new(&gateway, executor.as_ref(), &config.home_project, dry_run)
-        .with_metrics(metrics);
+        .with_metrics(metrics)
+        .with_source_binaries_allowlist(&config.package_overrides);
     // The dispatch gate reads the
     // store's review records plus live OBS reads. The reviewer
     // record is this run's fresh one when discovery produced
