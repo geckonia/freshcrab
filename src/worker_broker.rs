@@ -16,6 +16,7 @@
 //! or prompt-injected worker cannot name another project, file a
 //! submit request, or read the daemon credential.
 
+use crate::digest::is_gate_tree_key;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -470,7 +471,7 @@ pub fn authorize(scope: &BrokerScope, op: &BrokerOp) -> Result<(), String> {
             }
         }
         BrokerOp::GateStampIdentity { tree } => {
-            if tree.len() != 64 || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_gate_tree_key(tree) {
                 return Err("gate-stamp-identity tree is not a gate tree key".to_string());
             }
         }
@@ -2735,6 +2736,17 @@ mod tests {
                     &scope,
                     &BrokerOp::GateStampIdentity {
                         tree: "not-a-tree".to_string()
+                    }
+                )
+                .is_err()
+            );
+            // The gate key is lowercase hex: an uppercase tree
+            // is not a tree key collect would accept.
+            assert!(
+                authorize(
+                    &scope,
+                    &BrokerOp::GateStampIdentity {
+                        tree: "A".repeat(64)
                     }
                 )
                 .is_err()

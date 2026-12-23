@@ -28,6 +28,7 @@ pub mod config;
 pub mod credential_policy;
 pub mod cve;
 pub mod daemon;
+pub(crate) mod digest;
 pub mod discovery;
 pub mod dispatcher;
 pub mod dry_run;

@@ -29,6 +29,7 @@
 
 use crate::cli::HEARTBEAT_STEPS;
 use crate::config::{AgentBackend, PreparedWatchScope, Priority};
+use crate::digest::is_gate_tree_prefix;
 use crate::discovery::{LegOutcome, UnknownItem};
 use crate::dry_run::DryRun;
 pub use crate::gates::{CheckOutcome, GateCheck, GateRecord, GateRun, GateVerdict};
@@ -4078,10 +4079,7 @@ impl QueueEntry {
         let Some(stamp) = &mut self.gate_stamp else {
             return false;
         };
-        if tree_prefix.len() < 12
-            || !tree_prefix.chars().all(|c| c.is_ascii_hexdigit())
-            || !stamp.tree.starts_with(tree_prefix)
-        {
+        if !is_gate_tree_prefix(tree_prefix) || !stamp.tree.starts_with(tree_prefix) {
             stamp.review = None;
             return false;
         }

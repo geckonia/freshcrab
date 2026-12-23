@@ -56,6 +56,7 @@
 //! the gate stamp for the filing's exact tree.
 
 use crate::cve::changelog_names_cve;
+use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
 use crate::gates::{
     CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, SpecCleanerRunner,
@@ -696,10 +697,7 @@ impl SkillVerdict {
         if !valid_gate_stamp_tree(tree) {
             return Err(format!("gate tree {tree:?} is not a 64-hex gate key"));
         }
-        if self.named_key.len() < 12
-            || !self.named_key.chars().all(|c| c.is_ascii_hexdigit())
-            || !tree.starts_with(&self.named_key)
-        {
+        if !is_gate_tree_prefix(&self.named_key) || !tree.starts_with(&self.named_key) {
             return Err(format!(
                 "skill verdict names tree {} but the gate tree is {}",
                 self.named_key, tree
@@ -795,16 +793,10 @@ fn parse_skill_verdict_kind(first: &str) -> Result<SkillVerdictKind, String> {
 fn parse_skill_verdict_key(first: &str) -> Result<(String, SkillVerdictSource), String> {
     let tokens: Vec<&str> = first.split_whitespace().collect();
     for window in tokens.windows(2) {
-        if window[0] == "key"
-            && window[1].len() == 64
-            && window[1].chars().all(|c| c.is_ascii_hexdigit())
-        {
+        if window[0] == "key" && is_gate_tree_key(window[1]) {
             return Ok((window[1].to_string(), SkillVerdictSource::IncomingReview));
         }
-        if window[0] == "tree"
-            && window[1].len() >= 12
-            && window[1].chars().all(|c| c.is_ascii_hexdigit())
-        {
+        if window[0] == "tree" && is_gate_tree_prefix(window[1]) {
             return Ok((window[1].to_string(), SkillVerdictSource::ChangesReview));
         }
     }
@@ -1146,10 +1138,7 @@ pub(crate) fn valid_branch_project(name: &str) -> bool {
 /// shape never came from the gate, so collect refuses it
 /// before the value reaches the prompt or the shell.
 pub(crate) fn valid_gate_stamp_tree(tree: &str) -> bool {
-    tree.len() == 64
-        && tree
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    is_gate_tree_key(tree)
 }
 
 /// The grader identity the OCR delegate writes for one Muse
@@ -11977,6 +11966,11 @@ mod tests {
     fn skill_verdict_no_key_refused() {
         let err = parse_skill_verdict("BLOCK something without a key\n", "verdict.txt")
             .expect_err("no key refused");
+        assert!(err.contains("no tree key"), "{err}");
+        // An uppercase prefix names no gate tree key: the key
+        // is lowercase hex and the bind is case-sensitive.
+        let err = parse_skill_verdict("BLOCK — tree ABCDEF012345\n", "verdict.txt")
+            .expect_err("uppercase key refused");
         assert!(err.contains("no tree key"), "{err}");
     }
 
