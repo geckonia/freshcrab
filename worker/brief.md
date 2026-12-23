@@ -19,11 +19,13 @@ broker authorizes each against this run's stamped assignment
 credential, geectl config, or agent socket, and no operation
 names a project or package. A broker refusal is final:
 escalate with its text, never improvise a direct OBS path.
-The container has no network route: egress is the
-`HTTP_PROXY`/`HTTPS_PROXY` proxy to operator-allowlisted
-hosts only (model provider, upstreams); keep it set, fetch
-over `https://` (ssh has no route), and treat a proxy
-refusal as final — escalate naming the host.
+No network route: egress is the
+`HTTP_PROXY`/`HTTPS_PROXY` proxy to allowlisted hosts
+only (model provider, upstreams); keep it set, fetch
+`https://` (ssh has no route), treat a proxy refusal as
+final — escalate naming the host. Redirects to unlisted
+hosts refuse likewise; tools ignoring the proxy
+environment fail to connect.
 
 - `rpmcrab` — the linter. Run it over the built RPMs with
   `--format json`: `rpmcrab --format json <rpm>`; keep its

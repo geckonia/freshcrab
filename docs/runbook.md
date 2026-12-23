@@ -1971,11 +1971,24 @@ image must carry a `freshcrab` binary with the
 agent image with the daemon; an older image fails every
 run closed at spawn. Set
 `agent.egress_allowlist` to the model provider host and
-every upstream host the worker may fetch from: entries are
-exact hosts, `*.suffix` wildcards (subdomains, never the
-apex), or public IP literals, each pinned to one port —
-443 unless the entry names another, so an `http://`
-upstream needs an explicit `host:80` entry. The list is
+every upstream host the worker may fetch from, redirect
+targets included — the proxy judges each connection on
+its own host, so a `github.com` tarball fetch also needs
+`codeload.github.com` and a release-asset fetch needs
+`objects.githubusercontent.com` (covered by
+`*.githubusercontent.com`); the `config.yaml` example
+lists a working GitHub set. Entries are exact hosts,
+`*.suffix` wildcards (exactly one label, TLS semantics:
+`*.example.com` allows `www.example.com`, never the apex
+and never `a.b.example.com` — list deeper hosts
+explicitly), or public IP literals, each pinned to one
+port — 443 unless the entry names another, so an
+`http://` upstream needs an explicit `host:80` entry. A
+tool in the image that ignores the
+`HTTP_PROXY`/`HTTPS_PROXY` environment (ssh, a raw socket
+client) has no route out and simply fails — it never
+bypasses the proxy, so such a tool is unusable for
+egress until it speaks to the proxy. The list is
 required non-empty when the backend is `opencode` or
 `auto`, at config load and at spawn, and for a handover
 backend (`muse`/`external`) whose model, container image,
@@ -1999,7 +2012,7 @@ co-tenants sharing its resolved IP (shared hosting / CDN
 addresses): the proxy connects to a resolved address, so
 TLS SNI routing at that address is within the blast radius
 of a listing. A wildcard is the same decision at breadth:
-`*.co.uk` trusts every subdomain under it. Plain HTTP
+`*.co.uk` trusts every single-label subdomain under it. Plain HTTP
 forwards exactly one framed request, then half-closes; a
 pipelined second request is dropped.
 
