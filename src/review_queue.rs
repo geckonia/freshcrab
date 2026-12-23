@@ -9832,7 +9832,10 @@ fn classify_build_parity(cells: &[BuildCell], previous: &[BuildCell]) -> String 
 /// conflict with an evidence cell for the same identity —
 /// the evidence cell stands, mirroring the bounded-wait
 /// judge skipping them — and building-code duplicates agree
-/// with each other. Cells in a
+/// with each other, canonicalized to the `building` code as
+/// in the bounded-wait dedupe. The conflict cell is
+/// canonical (unknown code, not dirty, published repository)
+/// in either order. Cells in a
 /// repository carrying no evidence are skipped before the
 /// dedupe, as the classify loop skips them: they are not
 /// evidence either way and cannot conflict with a settled
@@ -9874,7 +9877,14 @@ fn dedupe_candidate_cells(cells: &[BuildCell]) -> Vec<BuildCell> {
                     // No evidence: the standing cell decides.
                 } else if no_evidence(&deduped[at]) {
                     deduped[at] = cell.clone();
-                } else if !equivalent(&deduped[at], cell) && deduped[at].code != "unknown" {
+                } else if equivalent(&deduped[at], cell) {
+                    if deduped[at].code != cell.code {
+                        // Building synonyms: the canonical
+                        // building code, as in the bounded-wait
+                        // dedupe.
+                        deduped[at].code = "building".to_string();
+                    }
+                } else {
                     deduped[at].code = "unknown".to_string();
                     deduped[at].dirty = false;
                     deduped[at].repository_code = "published".to_string();
@@ -35071,6 +35081,42 @@ mod tests {
         ];
         assert_eq!(classify_build_raw(&candidate), "unknown");
         assert_eq!(dedupe_candidate_cells(&candidate).len(), 1);
+    }
+
+    #[test]
+    fn dedupe_candidate_cells_canonicalizes_synonyms_and_conflicts() {
+        fn cell(code: &str, dirty: bool) -> BuildCell {
+            BuildCell {
+                project: "home:alice:branches:foo".to_string(),
+                repository: "openSUSE_Tumbleweed".to_string(),
+                arch: "x86_64".to_string(),
+                flavor: String::new(),
+                code: code.to_string(),
+                dirty,
+                repository_code: "published".to_string(),
+            }
+        }
+        // Building-code synonyms collapse to the canonical
+        // building code in either order, like the waits dedupe.
+        for codes in [["scheduled", "building"], ["building", "scheduled"]] {
+            let deduped = dedupe_candidate_cells(&[cell(codes[0], false), cell(codes[1], false)]);
+            assert_eq!(deduped.len(), 1, "{codes:?}");
+            assert_eq!(deduped[0].code, "building", "{codes:?}");
+        }
+        // A conflict canonicalizes dirty/repository in either
+        // order, including beside a genuine unknown cell.
+        for cells in [
+            [cell("succeeded", true), cell("failed", false)],
+            [cell("failed", false), cell("succeeded", true)],
+            [cell("unknown", true), cell("succeeded", false)],
+            [cell("succeeded", false), cell("unknown", true)],
+        ] {
+            let deduped = dedupe_candidate_cells(&cells);
+            assert_eq!(deduped.len(), 1);
+            assert_eq!(deduped[0].code, "unknown");
+            assert!(!deduped[0].dirty);
+            assert_eq!(deduped[0].repository_code, "published");
+        }
     }
 
     #[test]
