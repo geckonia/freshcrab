@@ -3117,6 +3117,12 @@ pub enum GraderBudget {
     /// decisions from config, for the daemon gate's EVR
     /// downgrade leg. Empty authorizes nothing.
     downgrade_overrides: &'a [crate::config::DowngradeOverride],
+    /// The URL downloader for the gate source leg's URL
+    /// enforce comparison: the system downloader in
+    /// production, a no-fetch double under test support, an
+    /// injected downloader in probes. `None` leaves a pending
+    /// URL download unjudged and the leg Unknown.
+    url_downloader: Option<&'a (dyn geectl::local_build::UrlDownloader + Send + Sync)>,
 }
 
 impl<'a> Worker<'a> {
@@ -3155,6 +3161,10 @@ impl<'a> Worker<'a> {
             grader_budget: std::cell::RefCell::new(GraderBudget::Unchecked),
             package_overrides: &[],
             downgrade_overrides: &[],
+            #[cfg(any(test, feature = "test-support"))]
+            url_downloader: Some(&crate::source_policy::TOO_LARGE_URL_DOWNLOADER),
+            #[cfg(not(any(test, feature = "test-support")))]
+            url_downloader: Some(&crate::source_policy::SYSTEM_URL_DOWNLOADER),
         }
     }
 
@@ -5350,6 +5360,21 @@ impl<'a> Worker<'a> {
                     target: target_snapshot.as_ref(),
                     target_project: gate_target_project.as_deref(),
                     package: Some(&plan.package),
+                    // The filing target package: the devel name on
+                    // the Factory arm (a renamed devel package
+                    // files under its own name), the entry name on
+                    // the maintenance and Gitea arms. The stem
+                    // computed above is that name on every arm.
+                    filing_package: Some(local_stem),
+                    url_downloader: self.url_downloader,
+                    listing_kind: if matches!(
+                        maintenance_target,
+                        Some(MaintenanceTarget::Gitea { .. })
+                    ) {
+                        crate::source_policy::ListingKind::GitTree
+                    } else {
+                        crate::source_policy::ListingKind::Obs
+                    },
                     changelog: changelog.clone(),
                     build: build.clone(),
                     spec_cleaner: spec_cleaner.clone(),
@@ -7376,14 +7401,17 @@ fn grader_text_file(name: &str) -> bool {
 
 /// The plain spec/changes names in a branch listing: every
 /// text file the daemon snapshot must carry for the gate view
-/// to be complete. Service-generated entries stay out — a
-/// generated spec/changes has no committed bytes to read, and
-/// the gate reads Unknown over it rather than judging a
-/// namesake.
+/// to be complete, plus the `_service` definition whose modes
+/// the source-policy judge reads. Service-generated entries
+/// stay out — a generated spec/changes has no committed bytes
+/// to read, and the gate reads Unknown over it rather than
+/// judging a namesake.
 fn listing_text_files(listing: &BTreeMap<String, String>) -> Vec<String> {
     listing
         .keys()
-        .filter(|name| !name.starts_with("_service:") && is_text_file(name))
+        .filter(|name| {
+            name.as_str() == "_service" || (!name.starts_with("_service:") && is_text_file(name))
+        })
         .cloned()
         .collect()
 }

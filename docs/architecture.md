@@ -1230,7 +1230,10 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   from the exact checked tree, never worker-attested: the worker
   completion is a claim, not evidence. The daemon recomputes the
   source validators and changelog validation through geectl typed
-  surfaces over the expanded listing view (service-generated
+  surfaces beside the source-policy judge (`_service` modes,
+  stray generated files, `Name:`/spec/target match) and the
+  URL enforce download comparison, over the expanded listing
+  view (service-generated
   files under their plain names, so a generated tarball
   resolves its spec source; every spec/changes in the listing
   read into the hash-verified snapshot, and a listing
