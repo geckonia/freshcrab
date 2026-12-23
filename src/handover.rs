@@ -20,6 +20,7 @@ use crate::atomic::{
     hash_bytes, is_symlink_loop,
 };
 use crate::config::{AgentBackend, AgentSettings};
+use crate::digest::is_stamp_key;
 use crate::dry_run::DryRun;
 use crate::ident::identity_reference;
 pub use crate::live_executor::WorkdirReadError;
@@ -387,11 +388,7 @@ fn review_handover_candidate_key<'a>(
         return None;
     }
     let (segment, key) = rest.rsplit_once('-')?;
-    if key.len() != 64
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !is_stamp_key(key) {
         return None;
     }
     let reference = decode_review_handover_segment(segment)?;
@@ -416,11 +413,7 @@ pub fn review_handover_file_name(
     reference: &str,
     stamp_key: &str,
 ) -> Result<String, String> {
-    if stamp_key.len() != 64
-        || !stamp_key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !is_stamp_key(stamp_key) {
         return Err(format!(
             "invalid stamp key for review handover {reference} ({instance}): expected 64 lowercase hex characters"
         ));

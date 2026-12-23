@@ -1,0 +1,63 @@
+//! Digest and key shape validators: the one spelling of
+//! each shape freshcrab judges.
+//!
+//! Gate tree keys and stamp keys are sha256 digests the
+//! gate prints as exactly 64 lowercase hex chars; every leg
+//! that accepts one — capture, broker authorize, skill
+//! verdict parse, collect — judges the same shape here, so
+//! a key one leg accepts is never refused by the next for
+//! its spelling. OBS srcmd5 and commit pins are a different
+//! rule (case-insensitive, compared case-insensitively) and
+//! stay in `obs_gateway`.
+
+/// Whether `value` is exactly `len` lowercase hex chars.
+pub(crate) fn is_lower_hex_digest(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `value` is a gate-stamp tree key: exactly 64
+/// lowercase hex chars. A tree of any other shape never
+/// came from the gate.
+pub(crate) fn is_gate_tree_key(value: &str) -> bool {
+    is_lower_hex_digest(value, 64)
+}
+
+/// Whether `value` is a stamp key: the same 64-lowercase-
+/// hex sha256 shape as a gate tree key, named for the
+/// surface that carries it.
+pub(crate) fn is_stamp_key(value: &str) -> bool {
+    is_lower_hex_digest(value, 64)
+}
+
+/// Whether `value` can name a gate tree key by prefix: 12
+/// or more lowercase hex chars. The bind against the full
+/// key is case-sensitive, so an uppercase prefix names
+/// nothing.
+pub(crate) fn is_gate_tree_prefix(value: &str) -> bool {
+    value.len() >= 12
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowercase_hex_shapes_are_exact() {
+        assert!(is_gate_tree_key(&"a".repeat(64)));
+        assert!(is_stamp_key(&"0123456789abcdef".repeat(4)));
+        assert!(!is_gate_tree_key(&"A".repeat(64)));
+        assert!(!is_gate_tree_key(&"a".repeat(63)));
+        assert!(!is_gate_tree_key(&"g".repeat(64)));
+        assert!(is_lower_hex_digest(&"a".repeat(32), 32));
+        assert!(!is_lower_hex_digest(&"a".repeat(32), 64));
+        assert!(is_gate_tree_prefix("abcdef012345"));
+        assert!(!is_gate_tree_prefix("ABCDEF012345"));
+        assert!(!is_gate_tree_prefix("abcdef01234"));
+    }
+}

@@ -35,6 +35,7 @@ use geectl::error::GeectlError;
 use geectl::obs::{DirectoryListing, ServiceCode};
 use serde::Serialize;
 
+use crate::digest::is_gate_tree_key;
 use crate::obs_gateway::{is_commit_sha, is_srcmd5_digest, service_settled};
 use crate::queue::QueueEntry;
 
@@ -167,7 +168,7 @@ pub fn capture_obs_stamp_identity(
     tree: &str,
     read: &mut dyn FnMut(bool) -> Result<DirectoryListing, GeectlError>,
 ) -> StampIdentityCapture {
-    if tree.len() != 64 || !tree.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !is_gate_tree_key(tree) {
         return StampIdentityCapture::unproven(format!(
             "the stamped tree {tree:?} is not a gate tree key to capture against"
         ));
@@ -661,11 +662,13 @@ mod tests {
 
     #[test]
     fn malformed_tree_reads_nothing() {
+        // An uppercase tree is not a gate tree key either:
+        // collect refuses it, so capture reads nothing for it.
         let mut reads = 0;
         let capture = capture_obs_stamp_identity(
             "home:user:branches:foo",
             "foo",
-            "not-a-tree-key",
+            &"A".repeat(64),
             &mut |_| {
                 reads += 1;
                 Ok(listing(PLAIN, plain_files()))
