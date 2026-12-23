@@ -95,6 +95,65 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
         .then_with(|| rpmvercmp(rest_a, rest_b))
 }
 
+/// True when two version spellings name the same release:
+/// `compare_versions` equality, plus trailing zero segments
+/// (`2.0` and `2.0.0` are one release — RPM order alone puts
+/// `2.0.0` after `2.0`, so an equality check on the order
+/// read duplicate sources spelling it differently as a
+/// disagreement). Segments compare the way `rpmvercmp`
+/// splits them (digit and letter runs, separators skipped,
+/// leading zeros ignored, `~`/`^` kept as segments), with
+/// letter case folded; epochs must match.
+pub fn versions_equal(a: &str, b: &str) -> bool {
+    fn segments(version: &str) -> (u64, Vec<String>) {
+        let (epoch, rest) = parse_epoch(version);
+        let mut segments: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut current_is_digit: Option<bool> = None;
+        for ch in rest.chars() {
+            if ch == '~' || ch == '^' {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+                current_is_digit = None;
+                segments.push(ch.to_string());
+            } else if ch.is_ascii_alphanumeric() {
+                let is_digit = ch.is_ascii_digit();
+                if current_is_digit.is_some_and(|was_digit| was_digit != is_digit)
+                    && !current.is_empty()
+                {
+                    segments.push(std::mem::take(&mut current));
+                }
+                current_is_digit = Some(is_digit);
+                current.push(ch.to_ascii_lowercase());
+            } else if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+                current_is_digit = None;
+            }
+        }
+        if !current.is_empty() {
+            segments.push(current);
+        }
+        // Numeric segments compare without leading zeros, and
+        // trailing zero segments carry no release difference.
+        for segment in &mut segments {
+            if segment.bytes().all(|b| b.is_ascii_digit()) {
+                let trimmed = segment.trim_start_matches('0');
+                *segment = if trimmed.is_empty() {
+                    "0".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+            }
+        }
+        while segments.last().is_some_and(|segment| segment == "0") {
+            segments.pop();
+        }
+        (epoch, segments)
+    }
+    segments(a) == segments(b)
+}
+
 /// True if `candidate` is a newer version than `current`.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     compare_evr(candidate, current) == Ordering::Greater
@@ -1640,6 +1699,21 @@ mod tests {
         assert_eq!(rpmvercmp("1.9", "1.10"), Ordering::Less);
         assert_eq!(rpmvercmp("2.0", "10.0"), Ordering::Less);
         assert_eq!(rpmvercmp("1.0", "2.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn versions_equal_ignores_trailing_zero_segments() {
+        // One release, two spellings: RPM order ranks 2.0.0
+        // after 2.0, but agreement checks must not read them
+        // as different releases.
+        assert!(versions_equal("2.0", "2.0.0"));
+        assert!(versions_equal("2", "2.0.0"));
+        assert!(versions_equal("1!2.0", "1:2.0.0"));
+        assert!(versions_equal("1.0a", "1.0.a"));
+        assert!(!versions_equal("2.0", "2.0.1"));
+        assert!(!versions_equal("2.0", "2.1"));
+        assert!(!versions_equal("1:2.0", "2.0"));
+        assert!(!versions_equal("2.0~rc1", "2.0rc1"));
     }
 
     #[test]

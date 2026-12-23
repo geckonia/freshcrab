@@ -35,6 +35,7 @@
 
 use crate::collectors::{Candidate, Collector, VersionOutcome};
 use crate::http::{HttpClient, HttpError};
+use crate::version::versions_equal;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
     BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
@@ -418,9 +419,23 @@ fn parse_versions(html: &str) -> Result<Versions, HttpError> {
             let name = cells.next().unwrap_or_default();
             let version = crate::collectors::trim_owned(cells.next().unwrap_or_default());
             if !version.is_empty() {
-                versions
-                    .entry(crate::collectors::trim_owned(name))
-                    .or_insert(version);
+                // A duplicate row naming a different version is
+                // contradictory evidence and reads Lost, like
+                // Anitya's disagreeing duplicates: first-wins
+                // silently picked one. Agreement is by version
+                // order (`2.0` and `2.0.0` are one release).
+                let name = crate::collectors::trim_owned(name);
+                match versions.get(&name) {
+                    Some(existing) if !versions_equal(existing, &version) => {
+                        return Err(HttpError::Other(format!(
+                            "distrowatch page lists {name} twice with different versions"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        versions.insert(name, version);
+                    }
+                }
             }
         }
     }
@@ -568,7 +583,7 @@ mod tests {
             DISTROWATCH_URL,
             "<table><tr><td>foo</td><td> </td></tr>\
              <tr><td> foo </td><td> 2 </td></tr>\
-             <tr><td>foo</td><td>3</td></tr></table>",
+             <tr><td>foo</td><td>2.0</td></tr></table>",
         );
         let sweep = DistrowatchSweep::default();
         std::thread::scope(|scope| {
@@ -586,6 +601,25 @@ mod tests {
             }
         });
         assert_eq!(http.gets(), [DISTROWATCH_URL]);
+    }
+
+    #[test]
+    fn duplicate_rows_disagreeing_read_lost() {
+        // A duplicate row with a different version is
+        // contradictory evidence, not first-wins; agreeing
+        // spellings (`2.0` / `2.0.0`) are one release.
+        let page = "<table><tr><td>foo</td><td>2.0</td></tr>\
+                    <tr><td>foo</td><td>3.0</td></tr></table>";
+        assert!(parse_distrowatch_page(page, "foo").is_err());
+        let page = "<table><tr><td>foo</td><td>2.0</td></tr>\
+                    <tr><td>foo</td><td>2.0.0</td></tr></table>";
+        assert_eq!(
+            parse_distrowatch_page(page, "foo")
+                .unwrap()
+                .unwrap()
+                .version,
+            "2.0"
+        );
     }
 
     #[test]

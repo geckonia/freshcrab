@@ -39,9 +39,8 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::validate::{is_gitlab_host, is_gitlab_project, is_owner_repo};
-use crate::version::{compare_versions, parse_rfc3339_to_epoch, strip_version_prefix};
+use crate::version::{parse_rfc3339_to_epoch, strip_version_prefix, versions_equal};
 use serde::Deserialize;
-use std::cmp::Ordering;
 
 /// A direct upstream check. Returns true when the upstream project has a
 /// release for exactly `version`.
@@ -131,8 +130,7 @@ impl TagFilter {
                 _ => return false,
             },
         };
-        compare_versions(strip_version_prefix(rest), strip_version_prefix(version))
-            == Ordering::Equal
+        versions_equal(strip_version_prefix(rest), strip_version_prefix(version))
     }
 }
 
@@ -264,7 +262,7 @@ fn truncated_error(kind: &str) -> HttpError {
 /// release as `2.0`, whichever side carries the prefix —
 /// compared with RPM comparison.
 fn tag_matches(tag: &str, version: &str) -> bool {
-    compare_versions(strip_version_prefix(tag), strip_version_prefix(version)) == Ordering::Equal
+    versions_equal(strip_version_prefix(tag), strip_version_prefix(version))
 }
 
 /// An upstream check that confirms nothing.
