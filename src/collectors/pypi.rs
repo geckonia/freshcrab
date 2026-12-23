@@ -220,6 +220,20 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
     // newest file upload, and a release with no parseable date
     // loses that tie-break but still counts on order. A release
     // backed by no files is not downloadable and never counts.
+    // An unparsable release key is a malformed body, not a
+    // release to skip silently: the fallback cannot prove the
+    // highest stable while a key it cannot order might be a
+    // newer stable, so the read is Lost — the crates.io
+    // fail-closed rule. Every key is checked, yanked or
+    // fileless included, like crates.io checks every index
+    // version.
+    for version in response.releases.keys() {
+        if parse_pep440(version).is_none() {
+            return Err(HttpError::Other(format!(
+                "invalid PyPI response: version {version} is not PEP 440"
+            )));
+        }
+    }
     let mut stable: Vec<(pep440_rs::Version, i64, String)> = response
         .releases
         .iter()
@@ -382,6 +396,23 @@ mod tests {
             .candidate()
             .unwrap();
         assert_eq!(candidate.version, "1.9");
+    }
+
+    #[test]
+    fn unparsable_release_key_in_fallback_is_lost() {
+        // A release key the fallback cannot order might be a
+        // newer stable: skipping it silently would prove a
+        // highest stable the body does not prove. Lost, like
+        // crates.io.
+        let body = r#"{
+            "info": {"name": "requests", "version": "2.0rc1"},
+            "releases": {
+                "1.9": [{"upload_time_iso_8601": "2023-05-01T00:00:00Z"}],
+                "not-a-version!": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}],
+                "2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
+            }
+        }"#;
+        assert!(parse_pypi_response(body, "requests").is_err());
     }
 
     #[test]
@@ -587,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_release_key_excluded_from_fallback() {
+    fn blank_release_key_in_fallback_is_lost() {
         let body = r#"{
             "info": {"name": "requests", "version": "2.0rc1"},
             "releases": {
@@ -596,11 +627,7 @@ mod tests {
                 "2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        let candidate = parse_pypi_response(body, "requests")
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(candidate.version, "1.9");
+        assert!(parse_pypi_response(body, "requests").is_err());
     }
 
     #[test]

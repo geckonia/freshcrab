@@ -131,22 +131,28 @@ pub fn parse_npm_response(body: &str, package: &str) -> Result<VersionOutcome, H
     // equal-precedence versions (build-metadata variants, padded
     // legacy cores); a version with no parseable date loses that
     // tie-break but still counts on precedence.
-    let mut stable: Vec<(semver::Version, i64, String)> = packument
-        .versions
-        .keys()
-        .filter_map(|version| {
-            let parsed = parse_semver_version(version)?;
-            if !parsed.pre.is_empty() {
-                return None;
-            }
-            let epoch = packument
-                .time
-                .get(version)
-                .and_then(|date| parse_rfc3339_to_epoch(date))
-                .unwrap_or(i64::MIN);
-            Some((parsed, epoch, version.trim().to_string()))
-        })
-        .collect();
+    // An unparsable version key is a malformed body, not a
+    // version to skip silently: the fallback cannot prove the
+    // highest stable while a key it cannot order might be a
+    // newer stable, so the read is Lost — the crates.io
+    // fail-closed rule.
+    let mut stable: Vec<(semver::Version, i64, String)> = Vec::new();
+    for version in packument.versions.keys() {
+        let parsed = parse_semver_version(version).ok_or_else(|| {
+            HttpError::Other(format!(
+                "invalid npm response: version {version} is not SemVer"
+            ))
+        })?;
+        if !parsed.pre.is_empty() {
+            continue;
+        }
+        let epoch = packument
+            .time
+            .get(version)
+            .and_then(|date| parse_rfc3339_to_epoch(date))
+            .unwrap_or(i64::MIN);
+        stable.push((parsed, epoch, version.trim().to_string()));
+    }
     // `cmp_precedence`, not `Ord`: the total order compares
     // build metadata, which carries no precedence and must not
     // outrank the date tie-break.
@@ -311,6 +317,21 @@ mod tests {
             .candidate()
             .unwrap();
         assert_eq!(candidate.version, "2.0.0");
+    }
+
+    #[test]
+    fn unparsable_version_key_in_fallback_is_lost() {
+        // A version key the fallback cannot order might be a
+        // newer stable: skipping it silently would prove a
+        // highest stable the body does not prove. Lost, like
+        // crates.io.
+        let body = r#"{
+            "name": "foo",
+            "dist-tags": {"latest": "3.0.0-beta.1"},
+            "versions": {"2.0.0": {}, "not-a-version": {}, "3.0.0-beta.1": {}},
+            "time": {"2.0.0": "2024-01-15T10:30:00Z"}
+        }"#;
+        assert!(parse_npm_response(body, "foo").is_err());
     }
 
     #[test]
@@ -516,9 +537,10 @@ mod tests {
     }
 
     #[test]
-    fn blank_version_key_excluded_from_fallback() {
-        // A blank key in `versions` is not a version: the
-        // fallback must skip it, not return "" as the candidate.
+    fn blank_version_key_in_fallback_is_lost() {
+        // A blank key in `versions` is an unparsable version
+        // key: the fallback reads Lost, like any other key it
+        // cannot order.
         let body = r#"{
             "name": "foo",
             "dist-tags": {"latest": "3.0.0-beta.1"},
@@ -529,11 +551,7 @@ mod tests {
                 "3.0.0-beta.1": "2024-06-01T00:00:00Z"
             }
         }"#;
-        let candidate = parse_npm_response(body, "foo")
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(candidate.version, "1.0.0");
+        assert!(parse_npm_response(body, "foo").is_err());
     }
 
     #[test]
