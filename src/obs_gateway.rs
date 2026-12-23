@@ -1114,6 +1114,72 @@ pub struct GeectlObsGateway<'a> {
     downgrade_overrides: Vec<DowngradeOverride>,
 }
 
+/// The filing-force wiring over any gateway: read the
+/// source specs at the payload's pinned revision (listing
+/// and content) and the target specs current, then judge
+/// the pure decision. Any read failure, or a pinned
+/// revision that does not parse, forces nothing.
+fn downgrade_force_for(
+    gateway: &dyn ObsGateway,
+    downgrade_overrides: &[DowngradeOverride],
+    payload: &SrPayload,
+) -> bool {
+    if downgrade_overrides.is_empty() {
+        return false;
+    }
+    let read_specs = |project: &str, package: &str, rev: Option<RevisionSpec>| {
+        let listing = match &rev {
+            Some(rev) => gateway.source_files_at_rev(project, package, rev).ok()?,
+            None => gateway.source_files(project, package).ok()?,
+        };
+        let mut pairs = Vec::new();
+        for name in listing
+            .keys()
+            .filter(|name| crate::gates::is_spec_file(name))
+        {
+            let text = gateway
+                .source_file(project, package, name, rev.clone())
+                .ok()?;
+            pairs.push((name.clone(), text));
+        }
+        Some(pairs)
+    };
+    let source_rev = match payload.source_rev() {
+        Some(rev) => match RevisionSpec::parse(rev) {
+            Ok(rev) => Some(rev),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+    let Some(source) = read_specs(
+        payload.source_project(),
+        payload.source_package(),
+        source_rev,
+    ) else {
+        return false;
+    };
+    let Some(target) = read_specs(payload.target_project(), payload.target_package(), None) else {
+        return false;
+    };
+    match crate::downgrade_guard::filing_force_authorized(
+        &source,
+        &target,
+        payload.target_package(),
+        payload.target_project(),
+        downgrade_overrides,
+    ) {
+        Some(message) => {
+            eprintln!(
+                "filing {} to {} on a recorded downgrade decision: {message}",
+                payload.target_package(),
+                payload.target_project(),
+            );
+            true
+        }
+        None => false,
+    }
+}
+
 impl<'a> GeectlObsGateway<'a> {
     pub fn new(obs: &'a SshObsClient<'a>) -> Self {
         GeectlObsGateway {
@@ -1229,59 +1295,7 @@ impl<'a> GeectlObsGateway<'a> {
     /// that does not parse, forces nothing — the registry
     /// then refuses as it always has, fail-closed.
     fn downgrade_force(&self, payload: &SrPayload) -> bool {
-        if self.downgrade_overrides.is_empty() {
-            return false;
-        }
-        let read_specs = |project: &str, package: &str, rev: Option<RevisionSpec>| {
-            let listing = match &rev {
-                Some(rev) => self.source_files_at_rev(project, package, rev).ok()?,
-                None => self.source_files(project, package).ok()?,
-            };
-            let mut pairs = Vec::new();
-            for name in listing
-                .keys()
-                .filter(|name| crate::gates::is_spec_file(name))
-            {
-                let text = self.source_file(project, package, name, rev.clone()).ok()?;
-                pairs.push((name.clone(), text));
-            }
-            Some(pairs)
-        };
-        let source_rev = match payload.source_rev() {
-            Some(rev) => match RevisionSpec::parse(rev) {
-                Ok(rev) => Some(rev),
-                Err(_) => return false,
-            },
-            None => None,
-        };
-        let Some(source) = read_specs(
-            payload.source_project(),
-            payload.source_package(),
-            source_rev,
-        ) else {
-            return false;
-        };
-        let Some(target) = read_specs(payload.target_project(), payload.target_package(), None)
-        else {
-            return false;
-        };
-        match crate::downgrade_guard::filing_force_authorized(
-            &source,
-            &target,
-            payload.target_package(),
-            payload.target_project(),
-            &self.downgrade_overrides,
-        ) {
-            Some(message) => {
-                eprintln!(
-                    "filing {} to {} on a recorded downgrade decision: {message}",
-                    payload.target_package(),
-                    payload.target_project(),
-                );
-                true
-            }
-            None => false,
-        }
+        downgrade_force_for(self, &self.downgrade_overrides, payload)
     }
 
     /// Pin the OBS API URL the gateway's own client was built
@@ -5526,6 +5540,100 @@ mod tests {
     /// reads exactly like a submit warning on the filing log, and
     /// error-severity findings never render (they refuse inside
     /// geectl).
+    #[test]
+    fn downgrade_force_wiring_reads_source_at_the_pin() {
+        // The gateway wiring behind the pure decision: the
+        // source specs read at the payload's pinned revision,
+        // the target current; a failed read or an unparseable
+        // pin forces nothing.
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "devel:languages:python".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        let payload = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Downgrade foo to 1.0",
+            "- Downgrade to 1.0.",
+            &[],
+        )
+        .unwrap()
+        .with_source_rev("7")
+        .unwrap();
+        let gateway = || {
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_file_by_key.insert(
+                (
+                    "home:scarabeus_iv".to_string(),
+                    "foo".to_string(),
+                    "foo.spec".to_string(),
+                ),
+                "Name: foo\nVersion: 1.0\nRelease: 0\n".to_string(),
+            );
+            gateway.source_file_by_key.insert(
+                (
+                    "devel:languages:python".to_string(),
+                    "foo".to_string(),
+                    "foo.spec".to_string(),
+                ),
+                "Name: foo\nVersion: 2.0\nRelease: 0\n".to_string(),
+            );
+            gateway
+        };
+        let gw = gateway();
+        assert!(downgrade_force_for(
+            &gw,
+            std::slice::from_ref(&entry),
+            &payload
+        ));
+        // Source content read at the pin, target current.
+        assert_eq!(
+            gw.source_file_revs.borrow().as_slice(),
+            [Some("7".to_string()), None]
+        );
+        // No entry, wrong pair: no force.
+        assert!(!downgrade_force_for(&gw, &[], &payload));
+        let mut wrong = entry.clone();
+        wrong.filed_evr = "0.9-0".to_string();
+        assert!(!downgrade_force_for(
+            &gw,
+            std::slice::from_ref(&wrong),
+            &payload
+        ));
+        // Source listing at the pin fails: no force.
+        let mut gw = gateway();
+        gw.source_files_at_rev_err_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "7".to_string(),
+            ),
+            GeectlError::new(ErrorKind::ServerError, "boom"),
+        );
+        assert!(!downgrade_force_for(
+            &gw,
+            std::slice::from_ref(&entry),
+            &payload
+        ));
+        // Target read fails: no force.
+        let mut gw = gateway();
+        gw.source_files_err_by_key.insert(
+            ("devel:languages:python".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::ServerError, "boom"),
+        );
+        assert!(!downgrade_force_for(
+            &gw,
+            std::slice::from_ref(&entry),
+            &payload
+        ));
+    }
+
     #[test]
     fn filing_warning_lines_render_like_file_submit() {
         use geectl::validators::Finding;

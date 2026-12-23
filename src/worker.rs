@@ -6339,14 +6339,21 @@ impl<'a> Worker<'a> {
         // on the base itself, so a renamed base spec still
         // judges instead of reading Unknown forever.
         let mut target_names: Vec<String> = local.files.keys().cloned().collect();
-        if let Ok(tree) = gateway.gitea_branch_tree(base_owner, repo, base_branch) {
-            for name in tree.files.keys() {
-                if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
-                    && !target_names.contains(name)
-                {
-                    target_names.push(name.clone());
+        // A missing base tree is no base snapshot; any other
+        // failed tree read is an error, never a silently
+        // narrower snapshot falling back to Unknown.
+        match gateway.gitea_branch_tree(base_owner, repo, base_branch) {
+            Ok(tree) => {
+                for name in tree.files.keys() {
+                    if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
+                        && !target_names.contains(name)
+                    {
+                        target_names.push(name.clone());
+                    }
                 }
             }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let target = self.read_gitea_changelog_snapshot(
             gateway,
@@ -6488,15 +6495,22 @@ impl<'a> Worker<'a> {
         // in the target package itself, so a renamed target
         // spec still judges instead of reading Unknown forever.
         let mut target_names: Vec<String> = local.files.keys().cloned().collect();
-        if let Some((project, package)) = target
-            && let Ok(listing) = gateway.source_files(project, package)
-        {
-            for name in listing.keys() {
-                if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
-                    && !target_names.contains(name)
-                {
-                    target_names.push(name.clone());
+        // A missing target package is a new package; any
+        // other failed listing read is an error, never a
+        // silently narrower snapshot falling back to Unknown.
+        if let Some((project, package)) = target {
+            match gateway.source_files(project, package) {
+                Ok(listing) => {
+                    for name in listing.keys() {
+                        if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
+                            && !target_names.contains(name)
+                        {
+                            target_names.push(name.clone());
+                        }
+                    }
                 }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
         let target_snapshot = match target {
@@ -9133,6 +9147,274 @@ mod tests {
             Some(&branch_changes),
             "{local:?}"
         );
+    }
+
+    #[test]
+    fn changelog_outcome_renamed_target_spec_and_listing_failures() {
+        // The target package's spec stands under a renamed
+        // file: the target listing names it, so the snapshot
+        // carries it and the comparison judges. A failed
+        // target listing (auth or server) propagates instead
+        // of silently narrowing the snapshot to Unknown; a
+        // missing target package is a new package.
+        let dry = DryRun::new(true);
+        let branch_spec = changelog_spec("2.0");
+        let branch_changes = changelog_branch_changes(None);
+        let listing = gate_tree_files_for(&branch_spec, &branch_changes);
+        let renamed_spec = changelog_spec("1.9");
+        let setup = |gateway: &mut FakeObsGateway| {
+            for (project, name, text) in [
+                (
+                    "home:scarabeus_iv:branches:foo-2.0",
+                    "foo.spec",
+                    branch_spec.clone(),
+                ),
+                (
+                    "home:scarabeus_iv:branches:foo-2.0",
+                    "foo.changes",
+                    branch_changes.clone(),
+                ),
+                (
+                    "devel:languages:python",
+                    "renamed.spec",
+                    renamed_spec.clone(),
+                ),
+                (
+                    "devel:languages:python",
+                    "renamed.changes",
+                    changelog_target_changes(),
+                ),
+            ] {
+                gateway.source_file_by_key.insert(
+                    (project.to_string(), "foo".to_string(), name.to_string()),
+                    text,
+                );
+            }
+            gateway.source_files_by_key.insert(
+                ("devel:languages:python".to_string(), "foo".to_string()),
+                BTreeMap::from([
+                    ("renamed.spec".to_string(), obs_content_md5(&renamed_spec)),
+                    (
+                        "renamed.changes".to_string(),
+                        obs_content_md5(&changelog_target_changes()),
+                    ),
+                ]),
+            );
+        };
+        let executor = DryRunExecutor;
+        let mut gateway = gateway_for_foo("1.9", false);
+        setup(&mut gateway);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                None,
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
+            )
+            .unwrap();
+        let (_, _local, target) = worker
+            .changelog_outcome(
+                &plan,
+                &gateway,
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "foo",
+                Some(("devel:languages:python", "foo")),
+                &listing,
+            )
+            .unwrap();
+        let target = target.expect("renamed target snapshot");
+        assert_eq!(
+            target.files.get("renamed.spec"),
+            Some(&renamed_spec),
+            "{target:?}"
+        );
+        for kind in [ErrorKind::AuthFailed, ErrorKind::ServerError] {
+            let mut gateway = gateway_for_foo("1.9", false);
+            setup(&mut gateway);
+            gateway.source_files_err_by_key.insert(
+                ("devel:languages:python".to_string(), "foo".to_string()),
+                GeectlError::new(kind, "boom"),
+            );
+            let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+            let err = worker
+                .changelog_outcome(
+                    &plan,
+                    &gateway,
+                    "home:scarabeus_iv:branches:foo-2.0",
+                    "foo",
+                    "foo",
+                    Some(("devel:languages:python", "foo")),
+                    &listing,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
+        // Missing target package: no target snapshot, no error.
+        let mut gateway = gateway_for_foo("1.9", false);
+        setup(&mut gateway);
+        gateway.source_files_err_by_key.insert(
+            ("devel:languages:python".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        gateway
+            .source_file_by_key
+            .retain(|(project, _, _), _| project != "devel:languages:python");
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let (_, _local, target) = worker
+            .changelog_outcome(
+                &plan,
+                &gateway,
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "foo",
+                Some(("devel:languages:python", "foo")),
+                &listing,
+            )
+            .unwrap();
+        assert!(target.is_none());
+    }
+
+    #[test]
+    fn gitea_changelog_outcome_base_tree_failure_propagates() {
+        // Gitea arm: a failed base tree read propagates; only
+        // a missing base reads as no base snapshot.
+        let dry = DryRun::new(true);
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport_cve("CVE-2026-12345");
+        let listing = gitea_tree_files_for(&branch_spec, &branch_changes);
+        let executor = DryRunExecutor;
+        for (kind, propagates) in [
+            (ErrorKind::AuthFailed, true),
+            (ErrorKind::ServerError, true),
+            (ErrorKind::NotFound, false),
+        ] {
+            let mut gateway = gateway_for_leap_16_foo();
+            gateway.gitea_file_by_key.insert(
+                (
+                    "scarabeus_iv".to_string(),
+                    "foo".to_string(),
+                    "foo-leap-16.0".to_string(),
+                    "foo.spec".to_string(),
+                ),
+                branch_spec.clone(),
+            );
+            gateway.gitea_file_by_key.insert(
+                (
+                    "scarabeus_iv".to_string(),
+                    "foo".to_string(),
+                    "foo-leap-16.0".to_string(),
+                    "foo.changes".to_string(),
+                ),
+                branch_changes.clone(),
+            );
+            gateway.gitea_branch_files = Err(GeectlError::new(kind, "boom"));
+            let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+            let plan = worker
+                .build_plan(
+                    &leap_16_entry("foo"),
+                    None,
+                    None,
+                    Some("home:scarabeus_iv".to_string()),
+                )
+                .unwrap();
+            let outcome = worker.gitea_changelog_outcome(
+                &plan,
+                &gateway,
+                "scarabeus_iv",
+                "foo",
+                "foo-leap-16.0",
+                "pool",
+                "slfo-1.2",
+                &listing,
+            );
+            if propagates {
+                assert_eq!(outcome.unwrap_err().kind(), kind);
+            } else {
+                outcome.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn downgrade_authorized_wiring_is_exact() {
+        // The worker changelog-override wiring: only the
+        // exact recorded pair authorizes, an unknown beside
+        // an allowed downgrade does not, and the epoch-bump
+        // sibling authorizes through the same entry.
+        let dry = DryRun::new(true);
+        let executor = DryRunExecutor;
+        let gateway = FakeObsGateway::new();
+        let entry = crate::config::DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "devel:languages:python".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        let snapshot = |spec: String| PackageSnapshot {
+            files: BTreeMap::from([("foo.spec".to_string(), spec)]),
+        };
+        let local = snapshot(changelog_spec("1.0"));
+        let target = snapshot(changelog_spec("2.0"));
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_downgrade_overrides(std::slice::from_ref(&entry));
+        assert!(worker.downgrade_authorized(
+            "foo",
+            &local,
+            Some(&target),
+            Some("devel:languages:python"),
+        ));
+        assert!(!worker.downgrade_authorized(
+            "bar",
+            &local,
+            Some(&target),
+            Some("devel:languages:python"),
+        ));
+        assert!(!worker.downgrade_authorized(
+            "foo",
+            &local,
+            Some(&target),
+            Some("openSUSE:Factory"),
+        ));
+        let bare = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        assert!(!bare.downgrade_authorized(
+            "foo",
+            &local,
+            Some(&target),
+            Some("devel:languages:python"),
+        ));
+        // An unjudgeable second spec beside the allowed
+        // downgrade: no authorization.
+        let mut local_unknown = local.clone();
+        local_unknown.files.insert(
+            "bar.spec".to_string(),
+            "Name: bar\nRelease: 0\n".to_string(),
+        );
+        let mut target_unknown = target.clone();
+        target_unknown
+            .files
+            .insert("bar.spec".to_string(), changelog_spec("2.0"));
+        assert!(!worker.downgrade_authorized(
+            "foo",
+            &local_unknown,
+            Some(&target_unknown),
+            Some("devel:languages:python"),
+        ));
+        // Epoch-bump sibling through the same wiring.
+        let mut bump_entry = entry.clone();
+        bump_entry.filed_evr = "1:1.0-0".to_string();
+        let bumped = snapshot("Name: foo\nEpoch: 1\nVersion: 1.0\nRelease: 0\n".to_string());
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_downgrade_overrides(std::slice::from_ref(&bump_entry));
+        assert!(worker.downgrade_authorized(
+            "foo",
+            &bumped,
+            Some(&target),
+            Some("devel:languages:python"),
+        ));
     }
 
     #[test]
