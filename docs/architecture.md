@@ -1183,7 +1183,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   spec-cleaner, changelog-validate, branch-attestation,
   adversarial-audit, build-summary,
   spec-notices, spec-header, spec-comments, patch-tags,
-  build-cycle, rdeps, source-binaries.
+  build-cycle, rdeps, source-binaries, ownership.
   The list is the skill's `gate.sh` at the merged
   skill state: `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
@@ -1407,6 +1407,20 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   fails a filing, and dropped virtual `Provides:` names,
   runtime-only requirements and consumers in other projects
   are outside the judged scope.
+  The `ownership` leg judges a filing that would introduce a
+  package to Factory: each of the devel pair's effective
+  bugowner and maintainer roles must carry at least one live
+  holder (a `confirmed` person, or a group with an active
+  member). Dead holders beside a live one do not refuse, at
+  any scope — the group rule applied uniformly, so ancestor
+  metadata cannot red a well-owned package; reads stop at
+  each role's first live holder, package-scoped first. A
+  role with no live holder and an unread holder reads
+  UNKNOWN, never a pass, and a package Factory already
+  holds or a maintenance filing passes. The forward gate
+  shares the liveness rule for its package-maintainer leg:
+  proven-dead holders are stripped before its input is
+  built, unread holders still count.
   The version-downgrade rule judges on every arm: the Gitea
   arm classifies by the Leap release project against the pool
   base snapshot, and no target kind reads UNKNOWN in the

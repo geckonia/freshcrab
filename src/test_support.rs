@@ -2498,6 +2498,10 @@ pub struct FakeObsGateway {
     pub branch_subproject_packages_by_key: BTreeMap<String, Option<Vec<String>>>,
     pub owners: Result<Vec<Owner>, GeectlError>,
     pub group_members: Result<Vec<String>, GeectlError>,
+    /// Person reads by login for the ownership leg; a login
+    /// missing from the map reads `NotFound`, like a person who
+    /// does not exist.
+    pub persons: BTreeMap<String, Result<geectl::obs::Person, GeectlError>>,
     pub reviewer_role: Result<ReviewerRole, GeectlError>,
     pub package_scmsync: Result<Option<String>, GeectlError>,
     pub maintainership: Result<Maintainership, GeectlError>,
@@ -2738,6 +2742,7 @@ impl FakeObsGateway {
             branch_subproject_packages_by_key: BTreeMap::new(),
             owners: Ok(Vec::new()),
             group_members: Ok(Vec::new()),
+            persons: BTreeMap::new(),
             reviewer_role: Ok(ReviewerRole::None),
             package_scmsync: Ok(None),
             maintainership: Err(crate::obs_gateway::missing_gitea_arm()),
@@ -3223,6 +3228,15 @@ impl ObsGateway for FakeObsGateway {
 
     fn group_members(&self, _group: &str) -> Result<Vec<String>, GeectlError> {
         self.group_members.clone()
+    }
+
+    fn person(&self, login: &str) -> Result<geectl::obs::Person, GeectlError> {
+        self.persons.get(login).cloned().unwrap_or_else(|| {
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("no person {login:?} canned"),
+            ))
+        })
     }
 
     fn reviewer_role(&self, _project: &str, _package: &str) -> Result<ReviewerRole, GeectlError> {
