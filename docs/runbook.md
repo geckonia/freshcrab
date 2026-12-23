@@ -516,6 +516,7 @@ packages:
   - geectl
   - gcc13
   - linux-firmware
+  - libfoo
 
 # Outside auto-update (bare package names, or a single bug
 # component/product name like "SUSE Studio": a qualified or
@@ -526,8 +527,9 @@ exclusions:
   - kernel
 
 # Per-package watcher overrides: a pin, a tracked upstream stream, a
-# lockstep partner, a skip with a reason, or a source-binaries
-# allowlist. One override per package;
+# lockstep partner, a skip with a reason, a source-binaries
+# allowlist, or a soname-removal allowlist for the daemon
+# gate. One override per package;
 # the fields combine, except `skip`, which wins over every other field
 # for that package. An override never silently drops a package: what it
 # suppresses shows up as a note in the report-only feed, with the reason.
@@ -578,6 +580,14 @@ package_overrides:
     source_binaries_allow:
       - firmware.bin
       - blob.fw
+  # The library was removed upstream with no successor soname
+  # and no version bump: the daemon soname-abi gate leg allows
+  # exactly this removal for this package. Exact soname names,
+  # qualifiers as judged, no globs; a name the leg never judges
+  # fails config load.
+  libfoo:
+    soname_removal_allow:
+      - libfoo.so.1()(64bit)
 
 concurrency: 4
 # 0 means unlimited.

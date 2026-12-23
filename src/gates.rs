@@ -241,6 +241,11 @@ pub enum GateCheck {
     /// A package new to Factory carries a live bugowner and
     /// maintainership (see [`ownership_outcome`]).
     Ownership,
+    /// No soname the previous build provided disappears
+    /// without a version-bump successor, an Obsoletes
+    /// covering its package, or an exact
+    /// `soname_removal_allow:` entry for the package.
+    SonameAbi,
     /// The parse surface: a note with unknown provenance,
     /// never red and never proof. The daemon runs no parse
     /// scan over every spec in the listing; the parse evidence
@@ -275,6 +280,7 @@ impl GateCheck {
             GateCheck::Rdeps => "rdeps",
             GateCheck::SourceBinaries => "source-binaries",
             GateCheck::Ownership => "ownership",
+            GateCheck::SonameAbi => "soname-abi",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
@@ -323,6 +329,7 @@ impl GateCheck {
             GateCheck::Rdeps,
             GateCheck::SourceBinaries,
             GateCheck::Ownership,
+            GateCheck::SonameAbi,
         ]
     }
 }
@@ -1304,6 +1311,11 @@ pub struct DaemonGateEvidence<'a> {
     /// `source-binaries` scan. Empty when no override lists
     /// any: every artifact name then fails.
     pub source_binaries_allow: &'a [String],
+    /// The soname/ABI outcome the daemon computed from the
+    /// candidate and previous binary metadata
+    /// ([`soname_abi_outcome`], or Unknown when either read
+    /// failed).
+    pub soname_abi: CheckOutcome,
 }
 
 /// Whether `name` ends with `suffix`, ASCII case-insensitively,
@@ -2038,6 +2050,450 @@ pub fn spec_cleaner_outcome(
     unknown.unwrap_or(CheckOutcome::Pass)
 }
 
+/// One built binary's ABI surface: its package name, the
+/// sonames it provides, and the package names it obsoletes.
+/// Built by the gateway from OBS fileinfo (geectl typed
+/// parse); the judge never parses RPM or spec text itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryAbi {
+    /// The binary package name.
+    pub name: String,
+    /// Soname provides as recorded, arch and symbol-version
+    /// qualifiers kept (`libfoo.so.1()(64bit)`): stripping
+    /// them would collapse distinct ABI.
+    pub sonames: Vec<String>,
+    /// Obsoletes entries as recorded, version constraints
+    /// kept (`libfoo1 < 2.0`).
+    pub obsoletes: Vec<String>,
+    /// The binary's EVR (`epoch:version-release`), when the
+    /// metadata carries it: Obsoletes constraints judge
+    /// against the previous binary's EVR.
+    pub evr: Option<String>,
+    /// The architecture cell this binary was read from:
+    /// judged per arch, never unioned across arches.
+    pub arch: String,
+}
+
+/// The soname a provides entry names, under the strict
+/// soname grammar: `name.so.N`, with an optional
+/// symbol-version qualifier and an optional bitness
+/// qualifier (`libfoo.so.1`, `libfoo.so.1()(64bit)`,
+/// `libfoo.so.1(V1)(64bit)`), or the unversioned
+/// `name.so()(64bit)` / `name.so()(32bit)`. Qualifiers are
+/// kept as recorded: stripping them would collapse
+/// distinct ABI. Everything else names no soname: a path
+/// provide (`/usr/lib64/libfoo.so.1`, a plugin path), a
+/// bare `libfoo.so`, `foo.so.txt`, a non-numeric version
+/// suffix. A path or plugin provide moving or renaming is
+/// not an ABI break this leg judges. The one grammar both
+/// the gateway's surface read and the config's
+/// `soname_removal_allow:` validation judge by, so an
+/// allow entry the surface can never carry fails load.
+pub(crate) fn judged_soname(provide: &str) -> Option<String> {
+    let token = provide.split_whitespace().next()?;
+    if token.contains('/') {
+        return None;
+    }
+    let (name, rest) = token.split_once(".so")?;
+    if name.is_empty()
+        || name.contains(".so")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        || name.starts_with('.')
+        || name.ends_with('.')
+    {
+        return None;
+    }
+    // The qualifier tail after the version: zero or more
+    // parenthesized groups, judged as a whole below.
+    let (version, qualifiers) = match rest.find('(') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let mut groups: Vec<&str> = Vec::new();
+    let mut tail = qualifiers;
+    while !tail.is_empty() {
+        let inner = tail.strip_prefix('(')?;
+        let close = inner.find(')')?;
+        groups.push(&inner[..close]);
+        tail = &inner[close + 1..];
+    }
+    let bitness = |group: &str| matches!(group, "64bit" | "32bit");
+    let symbol_version = |group: &str| {
+        !group.is_empty()
+            && !bitness(group)
+            && group
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | '~'))
+    };
+    let qualifiers_ok = match groups.as_slice() {
+        [] => true,
+        [group] => bitness(group) || symbol_version(group),
+        ["", group] => bitness(group),
+        [version_group, group] => symbol_version(version_group) && bitness(group),
+        _ => false,
+    };
+    if !qualifiers_ok {
+        return None;
+    }
+    if version.is_empty() {
+        // Unversioned: only `name.so()(64bit)` (or 32bit)
+        // is a soname provide; a bare `name.so` is a devel
+        // symlink or plugin file.
+        return matches!(groups.as_slice(), ["", group] if bitness(group))
+            .then(|| token.to_string());
+    }
+    // Versioned: `.N` with a numeric dotted version.
+    let digits = version.strip_prefix('.')?;
+    let numeric = !digits.is_empty()
+        && digits
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+    numeric.then(|| token.to_string())
+}
+
+/// The previous build's ABI evidence, distinguished: a new
+/// package provided nothing; an existing package with no
+/// binaries read is missing evidence, not a new package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousAbi {
+    /// Absent from the shipped project: nothing provided.
+    NewPackage,
+    /// The shipped binaries' surface.
+    Surface(Vec<BinaryAbi>),
+    /// Not read: the comparison did not run.
+    Unread,
+}
+
+/// Whether an Obsoletes arch qualifier names `arch`: the
+/// qualifier spellings RPM and spec writers use, mapped to
+/// the build-cell arch they cover. An unknown qualifier
+/// covers nothing — a spelling this table does not know is
+/// not evidence about any arch.
+fn arch_qualifier_covers(qualifier: &str, arch: &str) -> bool {
+    match qualifier {
+        "x86_64" | "x86-64" => arch == "x86_64",
+        "i386" | "i486" | "i586" | "i686" | "x86-32" => {
+            matches!(arch, "i386" | "i486" | "i586" | "i686")
+        }
+        "aarch64" | "aarch-64" => arch == "aarch64",
+        "armv6l" | "armv6hl" | "armv6hl-32" => arch == "armv6l",
+        "armv7l" | "armv7hl" | "armv7hl-32" => arch == "armv7l",
+        "ppc64" | "ppc-64" => arch == "ppc64",
+        "ppc64le" | "ppc64le-64" => arch == "ppc64le",
+        "s390" => arch == "s390",
+        "s390x" | "s390-64" => arch == "s390x",
+        "riscv64" | "riscv-64" => arch == "riscv64",
+        "loongarch64" | "loongarch-64" => arch == "loongarch64",
+        "noarch" => arch == "noarch",
+        _ => false,
+    }
+}
+
+/// Whether one Obsoletes entry covers `previous`, under the
+/// exact entry grammar: `name`, `name(arch)`, optionally
+/// followed by one operator and bound (`libfoo1 < 2.0`).
+/// Anything else — trailing tokens, a rich dependency, a
+/// malformed qualifier, a non-RPM operator — covers
+/// nothing. The bound judges by RPM dependency semantics
+/// ([`crate::version::compare_dependency_evr`]): a
+/// component the bound does not name is not compared. An
+/// entry whose constraint cannot be judged (no previous
+/// EVR, malformed bound) covers nothing.
+fn obsoletes_entry_covers(entry: &str, previous: &BinaryAbi) -> bool {
+    let parts: Vec<&str> = entry.split_whitespace().collect();
+    let (name, constraint) = match parts.as_slice() {
+        [name] => (*name, None),
+        [name, operator, bound] => (*name, Some((*operator, *bound))),
+        _ => return false,
+    };
+    let (base, qualifier) = match name.split_once('(') {
+        Some((base, rest)) => match rest.strip_suffix(')') {
+            Some(qualifier)
+                if !qualifier.is_empty() && !qualifier.contains(['(', ')']) && !base.is_empty() =>
+            {
+                (base, Some(qualifier))
+            }
+            _ => return false,
+        },
+        None => (name, None),
+    };
+    if base != previous.name.as_str() {
+        return false;
+    }
+    if let Some(qualifier) = qualifier
+        && !arch_qualifier_covers(qualifier, &previous.arch)
+    {
+        return false;
+    }
+    match constraint {
+        None => true,
+        Some((operator, bound)) => {
+            let Some(evr) = previous.evr.as_deref() else {
+                return false;
+            };
+            let Some(ordering) = crate::version::compare_dependency_evr(evr, bound) else {
+                return false;
+            };
+            use std::cmp::Ordering;
+            match operator {
+                "<" => ordering == Ordering::Less,
+                "<=" => ordering != Ordering::Greater,
+                "=" => ordering == Ordering::Equal,
+                ">=" => ordering != Ordering::Less,
+                ">" => ordering == Ordering::Greater,
+                _ => false,
+            }
+        }
+    }
+}
+
+/// The bitness qualifier class of a soname provide:
+/// `Some("64bit")`, `Some("32bit")`, or `None` for an
+/// unqualified soname. Obsoletes credit must match the
+/// dropped soname's class exactly: a 32-bit successor is
+/// no successor for a 64-bit drop.
+fn soname_qualifier_class(soname: &str) -> Option<&str> {
+    if soname.ends_with("(64bit)") {
+        Some("64bit")
+    } else if soname.ends_with("(32bit)") {
+        Some("32bit")
+    } else {
+        None
+    }
+}
+
+/// Whether a binary is no ABI evidence on either side: the
+/// `-devel`, `-debuginfo` and `-debugsource` siblings,
+/// including their compat `-32bit` forms
+/// (`libfoo-devel-32bit`). A devel symlink provide is not
+/// the runtime library, and a previous devel binary's
+/// sonames are not judged surface.
+fn is_non_abi_binary(name: &str) -> bool {
+    let name = name.strip_suffix("-32bit").unwrap_or(name);
+    name.ends_with("-devel") || name.ends_with("-debuginfo") || name.ends_with("-debugsource")
+}
+
+/// The `soname-abi` outcome: every soname the previous build
+/// provided must still be provided by the candidate, bump
+/// with the package version to a successor soname of the
+/// same stem and bitness class (the intentional ABI
+/// transition rebuilds handle), or the candidate must
+/// obsolete the package that provided it (the
+/// renamed-library shape: `libfoo2` obsoleting `libfoo1`).
+/// A soname dropped without a version update, or with no
+/// successor soname at all, fails: an accidental ABI break
+/// or a vanishing library, not a bump. The one legitimate
+/// shape that has no in-tree fix — the library removed
+/// upstream with no successor and no version bump — passes
+/// only when the package's `soname_removal_allow:` override
+/// names that exact soname, qualifiers as judged
+/// (`removal_allow`): the entry exempts that proven removal
+/// and nothing else, never another soname and never
+/// Unknown evidence. Judged
+/// per architecture over the arches both sides carry: a
+/// previous-only arch (the credited candidate repository
+/// builds a subset of the shipped arches) is not judged and
+/// does not dead-leg the filing, and a candidate-only arch
+/// has no previous surface to break; no common arch at all
+/// is Unknown. Missing evidence is Unknown, never Pass: no
+/// candidate binaries, either side unread, or an existing
+/// previous package with no binaries read. Only
+/// [`PreviousAbi::NewPackage`] — absent from the shipped
+/// project — passes without a comparison.
+pub fn soname_abi_outcome(
+    previous: &PreviousAbi,
+    candidate: Option<&[BinaryAbi]>,
+    removal_allow: &[String],
+) -> CheckOutcome {
+    let Some(candidate) = candidate else {
+        return CheckOutcome::Unknown {
+            reason: "candidate binary metadata was not read, so the soname comparison did not run"
+                .to_string(),
+        };
+    };
+    if candidate.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: "candidate build carries no binaries to judge".to_string(),
+        };
+    }
+    let previous: &[BinaryAbi] = match previous {
+        PreviousAbi::NewPackage => return CheckOutcome::Pass,
+        PreviousAbi::Unread => {
+            return CheckOutcome::Unknown {
+                reason:
+                    "previous binary metadata was not read, so the soname comparison did not run"
+                        .to_string(),
+            };
+        }
+        PreviousAbi::Surface(surface) if surface.is_empty() => {
+            return CheckOutcome::Unknown {
+                reason: "previous package exists but carries no binaries to judge against"
+                    .to_string(),
+            };
+        }
+        PreviousAbi::Surface(surface) => surface,
+    };
+    let candidate_arches: BTreeSet<&str> = candidate
+        .iter()
+        .map(|binary| binary.arch.as_str())
+        .collect();
+    let previous_arches: BTreeSet<&str> =
+        previous.iter().map(|binary| binary.arch.as_str()).collect();
+    let common: Vec<&str> = candidate_arches
+        .intersection(&previous_arches)
+        .copied()
+        .collect();
+    if common.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: "candidate and previous builds share no architecture to judge the soname comparison on"
+                .to_string(),
+        };
+    }
+    for arch in common {
+        let previous_arch: Vec<BinaryAbi> = previous
+            .iter()
+            .filter(|binary| binary.arch == arch)
+            .cloned()
+            .collect();
+        let candidate_arch: Vec<BinaryAbi> = candidate
+            .iter()
+            .filter(|binary| binary.arch == arch)
+            .cloned()
+            .collect();
+        match soname_abi_outcome_arch(&previous_arch, &candidate_arch, removal_allow) {
+            CheckOutcome::Pass => {}
+            other => return other,
+        }
+    }
+    CheckOutcome::Pass
+}
+
+/// A soname's stem and version suffix: `libfoo` and `1` for
+/// `libfoo.so.1()(64bit)`, `libfoo` and the empty suffix for
+/// the unversioned `libfoo.so()(64bit)`. `None` for a
+/// spelling with no `.so` stem to compare.
+fn soname_stem_suffix(soname: &str) -> Option<(&str, &str)> {
+    let base = soname.split('(').next()?;
+    let (stem, rest) = base.split_once(".so")?;
+    if stem.is_empty() {
+        return None;
+    }
+    match rest {
+        "" => Some((stem, "")),
+        _ => rest.strip_prefix('.').map(|suffix| (stem, suffix)),
+    }
+}
+
+/// One architecture's soname comparison.
+fn soname_abi_outcome_arch(
+    previous: &[BinaryAbi],
+    candidate: &[BinaryAbi],
+    removal_allow: &[String],
+) -> CheckOutcome {
+    let provided: BTreeSet<&str> = candidate
+        .iter()
+        .filter(|binary| !is_non_abi_binary(&binary.name))
+        .flat_map(|binary| binary.sonames.iter().map(String::as_str))
+        .collect();
+    // Obsoletes credit only from a candidate binary that
+    // itself provides a soname of the dropped soname's
+    // qualifier class (the renamed library, not its -devel
+    // sibling, and not a 32-bit successor for a 64-bit
+    // drop) and whose constraint, when present, the
+    // previous binary's EVR satisfies. No stem filter: a
+    // stem-changing rename obsoleting the old package is
+    // the same upgrade path.
+    let obsoletes_cover = |previous_binary: &BinaryAbi, dropped: &str| {
+        let class = soname_qualifier_class(dropped);
+        candidate
+            .iter()
+            .filter(|binary| {
+                !is_non_abi_binary(&binary.name)
+                    && binary
+                        .sonames
+                        .iter()
+                        .any(|soname| soname_qualifier_class(soname) == class)
+            })
+            .flat_map(|binary| binary.obsoletes.iter())
+            .any(|entry| obsoletes_entry_covers(entry, previous_binary))
+    };
+    // Version-bump cover: a dropped soname whose successor
+    // (same stem, same bitness qualifier class, greater
+    // soname suffix) is provided by a non-ABI-sibling
+    // candidate binary whose version updated over the
+    // previous providing binary is an intentional ABI
+    // transition. No successor, a different stem, a soname
+    // downgrade, or no version update (a release-only
+    // rebuild included) covers nothing; a malformed or
+    // missing EVR proves no bump.
+    let version_bump_cover = |previous_binary: &BinaryAbi, dropped: &str| {
+        let Some((stem, suffix)) = soname_stem_suffix(dropped) else {
+            return false;
+        };
+        let class = soname_qualifier_class(dropped);
+        let Some(previous_evr) = previous_binary.evr.as_deref() else {
+            return false;
+        };
+        candidate
+            .iter()
+            .filter(|binary| !is_non_abi_binary(&binary.name))
+            .any(|binary| {
+                binary.evr.as_deref().is_some_and(|candidate_evr| {
+                    crate::version::evr_version_bumped(previous_evr, candidate_evr)
+                }) && binary.sonames.iter().any(|soname| {
+                    soname_qualifier_class(soname) == class
+                        && soname_stem_suffix(soname).is_some_and(
+                            |(candidate_stem, candidate_suffix)| {
+                                candidate_stem == stem
+                                    && crate::version::rpmvercmp(candidate_suffix, suffix)
+                                        == std::cmp::Ordering::Greater
+                            },
+                        )
+                })
+            })
+    };
+    let candidate_names: BTreeSet<&str> = candidate
+        .iter()
+        .map(|binary| binary.name.as_str())
+        .collect();
+    let mut uncovered: Vec<String> = Vec::new();
+    for binary in previous.iter().filter(|b| !is_non_abi_binary(&b.name)) {
+        for soname in &binary.sonames {
+            if provided.contains(soname.as_str()) {
+                continue;
+            }
+            // Covered by a version-bump soname transition,
+            // by a rename (the providing package is gone
+            // and a candidate binary obsoletes it), or by
+            // the package's exact `soname_removal_allow:`
+            // entry for this soname. Anything else dropping
+            // the soname is the break itself.
+            if removal_allow.iter().any(|allowed| allowed == soname)
+                || version_bump_cover(binary, soname)
+                || (!candidate_names.contains(binary.name.as_str())
+                    && obsoletes_cover(binary, soname))
+            {
+                continue;
+            }
+            uncovered.push(format!("{} ({})", soname, binary.name));
+        }
+    }
+    if uncovered.is_empty() {
+        CheckOutcome::Pass
+    } else {
+        uncovered.sort();
+        uncovered.dedup();
+        CheckOutcome::Fail {
+            reason: format!(
+                "soname(s) provided by the previous build disappear without a version-bump successor, an Obsoletes covering the providing package, or a soname_removal_allow entry: {}",
+                uncovered.join(", ")
+            ),
+        }
+    }
+}
+
 /// The `source-binaries` outcome, computed by the daemon over
 /// the exact branch listing: every entry under its expanded
 /// plain name (a service-generated artifact is still a prebuilt
@@ -2358,6 +2814,10 @@ pub fn daemon_gate_outcomes(
             )),
         ),
         GateOutcome::proven(GateCheck::Ownership, ownership),
+        GateOutcome::proven(
+            GateCheck::SonameAbi,
+            guard_siblings(evidence.soname_abi.clone()),
+        ),
     ]
 }
 
@@ -2684,6 +3144,7 @@ mod tests {
             ownership: CheckOutcome::Pass,
             sibling_packages: &[],
             source_binaries_allow: &[],
+            soname_abi: CheckOutcome::Pass,
         }
     }
 
@@ -4882,6 +5343,624 @@ mod tests {
         assert!(GateCheck::SourceBinaries.is_red_able());
         assert!(!all.iter().any(|c| c.name() == "changes-guard"));
         assert!(!all.iter().any(|c| c.name() == "changes-entry"));
+    }
+
+    fn abi(name: &str, sonames: &[&str], obsoletes: &[&str]) -> BinaryAbi {
+        BinaryAbi {
+            name: name.to_string(),
+            sonames: sonames.iter().map(|s| s.to_string()).collect(),
+            obsoletes: obsoletes.iter().map(|s| s.to_string()).collect(),
+            evr: Some("2.0-1".to_string()),
+            arch: "x86_64".to_string(),
+        }
+    }
+
+    #[test]
+    fn soname_abi_kept_soname_passes_and_new_package_passes() {
+        let previous = vec![abi("libfoo1", &["libfoo.so.1"], &[])];
+        let candidate = vec![abi("libfoo1", &["libfoo.so.1", "libbar.so.2"], &[])];
+        assert_eq!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&candidate),
+                &[]
+            ),
+            CheckOutcome::Pass
+        );
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::NewPackage, Some(&candidate), &[]),
+            CheckOutcome::Pass
+        );
+        let plain = vec![abi("foo", &[], &[])];
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::Surface(plain.clone()), Some(&plain), &[]),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn soname_abi_dropped_soname_same_name_fails() {
+        let previous = vec![abi("libfoo1", &["libfoo.so.1"], &[])];
+        let candidate = vec![abi("libfoo1", &["libfoo.so.2"], &["libfoo1"])];
+        assert!(matches!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&candidate),
+                &[]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn soname_abi_renamed_library_with_obsoletes_passes_without_fails() {
+        let previous = vec![abi("libfoo1", &["libfoo.so.1"], &[])];
+        let renamed = vec![abi("libfoo2", &["libfoo.so.2"], &["libfoo1"])];
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous.clone()), Some(&renamed), &[]),
+            CheckOutcome::Pass
+        );
+        let bare = vec![abi("libfoo2", &["libfoo.so.2"], &[])];
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous.clone()), Some(&bare), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn soname_abi_missing_evidence_is_unknown_never_pass() {
+        let candidate = vec![abi("libfoo1", &["libfoo.so.1"], &[])];
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Unread, Some(&candidate), &[]),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(candidate.clone()), None, &[]),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(candidate.clone()), Some(&[]), &[]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Existing previous package, no binaries: Unknown,
+        // never the new-package Pass.
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(Vec::new()), Some(&candidate), &[]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Soname kept on x86_64, dropped on aarch64: Fail.
+        let mut previous_arm = abi("libfoo1", &["libfoo.so.1()(64bit)"], &[]);
+        previous_arm.arch = "aarch64".to_string();
+        let previous_both = vec![abi("libfoo1", &["libfoo.so.1()(64bit)"], &[]), previous_arm];
+        let mut candidate_arm = abi("libfoo1", &["libfoo.so.2()(64bit)"], &[]);
+        candidate_arm.arch = "aarch64".to_string();
+        let candidate_both = vec![
+            abi("libfoo1", &["libfoo.so.1()(64bit)"], &[]),
+            candidate_arm,
+        ];
+        assert!(matches!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous_both),
+                Some(&candidate_both),
+                &[]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn soname_abi_obsoletes_constraint_and_devel_credit_judged() {
+        let previous = vec![abi("libfoo1", &["libfoo.so.1()(64bit)"], &[])];
+        // Constraint the previous EVR does not satisfy: no cover.
+        let stale = vec![abi(
+            "libfoo2",
+            &["libfoo.so.2()(64bit)"],
+            &["libfoo1 < 1.0"],
+        )];
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous.clone()), Some(&stale), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+        let covering = vec![abi(
+            "libfoo2",
+            &["libfoo.so.2()(64bit)"],
+            &["libfoo1 < 3.0"],
+        )];
+        assert_eq!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&covering),
+                &[]
+            ),
+            CheckOutcome::Pass
+        );
+        // Obsoletes only on the -devel sibling: no cover.
+        let devel = vec![
+            abi("libfoo2", &["libfoo.so.2()(64bit)"], &[]),
+            abi("libfoo2-devel", &[], &["libfoo1"]),
+        ];
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous.clone()), Some(&devel), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+        // 32-bit soname does not cover the dropped 64-bit one.
+        let compat = vec![
+            abi("libfoo2", &["libfoo.so.2()(64bit)"], &["libfoo1"]),
+            abi("libfoo1-32bit", &["libfoo.so.1()(32bit)"], &[]),
+        ];
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous.clone()), Some(&compat), &[]),
+            CheckOutcome::Pass
+        );
+        let compat_bare = vec![
+            abi("libfoo2", &["libfoo.so.2()(64bit)"], &[]),
+            abi("libfoo1-32bit", &["libfoo.so.1()(32bit)"], &[]),
+        ];
+        assert!(matches!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&compat_bare),
+                &[]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    fn abi_evr(name: &str, sonames: &[&str], evr: Option<&str>) -> BinaryAbi {
+        BinaryAbi {
+            evr: evr.map(str::to_string),
+            ..abi(name, sonames, &[])
+        }
+    }
+
+    #[test]
+    fn soname_abi_version_bump_soname_bump_passes() {
+        // Intentional ABI transition: the soname bumps with
+        // the package version, same stem and bitness class.
+        // Rebuilds handle it; no Obsoletes required, whether
+        // the package keeps its name or renames with the
+        // soname.
+        let previous = vec![abi_evr("libfoo1", &["libfoo.so.1()(64bit)"], Some("1.9-1"))];
+        for candidate in [
+            vec![abi_evr("libfoo1", &["libfoo.so.2()(64bit)"], Some("2.0-1"))],
+            vec![abi_evr("libfoo2", &["libfoo.so.2()(64bit)"], Some("2.0-1"))],
+            vec![abi_evr(
+                "libfoo1",
+                &["libfoo.so.2()(64bit)"],
+                Some("1:1.0-1"),
+            )],
+        ] {
+            assert_eq!(
+                soname_abi_outcome(
+                    &PreviousAbi::Surface(previous.clone()),
+                    Some(&candidate),
+                    &[]
+                ),
+                CheckOutcome::Pass,
+                "{candidate:?}"
+            );
+        }
+        // The unversioned soname gaining a version suffix
+        // under a version bump is the same transition: the
+        // empty suffix is below any numeric successor.
+        let previous = vec![abi_evr("libfoo", &["libfoo.so()(64bit)"], Some("1.9-1"))];
+        let candidate = vec![abi_evr("libfoo1", &["libfoo.so.1()(64bit)"], Some("2.0-1"))];
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&candidate), &[]),
+            CheckOutcome::Pass
+        );
+        // A symbol-version qualifier rides along with a
+        // greater suffix: the qualifier class is bitness
+        // only, so the bump covers it.
+        let previous = vec![abi_evr(
+            "libfoo1",
+            &["libfoo.so.1(V1)(64bit)"],
+            Some("1.9-1"),
+        )];
+        let candidate = vec![abi_evr(
+            "libfoo2",
+            &["libfoo.so.2(V2)(64bit)"],
+            Some("2.0-1"),
+        )];
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&candidate), &[]),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn soname_abi_drop_without_version_bump_fails() {
+        // Same version (a release-only rebuild included)
+        // dropping the soname is an accidental ABI break,
+        // successor soname or not. A version bump with no
+        // successor, a different-stem successor, a 32-bit
+        // successor for a 64-bit drop, a -devel successor, a
+        // soname downgrade, or no readable candidate EVR is
+        // a vanishing library, not a bump: Fail either way.
+        let previous = vec![abi_evr("libfoo1", &["libfoo.so.1()(64bit)"], Some("1.9-1"))];
+        for candidate in [
+            vec![abi_evr("libfoo1", &["libfoo.so.2()(64bit)"], Some("1.9-2"))],
+            vec![abi_evr("libfoo1", &["libfoo.so.2()(64bit)"], Some("1.8-1"))],
+            vec![abi_evr("libfoo1", &[], Some("2.0-1"))],
+            vec![abi_evr("libbar2", &["libbar.so.2()(64bit)"], Some("2.0-1"))],
+            vec![abi_evr("libfoo1", &["libfoo.so.2()(32bit)"], Some("2.0-1"))],
+            vec![
+                abi_evr("libfoo1", &[], Some("2.0-1")),
+                abi_evr("libfoo-devel", &["libfoo.so.2()(64bit)"], Some("2.0-1")),
+            ],
+            vec![abi_evr("libfoo1", &["libfoo.so.2()(64bit)"], Some("2.0-"))],
+            vec![abi_evr("libfoo1", &["libfoo.so.2()(64bit)"], None)],
+        ] {
+            assert!(
+                matches!(
+                    soname_abi_outcome(
+                        &PreviousAbi::Surface(previous.clone()),
+                        Some(&candidate),
+                        &[]
+                    ),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{candidate:?} must fail"
+            );
+        }
+        // Soname downgrade under a version bump: no cover.
+        let previous = vec![abi_evr("libfoo2", &["libfoo.so.2()(64bit)"], Some("1.9-1"))];
+        let candidate = vec![abi_evr("libfoo1", &["libfoo.so.1()(64bit)"], Some("2.0-1"))];
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&candidate), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+        // Losing the version suffix under a version bump is
+        // a downgrade the same way: no cover.
+        let previous = vec![abi_evr("libfoo1", &["libfoo.so.1()(64bit)"], Some("1.9-1"))];
+        let candidate = vec![abi_evr("libfoo", &["libfoo.so()(64bit)"], Some("2.0-1"))];
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&candidate), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+        // A symbol-version qualifier change at the same
+        // suffix is not a successor soname, version bump or
+        // not: the exact provide disappeared, no cover.
+        let previous = vec![abi_evr(
+            "libfoo1",
+            &["libfoo.so.1(V1)(64bit)"],
+            Some("1.9-1"),
+        )];
+        let candidate = vec![abi_evr(
+            "libfoo1",
+            &["libfoo.so.1(V2)(64bit)"],
+            Some("2.0-1"),
+        )];
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&candidate), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn soname_abi_removal_allow_exempts_only_the_exact_proven_removal() {
+        // A legitimate removal without a version bump (the
+        // library is gone upstream, no successor soname, the
+        // providing package stays) fails without an allow
+        // entry and passes with the exact soname named,
+        // qualifiers as judged.
+        let previous = vec![abi_evr(
+            "libfoo1",
+            &["libfoo.so.1()(64bit)", "libbar.so.3()(64bit)"],
+            Some("1.9-1"),
+        )];
+        let candidate = vec![abi_evr("libfoo1", &["libbar.so.3()(64bit)"], Some("1.9-2"))];
+        let allow = vec!["libfoo.so.1()(64bit)".to_string()];
+        assert!(matches!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&candidate),
+                &[]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        assert_eq!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&candidate),
+                &allow
+            ),
+            CheckOutcome::Pass
+        );
+        // A different soname, the same stem without its
+        // qualifiers, or the wrong bitness class exempts
+        // nothing.
+        for wrong in [
+            "libbar.so.3()(64bit)",
+            "libfoo.so.1",
+            "libfoo.so.1()(32bit)",
+            "libfoo.so.2()(64bit)",
+        ] {
+            assert!(
+                matches!(
+                    soname_abi_outcome(
+                        &PreviousAbi::Surface(previous.clone()),
+                        Some(&candidate),
+                        &[wrong.to_string()]
+                    ),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{wrong} must not exempt the removal"
+            );
+        }
+        // The allow names one soname: a second uncovered
+        // removal beside the allowed one still fails, naming
+        // only the uncovered soname.
+        let candidate_bare = vec![abi_evr("libfoo1", &[], Some("1.9-2"))];
+        match soname_abi_outcome(
+            &PreviousAbi::Surface(previous.clone()),
+            Some(&candidate_bare),
+            &allow,
+        ) {
+            CheckOutcome::Fail { reason } => {
+                assert!(reason.contains("libbar.so.3()(64bit)"), "{reason}");
+                assert!(!reason.contains("libfoo.so.1"), "{reason}");
+            }
+            other => panic!("expected Fail for the second removal, got {other:?}"),
+        }
+        // Unknown evidence stays Unknown with an allow entry:
+        // the exemption covers a proven removal only, never
+        // unread evidence.
+        for outcome in [
+            soname_abi_outcome(&PreviousAbi::Unread, Some(&candidate), &allow),
+            soname_abi_outcome(&PreviousAbi::Surface(previous.clone()), None, &allow),
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&[]), &allow),
+        ] {
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    fn abi_on_arch(name: &str, sonames: &[&str], obsoletes: &[&str], arch: &str) -> BinaryAbi {
+        BinaryAbi {
+            arch: arch.to_string(),
+            ..abi(name, sonames, obsoletes)
+        }
+    }
+
+    #[test]
+    fn soname_abi_judges_arch_intersection_only() {
+        // Previous built on three arches, candidate credited
+        // repository only x86_64 and keeps the soname there:
+        // previous-only arches are not a dead-leg Unknown.
+        let previous = vec![
+            abi("libfoo1", &["libfoo.so.1()(64bit)"], &[]),
+            abi_on_arch("libfoo1", &["libfoo.so.1()(64bit)"], &[], "aarch64"),
+            abi_on_arch("libfoo1", &["libfoo.so.1()(64bit)"], &[], "ppc64le"),
+        ];
+        let candidate = vec![abi("libfoo1", &["libfoo.so.1()(64bit)"], &[])];
+        assert_eq!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&candidate),
+                &[]
+            ),
+            CheckOutcome::Pass
+        );
+        // No common arch at all: no evidence either way.
+        let foreign = vec![abi_on_arch(
+            "libfoo1",
+            &["libfoo.so.1()(64bit)"],
+            &[],
+            "s390x",
+        )];
+        assert!(matches!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&foreign), &[]),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn soname_abi_obsoletes_credit_is_qualifier_matched_and_stem_free() {
+        let previous = vec![abi("libfoo1", &["libfoo.so.1()(64bit)"], &[])];
+        // A 32-bit-only successor obsoleting the 64-bit
+        // package covers nothing: no 64-bit successor exists.
+        let compat_only = vec![abi(
+            "libfoo2-32bit",
+            &["libfoo.so.2()(32bit)"],
+            &["libfoo1"],
+        )];
+        assert!(matches!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&compat_only),
+                &[]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // An unqualified successor likewise does not cover a
+        // (64bit) drop.
+        let unqualified = vec![abi("libfoo2", &["libfoo.so.2"], &["libfoo1"])];
+        assert!(matches!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous.clone()),
+                Some(&unqualified),
+                &[]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // A stem-changing rename with a qualifier-matched
+        // soname and Obsoletes covers.
+        let renamed = vec![abi("libfoo2", &["libbar.so.2()(64bit)"], &["libfoo1"])];
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&renamed), &[]),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn soname_abi_devel_and_debug_binaries_are_no_abi_evidence() {
+        let previous = vec![abi("libfoo1", &["libfoo.so.1()(64bit)"], &[])];
+        // The dropped soname provided only by -devel,
+        // -debuginfo or -debugsource siblings is not provided.
+        for sibling in [
+            "libfoo1-devel",
+            "libfoo1-debuginfo",
+            "libfoo1-debugsource",
+            "libfoo1-devel-32bit",
+            "libfoo1-debuginfo-32bit",
+            "libfoo1-debugsource-32bit",
+        ] {
+            let candidate = vec![
+                abi("libfoo1", &["libfoo.so.2()(64bit)"], &[]),
+                abi(sibling, &["libfoo.so.1()(64bit)"], &[]),
+            ];
+            assert!(
+                matches!(
+                    soname_abi_outcome(
+                        &PreviousAbi::Surface(previous.clone()),
+                        Some(&candidate),
+                        &[]
+                    ),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{sibling} provide must not count"
+            );
+        }
+        // Symmetrically, a previous -devel binary's sonames
+        // are not judged ABI surface.
+        let previous_devel = vec![
+            abi("libfoo1", &["libfoo.so.1()(64bit)"], &[]),
+            abi("libfoo1-devel", &["libfoo.so()(64bit)"], &[]),
+            abi("libfoo1-devel-32bit", &["libfoo.so()(32bit)"], &[]),
+        ];
+        let candidate = vec![abi("libfoo1", &["libfoo.so.1()(64bit)"], &[])];
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous_devel), Some(&candidate), &[]),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn soname_abi_obsoletes_grammar_is_exact() {
+        let previous = vec![abi("libfoo1", &["libfoo.so.1()(64bit)"], &[])];
+        // Trailing tokens, rich dependencies, malformed
+        // qualifiers and non-RPM operators cover nothing.
+        for entry in [
+            "libfoo1 < 3.0 with libbar",
+            "libfoo1 with libbar",
+            "libfoo1(x86-64",
+            "libfoo1()",
+            "libfoo1(x86-64)extra",
+            "libfoo1 == 2.0-1",
+            "libfoo1 <",
+            "(libfoo1 or libbar)",
+            "libfoo1(64bit)",
+            "libfoo1(sparc64)",
+            "libfoo1(aarch64)",
+        ] {
+            let candidate = vec![abi("libfoo2", &["libfoo.so.2()(64bit)"], &[entry])];
+            assert!(
+                matches!(
+                    soname_abi_outcome(
+                        &PreviousAbi::Surface(previous.clone()),
+                        Some(&candidate),
+                        &[]
+                    ),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{entry:?} must not cover"
+            );
+        }
+        assert_eq!(
+            soname_abi_outcome(
+                &PreviousAbi::Surface(previous),
+                Some(&[abi(
+                    "libfoo2",
+                    &["libfoo.so.2()(64bit)"],
+                    &["libfoo1(x86-64)"]
+                )]),
+                &[]
+            ),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn soname_abi_obsoletes_arch_qualifier_table() {
+        for (qualifier, arch) in [
+            ("x86-64", "x86_64"),
+            ("x86_64", "x86_64"),
+            ("x86-32", "i586"),
+            ("i686", "i586"),
+            ("i586", "i586"),
+            ("aarch-64", "aarch64"),
+            ("aarch64", "aarch64"),
+            ("armv7hl", "armv7l"),
+            ("armv7l", "armv7l"),
+            ("armv6hl", "armv6l"),
+            ("armv6hl-32", "armv6l"),
+            ("armv7hl-32", "armv7l"),
+            ("ppc64le", "ppc64le"),
+            ("ppc64le-64", "ppc64le"),
+            ("s390x", "s390x"),
+            ("s390-64", "s390x"),
+            ("riscv64", "riscv64"),
+            ("riscv-64", "riscv64"),
+            ("loongarch64", "loongarch64"),
+            ("loongarch-64", "loongarch64"),
+        ] {
+            let soname = if arch == "i586" || arch.starts_with("arm") {
+                "libfoo.so.1"
+            } else {
+                "libfoo.so.1()(64bit)"
+            };
+            let successor = if arch == "i586" || arch.starts_with("arm") {
+                "libfoo.so.2"
+            } else {
+                "libfoo.so.2()(64bit)"
+            };
+            let previous = vec![abi_on_arch("libfoo1", &[soname], &[], arch)];
+            let entry = format!("libfoo1({qualifier})");
+            let candidate = vec![abi_on_arch("libfoo2", &[successor], &[&entry], arch)];
+            assert_eq!(
+                soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&candidate), &[]),
+                CheckOutcome::Pass,
+                "{qualifier} must cover {arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn soname_abi_obsoletes_partial_evr_bound_compares_named_components() {
+        // (previous EVR, bound entry, covers)
+        for (evr, entry, covers) in [
+            ("2.0-1", "libfoo1 <= 2.0", true),
+            ("2.0-1", "libfoo1 < 2.0", false),
+            ("1.0-5", "libfoo1 = 1.0", true),
+            ("3:1.0-5", "libfoo1 = 1.0", true),
+            ("2:1.0-5", "libfoo1 = 2:1.0", true),
+            ("3:1.0-1", "libfoo1 = 2:1.0", false),
+            ("5:1.0-1", "libfoo1 = 1.0-1", true),
+            ("1.0-2", "libfoo1 = 1.0-1", false),
+            ("2.0-1", "libfoo1 <= 2.0-0", false),
+            ("2.0-1", "libfoo1 < 3.0", true),
+        ] {
+            let mut previous_binary = abi("libfoo1", &["libfoo.so.1()(64bit)"], &[]);
+            previous_binary.evr = Some(evr.to_string());
+            // Same EVR on the candidate: no version-bump
+            // cover, the Obsoletes bound alone decides.
+            let mut candidate_binary = abi("libfoo2", &["libfoo.so.2()(64bit)"], &[entry]);
+            candidate_binary.evr = Some(evr.to_string());
+            let candidate = vec![candidate_binary];
+            let outcome = soname_abi_outcome(
+                &PreviousAbi::Surface(vec![previous_binary]),
+                Some(&candidate),
+                &[],
+            );
+            assert_eq!(
+                outcome == CheckOutcome::Pass,
+                covers,
+                "{entry:?} against previous {evr}: {outcome:?}"
+            );
+        }
     }
 
     #[test]

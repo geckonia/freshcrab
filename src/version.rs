@@ -79,6 +79,105 @@ pub fn compare_evr(a: &str, b: &str) -> Ordering {
     rpmvercmp(release_a, release_b)
 }
 
+/// One EVR split into the components it names: epoch
+/// (`None` when absent, distinct from an explicit `0:`),
+/// version, release (`None` when absent). `None` for a
+/// malformed spelling, fail-closed: characters no EVR
+/// carries, a non-numeric or overflowing epoch (never
+/// saturated — a bound RPM would not honour covers
+/// nothing), a version or release not starting with an
+/// alphanumeric (`.`, `~`, `...` name no version), an empty
+/// release (`3.0-`), or a second dash (`1.0-1-2`: neither
+/// version nor release carries one).
+fn evr_parts(evr: &str) -> Option<(Option<u64>, &str, Option<&str>)> {
+    if evr.is_empty()
+        || !evr.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^' | ':' | '-')
+        })
+    {
+        return None;
+    }
+    let (epoch, rest) = match evr.split_once(':') {
+        Some((epoch, rest)) => {
+            if epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            (Some(epoch.parse::<u64>().ok()?), rest)
+        }
+        None => (None, evr),
+    };
+    if rest.contains(':') {
+        return None;
+    }
+    let (version, release) = match rest.split_once('-') {
+        Some((version, release)) => (version, Some(release)),
+        None => (rest, None),
+    };
+    let starts_alphanumeric = |part: &str| {
+        part.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    };
+    if !starts_alphanumeric(version)
+        || release.is_some_and(|release| release.contains('-') || !starts_alphanumeric(release))
+    {
+        return None;
+    }
+    Some((epoch, version, release))
+}
+
+/// Compare a package EVR against a dependency bound the way
+/// RPM dependency semantics do: a component the bound does
+/// not name is not compared. An epoch-less bound
+/// (`libfoo1 <= 2.0`) judges the version alone, so it covers
+/// `2.0-1` and an epoch-bearing `3:2.0-1`; a bound naming an
+/// epoch but no release (`= 2:1.0`) judges epoch and
+/// version; a bound naming a release but no epoch
+/// (`= 1.0-1`) judges version and release. `None` when
+/// either spelling is malformed: the bound then covers
+/// nothing, never a guessed ordering.
+pub fn compare_dependency_evr(evr: &str, bound: &str) -> Option<Ordering> {
+    let (evr_epoch, evr_version, evr_release) = evr_parts(evr)?;
+    let (bound_epoch, bound_version, bound_release) = evr_parts(bound)?;
+    if let Some(bound_epoch) = bound_epoch {
+        let ordering = evr_epoch.unwrap_or(0).cmp(&bound_epoch);
+        if ordering != Ordering::Equal {
+            return Some(ordering);
+        }
+    }
+    let ordering = rpmvercmp(evr_version, bound_version);
+    if ordering != Ordering::Equal {
+        return Some(ordering);
+    }
+    match bound_release {
+        Some(bound_release) => Some(rpmvercmp(evr_release.unwrap_or(""), bound_release)),
+        None => Some(Ordering::Equal),
+    }
+}
+
+/// Whether `candidate` is a version update over
+/// `previous`: epoch or version greater, release movement
+/// alone is a rebuild and does not count. Fail-closed:
+/// a malformed spelling on either side ([`evr_parts`])
+/// proves no bump.
+pub fn evr_version_bumped(previous: &str, candidate: &str) -> bool {
+    let (
+        Some((previous_epoch, previous_version, _)),
+        Some((candidate_epoch, candidate_version, _)),
+    ) = (evr_parts(previous), evr_parts(candidate))
+    else {
+        return false;
+    };
+    match candidate_epoch
+        .unwrap_or(0)
+        .cmp(&previous_epoch.unwrap_or(0))
+    {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => rpmvercmp(candidate_version, previous_version) == Ordering::Greater,
+    }
+}
+
 /// Compare two candidate version spellings: epoch first
 /// (either separator, as in `compare_evr`), then `rpmvercmp`
 /// on the remainder. Unlike `compare_evr` there is no
@@ -1782,6 +1881,79 @@ mod tests {
     fn separators_skipped() {
         assert_eq!(rpmvercmp("1.0", "1-0"), Ordering::Equal);
         assert_eq!(rpmvercmp("1_0", "1.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn dependency_bound_compares_only_named_components() {
+        use Ordering::*;
+        // Epoch-less, release-less bound: version alone.
+        assert_eq!(compare_dependency_evr("2.0-1", "2.0"), Some(Equal));
+        assert_eq!(compare_dependency_evr("3:2.0-1", "2.0"), Some(Equal));
+        assert_eq!(compare_dependency_evr("2.1-1", "2.0"), Some(Greater));
+        // Epoch named, release not: epoch and version.
+        assert_eq!(compare_dependency_evr("2:1.0-5", "2:1.0"), Some(Equal));
+        assert_eq!(compare_dependency_evr("3:1.0-1", "2:1.0"), Some(Greater));
+        assert_eq!(compare_dependency_evr("1.0-1", "0:1.0"), Some(Equal));
+        assert_eq!(compare_dependency_evr("1:1.0-1", "0:1.0"), Some(Greater));
+        // Release named, epoch not: version and release.
+        assert_eq!(compare_dependency_evr("5:1.0-1", "1.0-1"), Some(Equal));
+        assert_eq!(compare_dependency_evr("1.0-2", "1.0-1"), Some(Greater));
+        // Malformed spellings cover nothing.
+        for (evr, bound) in [
+            ("1.0-1", ""),
+            ("1.0-1", "foo:1.0"),
+            ("1.0-1", ":1.0"),
+            ("1.0-1", "-1"),
+            ("1.0-1", "1.0)"),
+            ("", "1.0"),
+            ("foo:1.0-1", "1.0"),
+            // Empty release, a dash in the version, a second
+            // dash, degenerate versions and an epoch that
+            // overflows u64 are malformed, never saturated
+            // or split into a covering bound.
+            ("2.0-1", "3.0-"),
+            ("1.0-1", "1.0-1-2"),
+            ("1.0-1", "1.0--1"),
+            ("1.0-1", "."),
+            ("1.0-1", "~"),
+            ("1.0-1", "^"),
+            ("1.0-1", "..."),
+            ("1.0-1", ".1"),
+            ("1.0-1", "99999999999999999999999:1.0"),
+            ("3.0-", "3.0"),
+            ("1.0-1-2", "1.0"),
+        ] {
+            assert_eq!(
+                compare_dependency_evr(evr, bound),
+                None,
+                "{evr:?} vs {bound:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn evr_version_bumped_compares_epoch_and_version_only() {
+        // A version update: epoch or version greater.
+        // Release-only movement is a rebuild, not a version
+        // update; malformed either side proves no bump.
+        for (previous, candidate, bumped) in [
+            ("1.9-1", "2.0-1", true),
+            ("1.9-1", "1.9-2", false),
+            ("1.9-1", "1.9-1", false),
+            ("2.0-1", "1.9-9", false),
+            ("2.0-1", "1:1.0-1", true),
+            ("1:2.0-1", "2.0-1", false),
+            ("2.0~rc1-1", "2.0-1", true),
+            ("1.9-1", "2.0-", false),
+            ("1.9-", "2.0-1", false),
+            ("1.9-1", "99999999999999999999999:2.0-1", false),
+        ] {
+            assert_eq!(
+                evr_version_bumped(previous, candidate),
+                bumped,
+                "{previous} -> {candidate}"
+            );
+        }
     }
 
     #[test]
