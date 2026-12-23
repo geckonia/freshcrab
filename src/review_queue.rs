@@ -264,12 +264,12 @@
 //! re-checked with `show` before it is marked terminal, and a
 //! failed re-check leaves the record as it is.
 
-use crate::config::{Config, PreparedWatchScope, Priority};
+use crate::config::{Config, DowngradeOverride, PreparedWatchScope, Priority};
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::discovery::{
     GroupDirectory, GroupMembershipCache, TeamMembershipCache, expand_maintainer_logins,
 };
-use crate::downgrade_guard::judge_evr_downgrade;
+use crate::downgrade_guard::judge_evr_downgrade_with_overrides;
 use crate::dry_run::DryRun;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardDecision;
@@ -2476,6 +2476,7 @@ fn read_validator_signal(
     request: &Request,
     source_listing: &Result<DirectoryListing, GeectlError>,
     target_listing: &Result<DirectoryListing, GeectlError>,
+    downgrade_overrides: &[DowngradeOverride],
     read_errors: &mut Vec<String>,
 ) -> ValidatorSignal {
     let [action] = request.actions.as_slice() else {
@@ -2642,27 +2643,57 @@ fn read_validator_signal(
             .into_iter()
             .filter(|skip| !skip.starts_with("skipped: version-downgrade:"))
             .collect();
-        let downgrade = judge_evr_downgrade(
+        let downgrade = judge_evr_downgrade_with_overrides(
             source_view.files(),
             target_view.as_ref().map(|view| view.files()),
+            Some(target_package),
+            Some(target_project),
+            downgrade_overrides,
         );
         if let Some(skip) = downgrade.skipped {
             skipped.push(skip);
         }
-        // A registry version-downgrade error already refuses
-        // the submission; the guard's findings beside it would
-        // only repeat the refusal.
-        let already_refused = findings.iter().any(|finding| {
-            finding.rule == "version-downgrade"
-                && finding.severity == geectl::validators::Severity::Error
-        });
-        if !already_refused {
-            for message in downgrade.downgrades.into_iter().chain(downgrade.unknowns) {
-                findings.push(geectl::validators::Finding::error(
-                    "version-downgrade",
-                    message,
-                ));
-            }
+        // A downgrade the operator authorized by recorded
+        // override is a recorded skip naming the decision,
+        // never an error and never silent. When every proven
+        // downgrade is authorized, the registry's own
+        // version-only downgrade error for the same filing is
+        // dropped with it: the recorded decision covers the
+        // downgrade, and keeping the registry error would
+        // refuse what the operator decided.
+        for allowed in &downgrade.allowed {
+            skipped.push(format!("skipped: version-downgrade: {allowed}"));
+        }
+        // The epoch-bump sibling: EVR newer, version older.
+        // The guard passes it; the registry's version-only
+        // error is dropped only on the same recorded entry.
+        let version_lower = crate::downgrade_guard::authorized_version_lower(
+            source_view.files(),
+            target_view.as_ref().map(|view| view.files()),
+            Some(target_package),
+            Some(target_project),
+            downgrade_overrides,
+        );
+        for allowed in &version_lower {
+            skipped.push(format!("skipped: version-downgrade: {allowed}"));
+        }
+        if (!downgrade.allowed.is_empty() || !version_lower.is_empty())
+            && downgrade.downgrades.is_empty()
+            && downgrade.unknowns.is_empty()
+        {
+            findings.retain(|finding| {
+                !(finding.rule == "version-downgrade"
+                    && finding.severity == geectl::validators::Severity::Error)
+            });
+        }
+        // Every guard finding surfaces beside the registry's:
+        // a registry error on one spec must not hide a second
+        // spec's downgrade or an unjudgeable comparison.
+        for message in downgrade.downgrades.into_iter().chain(downgrade.unknowns) {
+            findings.push(geectl::validators::Finding::error(
+                "version-downgrade",
+                message,
+            ));
         }
         (findings, skipped)
     }));
@@ -9218,6 +9249,7 @@ pub fn read_signals(
         source,
         record,
         &prepared_scopes(config),
+        &config.downgrade_overrides,
         own_filings,
         freshness,
         directory,
@@ -9227,11 +9259,15 @@ pub fn read_signals(
 
 /// `read_signals` on watch scopes prepared once for the
 /// refresh loop: the exclusion check asks per record, never
-/// re-scanning the configured exclusions.
+/// re-scanning the configured exclusions. The prepared
+/// scopes and overrides ride flat, like the other drivers
+/// here.
+#[allow(clippy::too_many_arguments)]
 fn read_signals_prepared(
     source: &dyn PullRequestSource,
     record: &ReviewRecord,
     scopes: &std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    downgrade_overrides: &[DowngradeOverride],
     own_filings: &OwnFilingIdentities,
     freshness: &str,
     directory: &mut GroupDirectory<'_>,
@@ -9509,6 +9545,7 @@ fn read_signals_prepared(
                 request,
                 source_listing,
                 target_listing,
+                downgrade_overrides,
                 &mut read_errors,
             )
         }
@@ -10721,6 +10758,7 @@ fn refresh_on(
             source,
             &record,
             &scopes,
+            &config.downgrade_overrides,
             &own_filing_identities,
             freshness,
             &mut directory,
@@ -15851,6 +15889,7 @@ fn check_validator_freshness(
     source: &dyn PullRequestSource,
     reference: &PullRequestRef,
     snapshot: &SignalSnapshot,
+    downgrade_overrides: &[DowngradeOverride],
 ) -> ValidatorFreshness {
     let PullRequestRef::Obs(id) = reference else {
         return ValidatorFreshness::Fresh;
@@ -15985,6 +16024,7 @@ fn check_validator_freshness(
         &request,
         &Ok(source_listing),
         &target_listing,
+        downgrade_overrides,
         &mut read_errors,
     );
     // The re-run below is forced either by a target move or by a
@@ -18367,7 +18407,8 @@ pub fn accept_trivial_on(
         // refresh re-grades it. An ungraded run escalates for
         // a human instead: the design routes unknown to the
         // human tier, and no graded evidence exists to act on.
-        match check_validator_freshness(source, &reference, &snapshot) {
+        match check_validator_freshness(source, &reference, &snapshot, &config.downgrade_overrides)
+        {
             ValidatorFreshness::Fresh => {}
             ValidatorFreshness::Stale(reason) => {
                 eprintln!(
@@ -33724,7 +33765,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         assert!(matches!(
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[]),
             ValidatorFreshness::Fresh
         ));
     }
@@ -33740,7 +33781,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("A".repeat(32)), Some("D".repeat(32)));
         assert!(matches!(
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[]),
             ValidatorFreshness::Fresh
         ));
     }
@@ -33753,7 +33794,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a moved source must refuse");
         };
@@ -33768,7 +33809,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a failed source listing read must refuse");
         };
@@ -33791,7 +33832,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(None, Some("d".repeat(32)));
         let ValidatorFreshness::Ungraded(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a run with no source stamp must escalate");
         };
@@ -33813,7 +33854,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Ungraded(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a source listing with no srcmd5 must escalate");
         };
@@ -33834,7 +33875,7 @@ mod tests {
             "validator: source listing read failed: boom".to_string(),
         ));
         let ValidatorFreshness::Ungraded(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a signal that never ran must escalate");
         };
@@ -33865,7 +33906,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a moved target with a warnings re-run must refuse");
         };
@@ -33945,7 +33986,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a link target with a new link_error must refuse");
         };
@@ -34095,7 +34136,7 @@ mod tests {
             freshness_link_source(false).with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         assert!(matches!(
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[]),
             ValidatorFreshness::Fresh
         ));
     }
@@ -34111,7 +34152,7 @@ mod tests {
         let source = freshness_link_source(false).with_diff("obs:123", Ok(PATCH_DIFF.to_string()));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a link source with a non-trivial live diff must refuse");
         };
@@ -34136,7 +34177,7 @@ mod tests {
         let source = freshness_link_source(true);
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a link source with a warnings expanded tree must refuse");
         };
@@ -34159,7 +34200,7 @@ mod tests {
             FakeSource::new(vec![]).with_obs_request(123, Err(err(ErrorKind::ServerError, "boom")));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("an unreadable request must refuse");
         };
@@ -34175,7 +34216,7 @@ mod tests {
             FakeSource::new(vec![]).with_obs_request(123, Ok(obs_request_multi_action(123)));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a multi-action request must refuse");
         };
@@ -34200,7 +34241,7 @@ mod tests {
         snapshot.validator = ValidatorSignal::unknown(None);
         assert_eq!(snapshot.validator.status, "unknown");
         let ValidatorFreshness::Ungraded(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a signal that never ran must escalate");
         };
@@ -34219,7 +34260,7 @@ mod tests {
         // The empty fake answers no read: an `Ok` here proves the
         // guard read nothing at all.
         assert!(matches!(
-            check_validator_freshness(&source, &reference, &snapshot),
+            check_validator_freshness(&source, &reference, &snapshot, &[]),
             ValidatorFreshness::Fresh
         ));
     }
@@ -34243,7 +34284,7 @@ mod tests {
         .with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         assert!(matches!(
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[]),
             ValidatorFreshness::Fresh
         ));
     }
@@ -34268,7 +34309,7 @@ mod tests {
         .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a moved target with a clean re-run and a non-trivial diff must refuse");
         };
@@ -34293,7 +34334,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a moved target with an error re-run must refuse");
         };
@@ -34362,7 +34403,7 @@ mod tests {
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         let ValidatorFreshness::Stale(reason) =
-            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot, &[])
         else {
             panic!("a moved target with an ungradable re-run must refuse");
         };
@@ -36662,6 +36703,19 @@ mod tests {
         validator_snapshot_for(source, "obs:123", "obs")
     }
 
+    fn validator_snapshot_with_config(source: &FakeSource, config: &Config) -> SignalSnapshot {
+        let record = signal_record("obs:123", "obs");
+        read_signals(
+            source,
+            &record,
+            config,
+            &OwnFilingIdentities::prepare(&[]),
+            "test-token",
+            &mut GroupDirectory::new(source),
+            &GroupMembershipCache::new(),
+        )
+    }
+
     fn validator_snapshot_for(source: &FakeSource, reference: &str, kind: &str) -> SignalSnapshot {
         let record = signal_record(reference, kind);
         read_signals(
@@ -37034,6 +37088,113 @@ mod tests {
         assert_eq!(
             snapshot.validator.rules,
             vec!["version-downgrade".to_string()]
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_recorded_override_allows_downgrade() {
+        // The Tumbleweed downgrade above with the operator's
+        // recorded decision in config: grading is clean, the
+        // decision is a recorded skip naming who and why, and
+        // no version-downgrade error stands.
+        let xml = r#"<request creator="someone" id="123">
+  <action type="submit">
+    <source package="foo" project="home:alice" rev="5" />
+    <target package="foo" project="openSUSE:Factory" />
+  </action>
+  <state name="review" when="2026-11-28T00:00:00" who="someone" />
+</request>"#
+            .to_string();
+        let request = parse_request(&xml).expect("test request XML parses");
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(request))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_list_files(
+                "home:alice",
+                "foo",
+                Some("5"),
+                Ok(test_listing(
+                    Some(&"a".repeat(32)),
+                    &[
+                        ("foo.spec", &"b".repeat(32)),
+                        ("foo.changes", &"c".repeat(32)),
+                        ("foo-1.0.tar.gz", &"t".repeat(32)),
+                    ],
+                    None,
+                )),
+            )
+            .with_list_files(
+                "openSUSE:Factory",
+                "foo",
+                None,
+                Ok(test_listing(
+                    Some(&"d".repeat(32)),
+                    &[
+                        ("foo.spec", &"e".repeat(32)),
+                        ("foo.changes", &"f".repeat(32)),
+                        ("foo-1.1.tar.gz", &"g".repeat(32)),
+                    ],
+                    None,
+                )),
+            )
+            .with_source_file(
+                "home:alice",
+                "foo",
+                "foo.spec",
+                Some(&"a".repeat(32)),
+                Ok(validator_spec("1.0", "foo-1.0.tar.gz", false)),
+            )
+            .with_source_file(
+                "home:alice",
+                "foo",
+                "foo.changes",
+                Some(&"a".repeat(32)),
+                Ok(validator_changes_history("1.0", "1.1")),
+            )
+            .with_source_file(
+                "openSUSE:Factory",
+                "foo",
+                "foo.spec",
+                Some(&"d".repeat(32)),
+                Ok(validator_spec("1.1", "foo-1.1.tar.gz", false)),
+            )
+            .with_source_file(
+                "openSUSE:Factory",
+                "foo",
+                "foo.changes",
+                Some(&"d".repeat(32)),
+                Ok(validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026")),
+            );
+        let mut config = test_config();
+        config.downgrade_overrides = vec![DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "1.1-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        }];
+        let snapshot = validator_snapshot_with_config(&source, &config);
+        assert_eq!(
+            snapshot.validator.status, "clean",
+            "{:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot.validator.rules.is_empty(),
+            "{:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .skipped
+                .iter()
+                .any(|skip| skip.contains("authorized by tom")
+                    && skip.contains("bad upstream release")),
+            "skipped: {:?}",
+            snapshot.validator.skipped
         );
     }
 

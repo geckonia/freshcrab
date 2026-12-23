@@ -564,6 +564,26 @@ package_overrides:
   foo:
     lockstep_with: bar
 
+# Intentional-downgrade decisions: the EVR downgrade guard refuses
+# every downgrade (gate, review grading, devel-to-Factory forward)
+# unless an entry here names exactly the OBS package, target
+# project, and EVR pair, with who decided and why. Each leg judges
+# against its own target -- the gate against the devel project,
+# review grading against the SR target, the forward against
+# openSUSE:Factory -- and binds the package name that leg files
+# under, so one entry per leg name/target pair the downgrade
+# crosses (a renamed devel package needs both names). The
+# epoch-bump sibling (newer epoch, older version) records the
+# same way. Quote the entry when the reason carries '#', ': ' or
+# brackets: unquoted, ' #' starts a YAML comment and truncates
+# the reason. Remove entries once the downgrade has landed; an
+# entry naming no downgrade fails config load, and a landed
+# entry left in place re-authorizes the same EVR pair if it
+# recurs.
+# downgrade_overrides:
+#   - foo@devel:foo 1.0-0 over 2.0-0 by tom -- bad upstream release
+#   - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad upstream release
+
 concurrency: 4
 # 0 means unlimited.
 daily_sr_cap: 20

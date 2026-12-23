@@ -2186,6 +2186,10 @@ pub struct Worker<'a> {
     /// under test support, an injected runner in forged-claim
     /// probes. Never the worker's attested step.
     spec_cleaner: &'a dyn SpecCleanerRunner,
+    /// The operator's recorded intentional-downgrade
+    /// decisions from config, for the daemon gate's EVR
+    /// downgrade leg. Empty authorizes nothing.
+    downgrade_overrides: &'a [crate::config::DowngradeOverride],
 }
 
 impl<'a> Worker<'a> {
@@ -2205,6 +2209,7 @@ impl<'a> Worker<'a> {
             spec_cleaner: &crate::test_support::CLEAN_SPEC_CLEANER,
             #[cfg(not(any(test, feature = "test-support")))]
             spec_cleaner: &crate::gates::SYSTEM_SPEC_CLEANER,
+            downgrade_overrides: &[],
         }
     }
 
@@ -2212,6 +2217,18 @@ impl<'a> Worker<'a> {
     /// existing `Worker::new` call sites don't change.
     pub fn with_spec_cleaner_runner(mut self, runner: &'a dyn SpecCleanerRunner) -> Self {
         self.spec_cleaner = runner;
+        self
+    }
+
+    /// Attach the operator's recorded intentional-downgrade
+    /// decisions: a builder, so the existing `Worker::new`
+    /// call sites don't change. Without it no downgrade is
+    /// authorized.
+    pub fn with_downgrade_overrides(
+        mut self,
+        overrides: &'a [crate::config::DowngradeOverride],
+    ) -> Self {
+        self.downgrade_overrides = overrides;
         self
     }
 
@@ -3981,10 +3998,12 @@ impl<'a> Worker<'a> {
                 local: local_snapshot.as_ref(),
                 target: target_snapshot.as_ref(),
                 target_project: gate_target_project.as_deref(),
+                package: Some(&plan.package),
                 changelog,
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
                 sibling_packages: &sibling_packages,
+                downgrade_overrides: self.downgrade_overrides,
             },
             steps.adversarial_audit,
             steps.rpmcrab,
@@ -4044,11 +4063,58 @@ impl<'a> Worker<'a> {
     /// `validate_changelog_snapshots`. The branch entry is the
     /// generated entry, judged on its own by the validator — no
     /// plan-entry match is asked for.
+    #[cfg(test)]
     fn changelog_validate_options() -> ValidateOptions<'static> {
+        Self::changelog_validate_options_allowing(false)
+    }
+
+    /// The changelog options with the downgrade rule allowed:
+    /// only when the operator's recorded override authorizes
+    /// exactly the downgrade these snapshots carry (see
+    /// `downgrade_authorized`), so the changelog leg does not
+    /// refuse a second time what the source leg let through
+    /// on the recorded decision.
+    fn changelog_validate_options_allowing(downgrade_allowed: bool) -> ValidateOptions<'static> {
         ValidateOptions {
             expected_author: Some(CHANGELOG_AUTHOR),
+            downgrade_allowed,
             ..Default::default()
         }
+    }
+
+    /// Whether a recorded override authorizes every proven
+    /// downgrade between these snapshots against
+    /// `target_project`: the shared guard's verdict, so the
+    /// changelog leg and the source leg cannot diverge.
+    fn downgrade_authorized(
+        &self,
+        package: &str,
+        local: &PackageSnapshot,
+        target: Option<&PackageSnapshot>,
+        target_project: Option<&str>,
+    ) -> bool {
+        if self.downgrade_overrides.is_empty() {
+            return false;
+        }
+        let local_pairs = crate::gates::snapshot_pairs(local);
+        let target_pairs = target.map(crate::gates::snapshot_pairs);
+        let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
+            &local_pairs,
+            target_pairs.as_deref(),
+            Some(package),
+            target_project,
+            self.downgrade_overrides,
+        );
+        let version_lower = crate::downgrade_guard::authorized_version_lower(
+            &local_pairs,
+            target_pairs.as_deref(),
+            Some(package),
+            target_project,
+            self.downgrade_overrides,
+        );
+        (!judgement.allowed.is_empty() || !version_lower.is_empty())
+            && judgement.downgrades.is_empty()
+            && judgement.unknowns.is_empty()
     }
 
     /// The CVEs the plan's submission claims to fix, as the
@@ -4151,9 +4217,19 @@ impl<'a> Worker<'a> {
         // movement cannot misbind the stamp, which binds the
         // fix branch tree alone.
         // The base snapshot carries the same names the branch
-        // snapshot read, so a second spec's changelog,
-        // downgrade, and copyright comparisons judge too.
-        let target_names: Vec<String> = local.files.keys().cloned().collect();
+        // snapshot read, plus every spec/changes name standing
+        // on the base itself, so a renamed base spec still
+        // judges instead of reading Unknown forever.
+        let mut target_names: Vec<String> = local.files.keys().cloned().collect();
+        if let Ok(tree) = gateway.gitea_branch_tree(base_owner, repo, base_branch) {
+            for name in tree.files.keys() {
+                if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
+                    && !target_names.contains(name)
+                {
+                    target_names.push(name.clone());
+                }
+            }
+        }
         let target = self.read_gitea_changelog_snapshot(
             gateway,
             base_owner,
@@ -4176,10 +4252,16 @@ impl<'a> Worker<'a> {
             bugs: None,
         };
         let spec_name = format!("{}.spec", plan.package);
+        let release_project = maintenance_release_project(&plan.target);
         let outcome = validate_changelog_snapshots(
             &local,
             target.as_ref(),
-            &Self::changelog_validate_options(),
+            &Self::changelog_validate_options_allowing(self.downgrade_authorized(
+                &plan.package,
+                &local,
+                target.as_ref(),
+                release_project.as_deref(),
+            )),
             Self::planned_spec_version(plan),
             &spec_name,
             &expected,
@@ -4284,9 +4366,21 @@ impl<'a> Worker<'a> {
             ));
         }
         // The target snapshot carries the same names the branch
-        // snapshot read, so a second spec's changelog,
-        // downgrade, and copyright comparisons judge too.
-        let target_names: Vec<String> = local.files.keys().cloned().collect();
+        // snapshot read, plus every spec/changes name standing
+        // in the target package itself, so a renamed target
+        // spec still judges instead of reading Unknown forever.
+        let mut target_names: Vec<String> = local.files.keys().cloned().collect();
+        if let Some((project, package)) = target
+            && let Ok(listing) = gateway.source_files(project, package)
+        {
+            for name in listing.keys() {
+                if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
+                    && !target_names.contains(name)
+                {
+                    target_names.push(name.clone());
+                }
+            }
+        }
         let target_snapshot = match target {
             None => None,
             Some((project, package)) => self.read_changelog_snapshot(
@@ -4315,7 +4409,12 @@ impl<'a> Worker<'a> {
             validate_changelog_snapshots(
                 &local,
                 target_snapshot.as_ref(),
-                &Self::changelog_validate_options(),
+                &Self::changelog_validate_options_allowing(self.downgrade_authorized(
+                    &plan.package,
+                    &local,
+                    target_snapshot.as_ref(),
+                    target.map(|(project, _)| project),
+                )),
                 Self::planned_spec_version(plan),
                 &spec_name,
                 &expected,

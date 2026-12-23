@@ -64,7 +64,7 @@
 //! escalation, or a retry, so the run fails loudly instead of
 //! exiting 0 with the mutation in memory only.
 
-use crate::config::Config;
+use crate::config::{Config, DowngradeOverride};
 use crate::dispatcher::forge_dispatch_key;
 use crate::dry_run::DryRun;
 use crate::error::store_error;
@@ -1358,7 +1358,13 @@ fn file_pending_filing(
     // both legs live before filing: a DUE forward, or a devel
     // already at the entry's upstream version, drops the filing
     // like a moved tree.
-    match stranded_or_landed(queue, gateway, entry, filing_instance) {
+    match stranded_or_landed(
+        queue,
+        gateway,
+        &config.downgrade_overrides,
+        entry,
+        filing_instance,
+    ) {
         Ok(None) => {}
         Ok(Some(reason)) => {
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
@@ -3412,8 +3418,10 @@ fn decide_forward_live(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
     acting_login: &str,
+    downgrade_overrides: &[DowngradeOverride],
 ) -> Result<Option<(ForwardDecision, Request, String)>, GeectlError> {
-    let Some(read) = build_forward_input(gateway, candidate, acting_login)? else {
+    let Some(read) = build_forward_input(gateway, candidate, acting_login, downgrade_overrides)?
+    else {
         return Ok(None);
     };
     let proof = ForwardProof {
@@ -3751,6 +3759,7 @@ fn maintenance_package_parity(
 fn stranded_or_landed(
     queue: &Queue,
     gateway: &dyn ObsGateway,
+    downgrade_overrides: &[DowngradeOverride],
     entry: &QueueEntry,
     filing_instance: Option<&str>,
 ) -> Result<Option<String>, GeectlError> {
@@ -3814,7 +3823,8 @@ fn stranded_or_landed(
         // Undecidable this cycle: the forward evaluation defers
         // it and re-evaluates next cycle; the direct filing is not
         // held on a state nobody can judge.
-        if let Some((decision, _, _)) = decide_forward_live(gateway, &candidate, &acting_login)?
+        if let Some((decision, _, _)) =
+            decide_forward_live(gateway, &candidate, &acting_login, downgrade_overrides)?
             && decision.verdict == ForwardVerdict::Due
         {
             return Ok(Some(format!("a forward for {} is due", entry.package)));
@@ -4483,41 +4493,43 @@ fn evaluate_forward_for_record(
     // The live decision: the same fresh evaluation the direct
     // filings' stranded re-check judges, so both halves read the
     // same state in the same run.
-    let (decision, original, factory_package) =
-        match decide_forward_live(gateway, candidate, &acting_login) {
-            Ok(Some((decision, original, factory_package))) => {
-                (decision, original, factory_package)
+    let (decision, original, factory_package) = match decide_forward_live(
+        gateway,
+        candidate,
+        &acting_login,
+        &config.downgrade_overrides,
+    ) {
+        Ok(Some((decision, original, factory_package))) => (decision, original, factory_package),
+        Ok(None) => {
+            // Undecidable is not a verdict: leave the recorded
+            // verdict untouched and defer the candidate for an hour,
+            // like a failed read — stamping UNKNOWN over a standing
+            // DUE would clear the pipeline gate's stranded-forward
+            // signal for a state nobody judged.
+            let reason = format!(
+                "the forward state for {} could not be judged this cycle",
+                candidate.package
+            );
+            set_submitter_retry(queue, candidate, &reason, dry_run)?;
+            return Ok(ForwardOutcome::Skipped(reason));
+        }
+        Err(err) => {
+            // A failed read is not a verdict: leave the recorded
+            // verdict untouched and defer the candidate for an hour,
+            // so a transient failure cannot wipe a DUE verdict and
+            // clear the pipeline gate's stranded-forward signal. An
+            // authentication failure stops the whole run instead.
+            if is_auth_error(&err) {
+                return Ok(ForwardOutcome::AuthFailed);
             }
-            Ok(None) => {
-                // Undecidable is not a verdict: leave the recorded
-                // verdict untouched and defer the candidate for an hour,
-                // like a failed read — stamping UNKNOWN over a standing
-                // DUE would clear the pipeline gate's stranded-forward
-                // signal for a state nobody judged.
-                let reason = format!(
-                    "the forward state for {} could not be judged this cycle",
-                    candidate.package
-                );
-                set_submitter_retry(queue, candidate, &reason, dry_run)?;
-                return Ok(ForwardOutcome::Skipped(reason));
-            }
-            Err(err) => {
-                // A failed read is not a verdict: leave the recorded
-                // verdict untouched and defer the candidate for an hour,
-                // so a transient failure cannot wipe a DUE verdict and
-                // clear the pipeline gate's stranded-forward signal. An
-                // authentication failure stops the whole run instead.
-                if is_auth_error(&err) {
-                    return Ok(ForwardOutcome::AuthFailed);
-                }
-                let reason = format!(
-                    "cannot read the forward state for {}: {err}",
-                    candidate.package
-                );
-                set_submitter_retry(queue, candidate, &reason, dry_run)?;
-                return Ok(ForwardOutcome::Skipped(reason));
-            }
-        };
+            let reason = format!(
+                "cannot read the forward state for {}: {err}",
+                candidate.package
+            );
+            set_submitter_retry(queue, candidate, &reason, dry_run)?;
+            return Ok(ForwardOutcome::Skipped(reason));
+        }
+    };
     {
         let mut reviews = ReviewQueue::new(queue);
         reviews.record_forward_verdict(
@@ -4877,6 +4889,7 @@ fn build_forward_input(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
     acting_login: &str,
+    downgrade_overrides: &[DowngradeOverride],
 ) -> Result<Option<ForwardRead>, GeectlError> {
     let Some(id_str) = ForgeKind::Obs.strip_handle_prefix(&candidate.reference) else {
         return Ok(None);
@@ -4903,6 +4916,7 @@ fn build_forward_input(
         &candidate.package,
         &factory_package,
         acting_login,
+        downgrade_overrides,
         submitted_not_landed,
         devel_declined,
         candidate.hold,
@@ -4985,6 +4999,7 @@ pub fn forward_input_for_package(
     devel_package: &str,
     package: &str,
     acting_login: &str,
+    downgrade_overrides: &[DowngradeOverride],
 ) -> Result<Option<ForwardInputs>, GeectlError> {
     forward_input_for_project(
         gateway,
@@ -4992,6 +5007,7 @@ pub fn forward_input_for_package(
         devel_package,
         package,
         acting_login,
+        downgrade_overrides,
         false,
         false,
         false,
@@ -5009,6 +5025,7 @@ fn forward_input_for_project(
     devel_package: &str,
     package: &str,
     acting_login: &str,
+    downgrade_overrides: &[DowngradeOverride],
     submitted_not_landed: bool,
     devel_declined: bool,
     fixable_hold: bool,
@@ -5021,7 +5038,7 @@ fn forward_input_for_project(
         Err(err) => return Err(err),
     };
     let link_exception = devel_files.contains_key("_link");
-    let (in_factory, _) = match gateway.source_files(FACTORY_PROJECT, package) {
+    let (in_factory, factory_files) = match gateway.source_files(FACTORY_PROJECT, package) {
         Ok(files) => (true, files),
         Err(err) if err.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
         Err(err) => return Err(err),
@@ -5049,11 +5066,86 @@ fn forward_input_for_project(
         };
         match devel_evr.compare(&factory_evr) {
             Some(std::cmp::Ordering::Greater) => true,
-            Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Less) => false,
+            Some(std::cmp::Ordering::Equal) => false,
+            // A devel EVR older than Factory never forwards —
+            // unless the operator recorded the intentional
+            // downgrade for exactly this package, Factory, and
+            // EVR pair: then the forward is the recorded
+            // decision landing, logged with who and why.
+            Some(std::cmp::Ordering::Less) => {
+                match downgrade_overrides.iter().find(|entry| {
+                    entry.package == package
+                        && entry.target_project == FACTORY_PROJECT
+                        && entry.filed_evr == devel_evr.to_string()
+                        && entry.target_evr == factory_evr.to_string()
+                }) {
+                    Some(entry) => {
+                        eprintln!(
+                            "forward: {package} devel EVR {devel_evr} is older than Factory {factory_evr} — an intentional downgrade authorized by {}: {}",
+                            entry.decided_by, entry.reason
+                        );
+                        true
+                    }
+                    None => false,
+                }
+            }
             None => return Err(unreadable_spec_evr(devel_project, devel_package)),
         }
     } else {
         false
+    };
+    // Every spec judges, not only the stem: a second spec
+    // downgrading devel-vs-Factory refuses the forward the
+    // main spec's verdict would have filed, and an
+    // unjudgeable second comparison defers.
+    let spec_count = |files: &BTreeMap<String, String>| {
+        files
+            .keys()
+            .filter(|name| crate::gates::is_spec_file(name))
+            .count()
+    };
+    let factory_files_older = if factory_files_older
+        && (spec_count(&devel_files) > 1 || spec_count(&factory_files) > 1)
+    {
+        let read_specs = |project: &str,
+                          package: &str,
+                          files: &BTreeMap<String, String>|
+         -> Result<Vec<(String, String)>, GeectlError> {
+            let mut pairs = Vec::new();
+            for name in files.keys().filter(|name| crate::gates::is_spec_file(name)) {
+                pairs.push((
+                    name.clone(),
+                    gateway.source_file(project, package, name, None)?,
+                ));
+            }
+            Ok(pairs)
+        };
+        let devel_specs = read_specs(devel_project, devel_package, &devel_files)?;
+        let factory_specs = read_specs(FACTORY_PROJECT, package, &factory_files)?;
+        let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
+            &devel_specs,
+            Some(&factory_specs),
+            Some(package),
+            Some(FACTORY_PROJECT),
+            downgrade_overrides,
+        );
+        if !judgement.unknowns.is_empty() {
+            return Err(unreadable_spec_evr(devel_project, devel_package));
+        }
+        if judgement.downgrades.is_empty() {
+            for allowed in &judgement.allowed {
+                eprintln!("forward: {allowed}");
+            }
+            true
+        } else {
+            eprintln!(
+                "forward: {package} not forwarded: {}",
+                judgement.downgrades.join("; ")
+            );
+            false
+        }
+    } else {
+        factory_files_older
     };
     // The devel relation: the lookup says which project and
     // package are Factory's devel pair for the package. The full
@@ -5745,12 +5837,40 @@ fn spec_evr_on(
     project: &str,
     package: &str,
 ) -> Result<Option<SpecEvr>, GeectlError> {
-    let text = match gateway.source_file(project, package, &format!("{package}.spec"), None) {
-        Ok(text) => text,
+    // The stem spec first; a renamed spec (file name differs
+    // from the package) is found by listing: the spec whose
+    // Name: is the package, or the only spec standing.
+    // Several specs with none naming the package is
+    // unjudgeable here, never a guess.
+    let stem = format!("{package}.spec");
+    match gateway.source_file(project, package, &stem, None) {
+        Ok(text) => return Ok(parse_spec_evr(&text).ok()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let listing = match gateway.source_files(project, package) {
+        Ok(listing) => listing,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    Ok(parse_spec_evr(&text).ok())
+    let mut candidates = Vec::new();
+    for name in listing
+        .keys()
+        .filter(|name| crate::gates::is_spec_file(name))
+    {
+        let text = gateway.source_file(project, package, name, None)?;
+        candidates.push(text);
+    }
+    let named: Vec<&String> = candidates
+        .iter()
+        .filter(|text| crate::version::parse_spec_name(text).as_deref() == Some(package))
+        .collect();
+    let chosen = match named.as_slice() {
+        [text] => Some(*text),
+        [] if candidates.len() == 1 => candidates.first(),
+        _ => None,
+    };
+    Ok(chosen.and_then(|text| parse_spec_evr(text).ok()))
 }
 
 /// The error for a package whose spec carries no judgeable
@@ -11245,18 +11365,30 @@ mod tests {
         gateway.open_requests_for_package = Ok(vec!["2001".to_string()]);
         gateway.show_request = Ok(open_other);
         gateway.search_requests = Ok(vec![declined_other]);
-        let inputs =
-            forward_input_for_package(&gateway, "devel:languages:python", "bar", "foo", "alice")
-                .expect("forward input")
-                .expect("judgeable");
+        let inputs = forward_input_for_package(
+            &gateway,
+            "devel:languages:python",
+            "bar",
+            "foo",
+            "alice",
+            &[],
+        )
+        .expect("forward input")
+        .expect("judgeable");
         assert!(matches!(inputs.forward.forward, ForwardState::None));
         // Bar itself still reads open on the same requests, with
         // no declined page in play.
         gateway.search_requests = Ok(Vec::new());
-        let inputs =
-            forward_input_for_package(&gateway, "devel:languages:python", "bar", "bar", "alice")
-                .expect("forward input")
-                .expect("judgeable");
+        let inputs = forward_input_for_package(
+            &gateway,
+            "devel:languages:python",
+            "bar",
+            "bar",
+            "alice",
+            &[],
+        )
+        .expect("forward input")
+        .expect("judgeable");
         assert!(matches!(inputs.forward.forward, ForwardState::OpenOwn));
     }
 
@@ -11341,9 +11473,15 @@ mod tests {
         ]);
         gateway.source_revision_carries_current =
             Err(GeectlError::new(ErrorKind::ServerError, "boom"));
-        let err =
-            forward_input_for_package(&gateway, "devel:languages:python", "foo", "foo", "alice")
-                .expect_err("carries failure is an error");
+        let err = forward_input_for_package(
+            &gateway,
+            "devel:languages:python",
+            "foo",
+            "foo",
+            "alice",
+            &[],
+        )
+        .expect_err("carries failure is an error");
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
@@ -11873,10 +12011,16 @@ mod tests {
             "foo".to_string(),
             ("devel:languages:python".to_string(), "bar".to_string()),
         );
-        let stale =
-            forward_input_for_package(&gateway, "devel:languages:python", "bar", "bar", "alice")
-                .unwrap()
-                .unwrap();
+        let stale = forward_input_for_package(
+            &gateway,
+            "devel:languages:python",
+            "bar",
+            "bar",
+            "alice",
+            &[],
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             crate::forward::decide_forward(&stale.forward),
             ForwardVerdict::NewInFactory
@@ -11938,10 +12082,16 @@ mod tests {
             ("devel:languages:python".to_string(), "bar".to_string()),
         );
         gateway.factory_packages_for_devel = Ok(vec!["foo".to_string()]);
-        let stale =
-            forward_input_for_package(&gateway, "devel:languages:python", "bar", "bar", "alice")
-                .unwrap()
-                .unwrap();
+        let stale = forward_input_for_package(
+            &gateway,
+            "devel:languages:python",
+            "bar",
+            "bar",
+            "alice",
+            &[],
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             crate::forward::decide_forward(&stale.forward),
             ForwardVerdict::NewInFactory
@@ -19734,6 +19884,56 @@ mod tests {
         )
         .expect("submitter run");
         assert_eq!(report.forwards_filed, 0, "{report:?}");
+    }
+
+    #[test]
+    fn forward_recorded_override_files_intentional_downgrade() {
+        // The epoch-drop case with the operator's recorded
+        // decision naming exactly this package, Factory, and
+        // EVR pair: the forward files. Without the entry it
+        // never files (the test above).
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nEpoch: 1\nVersion: 1.9\nRelease: 0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\nRelease: 0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let mut cfg = config(Some(10));
+        cfg.downgrade_overrides = vec![DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            filed_evr: "2.0-0".to_string(),
+            target_evr: "1:1.9-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "coordinated epoch removal".to_string(),
+        }];
+        let report = run_submitter(&mut queue, &gateway, &cfg, Some("default"), &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.forwards_filed, 1, "{report:?}");
     }
 
     #[test]

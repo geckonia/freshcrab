@@ -27,11 +27,17 @@
 //! on an epoch+version tie) is Unknown, never a pass. No
 //! base at all is a first submission: skipped, recorded,
 //! never silently passed. An intentional downgrade has no
-//! silent path here: it surfaces as a downgrade verdict for
-//! an explicit human decision.
+//! silent path here: it surfaces as a downgrade verdict
+//! unless the operator recorded the decision as a
+//! `downgrade_overrides:` config entry naming exactly this
+//! package, target project, and EVR pair (see
+//! [`crate::config::DowngradeOverride`]) — then it is an
+//! allowed verdict naming who decided and why, never a
+//! silent pass.
 
+use crate::config::DowngradeOverride;
 use crate::gates::is_spec_file;
-use crate::version::{parse_spec_evr, parse_spec_name};
+use crate::version::{compare_versions, parse_spec_evr, parse_spec_name};
 use std::cmp::Ordering;
 
 /// One guard judgement: downgrade findings and unjudgeable
@@ -42,6 +48,10 @@ use std::cmp::Ordering;
 pub struct DowngradeJudgement {
     pub downgrades: Vec<String>,
     pub unknowns: Vec<String>,
+    /// Downgrades an operator override authorized, each
+    /// naming the decision: recorded, never silent, and not
+    /// a refusal.
+    pub allowed: Vec<String>,
     pub skipped: Option<String>,
 }
 
@@ -52,13 +62,31 @@ impl DowngradeJudgement {
     }
 }
 
-/// Judge the submitted specs against the base specs. Both
-/// sides are `(file name, spec text)` pairs; non-spec files
-/// are ignored. `base` is `None` only when the target
-/// carries no package yet (a first submission).
+/// Judge the submitted specs against the base specs with no
+/// downgrade authorized: every proven downgrade refuses.
+#[cfg(test)]
 pub fn judge_evr_downgrade(
     new_files: &[(String, String)],
     base_files: Option<&[(String, String)]>,
+) -> DowngradeJudgement {
+    judge_evr_downgrade_with_overrides(new_files, base_files, None, None, &[])
+}
+
+/// Judge the submitted specs against the base specs. Both
+/// sides are `(file name, spec text)` pairs; non-spec files
+/// are ignored. `base` is `None` only when the target
+/// carries no package yet (a first submission). A proven
+/// downgrade is allowed only when an override names exactly
+/// the OBS `package` (not the spec `Name:`, which may differ
+/// from the package), `target_project`, and both EVRs as
+/// spelled here; with no package or no target project named
+/// no override can match, so the downgrade refuses.
+pub fn judge_evr_downgrade_with_overrides(
+    new_files: &[(String, String)],
+    base_files: Option<&[(String, String)]>,
+    package: Option<&str>,
+    target_project: Option<&str>,
+    overrides: &[DowngradeOverride],
 ) -> DowngradeJudgement {
     let Some(base_files) = base_files else {
         return DowngradeJudgement {
@@ -183,16 +211,36 @@ pub fn judge_evr_downgrade(
             }
         };
         match filed.compare(&current) {
-            Some(Ordering::Less) => judgement.downgrades.push(format!(
-                "{new_file}: filed EVR {filed} is older than {current} in the target — a downgrade; an intentional downgrade needs an explicit human decision, never a silent pass"
-            )),
+            Some(Ordering::Less) => {
+                // The recorded human decision, when one names
+                // exactly this package, target, and EVR pair.
+                // Anything less exact refuses: the override
+                // authorizes that one downgrade, no other.
+                let authorized = target_project.zip(package).and_then(|(target, package)| {
+                    overrides.iter().find(|entry| {
+                        entry.package == package
+                            && entry.target_project == target
+                            && entry.filed_evr == filed.to_string()
+                            && entry.target_evr == current.to_string()
+                    })
+                });
+                match authorized {
+                    Some(entry) => judgement.allowed.push(format!(
+                        "{new_file}: filed EVR {filed} is older than {current} in {} — an intentional downgrade authorized by {}: {}",
+                        entry.target_project, entry.decided_by, entry.reason
+                    )),
+                    None => judgement.downgrades.push(format!(
+                        "{new_file}: filed EVR {filed} is older than {current} in the target — a downgrade; an intentional downgrade needs a recorded downgrade_overrides config entry naming this package, target, and EVR pair, never a silent pass"
+                    )),
+                }
+            }
             Some(Ordering::Equal | Ordering::Greater) => {}
             None => {
                 let side = match (&filed.release, &current.release) {
                     (
                         crate::version::SpecRelease::Concrete(_),
                         crate::version::SpecRelease::Concrete(_),
-                    ) => unreachable!("a tied comparison with both releases decides"),
+                    ) => "both sides",
                     (crate::version::SpecRelease::Concrete(_), _) => "the target side",
                     (_, crate::version::SpecRelease::Concrete(_)) => "the filed side",
                     _ => "both sides",
@@ -246,6 +294,109 @@ pub fn judge_evr_downgrade(
     judgement
 }
 
+/// The epoch-bump sibling of an authorized downgrade: filed
+/// EVR newer by epoch while the version goes backwards. The
+/// guard passes it (EVR order), but the version-only registry
+/// and changelog rules refuse it, so the same recorded entry
+/// authorizes those legs. Returns one message per spec whose
+/// version is lower and whose exact EVR pair an entry names
+/// for this package and target; empty authorizes nothing.
+pub fn authorized_version_lower(
+    new_files: &[(String, String)],
+    base_files: Option<&[(String, String)]>,
+    package: Option<&str>,
+    target_project: Option<&str>,
+    overrides: &[DowngradeOverride],
+) -> Vec<String> {
+    let (Some(base_files), Some(package), Some(target)) = (base_files, package, target_project)
+    else {
+        return Vec::new();
+    };
+    let mut messages = Vec::new();
+    for (new_file, new_text) in new_files.iter().filter(|(name, _)| is_spec_file(name)) {
+        // File name first, then Name: tag, like the guard.
+        let base_text = base_files
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(new_file))
+            .or_else(|| {
+                let name = parse_spec_name(new_text)?;
+                base_files
+                    .iter()
+                    .find(|(_, text)| parse_spec_name(text).as_deref() == Some(name.as_str()))
+            })
+            .map(|(_, text)| text);
+        let Some(base_text) = base_text else {
+            continue;
+        };
+        let (Ok(filed), Ok(current)) = (parse_spec_evr(new_text), parse_spec_evr(base_text)) else {
+            continue;
+        };
+        // Only the epoch-bump sibling: a plain downgrade is
+        // the guard's allowed verdict, never this one.
+        if filed.epoch <= current.epoch
+            || compare_versions(&filed.version, &current.version) != Ordering::Less
+        {
+            continue;
+        }
+        if let Some(entry) = overrides.iter().find(|entry| {
+            entry.package == package
+                && entry.target_project == target
+                && entry.filed_evr == filed.to_string()
+                && entry.target_evr == current.to_string()
+        }) {
+            messages.push(format!(
+                "{new_file}: filed version {} is older than {} in {} under a newer epoch — authorized by {}: {}",
+                filed.version, current.version, entry.target_project, entry.decided_by, entry.reason
+            ));
+        }
+    }
+    messages
+}
+
+/// The filing-force decision over already-read spec pairs:
+/// `Some(message)` only when a recorded entry authorizes
+/// every proven downgrade (or epoch-bump sibling) and
+/// nothing is unjudgeable. Pure, so the gateway wiring and
+/// its test judge the same decision.
+pub fn filing_force_authorized(
+    new_files: &[(String, String)],
+    base_files: &[(String, String)],
+    package: &str,
+    target_project: &str,
+    overrides: &[DowngradeOverride],
+) -> Option<String> {
+    let judgement = judge_evr_downgrade_with_overrides(
+        new_files,
+        Some(base_files),
+        Some(package),
+        Some(target_project),
+        overrides,
+    );
+    let version_lower = authorized_version_lower(
+        new_files,
+        Some(base_files),
+        Some(package),
+        Some(target_project),
+        overrides,
+    );
+    if (!judgement.allowed.is_empty() || !version_lower.is_empty())
+        && judgement.downgrades.is_empty()
+        && judgement.unknowns.is_empty()
+    {
+        Some(
+            judgement
+                .allowed
+                .iter()
+                .chain(version_lower.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +447,19 @@ mod tests {
             ),
             (
                 spec("foo", None, "2.0", Some("<CI_CNT>.<B_CNT>")),
+                spec("foo", None, "2.0", Some("<CI_CNT>.<B_CNT>")),
+            ),
+            // One-sided build-counter spelling against a
+            // concrete release on an epoch+version tie: the
+            // placeholder is OBS-assigned at build time, not a
+            // release value, so a same-version resubmission is
+            // not a downgrade and not unjudgeable.
+            (
+                spec("foo", None, "2.0", Some("<CI_CNT>.<B_CNT>")),
+                spec("foo", None, "2.0", Some("0")),
+            ),
+            (
+                spec("foo", None, "2.0", Some("150600.3.1")),
                 spec("foo", None, "2.0", Some("<CI_CNT>.<B_CNT>")),
             ),
         ] {
@@ -359,9 +523,10 @@ mod tests {
                 spec("foo", None, "2.0", None),
                 spec("foo", None, "2.0", Some("0")),
             ),
-            // Tied epoch+version, build-counter release.
+            // Tied epoch+version, a malformed release that is
+            // not the build-counter placeholder.
             (
-                spec("foo", None, "2.0", Some("<CI_CNT>.<B_CNT>")),
+                spec("foo", None, "2.0", Some("%(echo 1)")),
                 spec("foo", None, "2.0", Some("0")),
             ),
             // Guarded version: the branch is not picked.
@@ -500,6 +665,197 @@ mod tests {
         ];
         let judgement = judge_evr_downgrade(&new, Some(&base));
         assert!(judgement.is_pass(), "{judgement:?}");
+    }
+
+    #[test]
+    fn recorded_override_allows_exactly_the_named_downgrade() {
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        let new = pair("foo.spec", spec("foo", None, "1.0", Some("0")));
+        let base = pair("foo.spec", spec("foo", None, "2.0", Some("0")));
+        let allowed = judge_evr_downgrade_with_overrides(
+            &new,
+            Some(&base),
+            Some("foo"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        );
+        assert!(allowed.downgrades.is_empty(), "{allowed:?}");
+        assert!(allowed.unknowns.is_empty(), "{allowed:?}");
+        assert_eq!(allowed.allowed.len(), 1, "{allowed:?}");
+        assert!(
+            allowed.allowed[0].contains("authorized by tom"),
+            "{allowed:?}"
+        );
+        assert!(
+            allowed.allowed[0].contains("bad upstream release"),
+            "{allowed:?}"
+        );
+        // Anything less exact refuses: another target, no
+        // target named, another filed EVR, another package.
+        for (target, overrides) in [
+            (Some("devel:foo"), std::slice::from_ref(&entry)),
+            (None, std::slice::from_ref(&entry)),
+        ] {
+            let judgement = judge_evr_downgrade_with_overrides(
+                &new,
+                Some(&base),
+                Some("foo"),
+                target,
+                overrides,
+            );
+            assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+            assert!(judgement.allowed.is_empty(), "{judgement:?}");
+        }
+        let other_filed = pair("foo.spec", spec("foo", None, "0.9", Some("0")));
+        let judgement = judge_evr_downgrade_with_overrides(
+            &other_filed,
+            Some(&base),
+            Some("foo"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+        let renamed = pair("bar.spec", spec("bar", None, "1.0", Some("0")));
+        let bar_base = pair("bar.spec", spec("bar", None, "2.0", Some("0")));
+        let judgement = judge_evr_downgrade_with_overrides(
+            &renamed,
+            Some(&bar_base),
+            Some("bar"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+        // An override never rescues an unjudgeable comparison.
+        let unjudgeable = pair("foo.spec", "Name: foo\nRelease: 0\n".to_string());
+        let judgement = judge_evr_downgrade_with_overrides(
+            &unjudgeable,
+            Some(&base),
+            Some("foo"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
+        assert!(judgement.allowed.is_empty(), "{judgement:?}");
+    }
+
+    #[test]
+    fn override_binds_obs_package_not_spec_name_and_epoch_bump() {
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        // A renamed spec still matches on the OBS package;
+        // the spec Name: alone authorizes nothing.
+        let new = pair("foo.spec", spec("foo-rename", None, "1.0", Some("0")));
+        let base = pair("foo.spec", spec("foo-rename", None, "2.0", Some("0")));
+        let judgement = judge_evr_downgrade_with_overrides(
+            &new,
+            Some(&base),
+            Some("foo"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(judgement.allowed.len(), 1, "{judgement:?}");
+        let judgement = judge_evr_downgrade_with_overrides(
+            &new,
+            Some(&base),
+            Some("foo-rename"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(judgement.downgrades.len(), 1, "{judgement:?}");
+        // The epoch-bump sibling: EVR newer, version older.
+        let bumped = pair("foo.spec", spec("foo", Some("1"), "1.0", Some("0")));
+        let base = pair("foo.spec", spec("foo", None, "2.0", Some("0")));
+        let mut bump_entry = entry.clone();
+        bump_entry.filed_evr = "1:1.0-0".to_string();
+        let messages = authorized_version_lower(
+            &bumped,
+            Some(&base),
+            Some("foo"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&bump_entry),
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            authorized_version_lower(
+                &bumped,
+                Some(&base),
+                Some("foo"),
+                Some("devel:foo"),
+                std::slice::from_ref(&bump_entry),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn filing_force_decision_is_exact() {
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "devel:foo".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        let new = pair("foo.spec", spec("foo", None, "1.0", Some("0")));
+        let base = pair("foo.spec", spec("foo", None, "2.0", Some("0")));
+        assert!(
+            filing_force_authorized(
+                &new,
+                &base,
+                "foo",
+                "devel:foo",
+                std::slice::from_ref(&entry),
+            )
+            .is_some()
+        );
+        // Wrong target, wrong package, no entry: no force.
+        for (package, target, overrides) in [
+            ("foo", "openSUSE:Factory", std::slice::from_ref(&entry)),
+            ("bar", "devel:foo", std::slice::from_ref(&entry)),
+            ("foo", "devel:foo", &[][..]),
+        ] {
+            assert!(filing_force_authorized(&new, &base, package, target, overrides).is_none());
+        }
+        // A plain downgrade never reads as epoch-bump.
+        assert!(
+            authorized_version_lower(
+                &new,
+                Some(&base),
+                Some("foo"),
+                Some("devel:foo"),
+                std::slice::from_ref(&entry),
+            )
+            .is_empty()
+        );
+        // Renamed spec file epoch-bump matches by Name:.
+        let bumped = pair("bar.spec", spec("foo", Some("1"), "1.0", Some("0")));
+        let mut bump_entry = entry.clone();
+        bump_entry.filed_evr = "1:1.0-0".to_string();
+        assert_eq!(
+            authorized_version_lower(
+                &bumped,
+                Some(&base),
+                Some("foo"),
+                Some("devel:foo"),
+                std::slice::from_ref(&bump_entry),
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]

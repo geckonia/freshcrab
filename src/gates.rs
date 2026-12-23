@@ -94,7 +94,8 @@
 //! tree and base, the route has no proof and reads NotReady — the
 //! gate stamp alone never authorizes a filing.
 
-use crate::downgrade_guard::judge_evr_downgrade;
+use crate::config::DowngradeOverride;
+use crate::downgrade_guard::judge_evr_downgrade_with_overrides;
 use crate::dry_run::DryRun;
 use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
@@ -689,7 +690,7 @@ fn fail_outcome(report: &ValidationReport, skipped: &[&str]) -> CheckOutcome {
 }
 
 /// A snapshot's files as the registry validator's pairs.
-fn snapshot_pairs(snapshot: &PackageSnapshot) -> Vec<(String, String)> {
+pub(crate) fn snapshot_pairs(snapshot: &PackageSnapshot) -> Vec<(String, String)> {
     snapshot
         .files
         .iter()
@@ -854,6 +855,9 @@ pub struct DaemonGateEvidence<'a> {
     /// reads Unknown rather than stamping a proven Pass over
     /// an unnamed comparison.
     pub target_project: Option<&'a str>,
+    /// The OBS package the filing names: the identity a
+    /// downgrade override binds (the spec `Name:` may differ).
+    pub package: Option<&'a str>,
     /// The daemon-run changelog validation outcome.
     pub changelog: CheckOutcome,
     /// The daemon-read OBS build-state outcome
@@ -873,6 +877,12 @@ pub struct DaemonGateEvidence<'a> {
     /// siblings. Empty for the single-package filings the
     /// payload builders construct.
     pub sibling_packages: &'a [String],
+    /// The operator's recorded intentional-downgrade
+    /// decisions from config: a proven downgrade one of them
+    /// names exactly (package, target project, EVR pair) is
+    /// allowed and logged with its decision, never silent.
+    /// Empty authorizes nothing.
+    pub downgrade_overrides: &'a [DowngradeOverride],
 }
 
 /// The plain name a service-generated listing entry carries in
@@ -1035,7 +1045,16 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     // never ran either).
     let local_pairs = snapshot_pairs(local);
     let target_pairs = evidence.target.map(snapshot_pairs);
-    let downgrade = judge_evr_downgrade(&local_pairs, target_pairs.as_deref());
+    let downgrade = judge_evr_downgrade_with_overrides(
+        &local_pairs,
+        target_pairs.as_deref(),
+        evidence.package,
+        evidence.target_project,
+        evidence.downgrade_overrides,
+    );
+    for allowed in &downgrade.allowed {
+        eprintln!("source validator: {allowed}");
+    }
     let mut pairs: Vec<(String, String)> = findings
         .iter()
         .filter(|finding| finding.severity == Severity::Error)
@@ -1798,10 +1817,12 @@ mod tests {
             // judge another base override `target`.
             target: local,
             target_project: Some("openSUSE:Factory"),
+            package: Some("foo"),
             changelog: CheckOutcome::Pass,
             build,
             spec_cleaner,
             sibling_packages: &[],
+            downgrade_overrides: &[],
         }
     }
 
@@ -2486,7 +2507,10 @@ mod tests {
         // target kind: a Factory version downgrade, an epoch
         // drop under a newer version, and a release drop under
         // the same version are all downgrades. A malformed
-        // release is unjudged: Unknown, never Pass.
+        // release is unjudged: Unknown, never Pass. The
+        // build-counter placeholder against a concrete
+        // release on a version tie passes: it is OBS-assigned
+        // at build time, not a release value.
         let listing = BTreeMap::from([
             ("foo.spec".to_string(), "a".repeat(32)),
             ("foo.changes".to_string(), "b".repeat(32)),
@@ -2524,7 +2548,7 @@ mod tests {
             ),
             (
                 "openSUSE:Factory",
-                spec("", "2.0", "<CI_CNT>.<B_CNT>"),
+                spec("", "2.0", "%(echo 1)"),
                 spec("", "2.0", "0"),
                 false,
             ),
@@ -2552,6 +2576,44 @@ mod tests {
                 );
             }
         }
+        // The one-sided build-counter placeholder on a
+        // version tie is the normal same-version resubmission:
+        // Pass, not Unknown noise.
+        let local = snapshot(spec("", "2.0", "<CI_CNT>.<B_CNT>"));
+        let target = snapshot(spec("", "2.0", "0"));
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target = Some(&target);
+        evidence.target_project = Some("openSUSE:Factory");
+        assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+        // A proven downgrade with a recorded override naming
+        // exactly this package, target, and EVR pair passes;
+        // the same downgrade with no override fails (the
+        // first loop case).
+        let local = snapshot(spec("", "1.0", "0"));
+        let target = snapshot(spec("", "2.0", "0"));
+        let overrides = [DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        }];
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target = Some(&target);
+        evidence.target_project = Some("openSUSE:Factory");
+        evidence.downgrade_overrides = &overrides;
+        assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
     }
 
     #[test]

@@ -1069,12 +1069,30 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   release deciding only an epoch+version tie (there a one-sided
   missing or malformed release reads UNKNOWN, never a pass; the
   same absence or literal build-counter spelling on both sides
-  ties; a macro-carrying spelling never ties). The
+  ties, and the build-counter placeholder against a concrete
+  release ties — it is OBS-assigned at build time, not a
+  release value; a macro-carrying spelling never ties). The
   Gitea arm names the Leap release project against the pool
   base snapshot, and no target named reads UNKNOWN in the
   source leg, never a proven Pass over an unjudged downgrade.
   An intentional downgrade has no silent path: it fails the
-  leg for an explicit human decision.
+  leg unless the operator recorded the decision as a
+  `downgrade_overrides:` config entry naming exactly the
+  package, target project, and EVR pair, with who decided and
+  why. Each leg judges against its own target — the gate
+  against the devel project, review grading against the SR
+  target, the devel-to-Factory forward against
+  `openSUSE:Factory` — so the operator records one entry per
+  leg target the downgrade crosses; the package named is the
+  OBS package that leg files under (plan package at the
+  gate/changelog, SR target package in grading/filing,
+  Factory package in the forward), not the spec `Name:`. The epoch-bump sibling
+  (newer epoch, older version) records the same way. A filing
+  the entry authorizes runs the geectl registry forced for
+  that one filing, so the filing-time version-only validator
+  does not refuse what the gate allowed; the decision is
+  logged at the gate, at filing, and in the forward
+  evaluation, and recorded as a skip in review grading.
   The spec-cleaner exec runs only the pinned image symlink
   (off-image, with the symlink absent, the leg reads UNKNOWN,
   never an unpinned tool resolved through PATH) with a
