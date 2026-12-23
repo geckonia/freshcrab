@@ -1607,24 +1607,10 @@ pub struct DispatchIntent {
     /// derive from it, so the orphan is findable from the
     /// intent alone.
     pub run_id: String,
-    /// The backend the dispatch selected for this run: which
-    /// spawn the intent may orphan. An `opencode` intent may
-    /// have the derived container even with no recorded
-    /// container identity, so its resolution stops that
-    /// container; a handover (`muse`/`external`) intent or a
-    /// no-spawn dispatch (`None`: the dry-run fallback
-    /// executor, which spawns nothing) has no container to
-    /// stop, and its resolution is the handover revoke alone
-    /// — a deployment without podman (the shipped image, a
-    /// handover-only daemon) must not park every intent on a
-    /// container that cannot exist. Records written before
-    /// the field existed load as `opencode` (the serde
-    /// default): their backend is unknown, so resolution
-    /// stays fail-closed on the derived container. `None`
-    /// serializes as an explicit null, never skipped, so a
-    /// recorded no-spawn intent never reloads as legacy.
-    #[serde(default = "legacy_dispatch_intent_backend")]
-    pub backend: Option<crate::config::AgentBackend>,
+    /// The backend evidence for this run: which spawn the
+    /// intent may orphan (see [`IntentBackend`]).
+    #[serde(default)]
+    pub backend: IntentBackend,
     /// When the intent was recorded (epoch seconds, like
     /// `updated_at`): triage reads the orphan's age from it.
     pub recorded_at: String,
@@ -1672,46 +1658,144 @@ pub struct DispatchIntent {
     pub mode: Option<crate::live_gate::LiveGate>,
 }
 
-/// The backend a dispatch-intent record written before the
-/// field existed loads as: unknown, so `opencode` — the
-/// container-bearing reading, fail-closed like a legacy
-/// spawn record.
-fn legacy_dispatch_intent_backend() -> Option<crate::config::AgentBackend> {
-    Some(crate::config::AgentBackend::Opencode)
+/// The backend evidence a dispatch intent carries. Missing
+/// evidence is its own state, never an invented container
+/// backend: an `Unknown` intent (a record written before
+/// the field existed, or a cancelling run parked with no
+/// spawn beside it) resolves fail-closed — container stop
+/// and handover revoke both — but a same-run union with
+/// known evidence preserves the known backend instead of
+/// letting the unknown half win as `opencode`. A named
+/// `opencode`/`auto` intent may have the derived container
+/// even with no recorded identity, so its resolution stops
+/// that container; a handover (`muse`/`external`) intent or
+/// a no-spawn dispatch (the dry-run fallback executor,
+/// which spawns nothing) has no container to stop, and its
+/// resolution is the handover revoke alone — a deployment
+/// without podman (the shipped image, a handover-only
+/// daemon) must not park every intent on a container that
+/// cannot exist. `NoSpawn` serializes as an explicit null,
+/// never skipped, so a recorded no-spawn intent never
+/// reloads as legacy unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IntentBackend {
+    #[default]
+    Unknown,
+    NoSpawn,
+    Named(crate::config::AgentBackend),
 }
 
-/// The backend union of two same-run records: a
-/// container-bearing backend dominates (either half may
-/// have the derived container), `opencode` over `auto`
-/// as the more specific bearing reading, a named
-/// handover backend fills a no-spawn half, and two
-/// handover halves keep the standing one — neither names
-/// a container, so the choice cannot drop a stop target.
-fn union_intent_backend(
-    standing: Option<crate::config::AgentBackend>,
-    other: Option<crate::config::AgentBackend>,
-) -> Option<crate::config::AgentBackend> {
+impl IntentBackend {
+    pub fn from_selected(backend: Option<crate::config::AgentBackend>) -> Self {
+        match backend {
+            Some(backend) => IntentBackend::Named(backend),
+            None => IntentBackend::NoSpawn,
+        }
+    }
+
+    /// Whether this evidence may name a live container only
+    /// a container stop can resolve: a container-bearing
+    /// named backend, or unknown evidence (fail-closed).
+    pub fn container_bearing(self) -> bool {
+        match self {
+            IntentBackend::Unknown => true,
+            IntentBackend::NoSpawn => false,
+            IntentBackend::Named(backend) => backend.container_bearing(),
+        }
+    }
+
+    /// The status spelling: the named backend, `unknown`
+    /// for missing evidence, `None` for a no-spawn run.
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            IntentBackend::Unknown => Some("unknown"),
+            IntentBackend::NoSpawn => None,
+            IntentBackend::Named(backend) => Some(backend.as_str()),
+        }
+    }
+
+    /// The backend a synthesized resolution spawn carries:
+    /// the named backend, the non-container reading for a
+    /// no-spawn run, and the container-bearing reading for
+    /// unknown evidence so the kill pass checks both.
+    pub fn resolution_backend(self) -> crate::config::AgentBackend {
+        match self {
+            IntentBackend::Unknown => crate::config::AgentBackend::Opencode,
+            IntentBackend::NoSpawn => crate::config::AgentBackend::Muse,
+            IntentBackend::Named(backend) => backend,
+        }
+    }
+}
+
+impl Serialize for IntentBackend {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            IntentBackend::Unknown => serializer.serialize_str("unknown"),
+            IntentBackend::NoSpawn => serializer.serialize_none(),
+            IntentBackend::Named(backend) => backend.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for IntentBackend {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // An unrecognized backend string (newer build,
+        // corruption) is unknown evidence, never a load
+        // failure and never a named backend.
+        Ok(
+            match Option::<String>::deserialize(deserializer)?.as_deref() {
+                None => IntentBackend::NoSpawn,
+                Some("opencode") => IntentBackend::Named(crate::config::AgentBackend::Opencode),
+                Some("muse") => IntentBackend::Named(crate::config::AgentBackend::Muse),
+                Some("external") => IntentBackend::Named(crate::config::AgentBackend::External),
+                Some("auto") => IntentBackend::Named(crate::config::AgentBackend::Auto),
+                Some(_) => IntentBackend::Unknown,
+            },
+        )
+    }
+}
+
+/// The backend union of two same-run records: known
+/// evidence always wins over unknown (missing evidence
+/// invents nothing beside a known handover run); between
+/// named backends a container-bearing one dominates
+/// (either half may have the derived container),
+/// `opencode` over `auto` as the more specific bearing
+/// reading, a named backend fills a no-spawn half, and
+/// two handover halves keep the standing one — neither
+/// names a container, so the choice cannot drop a stop
+/// target.
+fn union_intent_backend(standing: IntentBackend, other: IntentBackend) -> IntentBackend {
     use crate::config::AgentBackend;
     match (standing, other) {
-        (Some(AgentBackend::Opencode), _) | (_, Some(AgentBackend::Opencode)) => {
-            Some(AgentBackend::Opencode)
+        (IntentBackend::Unknown, known) => known,
+        (known, IntentBackend::Unknown) => known,
+        (IntentBackend::NoSpawn, named) => named,
+        (named, IntentBackend::NoSpawn) => named,
+        (IntentBackend::Named(AgentBackend::Opencode), _)
+        | (_, IntentBackend::Named(AgentBackend::Opencode)) => {
+            IntentBackend::Named(AgentBackend::Opencode)
         }
-        (Some(backend), _) if backend.container_bearing() => Some(backend),
-        (_, Some(backend)) if backend.container_bearing() => Some(backend),
-        (Some(backend), _) => Some(backend),
-        (None, backend) => backend,
+        (IntentBackend::Named(backend), _) if backend.container_bearing() => {
+            IntentBackend::Named(backend)
+        }
+        (_, IntentBackend::Named(backend)) if backend.container_bearing() => {
+            IntentBackend::Named(backend)
+        }
+        (standing, _) => standing,
     }
 }
 
 impl DispatchIntent {
-    /// A dispatch intent with no backend named: the
-    /// container-bearing reading (`opencode`), fail-closed
-    /// like a legacy record. The dispatcher records the
-    /// selected backend through `with_backend` instead.
+    /// A dispatch intent with no backend evidence yet:
+    /// `Unknown`, fail-closed at resolution and losing to
+    /// any known evidence in a same-run union. The
+    /// dispatcher records the selected backend through
+    /// `with_backend` instead.
     pub fn new(run_id: &str, recorded_at: &str) -> Self {
         DispatchIntent {
             run_id: run_id.to_string(),
-            backend: Some(crate::config::AgentBackend::Opencode),
+            backend: IntentBackend::Unknown,
             recorded_at: recorded_at.to_string(),
             container_id: None,
             container_name: None,
@@ -1733,7 +1817,7 @@ impl DispatchIntent {
     /// (see the `backend` field): the resolution authority
     /// stops a container only for a run that may have one.
     pub fn with_backend(mut self, backend: Option<crate::config::AgentBackend>) -> Self {
-        self.backend = backend;
+        self.backend = IntentBackend::from_selected(backend);
         self
     }
 
@@ -1782,7 +1866,7 @@ impl DispatchIntent {
     pub fn from_spawn(spawn: &SpawnRecord) -> Self {
         let mut intent = DispatchIntent {
             run_id: spawn.run_id.clone(),
-            backend: Some(spawn.backend),
+            backend: IntentBackend::Named(spawn.backend),
             recorded_at: spawn.started_at.clone(),
             container_id: spawn.container_id.clone(),
             container_name: spawn.container_name.clone(),
@@ -1818,7 +1902,7 @@ impl DispatchIntent {
             self.extra_container_targets
                 .push(derived_container_marker(&self.run_id));
         }
-        self.backend = union_intent_backend(self.backend, Some(spawn.backend));
+        self.backend = union_intent_backend(self.backend, IntentBackend::Named(spawn.backend));
         self.mode = crate::live_gate::LiveGate::union(self.mode, spawn.mode);
     }
 
@@ -1831,8 +1915,7 @@ impl DispatchIntent {
     /// no-spawn intent with no recorded container identity
     /// resolves by revoke alone.
     pub fn container_bearing(&self) -> bool {
-        self.backend
-            .is_some_and(|backend| backend.container_bearing())
+        self.backend.container_bearing()
             || self
                 .container_id
                 .as_deref()
@@ -2305,9 +2388,7 @@ impl SpawnRecord {
         // marker keeps the union container-bearing, like
         // the spawn-side union, so no single-identity
         // resolver clears the pair beside it.
-        if intent
-            .backend
-            .is_some_and(|backend| backend.container_bearing())
+        if matches!(intent.backend, IntentBackend::Named(backend) if backend.container_bearing())
             && !self.container_bearing()
         {
             self.extra_container_targets
@@ -4452,6 +4533,26 @@ impl std::fmt::Display for QueueError {
 
 impl std::error::Error for QueueError {}
 
+/// The outcome of taking a spawn record: taken whole, no
+/// spawn stood, or a broker operation is still in flight
+/// past the quiesce bound — a deferral, not an error: the
+/// spawn stands, and loop callers (collect, reclaim) skip
+/// the entry and route the rest instead of aborting the
+/// cycle for unrelated entries.
+#[derive(Debug)]
+pub(crate) enum SpawnTake {
+    Taken(Box<SpawnRecord>, Option<String>),
+    Absent,
+    BrokerBusy(String),
+}
+
+/// The `clear_spawn_for` outcome with the same deferral.
+#[derive(Debug)]
+pub(crate) enum SpawnClear {
+    Cleared(Option<String>),
+    BrokerBusy(String),
+}
+
 /// The outcome of a guarded save (`save_if_unmodified`): the write landed,
 /// or the file changed under the caller and nothing was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4631,6 +4732,28 @@ fn park_cancelling_orphan(kept: &mut QueueEntry, cancellation: &Cancellation) {
     }
 }
 
+/// A cancelling slot naming a run beside the standing
+/// spawn is uncollectable: `cancelling()` blocks the entry
+/// everywhere while collection requires the slot to name
+/// the spawn, so the run parks as an orphan the guard can
+/// resolve and the slot clears. The generation maxes past
+/// the parked run so a later run never reuses it.
+fn park_mismatched_cancelling_slot(kept: &mut QueueEntry) {
+    let Some(cancellation) = kept.cancellation.clone() else {
+        return;
+    };
+    if cancelling_phase(cancellation.phase)
+        && kept
+            .spawn_record
+            .as_ref()
+            .is_some_and(|spawn| spawn.run_id != cancellation.run_id)
+    {
+        park_cancelling_orphan(kept, &cancellation);
+        kept.run_generation = kept.run_generation.max(cancellation.generation);
+        kept.cancellation = None;
+    }
+}
+
 /// Merge the dropped duplicate's cancellation into the kept
 /// entry by identity and recency, never by duplicate order:
 /// the same run/generation keeps its most advanced phase
@@ -4639,9 +4762,15 @@ fn park_cancelling_orphan(kept: &mut QueueEntry, cancellation: &Cancellation) {
 /// than the kept entry's current run never resurrects onto
 /// it; and between distinct runs the slot goes to the run
 /// matching the standing spawn, then the newer generation,
-/// while a losing cancelling run stands as an orphan.
+/// while a losing cancelling run stands as an orphan. A
+/// cancelling winner that does not match the standing
+/// spawn never takes the slot either — it parks as an
+/// orphan beside the loser, the slot keeps a settled
+/// record or stays empty, and the generation maxes past
+/// both runs.
 fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancellation>) {
     let Some(dropped) = dropped else {
+        park_mismatched_cancelling_slot(kept);
         return;
     };
     let Some(standing) = kept.cancellation.clone() else {
@@ -4658,6 +4787,7 @@ fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancella
             // collection with no path to reconcile it) and a
             // still-cancelling run parks as an orphan.
             park_cancelling_orphan(kept, &dropped);
+            kept.run_generation = kept.run_generation.max(dropped.generation);
             return;
         }
         kept.run_generation = kept.run_generation.max(dropped.generation);
@@ -4688,6 +4818,7 @@ fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancella
         }
         kept.run_generation = kept.run_generation.max(winner.generation);
         kept.cancellation = Some(winner);
+        park_mismatched_cancelling_slot(kept);
         return;
     }
     // Distinct runs: the slot belongs to the run the standing
@@ -4709,9 +4840,28 @@ fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancella
         (standing, dropped)
     };
     park_cancelling_orphan(kept, &loser);
-    if spawn_run.as_deref().is_none_or(|run| run == winner.run_id) {
-        kept.run_generation = kept.run_generation.max(winner.generation);
+    if spawn_run.as_deref().is_some_and(|run| run != winner.run_id) {
+        // The winner names a run beside the standing spawn
+        // (neither duplicate matched it, or the matched run
+        // would have won): a cancelling winner parks as an
+        // orphan like the loser instead of taking a slot
+        // collection can never reconcile. The slot keeps
+        // whichever record is settled, or stays empty when
+        // both are still cancelling, and the generation
+        // maxes past both parked runs.
+        park_cancelling_orphan(kept, &winner);
+        kept.run_generation = kept
+            .run_generation
+            .max(winner.generation)
+            .max(loser.generation);
+        kept.cancellation = if cancelling_phase(winner.phase) {
+            (!cancelling_phase(loser.phase)).then_some(loser)
+        } else {
+            Some(winner)
+        };
+        return;
     }
+    kept.run_generation = kept.run_generation.max(winner.generation);
     kept.cancellation = Some(winner);
 }
 
@@ -5310,7 +5460,9 @@ pub struct Queue {
     // a spawn, or a dispatch-intent/orphan run beside it. Retire its
     // log receiver and stop its worker broker only when a successful
     // save or reload confirms the removal and no record still stands
-    // for the run (see `worker_log::reconcile`).
+    // for the run (see `worker_log::reconcile`). A run whose abandon
+    // was unconfirmed stays in this set: no later capture names it,
+    // so the next save or reload retries it from here.
     merged_away_runs: crate::worker_log::Parked,
     /// The review records as loaded (or as last successfully saved):
     /// the same oracle for review records, keyed by (instance,
@@ -6999,7 +7151,12 @@ impl Queue {
     fn refresh_loaded_snapshots(&mut self) {
         self.pending_target_cleanups = self.committed_target_cleanups();
         if !self.shadow && !self.merged_away_runs.is_empty() {
-            crate::worker_log::reconcile(std::mem::take(&mut self.merged_away_runs), &self.entries);
+            // Unconfirmed abandons return to the retry set:
+            // the next save or reload reconciles them again.
+            self.merged_away_runs = crate::worker_log::reconcile(
+                std::mem::take(&mut self.merged_away_runs),
+                &self.entries,
+            );
         }
         self.merge_baselines.clear();
         self.loaded_entries = self
@@ -11742,8 +11899,30 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<Option<String>, QueueError> {
-        let Some((spawn, _)) = self.take_spawn_for(package, instance, dry_run)? else {
-            return Ok(None);
+        match self.clear_spawn_deferrable(package, instance, dry_run)? {
+            SpawnClear::Cleared(path) => Ok(path),
+            // Single-entry callers keep the error: the spawn
+            // stands and the caller must not proceed as if
+            // it cleared. Loop callers (collect, reclaim)
+            // take the distinct deferral instead.
+            SpawnClear::BrokerBusy(run_id) => Err(QueueError(format!(
+                "broker operation for run {run_id} still in flight; keeping the spawn record"
+            ))),
+        }
+    }
+
+    /// `clear_spawn_for` with the broker-busy outcome as a
+    /// distinct deferral for loop callers.
+    pub(crate) fn clear_spawn_deferrable(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<SpawnClear, QueueError> {
+        let spawn = match self.take_spawn_for(package, instance, dry_run)? {
+            SpawnTake::Taken(spawn, _) => *spawn,
+            SpawnTake::Absent => return Ok(SpawnClear::Cleared(None)),
+            SpawnTake::BrokerBusy(run_id) => return Ok(SpawnClear::BrokerBusy(run_id)),
         };
         if dry_run.live()
             && !self.shadow
@@ -11753,7 +11932,7 @@ impl Queue {
             crate::worker_log::finish(entry, &spawn.run_id);
         }
         self.cleanup_spawn_target(&spawn, dry_run);
-        Ok(spawn.handover_path)
+        Ok(SpawnClear::Cleared(spawn.handover_path))
     }
 
     pub(crate) fn take_spawn_for_route(
@@ -11761,10 +11940,10 @@ impl Queue {
         package: &str,
         instance: &str,
         dry_run: &DryRun,
-    ) -> Result<Option<(SpawnRecord, Option<String>)>, QueueError> {
+    ) -> Result<SpawnTake, QueueError> {
         let taken = self.take_spawn_for(package, instance, dry_run)?;
         // The routing or reclaim save must include a retry if we crash before cleanup.
-        if let Some((spawn, _)) = &taken
+        if let SpawnTake::Taken(spawn, _) = &taken
             && spawn.backend == AgentBackend::Muse
         {
             for path in spawn.handover_paths() {
@@ -11779,9 +11958,9 @@ impl Queue {
         package: &str,
         instance: &str,
         dry_run: &DryRun,
-    ) -> Result<Option<(SpawnRecord, Option<String>)>, QueueError> {
+    ) -> Result<SpawnTake, QueueError> {
         if !self.state_allowed(dry_run, &format!("clear spawn for {package}")) {
-            return Ok(None);
+            return Ok(SpawnTake::Absent);
         }
         let entry = self
             .entries
@@ -11794,26 +11973,22 @@ impl Queue {
         // Quiesce before taking the record: a broker mutation
         // still executing must land (or report unconfirmed)
         // before the spawn record clears, never beside the
-        // clear. Unconfirmed keeps the record for the next
-        // cycle's retry.
+        // clear. Unconfirmed is a distinct deferral, not an
+        // error: the record stands for the next cycle's
+        // retry and the caller skips this entry instead of
+        // aborting the whole collect/reclaim loop. The
+        // mutable entry stays valid across the free broker
+        // calls, so the take reuses it.
         if dry_run.live()
             && !self.shadow
             && let Some(spawn) = &entry.spawn_record
             && crate::worker_broker::in_flight(&spawn.run_id)
             && !crate::worker_broker::abandon(&spawn.run_id)
         {
-            return Err(QueueError(format!(
-                "broker operation for run {} still in flight; keeping the spawn record",
-                spawn.run_id
-            )));
+            return Ok(SpawnTake::BrokerBusy(spawn.run_id.clone()));
         }
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
-            .ok_or_else(|| Self::no_entry_error(package, instance))?;
         let Some(mut spawn) = entry.spawn_record.take() else {
-            return Ok(None);
+            return Ok(SpawnTake::Absent);
         };
         // The one spawn-clearing funnel: collect routing,
         // reclaim requeue and cancellation escalation all take
@@ -11829,16 +12004,14 @@ impl Queue {
             if !broker_quiesced {
                 // Unconfirmed: an operation that started after
                 // the pre-take quiesce check is still executing.
-                // Restore the record and fail the take, so no
+                // Restore the record and defer the take, so no
                 // caller routes or clears beside the mutation;
                 // the next cycle retries the take. The egress
                 // proxy already stopped: cutting egress never
                 // waits on the broker quiesce.
                 let run_id = spawn.run_id.clone();
                 entry.spawn_record = Some(spawn);
-                return Err(QueueError(format!(
-                    "broker operation for run {run_id} still in flight; keeping the spawn record"
-                )));
+                return Ok(SpawnTake::BrokerBusy(run_id));
             }
         }
         // The taken spawn carries the matching intent's
@@ -11872,7 +12045,7 @@ impl Queue {
         entry.updated_at = now_iso();
         self.outcomes
             .run(package, instance, &spawn, crate::outcomes::Run::Unknown);
-        Ok(Some((spawn, revoked_at)))
+        Ok(SpawnTake::Taken(Box::new(spawn), revoked_at))
     }
 
     pub(crate) fn cleanup_spawn_target(&mut self, spawn: &SpawnRecord, dry_run: &DryRun) {
@@ -15856,13 +16029,23 @@ impl Queue {
                     // matching intent) stands for triage. The
                     // cleared-path report is the live revoke's:
                     // a shadow clear reports none.
-                    if spawn_resolved
-                        && let Some(cleared) = self.clear_spawn_for(&package, &instance, dry_run)?
-                        && dry_run.live()
-                    {
-                        report
-                            .cleared_handover_paths
-                            .push((cleared, escalate_reason));
+                    if spawn_resolved {
+                        match self.clear_spawn_deferrable(&package, &instance, dry_run)? {
+                            SpawnClear::Cleared(Some(cleared)) if dry_run.live() => {
+                                report
+                                    .cleared_handover_paths
+                                    .push((cleared, escalate_reason));
+                            }
+                            SpawnClear::Cleared(_) => {}
+                            // The spawn stands for triage; the
+                            // sweep routes the remaining
+                            // entries instead of aborting.
+                            SpawnClear::BrokerBusy(run_id) => {
+                                eprintln!(
+                                    "reclaim: broker operation for run {run_id} still in flight; spawn stands for {package}"
+                                );
+                            }
+                        }
                     }
                     report.parked += 1;
                 }
@@ -15878,13 +16061,27 @@ impl Queue {
                     let parked = crate::worker_log::parked(std::slice::from_ref(entry));
                     self.merged_away_runs.extend(parked);
                 }
-                if let Some((spawn, _)) = self.take_spawn_for_route(&package, &instance, dry_run)?
-                    && let Some(path) = spawn.handover_path
-                    && dry_run.live()
-                {
-                    report.cleared_handover_paths.push((path, reason));
-                }
-                if self.namespace_matches(dry_run) {
+                let broker_busy = match self.take_spawn_for_route(&package, &instance, dry_run)? {
+                    SpawnTake::Taken(spawn, _) => {
+                        if let Some(path) = spawn.handover_path
+                            && dry_run.live()
+                        {
+                            report.cleared_handover_paths.push((path, reason));
+                        }
+                        false
+                    }
+                    SpawnTake::Absent => false,
+                    // The spawn stands beside the pending
+                    // entry for collect/next reclaim; the
+                    // sweep continues with the rest.
+                    SpawnTake::BrokerBusy(run_id) => {
+                        eprintln!(
+                            "reclaim: broker operation for run {run_id} still in flight; spawn stands for {package}"
+                        );
+                        true
+                    }
+                };
+                if !broker_busy && self.namespace_matches(dry_run) {
                     self.note_stale_requeue((package, instance), run);
                     report.requeued += 1;
                 }
@@ -15994,7 +16191,7 @@ impl Queue {
                 let container = crate::handover::derived_container_name(&orphan.run_id)
                     .unwrap_or_else(|| format!("freshcrab-worker-{}", orphan.run_id));
                 let mut spawn = SpawnRecord::new(&orphan.run_id, &container, &container, "");
-                spawn.backend = orphan.backend.unwrap_or(crate::config::AgentBackend::Muse);
+                spawn.backend = orphan.backend.resolution_backend();
                 // The recorded identity stands exactly: a
                 // name-only or renamed orphan container is
                 // inspected/killed by its recorded name beside
@@ -20027,6 +20224,122 @@ mod tests {
                 "second cancelling run lost (dropped_spawn={dropped_spawn})"
             );
         }
+        // A cancelling run carried from a dropped handover
+        // spawn keeps its known backend: the parked orphan
+        // is unknown evidence beside the from-spawn intent,
+        // and the union preserves `muse` instead of
+        // inventing a container backend for the run.
+        let mut kept = entry();
+        kept.spawn_record = Some(spawn("run-b"));
+        kept.run_generation = 5;
+        kept.cancellation = Some(cancel("run-b", 5, CancelPhase::Requested, 2000));
+        let mut dropped = entry();
+        dropped.spawn_record = Some(SpawnRecord::new_muse(
+            "run-a",
+            "/srv/handover/run-a.json",
+            "/srv/work/run-a",
+        ));
+        dropped.run_generation = 3;
+        dropped.cancellation = Some(cancel("run-a", 3, CancelPhase::Requested, 1000));
+        carry_lock_intent(&mut kept, &dropped);
+        let orphan = kept
+            .distinct_orphan_intents()
+            .into_iter()
+            .find(|intent| intent.run_id == "run-a")
+            .expect("cancelling handover run stands as orphan");
+        assert_eq!(
+            orphan.backend,
+            IntentBackend::Named(crate::config::AgentBackend::Muse),
+            "known handover backend overwritten by unknown evidence"
+        );
+        assert!(!orphan.container_bearing());
+        // Both cancelling, neither matching the standing
+        // spawn: the newer generation must not take the slot
+        // beside a spawn it does not name — a mismatched
+        // cancelling slot blocks the entry with no collection
+        // path. Both runs park as orphans, the slot stays
+        // empty, and the generation maxes past both so a
+        // later run never reuses either.
+        let mut kept = entry();
+        kept.spawn_record = Some(spawn("run-c"));
+        kept.run_generation = 5;
+        kept.cancellation = Some(cancel("run-a", 3, CancelPhase::Requested, 1000));
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-b", 7, CancelPhase::Requested, 2000));
+        carry_lock_intent(&mut kept, &dropped);
+        assert!(
+            kept.cancellation.is_none(),
+            "mismatched cancelling winner took the slot: {:?}",
+            kept.cancellation
+        );
+        assert!(!kept.cancelling());
+        for run in ["run-a", "run-b"] {
+            assert!(
+                kept.distinct_orphan_intents()
+                    .iter()
+                    .any(|intent| intent.run_id == run),
+                "cancelling {run} lost: {:?}",
+                kept.dispatch_intents()
+            );
+        }
+        assert_eq!(kept.run_generation, 7, "generation not maxed past both");
+        // Settled standing, cancelling dropped, neither
+        // matching the standing spawn: the cancelling run
+        // parks as an orphan and the settled record keeps
+        // the slot; the generation maxes past the parked run.
+        let mut kept = entry();
+        kept.spawn_record = Some(spawn("run-c"));
+        kept.run_generation = 5;
+        kept.cancellation = Some(cancel("run-a", 3, CancelPhase::Completed, 1000));
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-b", 7, CancelPhase::Requested, 2000));
+        carry_lock_intent(&mut kept, &dropped);
+        let slot = kept.cancellation.as_ref().unwrap();
+        assert_eq!(
+            (slot.run_id.as_str(), slot.phase),
+            ("run-a", CancelPhase::Completed),
+            "settled standing lost the slot to a mismatched cancelling run"
+        );
+        assert!(!kept.cancelling());
+        assert!(
+            kept.distinct_orphan_intents()
+                .iter()
+                .any(|intent| intent.run_id == "run-b"),
+            "cancelling dropped run lost: {:?}",
+            kept.dispatch_intents()
+        );
+        assert_eq!(
+            kept.run_generation, 7,
+            "generation not maxed past the parked run"
+        );
+        // Cancelling standing, settled dropped, neither
+        // matching the standing spawn: the cancelling winner
+        // parks and the settled record takes the slot.
+        let mut kept = entry();
+        kept.spawn_record = Some(spawn("run-c"));
+        kept.run_generation = 5;
+        kept.cancellation = Some(cancel("run-a", 7, CancelPhase::Requested, 2000));
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-b", 3, CancelPhase::Completed, 1000));
+        carry_lock_intent(&mut kept, &dropped);
+        let slot = kept.cancellation.as_ref().unwrap();
+        assert_eq!(
+            (slot.run_id.as_str(), slot.phase),
+            ("run-b", CancelPhase::Completed),
+            "settled dropped did not take the slot from a mismatched cancelling run"
+        );
+        assert!(!kept.cancelling());
+        assert!(
+            kept.distinct_orphan_intents()
+                .iter()
+                .any(|intent| intent.run_id == "run-a"),
+            "cancelling standing run lost: {:?}",
+            kept.dispatch_intents()
+        );
+        assert_eq!(
+            kept.run_generation, 7,
+            "generation not maxed past the parked run"
+        );
     }
 
     #[test]
@@ -20130,10 +20443,9 @@ mod tests {
                 .is_none(),
             "mixed handover+container pair must refuse cancellation"
         );
-        let (taken, _) = q
-            .take_spawn_for_route("foo", "", &live())
-            .unwrap()
-            .expect("spawn taken");
+        let SpawnTake::Taken(taken, _) = q.take_spawn_for_route("foo", "", &live()).unwrap() else {
+            panic!("spawn taken");
+        };
         assert!(taken.container_bearing());
         assert!(
             taken
@@ -31151,13 +31463,15 @@ third"
             &live(),
         )
         .unwrap();
-        assert!(q.take_spawn_for_route("foo", "", &dry()).unwrap().is_none());
+        assert!(matches!(
+            q.take_spawn_for_route("foo", "", &dry()).unwrap(),
+            SpawnTake::Absent
+        ));
         assert!(call().is_ok(), "a dry-run take stops nothing");
-        assert!(
-            q.take_spawn_for_route("foo", "", &live())
-                .unwrap()
-                .is_some()
-        );
+        assert!(matches!(
+            q.take_spawn_for_route("foo", "", &live()).unwrap(),
+            SpawnTake::Taken(..)
+        ));
         assert!(call().is_err(), "taking the spawn stops the run's broker");
         handle.stop();
         drop(q);
@@ -31496,6 +31810,152 @@ third"
             handle.stop();
         }
         drop(workdirs);
+        drop(q);
+    }
+
+    #[test]
+    fn merged_away_unconfirmed_abandon_retries_on_next_load() {
+        // A merged-away run whose broker operation is still
+        // executing when the reload reconciles: the abandon
+        // is unconfirmed, so the run stays in the retry set
+        // (broker registry and log receiver kept) and the
+        // next load retires it once the operation lands.
+        // Dropping it from the set would orphan the broker
+        // and receiver forever: no later capture names a run
+        // no record stands for.
+        struct GatedOps {
+            started: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl crate::worker_broker::BrokerOps for GatedOps {
+            fn execute(
+                &mut self,
+                _scope: &crate::worker_broker::BrokerScope,
+                op: &crate::worker_broker::BrokerOp,
+            ) -> Result<serde_json::Value, String> {
+                let _ = self.started.send(());
+                let _ = self.release.recv();
+                Ok(serde_json::json!({"op": op.name()}))
+            }
+        }
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let path = tmp.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let run_id = format!("run-merged-retry-{}-{stamp}", std::process::id());
+        let workdir = crate::test_support::ShortWorkdir::new("merged-retry");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let scope = crate::worker_broker::BrokerScope {
+            run_id: run_id.clone(),
+            package: "foo".to_string(),
+            arm: crate::worker_broker::BrokerArm::Factory,
+            devel_project: Some("devel:languages:python".to_string()),
+            devel_package: Some("foo".to_string()),
+            branch_project: "home:me:branches:foo-2.0".to_string(),
+            branch_package: "foo".to_string(),
+            gitea_fork: None,
+            release_project: None,
+            instance_alias: "default".to_string(),
+            instance_alias_configured: false,
+            instance_is_default: true,
+            obs_url: "https://api.opensuse.org".to_string(),
+            mode: Some(crate::live_gate::LiveGate::Live),
+        };
+        let handle = crate::worker_broker::serve(
+            workdir.path(),
+            scope,
+            "token-1".to_string(),
+            std::time::Duration::from_secs(60),
+            Box::new(GatedOps {
+                started: started_tx,
+                release: release_rx,
+            }),
+        )
+        .unwrap();
+        crate::worker_broker::register(&run_id, &handle);
+        assert!(crate::worker_log::listen(workdir.path(), &run_id));
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(&run_id, "cid", "cname", workdir.path().to_str().unwrap()),
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        let socket = workdir
+            .path()
+            .join(crate::worker_broker::BROKER_SOCKET_FILE);
+        let caller = std::thread::spawn(move || {
+            crate::worker_broker::call_at(
+                &socket,
+                "token-1",
+                &crate::worker_broker::BrokerOp::Branch,
+            )
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        // Another process clears the spawn; the reload's
+        // reconcile abandons the broker, but the gated
+        // operation outlasts the quiesce bound.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut store: serde_json::Value = serde_json::from_str(&text).unwrap();
+        store["entries"][0]["spawn_record"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+        q.load().unwrap();
+        let logged = |run_id: &str| {
+            crate::worker_log::samples()
+                .iter()
+                .find(|(id, _)| id == run_id)
+                .map(|(_, sample)| sample.finished_for.is_some())
+        };
+        assert!(
+            crate::worker_broker::registered(&run_id),
+            "unconfirmed abandon keeps the broker registry entry"
+        );
+        assert_eq!(logged(&run_id), Some(false), "receiver kept for the retry");
+        assert!(
+            q.merged_away_runs.contains_key(&run_id),
+            "unconfirmed abandon dropped from the retry set"
+        );
+        // The operation lands; the next load retries the
+        // abandon from the retry set and retires both.
+        release_tx.send(()).unwrap();
+        assert!(caller.join().unwrap().is_ok());
+        q.load().unwrap();
+        assert!(
+            !crate::worker_broker::registered(&run_id),
+            "retry did not retire the broker"
+        );
+        assert_eq!(
+            logged(&run_id),
+            Some(true),
+            "retry did not finish the receiver"
+        );
+        assert!(
+            !q.merged_away_runs.contains_key(&run_id),
+            "retired run left in the retry set"
+        );
+        crate::worker_log::abandon(&run_id);
+        handle.stop();
+        drop(workdir);
         drop(q);
     }
 
@@ -32517,6 +32977,81 @@ third"
         entry.spawn_record = None;
         assert!(!entry.muse_spawn_finished());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_busy_broker_defers_one_entry_and_requeues_the_next() {
+        // A broker operation still in flight past the
+        // quiesce bound defers its reclaim entry: the spawn
+        // stands, the entry is not counted requeued, and the
+        // sweep requeues the second stale entry instead of
+        // aborting on the busy broker.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let busy_run = "busy-reclaim-run-1";
+        for (package, run_id, container) in
+            [("foo", busy_run, "c1"), ("bar", "busy-reclaim-run-2", "c2")]
+        {
+            let workdir = dir.path().join(run_id);
+            std::fs::create_dir_all(&workdir).unwrap();
+            q.add(
+                QueueEntry::new(
+                    package,
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+            q.set_status(package, "in_progress", &live()).unwrap();
+            q.lock_entry(package, "worker-1", 1000, &live()).unwrap();
+            q.record_spawn_for(
+                package,
+                "",
+                SpawnRecord::new(run_id, container, container, workdir.to_str().unwrap()),
+                &live(),
+            )
+            .unwrap();
+        }
+        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let (handle, socket, token, started, release) =
+            crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
+        let caller = std::thread::spawn(move || {
+            crate::worker_broker::call_at(&socket, token, &crate::worker_broker::BrokerOp::Branch)
+        });
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            if caller.is_finished() {
+                panic!("slow broker caller finished early: {:?}", caller.join());
+            }
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "slow broker operation never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .expect("busy broker must defer, not abort reclaim");
+        assert_eq!(report.requeued, 1, "only the ready entry counts requeued");
+        assert!(
+            q.find("foo").unwrap().spawn_record.is_some(),
+            "busy entry spawn stands"
+        );
+        let bar = q.find("bar").unwrap();
+        assert_eq!(bar.status, "pending");
+        assert!(bar.spawn_record.is_none(), "second stale entry requeued");
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(caller.join().unwrap().is_ok());
+        assert!(crate::worker_broker::abandon(busy_run));
+        handle.stop();
+        drop(q);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -34660,12 +35195,24 @@ third"
     fn dispatch_intent_backend_serde_compat_and_bearing() {
         use crate::config::AgentBackend;
         // A record written before the backend field existed
-        // loads as opencode: unknown backend, container-
-        // bearing, fail-closed on the derived container.
+        // loads as unknown evidence: container-bearing and
+        // fail-closed at resolution, but no invented
+        // container backend.
         let legacy: DispatchIntent =
             serde_json::from_str(r#"{"run_id":"run-1","recorded_at":"1000"}"#).unwrap();
-        assert_eq!(legacy.backend, Some(AgentBackend::Opencode));
+        assert_eq!(legacy.backend, IntentBackend::Unknown);
         assert!(legacy.container_bearing());
+        assert_eq!(legacy.backend.resolution_backend(), AgentBackend::Opencode);
+        // Unknown round-trips as unknown, and an unrecognized
+        // backend string loads as unknown, never a failure.
+        let text = serde_json::to_string(&legacy).unwrap();
+        assert!(text.contains("\"backend\":\"unknown\""), "{text}");
+        let back: DispatchIntent = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.backend, IntentBackend::Unknown);
+        let future: DispatchIntent =
+            serde_json::from_str(r#"{"run_id":"run-1","recorded_at":"1000","backend":"banana"}"#)
+                .unwrap();
+        assert_eq!(future.backend, IntentBackend::Unknown);
         // A handover intent names its backend and bears no
         // container; a no-spawn intent serializes an
         // explicit null so it never reloads as legacy.
@@ -34674,7 +35221,11 @@ third"
             assert!(!intent.container_bearing(), "{backend:?}");
             let text = serde_json::to_string(&intent).unwrap();
             let back: DispatchIntent = serde_json::from_str(&text).unwrap();
-            assert_eq!(back.backend, backend, "{text}");
+            assert_eq!(
+                back.backend,
+                IntentBackend::from_selected(backend),
+                "{text}"
+            );
             assert_eq!(back, intent);
         }
         let no_spawn =
@@ -34693,14 +35244,30 @@ third"
         merged.merge_identity(
             &DispatchIntent::new("run-1", "1000").with_backend(Some(AgentBackend::Muse)),
         );
-        assert_eq!(merged.backend, Some(AgentBackend::Muse));
+        assert_eq!(merged.backend, IntentBackend::Named(AgentBackend::Muse));
+        // Unknown evidence never overwrites the known
+        // handover backend, in either merge order.
         merged.merge_identity(&DispatchIntent::new("run-1", "1000"));
-        assert_eq!(merged.backend, Some(AgentBackend::Opencode));
+        assert_eq!(merged.backend, IntentBackend::Named(AgentBackend::Muse));
+        assert!(!merged.container_bearing());
+        let mut unknown_first = DispatchIntent::new("run-1", "1000");
+        unknown_first.merge_identity(
+            &DispatchIntent::new("run-1", "1000").with_backend(Some(AgentBackend::Muse)),
+        );
+        assert_eq!(
+            unknown_first.backend,
+            IntentBackend::Named(AgentBackend::Muse)
+        );
+        // A named opencode half still dominates.
+        merged.merge_identity(
+            &DispatchIntent::new("run-1", "1000").with_backend(Some(AgentBackend::Opencode)),
+        );
+        assert_eq!(merged.backend, IntentBackend::Named(AgentBackend::Opencode));
         assert!(merged.container_bearing());
         // from_spawn names the spawn's backend whole.
         let muse_spawn = SpawnRecord::new_muse("run-2", "/srv/handover/run-2.json", "/srv/work");
         let intent = DispatchIntent::from_spawn(&muse_spawn);
-        assert_eq!(intent.backend, Some(AgentBackend::Muse));
+        assert_eq!(intent.backend, IntentBackend::Named(AgentBackend::Muse));
         assert!(!intent.container_bearing());
         // `auto` is container-bearing (it may have resolved
         // to the opencode container), and every same-run
@@ -34722,18 +35289,23 @@ third"
                 );
                 assert_eq!(
                     merged.backend,
-                    Some(AgentBackend::Auto),
+                    IntentBackend::Named(AgentBackend::Auto),
                     "{standing:?}+{other:?}"
                 );
                 assert!(merged.container_bearing(), "{standing:?}+{other:?}");
             }
         }
         // Opencode is the more specific bearing backend: it
-        // dominates auto in the union.
+        // dominates auto in the union; unknown evidence
+        // beside auto preserves auto.
         let mut merged =
             DispatchIntent::new("run-3", "1000").with_backend(Some(AgentBackend::Auto));
         merged.merge_identity(&DispatchIntent::new("run-3", "1000"));
-        assert_eq!(merged.backend, Some(AgentBackend::Opencode));
+        assert_eq!(merged.backend, IntentBackend::Named(AgentBackend::Auto));
+        merged.merge_identity(
+            &DispatchIntent::new("run-3", "1000").with_backend(Some(AgentBackend::Opencode)),
+        );
+        assert_eq!(merged.backend, IntentBackend::Named(AgentBackend::Opencode));
         assert!(merged.container_bearing());
         // The spawn/intent unions carry the same bearing:
         // muse spawn + auto intent, muse intent + auto
@@ -34751,7 +35323,10 @@ third"
         let mut muse_intent =
             DispatchIntent::new("run-3", "1000").with_backend(Some(AgentBackend::Muse));
         muse_intent.union_spawn_identity(&auto_spawn);
-        assert_eq!(muse_intent.backend, Some(AgentBackend::Auto));
+        assert_eq!(
+            muse_intent.backend,
+            IntentBackend::Named(AgentBackend::Auto)
+        );
         assert!(muse_intent.container_bearing(), "muse intent + auto spawn");
         let mut muse_spawn =
             SpawnRecord::new_muse("run-3", "/srv/handover/run-3.json", "/srv/work");
@@ -34759,7 +35334,7 @@ third"
         assert!(muse_spawn.container_bearing(), "muse spawn + auto spawn");
         // from_spawn keeps an auto spawn bearing whole.
         let intent = DispatchIntent::from_spawn(&auto_spawn);
-        assert_eq!(intent.backend, Some(AgentBackend::Auto));
+        assert_eq!(intent.backend, IntentBackend::Named(AgentBackend::Auto));
         assert!(intent.container_bearing());
     }
 

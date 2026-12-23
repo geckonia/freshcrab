@@ -601,6 +601,33 @@ fn effective_gate(
     }
 }
 
+/// What a shared-gate flip binds at a filing boundary: a
+/// flip from a mutating snapshot (live or testing) to a
+/// mutation-refusing gate drain-holds and stops, a
+/// Live -> Testing flip engages the testing hold, and an
+/// unchanged gate binds nothing — unchanged testing still
+/// files its graduated/approved entries, so the stop check
+/// keys on the flip, never on `may_file` (live alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryFlip {
+    None,
+    DrainHold,
+    TestingHold,
+}
+
+fn boundary_flip(
+    snapshot: crate::live_gate::LiveGate,
+    gate_now: crate::live_gate::LiveGate,
+) -> BoundaryFlip {
+    if crate::live_gate::LiveGate::flipped_safe(snapshot, gate_now) {
+        BoundaryFlip::DrainHold
+    } else if crate::live_gate::LiveGate::flipped_to_testing(snapshot, gate_now) {
+        BoundaryFlip::TestingHold
+    } else {
+        BoundaryFlip::None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_direct_filings(
     queue: &mut Queue,
@@ -659,25 +686,31 @@ fn run_direct_filings(
             );
             break;
         }
-        // Only an actual flip binds: a snapshot that already
-        // holds or plans (testing, dry-run, report-only)
-        // keeps its own machinery below.
+        // Only an actual flip binds: an unchanged testing
+        // snapshot keeps its own machinery below (graduated
+        // and approved entries file), but a Testing -> safe
+        // flip stops exactly like a Live -> safe flip — the
+        // graduated entry the hold would have released must
+        // not file past the brake.
         let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
         let gate_now = effective_gate(may_act, broker_state);
-        if broker_state.is_some() && snapshot.may_file() {
-            if gate_now.drains() || gate_now == crate::live_gate::LiveGate::DryRun {
-                let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
-                report.direct_held += direct;
-                report.forwards_held += forwards;
-                eprintln!(
-                    "submitter: mode flipped {} mid-loop: {direct} direct + {forwards} forward(s) drain-held",
-                    gate_now.as_str()
-                );
-                break;
-            }
-            if gate_now == crate::live_gate::LiveGate::Testing {
-                testing = true;
-                effective_testing = true;
+        if broker_state.is_some() {
+            match boundary_flip(snapshot, gate_now) {
+                BoundaryFlip::DrainHold => {
+                    let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+                    report.direct_held += direct;
+                    report.forwards_held += forwards;
+                    eprintln!(
+                        "submitter: mode flipped {} mid-loop: {direct} direct + {forwards} forward(s) drain-held",
+                        gate_now.as_str()
+                    );
+                    break;
+                }
+                BoundaryFlip::TestingHold => {
+                    testing = true;
+                    effective_testing = true;
+                }
+                BoundaryFlip::None => {}
             }
         }
         entries.refresh(queue);
@@ -4136,25 +4169,28 @@ fn run_forward_evaluations(
     }
     let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
     let gate_now = effective_gate(may_act, broker_state);
-    if broker_state.is_some() && snapshot.may_file() {
-        if gate_now.drains() || gate_now == crate::live_gate::LiveGate::DryRun {
-            let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
-            if direct + forwards > 0 {
-                queue
-                    .save(dry_run)
-                    .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
+    if broker_state.is_some() {
+        match boundary_flip(snapshot, gate_now) {
+            BoundaryFlip::DrainHold => {
+                let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+                if direct + forwards > 0 {
+                    queue
+                        .save(dry_run)
+                        .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
+                }
+                report.direct_held += direct;
+                report.forwards_held += forwards;
+                eprintln!(
+                    "submitter: mode flipped {}: {direct} direct + {forwards} forward(s) drain-held",
+                    gate_now.as_str()
+                );
+                return Ok(());
             }
-            report.direct_held += direct;
-            report.forwards_held += forwards;
-            eprintln!(
-                "submitter: mode flipped {}: {direct} direct + {forwards} forward(s) drain-held",
-                gate_now.as_str()
-            );
-            return Ok(());
-        }
-        if gate_now == crate::live_gate::LiveGate::Testing {
-            testing = true;
-            effective_testing = true;
+            BoundaryFlip::TestingHold => {
+                    testing = true;
+                    effective_testing = true;
+                }
+            BoundaryFlip::None => {}
         }
     }
     // No top-level login guard: each candidate judges through
@@ -4497,9 +4533,14 @@ fn run_forward_evaluations(
         }
         let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
         let gate_now = effective_gate(may_act, broker_state);
-        if broker_state.is_some() && snapshot.may_file() && gate_now.holds_filing() {
+        let flip = if broker_state.is_some() {
+            boundary_flip(snapshot, gate_now)
+        } else {
+            BoundaryFlip::None
+        };
+        if flip != BoundaryFlip::None {
             let remaining: Vec<_> = std::iter::once(candidate).chain(candidates).collect();
-            if gate_now == crate::live_gate::LiveGate::Testing {
+            if flip == BoundaryFlip::TestingHold {
                 let mut reviews = ReviewQueue::new(queue);
                 for candidate in &remaining {
                     if reviews.record_testing_held(
@@ -9284,6 +9325,78 @@ mod tests {
         assert_eq!(report.direct_held, 1);
         assert_eq!(report.direct_filed, 0);
         assert!(queue.find("foo").unwrap().testing);
+    }
+
+    #[test]
+    fn direct_graduated_testing_entry_stops_on_safe_flip() {
+        // A graduated entry files in unchanged testing, but a
+        // Testing -> kill/report/dry flip on the shared gate
+        // drain-holds it like a live filing: graduation
+        // releases the testing hold, never the brake.
+        for gate in [
+            crate::live_gate::LiveGate::KillSwitch,
+            crate::live_gate::LiveGate::ReportOnly,
+            crate::live_gate::LiveGate::DryRun,
+        ] {
+            let dry = live();
+            let mut queue = test_queue();
+            let mut entry = stamped_entry();
+            entry.testing_graduated = true;
+            let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+            queue.add(entry, DedupChecks::none(), &dry).expect("add");
+            record_go_verdict(&mut queue, "foo", &tree, &dry);
+            queue
+                .record_pending_filing("foo", submit_filing(tree), &dry)
+                .expect("record filing");
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+            let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(gate));
+            let report = run_submitter_with_state(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                None,
+                &dry,
+                true,
+                None,
+                Some(&state),
+            )
+            .expect("submitter run");
+            assert_eq!(report.direct_filed, 0, "{gate:?}");
+            assert_eq!(report.direct_held, 1, "{gate:?}");
+            assert!(queue.find("foo").unwrap().sr_id.is_none(), "{gate:?}");
+        }
+        // Unchanged testing on the shared gate binds nothing:
+        // the graduated entry still files.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = true;
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(entry, DedupChecks::none(), &dry).expect("add");
+        record_go_verdict(&mut queue, "foo", &tree, &dry);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Testing,
+        ));
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            true,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
     }
 
     #[test]
@@ -16269,6 +16382,46 @@ mod tests {
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "filed");
         assert!(report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn testing_graduated_forward_stops_on_safe_flip() {
+        // The forward half: graduation releases a forward in
+        // unchanged testing, but a Testing -> safe flip stops
+        // it before evaluation instead of filing past the
+        // brake.
+        for gate in [
+            crate::live_gate::LiveGate::KillSwitch,
+            crate::live_gate::LiveGate::ReportOnly,
+            crate::live_gate::LiveGate::DryRun,
+        ] {
+            let dry = live();
+            let mut queue = test_queue();
+            let mut entry = stamped_entry();
+            entry.testing_graduated = true;
+            queue.add(entry, DedupChecks::none(), &dry).expect("add");
+            let mut record = forward_record();
+            record.forward_verdict = Some("DUE".to_string());
+            queue.reviews_mut().push(record);
+            let gateway = forward_filing_gateway();
+            let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(gate));
+            let report = run_submitter_with_state(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                Some("default"),
+                &dry,
+                true,
+                None,
+                Some(&state),
+            )
+            .expect("submitter run");
+            assert_eq!(report.forwards_filed, 0, "{gate:?}");
+            assert!(
+                gateway.file_forward_payloads.borrow().is_empty(),
+                "{gate:?}"
+            );
+        }
     }
 
     #[test]
