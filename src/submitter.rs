@@ -92,7 +92,7 @@ use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_f
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
 use crate::target::MaintenanceRoute;
-use crate::version::{SpecEvr, landed_at_or_past, parse_spec_evr};
+use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
 use crate::worker::{
     MAINTENANCE_PROJECT, OcrVerdict, cleanup_source_refusal, own_home_project,
@@ -5650,70 +5650,30 @@ fn forward_input_for_project(
         Err(err) if err.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
         Err(err) => return Err(err),
     };
-    // Factory holds older files when the devel spec names a newer
-    // EVR than the Factory spec: the forward updates Factory. The
-    // comparison is the full EVR, never the version alone: an
-    // epoch drop under a newer version is a downgrade, and
-    // forwarding it would regress Factory. A gone devel package
-    // skips the comparison entirely — there is no devel EVR to
-    // compare, and the GONE verdict below decides on the
-    // package's absence instead of the comparison swallowing it
-    // as UNKNOWN. Either spec unreadable on an existing package
-    // is an error, not UNKNOWN: the caller defers the candidate
-    // and the recorded verdict stands, so a missing spec or a
-    // malformed EVR can never wipe a DUE. An epoch+version tie
-    // whose release cannot be judged is the same error: the
-    // forward never files on an unjudged comparison.
+    // Factory holds older files when any devel spec names a
+    // newer EVR than its Factory counterpart: the forward
+    // updates Factory. Every spec judges, not only the stem
+    // — a second spec newer than Factory forwards even when
+    // the stem ties, several specs with none naming the
+    // package judge by their file-name counterparts, and a
+    // second spec downgrading refuses the forward the stem
+    // would have filed. The comparison is the guard's own
+    // all-spec judgement (full EVR, never the version alone:
+    // an epoch drop under a newer version is a downgrade,
+    // and forwarding it would regress Factory), so the
+    // forward, gate, and grading cannot diverge. A gone
+    // devel package skips the comparison entirely — there
+    // is no devel EVR to compare, and the GONE verdict
+    // below decides on the package's absence instead of the
+    // comparison swallowing it as UNKNOWN. An unjudgeable
+    // spec on either side defers: partial evidence never
+    // forwards over a spec that could hide a downgrade,
+    // and the recorded verdict stands instead of stamping
+    // UNKNOWN over it. A proven downgrade dominates an
+    // unknown beside it: the refusal is already decided.
+    // An authorized downgrade forwards as the recorded
+    // decision landing, logged with who and why.
     let factory_files_older = if in_factory && devel_exists {
-        let Some(factory_evr) = spec_evr_on(gateway, FACTORY_PROJECT, package)? else {
-            return Err(unreadable_spec_evr(FACTORY_PROJECT, package));
-        };
-        let Some(devel_evr) = spec_evr_on(gateway, devel_project, devel_package)? else {
-            return Err(unreadable_spec_evr(devel_project, devel_package));
-        };
-        match devel_evr.compare(&factory_evr) {
-            Some(std::cmp::Ordering::Greater) => true,
-            Some(std::cmp::Ordering::Equal) => false,
-            // A devel EVR older than Factory never forwards —
-            // unless the operator recorded the intentional
-            // downgrade for exactly this package, Factory, and
-            // EVR pair: then the forward is the recorded
-            // decision landing, logged with who and why.
-            Some(std::cmp::Ordering::Less) => {
-                match downgrade_overrides.iter().find(|entry| {
-                    entry.package == package
-                        && entry.target_project == FACTORY_PROJECT
-                        && entry.filed_evr == devel_evr.to_string()
-                        && entry.target_evr == factory_evr.to_string()
-                }) {
-                    Some(entry) => {
-                        eprintln!(
-                            "forward: {package} devel EVR {devel_evr} is older than Factory {factory_evr} — an intentional downgrade authorized by {}: {}",
-                            entry.decided_by, entry.reason
-                        );
-                        true
-                    }
-                    None => false,
-                }
-            }
-            None => return Err(unreadable_spec_evr(devel_project, devel_package)),
-        }
-    } else {
-        false
-    };
-    // Every spec judges, not only the stem: a second spec
-    // downgrading devel-vs-Factory refuses the forward the
-    // main spec's verdict would have filed, and an
-    // unjudgeable second comparison defers.
-    let spec_count = |files: &BTreeMap<String, String>| {
-        files
-            .keys()
-            .filter(|name| crate::gates::is_spec_file(name))
-            .count()
-    };
-    let factory_files_older = if factory_files_older
-        && (spec_count(&devel_files) > 1 || spec_count(&factory_files) > 1)
-    {
         let read_specs = |project: &str,
                           package: &str,
                           files: &BTreeMap<String, String>|
@@ -5727,8 +5687,22 @@ fn forward_input_for_project(
             }
             Ok(pairs)
         };
-        let devel_specs = read_specs(devel_project, devel_package, &devel_files)?;
+        let mut devel_specs = read_specs(devel_project, devel_package, &devel_files)?;
         let factory_specs = read_specs(FACTORY_PROJECT, package, &factory_files)?;
+        // A renamed package's sole spec on each side is the
+        // counterpart by the devel mapping itself, whatever
+        // the file names and Name: tags say: judge the pair
+        // under the Factory file name so the guard compares
+        // them instead of reading disjoint identities.
+        if devel_specs.len() == 1 && factory_specs.len() == 1 {
+            devel_specs[0].0 = factory_specs[0].0.clone();
+        }
+        if devel_specs.is_empty() {
+            return Err(unreadable_spec_evr(devel_project, devel_package));
+        }
+        if factory_specs.is_empty() {
+            return Err(unreadable_spec_evr(FACTORY_PROJECT, package));
+        }
         let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
             &devel_specs,
             Some(&factory_specs),
@@ -5736,23 +5710,22 @@ fn forward_input_for_project(
             Some(FACTORY_PROJECT),
             downgrade_overrides,
         );
-        if !judgement.unknowns.is_empty() {
-            return Err(unreadable_spec_evr(devel_project, devel_package));
-        }
-        if judgement.downgrades.is_empty() {
-            for allowed in &judgement.allowed {
-                eprintln!("forward: {allowed}");
-            }
-            true
-        } else {
+        if !judgement.downgrades.is_empty() {
             eprintln!(
                 "forward: {package} not forwarded: {}",
                 judgement.downgrades.join("; ")
             );
             false
+        } else if !judgement.unknowns.is_empty() {
+            return Err(unreadable_spec_evr(devel_project, devel_package));
+        } else {
+            for allowed in &judgement.allowed {
+                eprintln!("forward: {allowed}");
+            }
+            !judgement.newer.is_empty() || !judgement.allowed.is_empty()
         }
     } else {
-        factory_files_older
+        false
     };
     // The devel relation: the lookup says which project and
     // package are Factory's devel pair for the package. The full
@@ -5790,27 +5763,11 @@ fn forward_input_for_project(
     // nothing and is not judged; a gone devel package reads
     // GONE before ownership.
     let raw_owners = gateway.owners(devel_project, devel_package)?;
-    let ownership = if devel_exists && !in_factory {
-        match ownership_outcome_for_owners(
-            gateway,
-            &raw_owners,
-            devel_package,
-            Some(acting_login).filter(|login| !login.trim().is_empty()),
-        )? {
-            CheckOutcome::Pass => ForwardOwnership::Pass,
-            CheckOutcome::Fail { reason } => ForwardOwnership::Refused(reason),
-            CheckOutcome::Unknown { reason } => ForwardOwnership::Unread(reason),
-            // The judge only passes, fails, or reads unknown;
-            // anything else is unproven, never a pass.
-            other => ForwardOwnership::Unread(format!("ownership judge read {other:?}")),
-        }
-    } else {
-        ForwardOwnership::Pass
-    };
     // The owners, group-expanded: a group reviewer counts for every
     // member, never for the group id itself (the group-id==login
-    // collision grants nothing).
-    let owners = expand_owners(gateway, raw_owners)?;
+    // collision grants nothing). The raw owners stay for the
+    // ownership judgement below, which names groups as groups.
+    let owners = expand_owners(gateway, raw_owners.clone())?;
     // The OBS project maintainers: the project-level maintainer
     // persons of the devel project and its ancestors. The owner
     // search walks the ancestry, so an ancestor project's
@@ -5904,6 +5861,15 @@ fn forward_input_for_project(
         } else {
             gateway.reviewer_role(devel_project, devel_package)?
         };
+        let ownership = forward_ownership(
+            gateway,
+            &raw_owners,
+            devel_package,
+            acting_login,
+            devel_exists,
+            in_factory,
+            &git_package_maintainers,
+        )?;
         return build_forward_input_with_role(
             gateway,
             devel_project,
@@ -5925,6 +5891,15 @@ fn forward_input_for_project(
             ownership,
         );
     }
+    let ownership = forward_ownership(
+        gateway,
+        &raw_owners,
+        devel_package,
+        acting_login,
+        devel_exists,
+        in_factory,
+        &git_package_maintainers,
+    )?;
     let reviewer_role = gateway.reviewer_role(devel_project, devel_package)?;
     build_forward_input_with_role(
         gateway,
@@ -5945,6 +5920,71 @@ fn forward_input_for_project(
         git_package_maintainers,
         reviewer_role,
         ownership,
+    )
+}
+
+/// The forward ownership judgement: the shared judge over
+/// the raw OBS owners plus the git file's package
+/// maintainers as package-scoped maintainer holders (an
+/// unread `@group` name is the group holder it names).
+/// Judged only for a package Factory does not hold yet and
+/// the devel package exists; anything else introduces
+/// nothing here and passes.
+#[allow(clippy::too_many_arguments)]
+fn forward_ownership(
+    gateway: &dyn ObsGateway,
+    raw_owners: &[Owner],
+    devel_package: &str,
+    acting_login: &str,
+    devel_exists: bool,
+    in_factory: bool,
+    git_package_maintainers: &[String],
+) -> Result<ForwardOwnership, GeectlError> {
+    if !devel_exists || in_factory {
+        return Ok(ForwardOwnership::Pass);
+    }
+    let mut owners = raw_owners.to_vec();
+    if !git_package_maintainers.is_empty() {
+        let mut persons = Vec::new();
+        let mut groups = Vec::new();
+        for name in git_package_maintainers {
+            match name.strip_prefix('@') {
+                Some(group) => groups.push(NamedRole {
+                    name: group.to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }),
+                None => persons.push(NamedRole {
+                    name: name.clone(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }),
+            }
+        }
+        owners.push(Owner {
+            root_project: String::new(),
+            project: String::new(),
+            package: Some(devel_package.to_string()),
+            persons,
+            groups,
+        });
+    }
+    Ok(
+        match ownership_outcome_for_owners(
+            gateway,
+            &owners,
+            devel_package,
+            Some(acting_login).filter(|login| !login.trim().is_empty()),
+        )? {
+            CheckOutcome::Pass => ForwardOwnership::Pass,
+            CheckOutcome::Fail { reason } => ForwardOwnership::Refused(reason),
+            CheckOutcome::Unknown { reason } => ForwardOwnership::Unread(reason),
+            // The judge only passes, fails, or reads unknown;
+            // anything else is unproven, never a pass.
+            other => ForwardOwnership::Unread(format!("ownership judge read {other:?}")),
+        },
     )
 }
 
@@ -6581,54 +6621,6 @@ fn expand_maintainers(
         }
     }
     Ok(expanded)
-}
-
-/// The EVR of a package's spec file on the server. `Ok(None)`
-/// when the file is missing or carries no judgeable EVR; a
-/// failed read is an error. The EVR comes from the one
-/// canonical reader (`crate::version::parse_spec_evr`): a
-/// trailing comment is never part of a tag value, and a macro
-/// reference resolves against the spec's own definitions or
-/// reads as no EVR — never the literal through rpmvercmp.
-fn spec_evr_on(
-    gateway: &dyn ObsGateway,
-    project: &str,
-    package: &str,
-) -> Result<Option<SpecEvr>, GeectlError> {
-    // The stem spec first; a renamed spec (file name differs
-    // from the package) is found by listing: the spec whose
-    // Name: is the package, or the only spec standing.
-    // Several specs with none naming the package is
-    // unjudgeable here, never a guess.
-    let stem = format!("{package}.spec");
-    match gateway.source_file(project, package, &stem, None) {
-        Ok(text) => return Ok(parse_spec_evr(&text).ok()),
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    let listing = match gateway.source_files(project, package) {
-        Ok(listing) => listing,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let mut candidates = Vec::new();
-    for name in listing
-        .keys()
-        .filter(|name| crate::gates::is_spec_file(name))
-    {
-        let text = gateway.source_file(project, package, name, None)?;
-        candidates.push(text);
-    }
-    let named: Vec<&String> = candidates
-        .iter()
-        .filter(|text| crate::version::parse_spec_name(text).as_deref() == Some(package))
-        .collect();
-    let chosen = match named.as_slice() {
-        [text] => Some(*text),
-        [] if candidates.len() == 1 => candidates.first(),
-        _ => None,
-    };
-    Ok(chosen.and_then(|text| parse_spec_evr(text).ok()))
 }
 
 /// The error for a package whose spec carries no judgeable
@@ -13223,6 +13215,153 @@ mod tests {
     }
 
     #[test]
+    fn forward_judges_every_spec_not_only_the_stem() {
+        // All-spec forward judging through the real input
+        // builder: a newer second spec forwards over a tied
+        // stem, several specs with none naming the package
+        // judge by file-name counterpart, a second-spec
+        // downgrade refuses, an authorized one forwards, and
+        // an unjudgeable spec defers — partial evidence never
+        // forwards over a spec that could hide a downgrade.
+        let spec =
+            |name: &str, version: &str| format!("Name: {name}\nVersion: {version}\nRelease: 0\n");
+        let build = |devel: Vec<(&str, String)>,
+                     factory: Vec<(&str, String)>,
+                     overrides: &[DowngradeOverride]|
+         -> Result<bool, GeectlError> {
+            let mut gateway = forward_gateway();
+            for (project, specs) in [
+                ("devel:languages:python", devel),
+                ("openSUSE:Factory", factory),
+            ] {
+                gateway.source_files_by_key.insert(
+                    (project.to_string(), "foo".to_string()),
+                    specs
+                        .iter()
+                        .map(|(name, _)| {
+                            (
+                                name.to_string(),
+                                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+                            )
+                        })
+                        .collect(),
+                );
+                for (name, text) in specs {
+                    gateway.source_file_by_key.insert(
+                        (project.to_string(), "foo".to_string(), name.to_string()),
+                        text,
+                    );
+                }
+            }
+            forward_input_for_package(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                "foo",
+                "alice",
+                overrides,
+            )
+            .map(|inputs| inputs.expect("judgeable").forward.factory_files_older)
+        };
+        // Stem tied, second spec newer: forwards.
+        assert!(
+            build(
+                vec![
+                    ("foo.spec", spec("foo", "2.0")),
+                    ("foo-extra.spec", spec("foo-extra", "2.0")),
+                ],
+                vec![
+                    ("foo.spec", spec("foo", "2.0")),
+                    ("foo-extra.spec", spec("foo-extra", "1.0")),
+                ],
+                &[],
+            )
+            .unwrap()
+        );
+        // No stem, none naming the package, file-matched newer.
+        assert!(
+            build(
+                vec![("a.spec", spec("a", "2.0")), ("b.spec", spec("b", "1.0"))],
+                vec![("a.spec", spec("a", "1.0")), ("b.spec", spec("b", "1.0"))],
+                &[],
+            )
+            .unwrap()
+        );
+        // Stem newer, second spec downgrades: refuses.
+        assert!(
+            !build(
+                vec![
+                    ("foo.spec", spec("foo", "2.0")),
+                    ("foo-extra.spec", spec("foo-extra", "1.0")),
+                ],
+                vec![
+                    ("foo.spec", spec("foo", "1.0")),
+                    ("foo-extra.spec", spec("foo-extra", "2.0")),
+                ],
+                &[],
+            )
+            .unwrap()
+        );
+        // Authorized second-spec downgrade beside a tied stem.
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        assert!(
+            build(
+                vec![
+                    ("foo.spec", spec("foo", "2.0")),
+                    ("foo-extra.spec", spec("foo-extra", "1.0")),
+                ],
+                vec![
+                    ("foo.spec", spec("foo", "2.0")),
+                    ("foo-extra.spec", spec("foo-extra", "2.0")),
+                ],
+                std::slice::from_ref(&entry),
+            )
+            .unwrap()
+        );
+        // Unjudgeable second spec: defers.
+        assert!(
+            build(
+                vec![
+                    ("foo.spec", spec("foo", "2.0")),
+                    (
+                        "foo-extra.spec",
+                        "Name: foo-extra\nRelease: 0\n".to_string()
+                    ),
+                ],
+                vec![
+                    ("foo.spec", spec("foo", "1.0")),
+                    ("foo-extra.spec", spec("foo-extra", "1.0")),
+                ],
+                &[],
+            )
+            .is_err()
+        );
+        // Stem unjudgeable beside a newer second spec: still
+        // defers, never forwards on partial evidence.
+        assert!(
+            build(
+                vec![
+                    ("foo.spec", "Name: foo\nRelease: 0\n".to_string()),
+                    ("foo-extra.spec", spec("foo-extra", "2.0")),
+                ],
+                vec![
+                    ("foo.spec", spec("foo", "1.0")),
+                    ("foo-extra.spec", spec("foo-extra", "1.0")),
+                ],
+                &[],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn forward_input_ignores_the_other_alias_requests() {
         // Two Factory packages share devel source bar: an open
         // forward of bar to bar and a declined one must not make
@@ -13675,14 +13814,35 @@ mod tests {
             root_project: "devel:languages:python".to_string(),
             project: "devel:languages:python".to_string(),
             package: Some("bar".to_string()),
-            persons: vec![NamedRole {
-                name: "alice".to_string(),
-                role: "maintainer".to_string(),
-                email: None,
-                realname: None,
-            }],
+            persons: vec![
+                NamedRole {
+                    name: "alice".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                },
+                NamedRole {
+                    name: "alice".to_string(),
+                    role: "bugowner".to_string(),
+                    email: None,
+                    realname: None,
+                },
+            ],
             groups: Vec::new(),
         }]);
+        for (project, package, spec) in [
+            ("devel:languages:python", "bar", "bar.spec"),
+            ("openSUSE:Factory", "bar", "bar.spec"),
+            ("openSUSE:Factory", "foo", "foo.spec"),
+        ] {
+            gateway.source_files_by_key.insert(
+                (project.to_string(), package.to_string()),
+                BTreeMap::from([(
+                    spec.to_string(),
+                    "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+                )]),
+            );
+        }
         gateway.source_file_by_key.insert(
             (
                 "devel:languages:python".to_string(),
@@ -18260,6 +18420,13 @@ mod tests {
                     format!("{destination}.spec"),
                 ),
                 format!("Name: {destination}\nVersion: 1.9\n"),
+            );
+            gateway.source_files_by_key.insert(
+                (FACTORY_PROJECT.into(), destination.into()),
+                BTreeMap::from([(
+                    format!("{destination}.spec"),
+                    "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+                )]),
             );
             let cfg = config(Some(10));
             let report =

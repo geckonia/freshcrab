@@ -3622,6 +3622,22 @@ impl ObsGateway for FakeObsGateway {
         {
             return Ok(listing.clone());
         }
+        // Canned file contents imply the listing that carries
+        // them, like production: a fixture that cans
+        // `alias.spec` for Factory/alias lists that spec, not
+        // the default package's. Explicit listings above win.
+        let canned: Vec<String> = self
+            .source_file_by_key
+            .keys()
+            .filter(|(p, pkg, _)| p == project && pkg == package)
+            .map(|(_, _, file)| file.clone())
+            .collect();
+        if !canned.is_empty() {
+            return Ok(canned
+                .into_iter()
+                .map(|file| (file, TEST_SOURCE_SRCMD5.to_string()))
+                .collect());
+        }
         self.source_files.clone()
     }
 

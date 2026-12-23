@@ -52,6 +52,10 @@ pub struct DowngradeJudgement {
     /// naming the decision: recorded, never silent, and not
     /// a refusal.
     pub allowed: Vec<String>,
+    /// Matched specs whose filed EVR is newer than the
+    /// base: the forward path reads this to decide Factory
+    /// files are older over every spec, not only the stem.
+    pub newer: Vec<String>,
     pub skipped: Option<String>,
 }
 
@@ -70,6 +74,61 @@ pub fn judge_evr_downgrade(
     base_files: Option<&[(String, String)]>,
 ) -> DowngradeJudgement {
     judge_evr_downgrade_with_overrides(new_files, base_files, None, None, &[])
+}
+
+/// The base counterpart of one submitted spec, resolved the
+/// one way every consumer resolves it: by file name first
+/// (case-insensitive), then by the spec's own `Name:` tag.
+/// A file match whose `Name:` matches a different base spec
+/// is ambiguous identity, and two counterparts either way
+/// is ambiguous — which base EVR the submission replaces is
+/// never guessed, and no consumer authorizes on a first
+/// match the guard itself reads Unknown.
+enum Counterpart {
+    /// Exactly one base spec, by index.
+    One(usize),
+    /// No base spec matches.
+    None,
+    /// File and Name: match different base specs; the
+    /// indices both identities named.
+    FileNameDiffer(Vec<usize>),
+    /// Several base specs match; their indices.
+    Many(Vec<usize>),
+}
+
+fn counterpart(
+    new_file: &str,
+    new_name: Option<&str>,
+    base_specs: &[&(String, String)],
+    base_names: &[Option<String>],
+) -> Counterpart {
+    let by_file: Vec<usize> = base_specs
+        .iter()
+        .enumerate()
+        .filter(|(_, (base_file, _))| base_file.eq_ignore_ascii_case(new_file))
+        .map(|(index, _)| index)
+        .collect();
+    let by_name: Vec<usize> = match new_name {
+        Some(name) => base_names
+            .iter()
+            .enumerate()
+            .filter(|(_, base_name)| base_name.as_deref() == Some(name))
+            .map(|(index, _)| index)
+            .collect(),
+        None => Vec::new(),
+    };
+    let counterparts = if by_file.is_empty() {
+        by_name
+    } else if by_name.is_empty() || by_name == by_file {
+        by_file
+    } else {
+        return Counterpart::FileNameDiffer(by_file.into_iter().chain(by_name).collect());
+    };
+    match counterparts.as_slice() {
+        [] => Counterpart::None,
+        [index] => Counterpart::One(*index),
+        many => Counterpart::Many(many.to_vec()),
+    }
 }
 
 /// Judge the submitted specs against the base specs. Both
@@ -134,59 +193,38 @@ pub fn judge_evr_downgrade_with_overrides(
     let mut matched_base = vec![false; base_specs.len()];
     let mut unmatched_new: Vec<usize> = Vec::new();
     for (new_index, (new_file, new_text)) in new_specs.iter().enumerate() {
-        // The base counterpart by file name first, then by
-        // the spec's own Name: tag. Two counterparts either
-        // way is ambiguous: which base EVR the submission
-        // replaces is not guessed. A file match whose Name:
-        // matches a different base spec is ambiguous the
-        // same way: the name identity and the file identity
-        // name different packages.
-        let by_file: Vec<usize> = base_specs
-            .iter()
-            .enumerate()
-            .filter(|(_, (base_file, _))| base_file.eq_ignore_ascii_case(new_file))
-            .map(|(index, _)| index)
-            .collect();
-        let by_name: Vec<usize> = match &new_names[new_index] {
-            Some(name) => base_names
-                .iter()
-                .enumerate()
-                .filter(|(_, base_name)| base_name.as_deref() == Some(name.as_str()))
-                .map(|(index, _)| index)
-                .collect(),
-            None => Vec::new(),
-        };
-        let counterparts = if by_file.is_empty() {
-            by_name
-        } else if by_name.is_empty() || by_name == by_file {
-            by_file
-        } else {
-            for index in by_file.iter().chain(by_name.iter()) {
-                matched_base[*index] = true;
-            }
-            matched_any = true;
-            judgement.unknowns.push(format!(
-                "{new_file}: its file name and its Name: tag match different base specs, so the EVR comparison is ambiguous"
-            ));
-            continue;
-        };
-        let base = match counterparts.as_slice() {
-            [] => {
+        let base = match counterpart(
+            new_file,
+            new_names[new_index].as_deref(),
+            &base_specs,
+            &base_names,
+        ) {
+            Counterpart::None => {
                 unmatched_new.push(new_index);
                 continue;
             }
-            [index] => {
-                matched_base[*index] = true;
-                base_specs[*index]
+            Counterpart::One(index) => {
+                matched_base[index] = true;
+                base_specs[index]
             }
-            many => {
-                for index in many {
+            Counterpart::FileNameDiffer(indices) => {
+                for index in indices {
+                    matched_base[index] = true;
+                }
+                matched_any = true;
+                judgement.unknowns.push(format!(
+                    "{new_file}: its file name and its Name: tag match different base specs, so the EVR comparison is ambiguous"
+                ));
+                continue;
+            }
+            Counterpart::Many(indices) => {
+                for index in &indices {
                     matched_base[*index] = true;
                 }
                 matched_any = true;
                 judgement.unknowns.push(format!(
                     "{new_file}: {} base specs match it, so the EVR comparison is ambiguous",
-                    many.len()
+                    indices.len()
                 ));
                 continue;
             }
@@ -234,7 +272,12 @@ pub fn judge_evr_downgrade_with_overrides(
                     )),
                 }
             }
-            Some(Ordering::Equal | Ordering::Greater) => {}
+            Some(Ordering::Greater) => {
+                judgement.newer.push(format!(
+                    "{new_file}: filed EVR {filed} is newer than {current} in the target"
+                ));
+            }
+            Some(Ordering::Equal) => {}
             None => {
                 let side = match (&filed.release, &current.release) {
                     (
@@ -312,22 +355,29 @@ pub fn authorized_version_lower(
     else {
         return Vec::new();
     };
+    let base_specs: Vec<&(String, String)> = base_files
+        .iter()
+        .filter(|(name, _)| is_spec_file(name))
+        .collect();
+    let base_names: Vec<Option<String>> = base_specs
+        .iter()
+        .map(|(_, text)| parse_spec_name(text))
+        .collect();
     let mut messages = Vec::new();
     for (new_file, new_text) in new_files.iter().filter(|(name, _)| is_spec_file(name)) {
-        // File name first, then Name: tag, like the guard.
-        let base_text = base_files
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(new_file))
-            .or_else(|| {
-                let name = parse_spec_name(new_text)?;
-                base_files
-                    .iter()
-                    .find(|(_, text)| parse_spec_name(text).as_deref() == Some(name.as_str()))
-            })
-            .map(|(_, text)| text);
-        let Some(base_text) = base_text else {
+        // The guard's own counterpart resolution: an
+        // ambiguous match authorizes nothing here either —
+        // a first-match message beside the guard's Unknown
+        // would be a false audit record.
+        let Counterpart::One(index) = counterpart(
+            new_file,
+            parse_spec_name(new_text).as_deref(),
+            &base_specs,
+            &base_names,
+        ) else {
             continue;
         };
+        let base_text = &base_specs[index].1;
         let (Ok(filed), Ok(current)) = (parse_spec_evr(new_text), parse_spec_evr(base_text)) else {
             continue;
         };
@@ -855,6 +905,52 @@ mod tests {
             )
             .len(),
             1
+        );
+    }
+
+    #[test]
+    fn version_lower_never_authorizes_on_an_ambiguous_counterpart() {
+        // File-vs-Name matching different base specs, and
+        // duplicate base specs: the guard reads Unknown, so
+        // the epoch-bump sibling authorizes nothing either —
+        // no first-match audit line beside the Unknown.
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            filed_evr: "1:1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "epoch bump".to_string(),
+        };
+        let bumped = pair("foo.spec", spec("bar", Some("1"), "1.0", Some("0")));
+        let differ = vec![
+            ("foo.spec".to_string(), spec("foo", None, "2.0", Some("0"))),
+            ("bar.spec".to_string(), spec("bar", None, "2.0", Some("0"))),
+        ];
+        assert!(
+            authorized_version_lower(
+                &bumped,
+                Some(&differ),
+                Some("foo"),
+                Some("openSUSE:Factory"),
+                std::slice::from_ref(&entry),
+            )
+            .is_empty()
+        );
+        let bumped = pair("foo.spec", spec("foo", Some("1"), "1.0", Some("0")));
+        let duplicate = vec![
+            ("foo.spec".to_string(), spec("foo", None, "2.0", Some("0"))),
+            ("foo.spec".to_string(), spec("foo", None, "2.0", Some("0"))),
+        ];
+        assert!(
+            authorized_version_lower(
+                &bumped,
+                Some(&duplicate),
+                Some("foo"),
+                Some("openSUSE:Factory"),
+                std::slice::from_ref(&entry),
+            )
+            .is_empty()
         );
     }
 
