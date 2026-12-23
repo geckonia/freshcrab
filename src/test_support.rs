@@ -87,6 +87,14 @@ impl<E: crate::worker::UpdateExecutor> crate::worker::UpdateExecutor for FakeCon
     fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
         true
     }
+
+    fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+        // Forward the wrapped executor's backend: the
+        // intent names what the production executor may
+        // spawn under, exactly as unwrapped — only the
+        // stop confirmation is faked.
+        self.0.spawn_backend()
+    }
 }
 
 /// Per-check provenance for a fixture gate stamp: every red-able
@@ -4592,6 +4600,43 @@ mod tests {
     #[test]
     fn tmp_paths_are_unique() {
         assert_ne!(tmp_path("a"), tmp_path("a"));
+    }
+
+    #[test]
+    fn fake_confirmer_forwards_the_wrapped_spawn_backend() {
+        // Only the stop confirmation is faked: the intent
+        // backend is the wrapped executor's, so wrapping a
+        // spawning executor never records a no-spawn intent
+        // beside its container.
+        use crate::worker::UpdateExecutor;
+        struct Spawning;
+        impl UpdateExecutor for Spawning {
+            fn execute(
+                &self,
+                _plan: &crate::worker::UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, crate::queue::HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&crate::queue::HandoffRecord>,
+                _handoff_decision: Option<&crate::queue::HandoffDecision>,
+            ) -> Result<crate::worker::Execution, String> {
+                Err("not driven".to_string())
+            }
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                false
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                Some(crate::config::AgentBackend::Opencode)
+            }
+        }
+        assert_eq!(
+            FakeConfirmerExecutor(Spawning).spawn_backend(),
+            Some(crate::config::AgentBackend::Opencode)
+        );
+        assert_eq!(
+            FakeConfirmerExecutor(crate::worker::DryRunExecutor).spawn_backend(),
+            None
+        );
     }
 
     #[test]

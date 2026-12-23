@@ -622,16 +622,22 @@ pub fn maintenance_gitea_client<'a>(
 /// dispatch-intent orphans before the reclaim clears their
 /// records: a live agent must never survive its lock. Only live
 /// mode kills: a dry reclaim lands in the shadow preview, so it
-/// kills nothing. Every run's derived container (plus its
-/// recorded id and recorded name) is inspected
-/// backend-agnostically. A container already gone or exited needs
-/// no kill; a running container is killed, and a kill that fails
-/// for any reason other than the container already being gone
-/// defers the reclaim (the lock is heartbeated, so `reclaim_stale`
-/// below skips the entry and the next cycle retries the kill, unless
-/// the entry escalates for triage in the same pass — then a human
-/// re-queues it before any retry) — reclaiming anyway would orphan
-/// a live agent with no record.
+/// kills nothing. Every container-bearing run's derived
+/// container (plus its recorded id and recorded name) is
+/// inspected backend-agnostically: an opencode run, or any run
+/// carrying a recorded container identity. A handover or
+/// no-spawn run with no recorded identity has no container to
+/// inspect — a deployment without podman (the shipped image, a
+/// handover-only daemon) must not defer its reclaim on an
+/// inspect that cannot run. A container already gone or exited
+/// needs no kill; a running container is killed, and a kill
+/// that fails for any reason other than the container already
+/// being gone defers the reclaim (the lock is heartbeated, so
+/// `reclaim_stale` below skips the entry and the next cycle
+/// retries the kill, unless the entry escalates for triage in
+/// the same pass — then a human re-queues it before any retry)
+/// — reclaiming anyway would orphan a live agent with no
+/// record.
 /// A podman outage (inspect error) defers the same way: an
 /// unprovable container is treated as alive.
 fn kill_reclaimable_spawns(
@@ -640,18 +646,20 @@ fn kill_reclaimable_spawns(
     dry_run: &DryRun,
     inspector: &dyn ContainerInspector,
 ) {
-    if !dry_run.live() {
+    if !dry_run.live() || queue.is_shadow() {
         return;
     }
     for (package, instance, spawn) in queue.reclaimable_spawns(now) {
+        if !spawn.container_bearing() {
+            continue;
+        }
         // Backend-agnostic identity set, like the orphan-stop
         // authority: the derived container name plus the
-        // recorded id and recorded name, whatever backend the
-        // record names — a muse/external record or a distinct
-        // intent orphan may still have a container under the
-        // derived name after a backend/config change, and a
-        // name-only or renamed recorded container stands under
-        // its recorded name. An invalid run id derives no
+        // recorded id and recorded name — a record carrying a
+        // container identity may still have that container
+        // after a backend/config change, and a name-only or
+        // renamed recorded container stands under its
+        // recorded name. An invalid run id derives no
         // identity: defer, never reclaim past it.
         let Some(targets) = spawn.container_targets() else {
             eprintln!(
@@ -12567,6 +12575,11 @@ mod delta_watch_tests {
             // so no orphan stands — never shell host podman.
             true
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
     }
 
     /// A spec that passes geectl's changelog validation, at the
@@ -24204,6 +24217,11 @@ pub(crate) mod tests {
             // so no orphan stands — never shell host podman.
             true
         }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
     }
 
     // The maintenance fixture, mirroring worker.rs's: the spec and
@@ -31150,6 +31168,66 @@ pub(crate) mod tests {
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "pending");
         assert!(stored.spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_handover_and_no_spawn_runs_need_no_podman() {
+        // The kill pass inspects only container-bearing
+        // runs: with inspect failing outright (podman
+        // absent, the shipped image / handover-only daemon),
+        // a muse spawn and a no-spawn dispatch-intent orphan
+        // still reclaim — neither has a container to
+        // confirm. A bearing run defers on the same failure
+        // (covered by the orphan-kill tests above).
+        let dir = test_dir("reclaim-no-podman");
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        queue
+            .add(leap_entry(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        queue.lock_entry("foo", "worker-1", 1000, &dry).unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-1", "/tmp/handover/run-1.json", "/tmp/run-1"),
+                &dry,
+            )
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.fail_inspect("cannot run podman inspect: No such file or directory");
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(summary.queue_requeued, 1, "muse spawn deferred on podman");
+        assert!(inspector.killed.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = test_dir("reclaim-no-podman-intent");
+        let mut queue = tmp_queue(&dir);
+        queue
+            .add(leap_entry(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.lock_entry("foo", "dispatcher", 1000, &dry).unwrap();
+        queue
+            .record_dispatch_intent_with_backend_for("foo", "", "orphan-run", 1000, None, &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.fail_inspect("cannot run podman inspect: No such file or directory");
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert!(inspector.killed.borrow().is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert!(
+            stored.dispatch_intent.is_none(),
+            "no-spawn intent orphan kept beside a podman failure"
+        );
+        assert_eq!(summary.queue_parked, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

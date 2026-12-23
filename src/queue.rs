@@ -1607,6 +1607,24 @@ pub struct DispatchIntent {
     /// derive from it, so the orphan is findable from the
     /// intent alone.
     pub run_id: String,
+    /// The backend the dispatch selected for this run: which
+    /// spawn the intent may orphan. An `opencode` intent may
+    /// have the derived container even with no recorded
+    /// container identity, so its resolution stops that
+    /// container; a handover (`muse`/`external`) intent or a
+    /// no-spawn dispatch (`None`: the dry-run fallback
+    /// executor, which spawns nothing) has no container to
+    /// stop, and its resolution is the handover revoke alone
+    /// — a deployment without podman (the shipped image, a
+    /// handover-only daemon) must not park every intent on a
+    /// container that cannot exist. Records written before
+    /// the field existed load as `opencode` (the serde
+    /// default): their backend is unknown, so resolution
+    /// stays fail-closed on the derived container. `None`
+    /// serializes as an explicit null, never skipped, so a
+    /// recorded no-spawn intent never reloads as legacy.
+    #[serde(default = "legacy_dispatch_intent_backend")]
+    pub backend: Option<crate::config::AgentBackend>,
     /// When the intent was recorded (epoch seconds, like
     /// `updated_at`): triage reads the orphan's age from it.
     pub recorded_at: String,
@@ -1647,10 +1665,46 @@ pub struct DispatchIntent {
     pub revoked_at: Option<String>,
 }
 
+/// The backend a dispatch-intent record written before the
+/// field existed loads as: unknown, so `opencode` — the
+/// container-bearing reading, fail-closed like a legacy
+/// spawn record.
+fn legacy_dispatch_intent_backend() -> Option<crate::config::AgentBackend> {
+    Some(crate::config::AgentBackend::Opencode)
+}
+
+/// The backend union of two same-run records: a
+/// container-bearing backend dominates (either half may
+/// have the derived container), `opencode` over `auto`
+/// as the more specific bearing reading, a named
+/// handover backend fills a no-spawn half, and two
+/// handover halves keep the standing one — neither names
+/// a container, so the choice cannot drop a stop target.
+fn union_intent_backend(
+    standing: Option<crate::config::AgentBackend>,
+    other: Option<crate::config::AgentBackend>,
+) -> Option<crate::config::AgentBackend> {
+    use crate::config::AgentBackend;
+    match (standing, other) {
+        (Some(AgentBackend::Opencode), _) | (_, Some(AgentBackend::Opencode)) => {
+            Some(AgentBackend::Opencode)
+        }
+        (Some(backend), _) if backend.container_bearing() => Some(backend),
+        (_, Some(backend)) if backend.container_bearing() => Some(backend),
+        (Some(backend), _) => Some(backend),
+        (None, backend) => backend,
+    }
+}
+
 impl DispatchIntent {
+    /// A dispatch intent with no backend named: the
+    /// container-bearing reading (`opencode`), fail-closed
+    /// like a legacy record. The dispatcher records the
+    /// selected backend through `with_backend` instead.
     pub fn new(run_id: &str, recorded_at: &str) -> Self {
         DispatchIntent {
             run_id: run_id.to_string(),
+            backend: Some(crate::config::AgentBackend::Opencode),
             recorded_at: recorded_at.to_string(),
             container_id: None,
             container_name: None,
@@ -1659,6 +1713,14 @@ impl DispatchIntent {
             extra_handover_paths: Vec::new(),
             revoked_at: None,
         }
+    }
+
+    /// Name the backend the dispatch selected for this run
+    /// (see the `backend` field): the resolution authority
+    /// stops a container only for a run that may have one.
+    pub fn with_backend(mut self, backend: Option<crate::config::AgentBackend>) -> Self {
+        self.backend = backend;
+        self
     }
 
     /// Merge another record of the same run into this one:
@@ -1686,6 +1748,7 @@ impl DispatchIntent {
             (Ok(x), Ok(y)) => x.min(y).to_string(),
             _ => a.to_string(),
         };
+        self.backend = union_intent_backend(self.backend, other.backend);
         self.recorded_at = earlier(&self.recorded_at, &other.recorded_at);
         self.revoked_at = match (&self.revoked_at, &other.revoked_at) {
             (Some(a), Some(b)) => Some(earlier(a, b)),
@@ -1696,14 +1759,15 @@ impl DispatchIntent {
 
     /// The orphan record naming an actual spawn whose run no
     /// intent named: identity (run, container, handover) is
-    /// preserved whole, so a failed stop never loses it. An
-    /// opencode spawn with no recorded container identity
-    /// still may have the derived container: the derived name
-    /// rides the extra set so the intent stays
+    /// preserved whole, so a failed stop never loses it. A
+    /// container-bearing spawn with no recorded container
+    /// identity still may have the derived container: the
+    /// derived name rides the extra set so the intent stays
     /// container-bearing like the spawn was.
     pub fn from_spawn(spawn: &SpawnRecord) -> Self {
         let mut intent = DispatchIntent {
             run_id: spawn.run_id.clone(),
+            backend: Some(spawn.backend),
             recorded_at: spawn.started_at.clone(),
             container_id: spawn.container_id.clone(),
             container_name: spawn.container_name.clone(),
@@ -1734,19 +1798,28 @@ impl DispatchIntent {
             &spawn.extra_container_targets,
             &spawn.extra_handover_paths,
         );
-        if spawn.backend == crate::config::AgentBackend::Opencode && !self.container_bearing() {
+        if spawn.backend.container_bearing() && !self.container_bearing() {
             self.extra_container_targets
                 .push(derived_container_marker(&self.run_id));
         }
+        self.backend = union_intent_backend(self.backend, Some(spawn.backend));
     }
 
     /// Whether this intent may name a live container only a
-    /// container stop can resolve: a recorded container id,
-    /// name, or extra target stands.
+    /// container stop can resolve: a container-bearing
+    /// dispatch (`opencode`, or `auto` which may have
+    /// resolved to it — the derived container may stand
+    /// with no recorded identity), or a recorded container
+    /// id, name, or extra target stands. A handover or
+    /// no-spawn intent with no recorded container identity
+    /// resolves by revoke alone.
     pub fn container_bearing(&self) -> bool {
-        self.container_id
-            .as_deref()
-            .is_some_and(|id| !id.is_empty())
+        self.backend
+            .is_some_and(|backend| backend.container_bearing())
+            || self
+                .container_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty())
             || self
                 .container_name
                 .as_deref()
@@ -2102,14 +2175,15 @@ impl SpawnRecord {
     }
 
     /// Whether this spawn may have a live container only a
-    /// container stop can resolve: an opencode spawn, or any
-    /// record carrying a container id, name, or extra target.
-    /// A handover spawn resolves by revoke instead. Guards
-    /// read the entry-level union predicate
+    /// container stop can resolve: a container-bearing
+    /// spawn (`opencode`, or `auto` which may have resolved
+    /// to it), or any record carrying a container id, name,
+    /// or extra target. A handover spawn resolves by revoke
+    /// instead. Guards read the entry-level union predicate
     /// (`QueueEntry::spawn_container_bearing`) so a matching
     /// intent's container identity counts beside the spawn.
     pub fn container_bearing(&self) -> bool {
-        self.backend == crate::config::AgentBackend::Opencode
+        self.backend.container_bearing()
             || self.container().is_some()
             || self
                 .extra_container_targets
@@ -2202,13 +2276,27 @@ impl SpawnRecord {
             &intent.extra_container_targets,
             &intent.extra_handover_paths,
         );
+        // A container-bearing intent beside a handover
+        // spawn may still have the derived container: the
+        // marker keeps the union container-bearing, like
+        // the spawn-side union, so no single-identity
+        // resolver clears the pair beside it.
+        if intent
+            .backend
+            .is_some_and(|backend| backend.container_bearing())
+            && !self.container_bearing()
+        {
+            self.extra_container_targets
+                .push(derived_container_marker(&self.run_id));
+        }
     }
 
     /// Union another same-run spawn record's identity into
     /// this one (dedup compaction's second spawn): the
-    /// richer identity survives whole, and an opencode half
-    /// keeps the pair container-bearing even when neither
-    /// record names a container.
+    /// richer identity survives whole, and a
+    /// container-bearing half keeps the pair
+    /// container-bearing even when neither record names a
+    /// container.
     pub fn union_spawn_identity(&mut self, other: &SpawnRecord) {
         debug_assert_eq!(self.run_id, other.run_id);
         union_recorded_identity(
@@ -2223,7 +2311,7 @@ impl SpawnRecord {
             &other.extra_container_targets,
             &other.extra_handover_paths,
         );
-        if other.backend == crate::config::AgentBackend::Opencode && !self.container_bearing() {
+        if other.backend.container_bearing() && !self.container_bearing() {
             self.extra_container_targets
                 .push(derived_container_marker(&self.run_id));
         }
@@ -14515,6 +14603,32 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.record_dispatch_intent_with_backend_for(
+            package,
+            instance,
+            run_id,
+            now,
+            Some(crate::config::AgentBackend::Opencode),
+            dry_run,
+        )
+    }
+
+    /// `record_dispatch_intent_for` naming the backend the
+    /// dispatch selected: the intent's resolution stops a
+    /// container only for a run that may have one (see
+    /// `DispatchIntent::backend`). The dispatcher records
+    /// through here; the plain form keeps the
+    /// container-bearing reading for callers that name no
+    /// backend.
+    pub fn record_dispatch_intent_with_backend_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        now: u64,
+        backend: Option<crate::config::AgentBackend>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !self.state_allowed(
             dry_run,
             &format!("record dispatch intent for {package} (run {run_id})"),
@@ -14551,7 +14665,8 @@ impl Queue {
                 spawn.run_id
             )));
         }
-        entry.dispatch_intent = Some(DispatchIntent::new(run_id, &now.to_string()));
+        entry.dispatch_intent =
+            Some(DispatchIntent::new(run_id, &now.to_string()).with_backend(backend));
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -15239,14 +15354,21 @@ impl Queue {
             }
             // Every distinct dispatch-intent orphan may have a
             // live container under its derived name (or its
-            // recorded id/name): synthesize the record the kill pass
-            // reads, backend opencode so the pass inspects/kills
-            // by name; a handover orphan has no container and
-            // inspect reports it gone.
+            // recorded id/name) when its backend is opencode:
+            // synthesize the record the kill pass reads, with
+            // the orphan's own backend, so the pass inspects
+            // only a run that may have a container — a
+            // handover or no-spawn orphan has none, and a
+            // deployment without podman must not defer its
+            // reclaim on an inspect that cannot run. A
+            // no-spawn orphan synthesizes as `muse`, the
+            // non-container reading; a recorded container
+            // identity still makes it bearing either way.
             for orphan in entry.distinct_orphan_intents() {
                 let container = crate::handover::derived_container_name(&orphan.run_id)
                     .unwrap_or_else(|| format!("freshcrab-worker-{}", orphan.run_id));
                 let mut spawn = SpawnRecord::new(&orphan.run_id, &container, &container, "");
+                spawn.backend = orphan.backend.unwrap_or(crate::config::AgentBackend::Muse);
                 // The recorded identity stands exactly: a
                 // name-only or renamed orphan container is
                 // inspected/killed by its recorded name beside
@@ -18814,7 +18936,8 @@ mod tests {
         )
         .unwrap();
         q.escalate("foo", "worker stuck", &live()).unwrap();
-        let mut intent = DispatchIntent::new("run-old", "1000");
+        let mut intent = DispatchIntent::new("run-old", "1000")
+            .with_backend(Some(crate::config::AgentBackend::Muse));
         intent.handover_path = Some(
             dir.path()
                 .join("intent-old.json")
@@ -33121,6 +33244,113 @@ third"
             DispatchIntent::from_spawn(&spawn).container_name.as_deref(),
             Some("renamed-2")
         );
+    }
+
+    #[test]
+    fn dispatch_intent_backend_serde_compat_and_bearing() {
+        use crate::config::AgentBackend;
+        // A record written before the backend field existed
+        // loads as opencode: unknown backend, container-
+        // bearing, fail-closed on the derived container.
+        let legacy: DispatchIntent =
+            serde_json::from_str(r#"{"run_id":"run-1","recorded_at":"1000"}"#).unwrap();
+        assert_eq!(legacy.backend, Some(AgentBackend::Opencode));
+        assert!(legacy.container_bearing());
+        // A handover intent names its backend and bears no
+        // container; a no-spawn intent serializes an
+        // explicit null so it never reloads as legacy.
+        for backend in [Some(AgentBackend::Muse), Some(AgentBackend::External), None] {
+            let intent = DispatchIntent::new("run-1", "1000").with_backend(backend);
+            assert!(!intent.container_bearing(), "{backend:?}");
+            let text = serde_json::to_string(&intent).unwrap();
+            let back: DispatchIntent = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.backend, backend, "{text}");
+            assert_eq!(back, intent);
+        }
+        let no_spawn =
+            serde_json::to_string(&DispatchIntent::new("run-1", "1000").with_backend(None))
+                .unwrap();
+        assert!(no_spawn.contains("\"backend\":null"), "{no_spawn}");
+        // A recorded container identity makes any backend
+        // bearing: the recorded container still stops.
+        let mut recorded =
+            DispatchIntent::new("run-1", "1000").with_backend(Some(AgentBackend::Muse));
+        recorded.container_id = Some("cid-1".to_string());
+        assert!(recorded.container_bearing());
+        // The backend union: opencode dominates either half,
+        // a handover half fills a no-spawn half.
+        let mut merged = DispatchIntent::new("run-1", "1000").with_backend(None);
+        merged.merge_identity(
+            &DispatchIntent::new("run-1", "1000").with_backend(Some(AgentBackend::Muse)),
+        );
+        assert_eq!(merged.backend, Some(AgentBackend::Muse));
+        merged.merge_identity(&DispatchIntent::new("run-1", "1000"));
+        assert_eq!(merged.backend, Some(AgentBackend::Opencode));
+        assert!(merged.container_bearing());
+        // from_spawn names the spawn's backend whole.
+        let muse_spawn = SpawnRecord::new_muse("run-2", "/srv/handover/run-2.json", "/srv/work");
+        let intent = DispatchIntent::from_spawn(&muse_spawn);
+        assert_eq!(intent.backend, Some(AgentBackend::Muse));
+        assert!(!intent.container_bearing());
+        // `auto` is container-bearing (it may have resolved
+        // to the opencode container), and every same-run
+        // union preserves that bearing: a handover half
+        // beside an auto half never merges down to a
+        // revoke-only record beside a possible derived
+        // container.
+        let auto_intent =
+            DispatchIntent::new("run-3", "1000").with_backend(Some(AgentBackend::Auto));
+        assert!(auto_intent.container_bearing());
+        for handover in [AgentBackend::Muse, AgentBackend::External] {
+            for (standing, other) in [
+                (handover, AgentBackend::Auto),
+                (AgentBackend::Auto, handover),
+            ] {
+                let mut merged = DispatchIntent::new("run-3", "1000").with_backend(Some(standing));
+                merged.merge_identity(
+                    &DispatchIntent::new("run-3", "1000").with_backend(Some(other)),
+                );
+                assert_eq!(
+                    merged.backend,
+                    Some(AgentBackend::Auto),
+                    "{standing:?}+{other:?}"
+                );
+                assert!(merged.container_bearing(), "{standing:?}+{other:?}");
+            }
+        }
+        // Opencode is the more specific bearing backend: it
+        // dominates auto in the union.
+        let mut merged =
+            DispatchIntent::new("run-3", "1000").with_backend(Some(AgentBackend::Auto));
+        merged.merge_identity(&DispatchIntent::new("run-3", "1000"));
+        assert_eq!(merged.backend, Some(AgentBackend::Opencode));
+        assert!(merged.container_bearing());
+        // The spawn/intent unions carry the same bearing:
+        // muse spawn + auto intent, muse intent + auto
+        // spawn, and muse spawn + auto spawn all stay
+        // container-bearing.
+        let mut auto_spawn =
+            SpawnRecord::new_muse("run-3", "/srv/handover/run-3.json", "/srv/work");
+        auto_spawn.backend = AgentBackend::Auto;
+        auto_spawn.handover_path = None;
+        assert!(auto_spawn.container_bearing());
+        let mut muse_spawn =
+            SpawnRecord::new_muse("run-3", "/srv/handover/run-3.json", "/srv/work");
+        muse_spawn.union_intent_identity(&auto_intent);
+        assert!(muse_spawn.container_bearing(), "muse spawn + auto intent");
+        let mut muse_intent =
+            DispatchIntent::new("run-3", "1000").with_backend(Some(AgentBackend::Muse));
+        muse_intent.union_spawn_identity(&auto_spawn);
+        assert_eq!(muse_intent.backend, Some(AgentBackend::Auto));
+        assert!(muse_intent.container_bearing(), "muse intent + auto spawn");
+        let mut muse_spawn =
+            SpawnRecord::new_muse("run-3", "/srv/handover/run-3.json", "/srv/work");
+        muse_spawn.union_spawn_identity(&auto_spawn);
+        assert!(muse_spawn.container_bearing(), "muse spawn + auto spawn");
+        // from_spawn keeps an auto spawn bearing whole.
+        let intent = DispatchIntent::from_spawn(&auto_spawn);
+        assert_eq!(intent.backend, Some(AgentBackend::Auto));
+        assert!(intent.container_bearing());
     }
 
     #[test]
