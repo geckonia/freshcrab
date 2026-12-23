@@ -1736,6 +1736,11 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                     check_subset_scalar(item, lineno)?;
                     continue;
                 }
+                if in_allow_list {
+                    return Err(ConfigError(format!(
+                        "line {lineno}: allowlist items must be indented 6 spaces"
+                    )));
+                }
                 return Err(ConfigError(format!(
                     "line {lineno}: list items are not allowed in package_overrides"
                 )));
@@ -1885,8 +1890,8 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                         }
                         seen_track_fields.clear();
                         in_track = key == "track";
-                        in_allow_list = key == "source_binaries_allow"
-                            || key == "soname_removal_allow";
+                        in_allow_list =
+                            key == "source_binaries_allow" || key == "soname_removal_allow";
                     } else {
                         in_track = false;
                         in_allow_list = false;
@@ -2004,9 +2009,7 @@ fn is_null_scalar(value: &str) -> bool {
 /// key line is indented, not which section it sits in.
 fn is_list_or_section_key(key: &str, indented: bool) -> bool {
     if indented {
-        key == "prices"
-            || key == "source_binaries_allow"
-            || key == "soname_removal_allow"
+        key == "prices" || key == "source_binaries_allow" || key == "soname_removal_allow"
     } else {
         matches!(
             key,
@@ -3199,9 +3202,31 @@ fn require_source_binaries_allow(
             )));
         }
         if name.starts_with("_service:") {
+            // Recommend the plain name only when it would pass
+            // this same validation: a generated metadata or
+            // non-artifact name (`_service:...:_link`) is a dead
+            // entry either way, so the fix is removal, not
+            // listing a name the next check rejects.
             let hint = match generated_plain_name(name) {
-                Some(plain) => format!("list the plain file name {plain:?} instead"),
-                None => "list the plain file name instead".to_string(),
+                Some(plain)
+                    if listing_metadata(plain).is_none()
+                        && is_prebuilt_binary_artifact(plain)
+                        && plain.trim() == plain
+                        && !plain.chars().any(|ch| {
+                            ch == '/'
+                                || ch == '\\'
+                                || ch.is_control()
+                                || matches!(ch, '*' | '?' | '[' | ']')
+                        }) =>
+                {
+                    format!("list the plain file name {plain:?} instead")
+                }
+                Some(_) => {
+                    "the plain name it generates is listing metadata or not a prebuilt binary artifact the scan judges; remove the entry".to_string()
+                }
+                None => {
+                    "remove it, or list the plain artifact file name it generates".to_string()
+                }
             };
             return Err(ConfigError(format!(
                 "package_overrides {package} source_binaries_allow: {name:?} is the service-generated form; {hint}"
@@ -8816,6 +8841,31 @@ mod tests {
             err.0.contains("plain file name") && err.0.contains("firmware.bin"),
             "{err}"
         );
+        // A generated metadata/non-artifact name is dead in
+        // plain form too: the diagnostic says remove it, never
+        // recommends listing a name validation then rejects.
+        for name in [
+            "_service:download_files:_link",
+            "_service:download_files:notes.txt",
+        ] {
+            let text =
+                format!("package_overrides:\n  foo:\n    source_binaries_allow:\n      - {name}\n");
+            let err = load_config_text(&text).unwrap_err();
+            assert!(
+                err.0.contains("remove the entry") && !err.0.contains("list the plain"),
+                "{name}: {err}"
+            );
+        }
+        // A misindented allowlist item names the required
+        // indentation, for both allowlist fields.
+        for field in ["source_binaries_allow", "soname_removal_allow"] {
+            let text = format!("package_overrides:\n  foo:\n    {field}:\n    - firmware.bin\n");
+            let err = load_config_text(&text).unwrap_err();
+            assert!(
+                err.0.contains("allowlist items must be indented 6 spaces"),
+                "{field}: {err}"
+            );
+        }
     }
 
     #[test]

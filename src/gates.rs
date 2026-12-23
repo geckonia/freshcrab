@@ -168,12 +168,12 @@ use crate::notify::strip_newlines;
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry, StampIdentity};
 use crate::scope::ValidationContext;
+use crate::source_policy::{ListingCommitted, ListingKind, judge_source_policy};
 #[cfg(test)]
 use crate::validate::{ARTIFACT_WRAPPER_SUFFIXES, PREBUILT_BINARY_SUFFIXES};
 use crate::validate::{
     ListingMetadata, generated_plain_name, is_prebuilt_binary_artifact, listing_metadata,
 };
-use crate::source_policy::{ListingCommitted, ListingKind, judge_source_policy};
 use crate::waits::{BuildMatrix, SettledBuildState, settled_build_state};
 #[cfg(test)]
 use geectl::changelog::validate::ValidationReport;
@@ -182,8 +182,7 @@ use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::local_build::UrlDownloader;
 use geectl::validators::{
     ChangelogInputs, ChangelogValidator, CopyrightHolderValidator, EffectivePackage, Severity,
-    SourceFilesValidator, SourceUrlValidator, SourceValidator, ValidationCtx,
-    target_kind_for,
+    SourceFilesValidator, SourceUrlValidator, SourceValidator, ValidationCtx, target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
