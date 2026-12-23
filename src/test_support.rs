@@ -2278,6 +2278,13 @@ pub type BuildDependenciesByKey = BTreeMap<
     Result<Vec<geectl::obs::PackageDeps>, GeectlError>,
 >;
 
+/// The `rdeps` gate call key: (target projects, submitted,
+/// dropped names).
+pub type RdepsCall = (Vec<String>, String, Vec<Vec<String>>);
+
+/// Canned `rdeps` gate outcomes by call key.
+pub type RdepsByKey = BTreeMap<RdepsCall, Result<crate::gates::CheckOutcome, GeectlError>>;
+
 /// The expanded srcmd5 the fake gateway reports by default:
 /// the checked revision test filings pin.
 pub const TEST_SOURCE_SRCMD5: &str = "0123456789abcdef0123456789abcdef";
@@ -2327,6 +2334,17 @@ pub struct FakeObsGateway {
     /// read, so an unpinned filing passes the leg; a test that
     /// judges a cycle or an unread graph pins both reads here.
     pub build_dependencies_by_key: BuildDependenciesByKey,
+    /// Canned `rdeps` gate outcomes by (target projects,
+    /// submitted, per-project dropped names). Default: Pass, so an
+    /// unpinned filing passes the leg; a test that judges a
+    /// dropped name with dependents, an unread cell or an
+    /// auth rejection pins the answer here.
+    pub rdeps_by_key: RdepsByKey,
+    /// (target projects, submitted, per-project dropped
+    /// names) triples
+    /// `dropped_name_rdeps` was called with, in call order
+    /// (test pin: no dropped name, no query).
+    pub rdeps_calls: std::cell::RefCell<Vec<RdepsCall>>,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
     /// route reads and mutates this map, so a test pins the
@@ -2570,6 +2588,8 @@ impl FakeObsGateway {
             build_results_by_key: BTreeMap::new(),
             build_results_calls: Default::default(),
             build_dependencies_by_key: BTreeMap::new(),
+            rdeps_by_key: BTreeMap::new(),
+            rdeps_calls: Default::default(),
             repositories_by_project: Default::default(),
             add_repository_calls: Default::default(),
             devel_version: Ok(None),
@@ -2972,8 +2992,28 @@ impl ObsGateway for FakeObsGateway {
                 name: package.unwrap_or("fake-graph-root").to_string(),
                 source: None,
                 dependencies: Vec::new(),
-                subpackages: Vec::new(),
+                // The entry produces its own name, like a real
+                // graph entry: the rdeps leg reads an empty
+                // subpackage list as unread, never as a pass.
+                subpackages: vec![package.unwrap_or("fake-graph-root").to_string()],
             }]),
+        }
+    }
+    fn dropped_name_rdeps(
+        &self,
+        projects: &[String],
+        submitted: &str,
+        dropped_per_project: &[Vec<String>],
+    ) -> Result<crate::gates::CheckOutcome, GeectlError> {
+        let key = (
+            projects.to_vec(),
+            submitted.to_string(),
+            dropped_per_project.to_vec(),
+        );
+        self.rdeps_calls.borrow_mut().push(key.clone());
+        match self.rdeps_by_key.get(&key) {
+            Some(canned) => canned.clone(),
+            None => Ok(crate::gates::CheckOutcome::Pass),
         }
     }
     fn list_repositories(

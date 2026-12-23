@@ -728,7 +728,7 @@ pub fn execute_cleanup(
     // package. An unread meta resolves to Unknown cells and
     // is reused the same way; an auth rejection is never
     // cached — enforcement stops on it below.
-    let mut rdeps_cells: HashMap<String, crate::rdeps::DeleteRdepsCells> = HashMap::new();
+    let mut rdeps_cells: HashMap<String, crate::rdeps::RdepsCells> = HashMap::new();
     for stale in &partition.due_packages {
         // One credential set for every due entry: an auth
         // rejection stops enforcement instead of presenting
@@ -743,7 +743,7 @@ pub fn execute_cleanup(
         // not clear). The shared judge reads every repository
         // of the project on every judged arch.
         if !rdeps_cells.contains_key(&stale.project) {
-            match crate::rdeps::resolve_delete_rdeps_cells(obs, &stale.project) {
+            match crate::rdeps::resolve_rdeps_cells(obs, &stale.project) {
                 Ok(cells) => {
                     rdeps_cells.insert(stale.project.clone(), cells);
                 }

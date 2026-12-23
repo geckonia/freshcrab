@@ -73,6 +73,7 @@ use crate::queue::{
     HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
     Queue, QueueEntry, SpawnRecord, StampIdentity, UpdateKind, now_unix,
 };
+use crate::rdeps::dropped_names;
 use crate::scope::{ValidationContext, specified_repository};
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::landed_at_or_past;
@@ -81,8 +82,8 @@ use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
 use geectl::obs::{
-    CveId, MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, Repository,
-    SrPayload,
+    CveId, MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, PackageDeps,
+    Repository, SrPayload,
 };
 use geectl::pull_request::MaintenanceTarget;
 use serde::{Deserialize, Serialize};
@@ -1628,55 +1629,75 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
     }
 }
 
-/// The build-cycle gate outcome for one completed plan: the
-/// target project's solver-resolved build dependency graph
-/// (`standard`/`x86_64`, the judged cell) with the candidate's
-/// resolved dependencies substituted for the submitted package
-/// (`crate::build_cycle`). The candidate entry is read from the
-/// branch project under the repository the filing builds
-/// against: the specified repository for a maintenance filing,
-/// else the Factory-arm repositories a devel branch carries, in
-/// order — the first read that answers is the evidence, and no
-/// answering repository is Unknown, never an acyclic pass. A
-/// failed target-graph read is likewise Unknown. An auth
-/// failure on either read propagates: it aborts the run, it
-/// does not escalate one package. No branch project names no
-/// candidate evidence: Unknown. The judged cell is
+/// The candidate graph evidence the `build-cycle` and `rdeps`
+/// gate legs judge, read once for both: the target projects'
+/// solver-resolved build dependency graphs (`standard`/`x86_64`,
+/// the judged cell) and the candidate entry's resolved
+/// dependencies and subpackages. The candidate entry is read
+/// from the branch project under the repository the filing
+/// builds against: the specified repository for a maintenance
+/// filing, else the Factory-arm repositories a devel branch
+/// carries, in order — the first read that answers is the
+/// evidence, and no answering repository is Unknown, never a
+/// pass. A failed target-graph read is likewise Unknown. An
+/// auth failure on either read propagates: it aborts the run,
+/// it does not escalate one package. No branch project names
+/// no candidate evidence: Unknown. The judged graph cell is
 /// deliberately `standard`/`x86_64` only — other repositories
-/// and architectures are not judged and no claim is made over
-/// them (see `crate::build_cycle` for the bound and why).
-/// `allowlist` is the operator config's intentional cycles.
-fn build_cycle_gate_outcome(
+/// and architectures are not graph-judged and no claim is made
+/// over them (see `crate::build_cycle` for the bound and why);
+/// the `rdeps` leg's `whatdependson` reads then cover every
+/// repository cell on a judged arch of the target projects.
+struct CandidateGraphEvidence {
+    target_projects: Vec<String>,
+    graphs: Vec<Vec<PackageDeps>>,
+    entry: PackageDeps,
+    build_package: String,
+}
+
+/// The candidate graph evidence read: the evidence both legs
+/// judge, or the Unknown outcome both legs record when the
+/// read named no evidence. An auth failure is neither: it
+/// propagates as the outer error and aborts the run.
+enum CandidateGraphEvidenceOutcome {
+    Read(CandidateGraphEvidence),
+    Unknown(CheckOutcome),
+}
+
+fn candidate_graph_evidence(
     gateway: &dyn ObsGateway,
     plan: &UpdatePlan,
     maintenance_target: Option<&MaintenanceTarget>,
     branch_package: &str,
-    allowlist: &[Vec<String>],
-) -> Result<CheckOutcome, GeectlError> {
+) -> Result<CandidateGraphEvidenceOutcome, GeectlError> {
     let Some(branch_project) = plan.branch_project.as_deref() else {
-        return Ok(CheckOutcome::Unknown {
-            reason: format!(
-                "no candidate project names build-cycle evidence for {}",
-                plan.package
-            ),
-        });
+        return Ok(CandidateGraphEvidenceOutcome::Unknown(
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "no candidate project names graph evidence for {}",
+                    plan.package
+                ),
+            },
+        ));
     };
     // The judged graphs: the target project, plus — for an OBS
     // maintenance filing, whose release project is the `:Update`
     // project — the base release project under it, so a cycle
-    // through base members is judged, not read as external
-    // leaves. Each graph judges separately; Fail dominates,
-    // then Unknown.
+    // or a dropped name through base members is judged, not
+    // read as external leaves. Each graph judges separately;
+    // Fail dominates, then Unknown.
     let (target_projects, candidate_repositories): (Vec<String>, Vec<String>) =
         match maintenance_target {
             Some(_) => {
                 let Some(release_project) = maintenance_release_project(&plan.target) else {
-                    return Ok(CheckOutcome::Unknown {
-                        reason: format!(
-                            "no release project names the build-cycle graph for {}",
-                            plan.package
-                        ),
-                    });
+                    return Ok(CandidateGraphEvidenceOutcome::Unknown(
+                        CheckOutcome::Unknown {
+                            reason: format!(
+                                "no release project names the target graph for {}",
+                                plan.package
+                            ),
+                        },
+                    ));
                 };
                 let specified = specified_repository(&release_project);
                 let mut projects = vec![release_project.clone()];
@@ -1700,28 +1721,31 @@ fn build_cycle_gate_outcome(
             Ok(graph) => graphs.push(graph),
             Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
             Err(e) => {
-                return Ok(CheckOutcome::Unknown {
-                    reason: format!(
-                        "daemon build-cycle graph read failed for {target_project}: {e}"
-                    ),
-                });
+                return Ok(CandidateGraphEvidenceOutcome::Unknown(
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "daemon target graph read failed for {target_project}: {e}"
+                        ),
+                    },
+                ));
             }
         }
     }
     let build_package = match maintenance_target {
-        Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
-        _ => branch_package,
+        Some(MaintenanceTarget::Gitea { .. }) => plan.package.clone(),
+        _ => branch_package.to_string(),
     };
     let mut last_error = None;
     for repository in &candidate_repositories {
-        match gateway.build_dependencies(branch_project, repository, "x86_64", Some(build_package))
+        match gateway.build_dependencies(branch_project, repository, "x86_64", Some(&build_package))
         {
             Ok(entries) => {
                 let matching: Vec<_> = entries
-                    .iter()
+                    .into_iter()
                     .filter(|entry| entry.name == build_package)
                     .collect();
-                let Some(entry) = matching.first() else {
+                let mut matching = matching.into_iter();
+                let Some(entry) = matching.next() else {
                     // No entry is not answering evidence (an empty
                     // builddepinfo parses as an empty list): try
                     // the next candidate repository.
@@ -1733,47 +1757,97 @@ fn build_cycle_gate_outcome(
                     ));
                     continue;
                 };
-                if matching.len() > 1 {
-                    return Ok(CheckOutcome::Unknown {
-                        reason: format!(
-                            "candidate build dependencies in {branch_project}/{repository} list {build_package} {} times",
-                            matching.len()
-                        ),
-                    });
+                let duplicates = matching.count();
+                if duplicates > 0 {
+                    return Ok(CandidateGraphEvidenceOutcome::Unknown(
+                        CheckOutcome::Unknown {
+                            reason: format!(
+                                "candidate build dependencies in {branch_project}/{repository} list {build_package} {} times",
+                                duplicates + 1
+                            ),
+                        },
+                    ));
                 }
-                let aliases: Vec<String> = if build_package == plan.package {
-                    Vec::new()
-                } else {
-                    vec![build_package.to_string()]
-                };
-                let mut verdict = CheckOutcome::Pass;
-                for graph in &graphs {
-                    match build_cycle_outcome(
-                        graph,
-                        &plan.package,
-                        &entry.dependencies,
-                        &entry.subpackages,
-                        &aliases,
-                        allowlist,
-                    ) {
-                        fail @ CheckOutcome::Fail { .. } => return Ok(fail),
-                        unknown @ CheckOutcome::Unknown { .. } => verdict = unknown,
-                        _ => {}
-                    }
-                }
-                return Ok(verdict);
+                return Ok(CandidateGraphEvidenceOutcome::Read(
+                    CandidateGraphEvidence {
+                        target_projects,
+                        graphs,
+                        entry,
+                        build_package,
+                    },
+                ));
             }
             Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
             Err(e) => last_error = Some(e),
         }
     }
-    Ok(CheckOutcome::Unknown {
-        reason: format!(
-            "daemon candidate build-dependency read failed for {}: {}",
-            plan.package,
-            last_error.map(|e| e.to_string()).unwrap_or_default()
-        ),
-    })
+    Ok(CandidateGraphEvidenceOutcome::Unknown(
+        CheckOutcome::Unknown {
+            reason: format!(
+                "daemon candidate build-dependency read failed for {}: {}",
+                plan.package,
+                last_error.map(|e| e.to_string()).unwrap_or_default()
+            ),
+        },
+    ))
+}
+
+/// The `build-cycle` verdict over the candidate graph evidence:
+/// the target graphs with the candidate's resolved dependencies
+/// substituted for the submitted package (`crate::build_cycle`).
+/// `allowlist` is the operator config's intentional cycles.
+fn build_cycle_gate_verdict(
+    evidence: &CandidateGraphEvidence,
+    submitted: &str,
+    allowlist: &[Vec<String>],
+) -> CheckOutcome {
+    let aliases: Vec<String> = if evidence.build_package == submitted {
+        Vec::new()
+    } else {
+        vec![evidence.build_package.clone()]
+    };
+    let mut verdict = CheckOutcome::Pass;
+    for graph in &evidence.graphs {
+        match build_cycle_outcome(
+            graph,
+            submitted,
+            &evidence.entry.dependencies,
+            &evidence.entry.subpackages,
+            &aliases,
+            allowlist,
+        ) {
+            fail @ CheckOutcome::Fail { .. } => return fail,
+            unknown @ CheckOutcome::Unknown { .. } => verdict = unknown,
+            _ => {}
+        }
+    }
+    verdict
+}
+
+/// The `rdeps` verdict over the candidate graph evidence: the
+/// binary/subpackage names the candidate drops against the
+/// target graphs, judged through the gateway's
+/// `whatdependson` reads (`crate::rdeps`). No dropped name
+/// passes with no query; an unread name set is Unknown, never
+/// Pass; an auth rejection propagates.
+fn rdeps_gate_outcome(
+    gateway: &dyn ObsGateway,
+    submitted: &str,
+    evidence: &CandidateGraphEvidence,
+) -> Result<CheckOutcome, GeectlError> {
+    let dropped = match dropped_names(
+        &evidence.graphs,
+        submitted,
+        &evidence.entry.subpackages,
+        &evidence.build_package,
+    ) {
+        Ok(dropped) => dropped,
+        Err(reason) => return Ok(CheckOutcome::Unknown { reason }),
+    };
+    if dropped.iter().all(|names| names.is_empty()) {
+        return Ok(CheckOutcome::Pass);
+    }
+    gateway.dropped_name_rdeps(&evidence.target_projects, submitted, &dropped)
 }
 
 /// The filing target project the daemon gate's
@@ -4139,6 +4213,17 @@ impl<'a> Worker<'a> {
             }
             _ => Vec::new(),
         };
+        // The build-cycle and rdeps legs judge one candidate
+        // graph evidence read; an unread graph or candidate
+        // entry reads Unknown on both, never a pass.
+        let (build_cycle, rdeps) =
+            match candidate_graph_evidence(gateway, plan, maintenance_target, branch_package)? {
+                CandidateGraphEvidenceOutcome::Read(evidence) => (
+                    build_cycle_gate_verdict(&evidence, &plan.package, &self.build_cycle_allowlist),
+                    rdeps_gate_outcome(gateway, &plan.package, &evidence)?,
+                ),
+                CandidateGraphEvidenceOutcome::Unknown(unknown) => (unknown.clone(), unknown),
+            };
         let outcomes = daemon_gate_outcomes(
             DaemonGateEvidence {
                 listing: &files,
@@ -4148,13 +4233,8 @@ impl<'a> Worker<'a> {
                 changelog,
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
-                build_cycle: build_cycle_gate_outcome(
-                    gateway,
-                    plan,
-                    maintenance_target,
-                    branch_package,
-                    &self.build_cycle_allowlist,
-                )?,
+                build_cycle,
+                rdeps,
                 sibling_packages: &sibling_packages,
             },
             steps.adversarial_audit,
@@ -13161,6 +13241,25 @@ mod tests {
         }
     }
 
+    /// The build-cycle verdict through the shared evidence
+    /// read, in the shape the leg tests pin.
+    fn build_cycle_gate_outcome(
+        gateway: &dyn ObsGateway,
+        plan: &UpdatePlan,
+        maintenance_target: Option<&MaintenanceTarget>,
+        branch_package: &str,
+        allowlist: &[Vec<String>],
+    ) -> Result<CheckOutcome, GeectlError> {
+        match candidate_graph_evidence(gateway, plan, maintenance_target, branch_package)? {
+            CandidateGraphEvidenceOutcome::Read(evidence) => Ok(build_cycle_gate_verdict(
+                &evidence,
+                &plan.package,
+                allowlist,
+            )),
+            CandidateGraphEvidenceOutcome::Unknown(unknown) => Ok(unknown),
+        }
+    }
+
     #[test]
     fn build_cycle_gate_fails_a_closing_submission() {
         let mut gateway = FakeObsGateway::new();
@@ -13405,6 +13504,235 @@ mod tests {
         let outcome =
             build_cycle_gate_outcome(&gateway, &plan, Some(&target), "python-foo", &[]).unwrap();
         assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    fn rdeps_pkg(name: &str, subpackages: &[&str]) -> geectl::obs::PackageDeps {
+        geectl::obs::PackageDeps {
+            name: name.to_string(),
+            source: None,
+            dependencies: Vec::new(),
+            subpackages: subpackages.iter().map(|sub| sub.to_string()).collect(),
+        }
+    }
+
+    fn rdeps_gateway(
+        target_subpackages: &[&str],
+        candidate_subpackages: &[&str],
+    ) -> FakeObsGateway {
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Ok(vec![rdeps_pkg("foo", target_subpackages)]),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![rdeps_pkg("foo", candidate_subpackages)]),
+        );
+        gateway
+    }
+
+    #[test]
+    fn rdeps_gate_fails_a_dropped_name_with_dependents() {
+        let mut gateway = rdeps_gateway(&["foo", "libfoo1"], &["foo"]);
+        gateway.rdeps_by_key.insert(
+            (
+                vec!["openSUSE:Factory".to_string()],
+                "foo".to_string(),
+                vec![vec!["libfoo1".to_string()]],
+            ),
+            Ok(CheckOutcome::Fail {
+                reason:
+                    "rdeps: bar (standard/x86_64) still build-require libfoo1 in openSUSE:Factory"
+                        .to_string(),
+            }),
+        );
+        let CandidateGraphEvidenceOutcome::Read(evidence) =
+            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+        else {
+            panic!("expected read evidence");
+        };
+        let outcome = rdeps_gate_outcome(&gateway, "foo", &evidence).unwrap();
+        match outcome {
+            CheckOutcome::Fail { reason } => assert!(reason.contains("bar"), "{reason}"),
+            other => panic!("expected Fail, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.rdeps_calls.borrow().as_slice(),
+            [(
+                vec!["openSUSE:Factory".to_string()],
+                "foo".to_string(),
+                vec![vec!["libfoo1".to_string()]]
+            )]
+        );
+    }
+
+    #[test]
+    fn rdeps_gate_no_drop_passes_with_no_query() {
+        let gateway = rdeps_gateway(&["foo", "libfoo1"], &["foo", "libfoo1", "libfoo2"]);
+        let CandidateGraphEvidenceOutcome::Read(evidence) =
+            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+        else {
+            panic!("expected read evidence");
+        };
+        assert_eq!(
+            rdeps_gate_outcome(&gateway, "foo", &evidence).unwrap(),
+            CheckOutcome::Pass
+        );
+        assert!(gateway.rdeps_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn rdeps_gate_unread_candidate_is_unknown_never_pass() {
+        // The candidate entry lists no subpackages: its provided
+        // names are unread, so the leg is Unknown and no
+        // whatdependson query runs over an unproven drop set.
+        let gateway = rdeps_gateway(&["foo", "libfoo1"], &[]);
+        let CandidateGraphEvidenceOutcome::Read(evidence) =
+            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+        else {
+            panic!("expected read evidence");
+        };
+        assert!(matches!(
+            rdeps_gate_outcome(&gateway, "foo", &evidence).unwrap(),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(gateway.rdeps_calls.borrow().is_empty());
+        // No candidate entry in any repository: the shared
+        // evidence read itself is Unknown for both legs.
+        let mut gateway = FakeObsGateway::new();
+        for repository in ["openSUSE_Factory", "openSUSE_Tumbleweed", "standard"] {
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "home:scarabeus_iv".to_string(),
+                    repository.to_string(),
+                    "x86_64".to_string(),
+                    Some("foo".to_string()),
+                ),
+                Ok(Vec::new()),
+            );
+        }
+        let unknown =
+            match candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap() {
+                CandidateGraphEvidenceOutcome::Unknown(unknown) => unknown,
+                CandidateGraphEvidenceOutcome::Read(_) => panic!("expected Unknown evidence"),
+            };
+        assert!(
+            matches!(unknown, CheckOutcome::Unknown { .. }),
+            "{unknown:?}"
+        );
+    }
+
+    #[test]
+    fn rdeps_gate_empty_target_graph_is_unknown_never_pass() {
+        // A successful target read naming no packages is
+        // missing evidence, not a package new to the target:
+        // both legs sharing the evidence read Unknown and no
+        // whatdependson query runs over an unproven drop set.
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Ok(Vec::new()),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![rdeps_pkg("foo", &["foo"])]),
+        );
+        let CandidateGraphEvidenceOutcome::Read(evidence) =
+            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+        else {
+            panic!("expected read evidence");
+        };
+        assert!(matches!(
+            rdeps_gate_outcome(&gateway, "foo", &evidence).unwrap(),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            build_cycle_gate_verdict(&evidence, "foo", &[]),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(gateway.rdeps_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn rdeps_gate_ambiguous_provider_is_unknown_never_fail() {
+        // libfoo1 is provided by foo and by bar in the target
+        // graph: the candidate omitting it is not a proven
+        // drop, so the leg reads Unknown and no whatdependson
+        // query runs over the unproven attribution.
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Ok(vec![
+                rdeps_pkg("foo", &["foo", "libfoo1"]),
+                rdeps_pkg("bar", &["bar", "libfoo1"]),
+            ]),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![rdeps_pkg("foo", &["foo"])]),
+        );
+        let CandidateGraphEvidenceOutcome::Read(evidence) =
+            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+        else {
+            panic!("expected read evidence");
+        };
+        match rdeps_gate_outcome(&gateway, "foo", &evidence).unwrap() {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("libfoo1"), "{reason}");
+                assert!(reason.contains("bar"), "{reason}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        assert!(gateway.rdeps_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn rdeps_gate_propagates_auth_failure() {
+        let mut gateway = rdeps_gateway(&["foo", "libfoo1"], &["foo"]);
+        gateway.rdeps_by_key.insert(
+            (
+                vec!["openSUSE:Factory".to_string()],
+                "foo".to_string(),
+                vec![vec!["libfoo1".to_string()]],
+            ),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected")),
+        );
+        let CandidateGraphEvidenceOutcome::Read(evidence) =
+            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+        else {
+            panic!("expected read evidence");
+        };
+        assert!(rdeps_gate_outcome(&gateway, "foo", &evidence).is_err());
     }
 
     #[test]

@@ -1031,7 +1031,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   spec-cleaner, changelog-validate, branch-attestation,
   adversarial-audit, build-summary,
   spec-notices, spec-header, spec-comments, patch-tags,
-  build-cycle.
+  build-cycle, rdeps.
   The list is the skill's `gate.sh` at the merged
   skill state: `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
@@ -1088,7 +1088,33 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   dead entries fail config load); a pre-existing cycle the
   submission keeps or shrinks does not block its members, and
   an unread graph or candidate entry reads UNKNOWN, never
-  acyclic.
+  acyclic. The `rdeps` leg judges the dropped-name case
+  only: binary/subpackage names the target graph entry
+  provides that the candidate entry no longer does, each
+  judged through geectl `whatdependson` over every repository
+  cell on a judged arch (x86_64 and aarch64) of the target
+  projects by the shared reverse-dependency judge
+  (`src/rdeps.rs`, the delete judge). A proven dependent on a
+  dropped name fails naming it; an unread meta or cell reads
+  UNKNOWN, never a pass (each reported once for the project's
+  whole dropped set); a name another source also provides in
+  the same target graph is not a proven drop and reads
+  UNKNOWN; each dropped name is judged only in the project
+  whose graph derived it, never in another target project
+  where another source may still provide it; no dropped name
+  passes with no query. Derivation is narrower than judging: dropped names
+  derive only from the `standard`/`x86_64` target graph (the
+  cell the `build-cycle` leg judges) and the candidate entry
+  read on `x86_64`; a name provided only outside that cell —
+  an aarch64-only or non-`standard` subpackage — and a target
+  entry absent from a populated graph (a package new to the
+  target) derive no drop and are outside the judged scope,
+  even with dependents in judged cells; an empty target
+  graph is missing evidence and reads UNKNOWN, never a new
+  package. A dependents list alone never
+  fails a filing, and dropped virtual `Provides:` names,
+  runtime-only requirements and consumers in other projects
+  are outside the judged scope.
   The version-downgrade rule judges on every arm: the Gitea
   arm classifies by the Leap release project against the pool
   base snapshot, and no target kind reads UNKNOWN in the
@@ -1800,9 +1826,10 @@ crates/
                        (`cat` for the spec, `list_packages` for the list)
   hygiene.rs           project-hygiene sweeps (report-only): obsolete
                        repositories + long-broken packages
-  rdeps.rs             delete reverse-dependency judge over every
-                       repository cell on a judged arch (shared by
-                       hygiene delete + gateway)
+  rdeps.rs             delete + dropped-name reverse-dependency
+                       judge over every repository cell on a judged
+                       arch (shared by hygiene delete, gateway and
+                       the rdeps gate leg)
   target.rs            distribution targets (Factory / Leap) + the
                        per-target update-policy hook
   cve.rs               CVE validation: the changelog-carries-the-CVE rule
