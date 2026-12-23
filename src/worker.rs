@@ -3975,6 +3975,65 @@ impl<'a> Worker<'a> {
             }
             _ => Vec::new(),
         };
+        // The merged-repo installcheck leg: the gateway
+        // snapshot judged by the typed judge. No snapshot
+        // (no geectl merged-repo leaf yet), a failed read,
+        // or no candidate project reads Unknown and the
+        // run stays NOT-PROVEN — never a defaulted Pass.
+        // An auth failure propagates, like the build read.
+        // The repository the candidate lands in, derived
+        // from the plan target itself - the maintenance
+        // release project on a maintenance arm, the
+        // target's OBS project otherwise - never the
+        // changelog target and never a silent default.
+        let installcheck_target = match maintenance_target {
+            Some(_) => maintenance_release_project(&plan.target)
+                .unwrap_or_else(|| plan.target.obs_project()),
+            None => plan.target.obs_project(),
+        };
+        let installcheck = match plan.branch_project.as_deref() {
+            Some(candidate_project) => {
+                let target_project = installcheck_target.as_str();
+                // The same package choice as the build leg:
+                // the maintenance Gitea arm builds the plan
+                // package, every other arm the branch package.
+                let installcheck_package = match maintenance_target {
+                    Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
+                    _ => branch_package,
+                };
+                match gateway.merged_repo_cells(
+                    candidate_project,
+                    installcheck_package,
+                    target_project,
+                ) {
+                    Ok(Some(cells))
+                        if cells.iter().any(|cell| cell.project != target_project)
+                            || !cells.iter().any(|cell| {
+                                cell.judged
+                                    && cell
+                                        .candidate
+                                        .iter()
+                                        .any(|binary| binary.name == installcheck_package)
+                            }) =>
+                    {
+                        CheckOutcome::Unknown {
+                            reason: format!(
+                                "merged-repo snapshot for {} does not name {target_project} with a judged candidate cell for {installcheck_package}",
+                                plan.package
+                            ),
+                        }
+                    }
+                    Ok(cells) => crate::installcheck::installcheck_outcome(cells.as_deref()),
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    Err(e) => CheckOutcome::Unknown {
+                        reason: format!("daemon merged-repo read failed for {}: {e}", plan.package),
+                    },
+                }
+            }
+            // No candidate project names build evidence:
+            // the leg is unjudged.
+            None => crate::installcheck::installcheck_outcome(None),
+        };
         let outcomes = daemon_gate_outcomes(
             DaemonGateEvidence {
                 listing: &files,
@@ -3985,6 +4044,7 @@ impl<'a> Worker<'a> {
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
                 sibling_packages: &sibling_packages,
+                installcheck,
             },
             steps.adversarial_audit,
             steps.rpmcrab,

@@ -2313,6 +2313,14 @@ pub struct FakeObsGateway {
     /// (project, package) pairs `build_results` was called
     /// for, in call order.
     pub build_results_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// Pinned merged-repo installcheck snapshot. `None`
+    /// (default) answers one clean judged Factory cell
+    /// carrying the queried package as candidate over its
+    /// previous target binary, so an unpinned filing
+    /// passes the installcheck leg like it passes parity;
+    /// a test that needs an unresolved, conflicting or
+    /// unread leg pins `Some(..)` here.
+    pub merged_repo_cells: Option<Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError>>,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
     /// route reads and mutates this map, so a test pins the
@@ -2555,6 +2563,7 @@ impl FakeObsGateway {
             devel_project_staged: std::cell::RefCell::new(std::collections::VecDeque::new()),
             build_results_by_key: BTreeMap::new(),
             build_results_calls: Default::default(),
+            merged_repo_cells: None,
             repositories_by_project: Default::default(),
             add_repository_calls: Default::default(),
             devel_version: Ok(None),
@@ -2973,6 +2982,57 @@ impl ObsGateway for FakeObsGateway {
         repositories.push(repository.clone());
         Ok(geectl::obs::AddRepositoryOutcome::Added)
     }
+    fn merged_repo_cells(
+        &self,
+        _candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError> {
+        if let Some(pinned) = &self.merged_repo_cells {
+            return pinned.clone();
+        }
+        let binary = |evr: &str| crate::installcheck::BinaryPackage {
+            name: package.to_string(),
+            arch: "x86_64".to_string(),
+            evr: evr.to_string(),
+            provides: vec![],
+            requires: vec![],
+            conflicts: vec![],
+            obsoletes: vec![],
+            files: vec![crate::installcheck::PackageFile {
+                path: format!("/usr/bin/{package}"),
+                is_dir: false,
+                ghost: false,
+                digest: Some(format!("digest-{evr}")),
+                link_target: None,
+                mode: Some("0100755".to_string()),
+                owner: Some("root:root".to_string()),
+            }],
+        };
+        // The clean cell names the requested target, with
+        // a judged repository spelling for it: `standard`
+        // for Factory and the Leap release project, the
+        // Leap version repository for a Leap update
+        // project.
+        let repository =
+            if crate::scope::Scope::default().judged(target_project, "standard", "x86_64") {
+                "standard".to_string()
+            } else if let Some(rest) = target_project.strip_prefix("openSUSE:Leap:") {
+                rest.split(':').next().unwrap_or("16.0").to_string()
+            } else {
+                "openSUSE_Factory".to_string()
+            };
+        Ok(Some(vec![crate::installcheck::RepoCell {
+            project: target_project.to_string(),
+            repository,
+            arch: "x86_64".to_string(),
+            complete: true,
+            judged: true,
+            candidate: vec![binary("2.0-1")],
+            target: vec![binary("1.0-1")],
+        }]))
+    }
+
     fn devel_version(&self, _package: &str) -> Result<Option<String>, GeectlError> {
         self.devel_version.clone()
     }

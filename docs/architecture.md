@@ -1030,9 +1030,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   skill-scripts, source_validator, download_files, rpmspec, prep,
   spec-cleaner, changelog-validate, branch-attestation,
   adversarial-audit, build-summary,
-  spec-notices, spec-header, spec-comments, patch-tags.
+  spec-notices, spec-header, spec-comments, patch-tags,
+  installcheck.
   The list is the skill's `gate.sh` at the merged
-  skill state: `changes-patches` is gone —
+  skill state plus the daemon-side `installcheck` leg:
+  `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
   — and `source-binaries` is gone with the gate's `--rpms` flow
   (a shipped prebuilt binary is refused by the RPM check over the
@@ -1081,8 +1083,23 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   `changelog-validate` also
   verifies the validated snapshot bytes against the stamped
   listing hashes, so a branch that moved between the reads reads
-  UNKNOWN instead of stamping a tree it never validated. The
-  Leap 16.0 arm validates against the pool base branch it files
+  UNKNOWN instead of stamping a tree it never validated.
+  The `installcheck` leg judges the candidate against the
+  merged target repository over judged cells only
+  (`src/installcheck.rs`): a candidate requirement nothing
+  in the merged repo provides, a surviving package's
+  requirement the candidate replacement drops, and a
+  candidate file clashing with a co-installable survivor
+  all fail; pre-existing target breakage does not. A
+  renamed candidate that obsoletes its old name is judged
+  against the merged set without the replaced binary (no
+  singlespec-rename false block), obsoletes never satisfy
+  requirements, and a ghost file still owns its path (no
+  ghost-symlink miss). Empty, partial or unparsable
+  merged-repo evidence reads UNKNOWN, never Pass; until a
+  merged-repo metadata read exists the leg reads UNKNOWN
+  and the run stays NOT-PROVEN.
+  The Leap 16.0 arm validates against the pool base branch it files
   against, so its target-dependent rules are judged instead of
   skipped. A check that ends UNKNOWN (host
   limits) is "not proven on this host", never green.

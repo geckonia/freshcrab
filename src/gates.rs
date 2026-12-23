@@ -31,9 +31,11 @@
 //! (never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags` — plus two
-//! daemon-side checks, `branch-attestation` and
-//! `adversarial-audit`. Sixteen red-able checks in all.
+//! `spec-header`, `spec-comments`, `patch-tags` — plus three
+//! daemon-side checks, `branch-attestation`,
+//! `adversarial-audit` and `installcheck` (the merged-repo
+//! leg, [`crate::installcheck`]). Seventeen red-able checks
+//! in all.
 //! Four checks are absent from the inventory, and the inventory
 //! is pinned to the merged skill state: `changes-patches` is
 //! not a gate check — the patch-mention rule is rule V4
@@ -157,6 +159,11 @@ pub enum GateCheck {
     SpecComments,
     /// The patch tags are sound.
     PatchTags,
+    /// The merged-repo installcheck is clean: no unresolved
+    /// requirement and no co-installable file conflict the
+    /// candidate introduces into the target repository
+    /// ([`crate::installcheck`]).
+    Installcheck,
     /// The parse surface (always rc 0, never red).
     ParseSurface,
     /// The changes range (a note, never red).
@@ -183,12 +190,13 @@ impl GateCheck {
             GateCheck::SpecHeader => "spec-header",
             GateCheck::SpecComments => "spec-comments",
             GateCheck::PatchTags => "patch-tags",
+            GateCheck::Installcheck => "installcheck",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
     }
 
-    /// True when the check can turn a run RED: the 16 checks. The
+    /// True when the check can turn a run RED: the 17 checks. The
     /// other two never redden a run — `parse-surface` always
     /// passes, `changes-range` is a note only.
     pub fn is_red_able(&self) -> bool {
@@ -219,6 +227,7 @@ impl GateCheck {
             GateCheck::SpecHeader,
             GateCheck::SpecComments,
             GateCheck::PatchTags,
+            GateCheck::Installcheck,
         ]
     }
 }
@@ -373,7 +382,7 @@ impl GateRun {
             .filter(|result| result.check.is_red_able())
             .collect();
         // Exact-once coverage: a missing check duplicated over by
-        // another still counts to sixteen and proves nothing.
+        // another still counts to seventeen and proves nothing.
         let covered = GateCheck::all()
             .iter()
             .filter(|check| check.is_red_able())
@@ -871,6 +880,12 @@ pub struct DaemonGateEvidence<'a> {
     /// siblings. Empty for the single-package filings the
     /// payload builders construct.
     pub sibling_packages: &'a [String],
+    /// The merged-repo installcheck outcome the daemon
+    /// computed from the candidate and target repository
+    /// metadata ([`crate::installcheck::installcheck_outcome`],
+    /// or Unknown when that metadata was not read — an
+    /// unread merged repo is never a Pass).
+    pub installcheck: CheckOutcome,
 }
 
 /// The plain name a service-generated listing entry carries in
@@ -1483,6 +1498,10 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::SpecHeader, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::PatchTags, spec_cleaner),
+        GateOutcome::proven(
+            GateCheck::Installcheck,
+            guard_siblings(evidence.installcheck),
+        ),
     ]
 }
 
@@ -1794,6 +1813,7 @@ mod tests {
             build,
             spec_cleaner,
             sibling_packages: &[],
+            installcheck: CheckOutcome::Pass,
         }
     }
 
@@ -1835,6 +1855,49 @@ mod tests {
             vec!["adversarial-audit", "spec-notices"]
         );
         assert_eq!(run.provenance(), EvidenceProvenance::Attested);
+    }
+
+    #[test]
+    fn daemon_gate_installcheck_unknown_and_fail_bind_the_verdict() {
+        // The installcheck leg is red-able daemon evidence:
+        // Unknown (unread merged repo) leaves the run
+        // NOT-PROVEN naming it, Fail reddens it, and a
+        // sibling filing guards its Pass to Unknown.
+        let (listing, local) = clean_listing_and_snapshot();
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.installcheck = CheckOutcome::Unknown {
+            reason: "merged-repo metadata was not read".to_string(),
+        };
+        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        assert_eq!(run.unproven_checks(), vec!["installcheck"], "{run:?}");
+
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.installcheck = CheckOutcome::Fail {
+            reason: "installcheck: unresolved".to_string(),
+        };
+        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        assert_eq!(run.failed_checks(), vec!["installcheck"], "{run:?}");
+
+        let siblings = vec!["bar".to_string()];
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.sibling_packages = &siblings;
+        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        assert!(run.unproven_checks().contains(&"installcheck"), "{run:?}");
     }
 
     #[test]
@@ -2730,7 +2793,7 @@ mod tests {
         );
         let stamp = entry.gate_stamp.as_ref().unwrap();
         assert_eq!(stamp.provenance, EvidenceProvenance::Attested);
-        assert_eq!(stamp.checks.len(), 16);
+        assert_eq!(stamp.checks.len(), 17);
         assert!(
             stamp
                 .checks
@@ -3052,10 +3115,10 @@ mod tests {
     }
 
     #[test]
-    fn check_list_is_the_skills_sixteen_plus_two() {
+    fn check_list_is_the_skills_seventeen_plus_two() {
         let all = GateCheck::all();
-        assert_eq!(all.len(), 18);
-        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 16);
+        assert_eq!(all.len(), 19);
+        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 17);
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right
