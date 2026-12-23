@@ -9821,6 +9821,70 @@ fn classify_build_parity(cells: &[BuildCell], previous: &[BuildCell]) -> String 
     classify_build_cells(cells, Some(previous))
 }
 
+/// Collapse duplicate candidate cells by cell identity:
+/// identical duplicates are one cell, conflicting duplicates
+/// read as one unknown cell — a green duplicate must not earn
+/// arm credit beside a broken or unknown one. The
+/// previous-version side already reads conflicting duplicates
+/// as unknown; the candidate side shares the rule in both
+/// parity and raw modes. No-evidence vocabulary cells
+/// (excluded/disabled/locked) carry no evidence and never
+/// conflict with an evidence cell for the same identity —
+/// the evidence cell stands, mirroring the bounded-wait
+/// judge skipping them — and building-code duplicates agree
+/// with each other. Cells in a
+/// repository carrying no evidence are skipped before the
+/// dedupe, as the classify loop skips them: they are not
+/// evidence either way and cannot conflict with a settled
+/// cell. A third duplicate never flips the cell back.
+fn dedupe_candidate_cells(cells: &[BuildCell]) -> Vec<BuildCell> {
+    fn equivalent(a: &BuildCell, b: &BuildCell) -> bool {
+        if cell_state(a) != cell_state(b) || a.dirty != b.dirty {
+            return false;
+        }
+        let settled =
+            |cell: &BuildCell| crate::scope::repository_is_settled_evidence(&cell.repository_code);
+        if settled(a) != settled(b) {
+            return false;
+        }
+        let no_evidence =
+            |cell: &BuildCell| matches!(cell.code.as_str(), "excluded" | "disabled" | "locked");
+        let building =
+            |cell: &BuildCell| matches!(build_code_kind(&cell.code), BuildCodeKind::Building);
+        a.code == b.code || (no_evidence(a) && no_evidence(b)) || (building(a) && building(b))
+    }
+    let mut deduped: Vec<BuildCell> = Vec::new();
+    let mut index: std::collections::HashMap<(String, String, String), usize> =
+        std::collections::HashMap::new();
+    for cell in cells {
+        if crate::scope::repository_carries_no_evidence(&cell.repository_code) {
+            continue;
+        }
+        let key = cell_key(&cell.project, &cell.repository, &cell.arch, &cell.flavor);
+        match index.get(&key) {
+            None => {
+                index.insert(key, deduped.len());
+                deduped.push(cell.clone());
+            }
+            Some(&at) => {
+                let no_evidence = |cell: &BuildCell| {
+                    matches!(cell.code.as_str(), "excluded" | "disabled" | "locked")
+                };
+                if no_evidence(cell) {
+                    // No evidence: the standing cell decides.
+                } else if no_evidence(&deduped[at]) {
+                    deduped[at] = cell.clone();
+                } else if !equivalent(&deduped[at], cell) && deduped[at].code != "unknown" {
+                    deduped[at].code = "unknown".to_string();
+                    deduped[at].dirty = false;
+                    deduped[at].repository_code = "published".to_string();
+                }
+            }
+        }
+    }
+    deduped
+}
+
 fn classify_build_cells(cells: &[BuildCell], previous: Option<&[BuildCell]>) -> String {
     let mut previous_states: std::collections::HashMap<(String, String, String), CellBuildState> =
         std::collections::HashMap::new();
@@ -9843,10 +9907,8 @@ fn classify_build_cells(cells: &[BuildCell], previous: Option<&[BuildCell]>) -> 
     let mut any_building = false;
     let mut any_undetermined = false;
     let mut any_unknown = false;
-    for cell in cells {
-        if crate::scope::repository_carries_no_evidence(&cell.repository_code) {
-            continue;
-        }
+    let cells = dedupe_candidate_cells(cells);
+    for cell in &cells {
         // Raw mode has no baseline: a settled broken cell is a
         // failure outright, never parity and never undetermined.
         let outcome = match previous {
@@ -34958,6 +35020,57 @@ mod tests {
                 "{repository_code} cell must not read any_failed"
             );
         }
+    }
+
+    #[test]
+    fn build_classify_conflicting_candidate_duplicates_read_unknown() {
+        fn cell(repository: &str, arch: &str, code: &str) -> BuildCell {
+            BuildCell {
+                project: "home:alice:branches:foo".to_string(),
+                repository: repository.to_string(),
+                arch: arch.to_string(),
+                flavor: String::new(),
+                code: code.to_string(),
+                dirty: false,
+                repository_code: "published".to_string(),
+            }
+        }
+        let green = [
+            cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+        ];
+        // A conflicting duplicate of a green cell earns no arm
+        // credit: unknown in parity and raw modes alike, even
+        // when the previous version was broken there.
+        let mut candidate = green.to_vec();
+        candidate.push(cell("openSUSE_Tumbleweed", "x86_64", "failed"));
+        assert_eq!(classify_build_parity(&candidate, &green), "unknown");
+        assert_eq!(classify_build_raw(&candidate), "unknown");
+        let mut previous_broken = green.to_vec();
+        previous_broken[0] = cell("openSUSE_Tumbleweed", "x86_64", "failed");
+        assert_eq!(
+            classify_build_parity(&candidate, &previous_broken),
+            "unknown"
+        );
+        // Identical duplicates collapse and still read all_green.
+        let mut candidate = green.to_vec();
+        candidate.push(cell("openSUSE_Tumbleweed", "x86_64", "succeeded"));
+        assert_eq!(classify_build_parity(&candidate, &green), "all_green");
+        // No-evidence vocabulary duplicates agree with each
+        // other and do not block.
+        let mut candidate = green.to_vec();
+        candidate.push(cell("openSUSE_Tumbleweed", "x86_64", "excluded"));
+        // Excluded beside green is no evidence beside evidence:
+        // the green cell stands, as in the bounded-wait judge.
+        assert_eq!(classify_build_parity(&candidate, &green), "all_green");
+        let candidate = [
+            cell("openSUSE_Tumbleweed", "x86_64", "excluded"),
+            cell("openSUSE_Tumbleweed", "x86_64", "disabled"),
+        ];
+        assert_eq!(classify_build_raw(&candidate), "unknown");
+        assert_eq!(dedupe_candidate_cells(&candidate).len(), 1);
     }
 
     #[test]

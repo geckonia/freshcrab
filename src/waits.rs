@@ -139,7 +139,7 @@ struct JudgeCell<'a> {
     repository: &'a str,
     arch: &'a str,
     flavor: &'a str,
-    code: &'a str,
+    code: std::borrow::Cow<'a, str>,
     detail: Option<&'a String>,
     state: CellBuildState,
     dirty: bool,
@@ -163,7 +163,9 @@ struct JudgeCell<'a> {
 /// package statuses may be stale, so a succeeded or failed
 /// code there reads Building and the wait defers Pending —
 /// never Green, and the cell is retained, so it does not
-/// vanish into NoAnswer.
+/// vanish into NoAnswer. Duplicate cells collapse by identity
+/// ([`dedupe_judge_cells`]): conflicting duplicates read
+/// Unknown.
 fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>> {
     let scope = Scope::default();
     let mut cells = Vec::new();
@@ -198,7 +200,7 @@ fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>>
                 repository: &cell.repository,
                 arch: &cell.arch,
                 flavor,
-                code: &status.code,
+                code: std::borrow::Cow::Borrowed(&status.code),
                 detail: status.details.as_ref(),
                 state,
                 dirty: cell.dirty,
@@ -206,7 +208,44 @@ fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>>
             });
         }
     }
-    cells
+    dedupe_judge_cells(cells)
+}
+
+/// Collapse duplicate candidate cells by cell identity:
+/// identical duplicates are one cell, conflicting duplicates
+/// (a different code, state, dirty flag, or repository
+/// settledness for the same cell) read as one Unknown cell —
+/// contradictory evidence is never a coin flip, and a green
+/// duplicate must not earn credit beside a broken one. The
+/// previous-version side and the maintenance judge already
+/// read conflicting duplicates as unknown; the candidate side
+/// shares the rule so parity and the settled-state read
+/// cannot drift. A third duplicate never flips the cell back.
+fn dedupe_judge_cells(cells: Vec<JudgeCell<'_>>) -> Vec<JudgeCell<'_>> {
+    let mut deduped: Vec<JudgeCell<'_>> = Vec::new();
+    let mut index: HashMap<(String, String, String), usize> = HashMap::new();
+    for cell in cells {
+        let key = cell_key(cell.project, cell.repository, cell.arch, cell.flavor);
+        match index.get(&key) {
+            None => {
+                index.insert(key, deduped.len());
+                deduped.push(cell);
+            }
+            Some(&at) => {
+                let existing = &mut deduped[at];
+                let identical = existing.code == cell.code
+                    && existing.state == cell.state
+                    && existing.dirty == cell.dirty
+                    && existing.settled_repository == cell.settled_repository;
+                if !identical && existing.state != CellBuildState::Unknown {
+                    existing.code = std::borrow::Cow::Borrowed("unknown");
+                    existing.detail = None;
+                    existing.state = CellBuildState::Unknown;
+                }
+            }
+        }
+    }
+    deduped
 }
 
 /// The settled build state of one package in one matrix, for
@@ -462,7 +501,7 @@ pub fn judge_build_parity(
                     BuildWaitVerdict::Failed,
                     format!(
                         "build regression for {display_package}: {where_cell} {} (previous version built there); determination required{why}",
-                        strip_newlines(cell.code)
+                        strip_newlines(&cell.code)
                     ),
                 );
             }
@@ -471,7 +510,7 @@ pub fn judge_build_parity(
                     BuildWaitVerdict::Failed,
                     format!(
                         "build parity undetermined for {display_package}: {where_cell} {} with no settled previous-version evidence; determination required{why}",
-                        strip_newlines(cell.code)
+                        strip_newlines(&cell.code)
                     ),
                 );
             }
@@ -488,7 +527,7 @@ pub fn judge_build_parity(
                     strip_newlines(cell.repository),
                     strip_newlines(cell.arch),
                     strip_newlines(cell.flavor),
-                    strip_newlines(cell.code)
+                    strip_newlines(&cell.code)
                 )
             })
             .collect();
@@ -541,11 +580,11 @@ pub fn judge_build_parity(
     }
     let codes: Vec<String> = waiting
         .iter()
-        .map(|cell| strip_newlines(cell.code))
+        .map(|cell| strip_newlines(&cell.code))
         .collect();
     if waiting.iter().all(|cell| {
         matches!(
-            cell.code,
+            cell.code.as_ref(),
             "succeeded" | "failed" | "unresolvable" | "broken"
         )
     }) {
@@ -900,6 +939,75 @@ mod tests {
                 vec![status("foo", leap)],
             ),
         ])
+    }
+
+    #[test]
+    fn conflicting_candidate_duplicates_read_unknown_not_green() {
+        // The same cell succeeded and failed in one matrix:
+        // contradictory evidence reads Unknown and waits, never
+        // Green on the succeeded duplicate — with a broken,
+        // green, or absent previous version alike. Identical
+        // duplicates are one cell and still Green.
+        let dup = |codes: &[&str]| {
+            results(
+                codes
+                    .iter()
+                    .map(|code| {
+                        cell(
+                            "devel:foo",
+                            "openSUSE_Factory",
+                            "x86_64",
+                            "published",
+                            false,
+                            vec![status("foo", code)],
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        for previous_code in [Some("failed"), Some("succeeded"), None] {
+            let candidate = dup(&["succeeded", "failed"]);
+            let previous = previous_code.map(|code| dup(&[code]));
+            let (verdict, reason) =
+                judge_build_parity(&candidate, previous.as_ref(), "foo", None, 1000);
+            assert_eq!(
+                verdict,
+                BuildWaitVerdict::Pending,
+                "previous {previous_code:?}: {reason}"
+            );
+            assert!(reason.contains("unknown"), "{reason}");
+            assert_eq!(
+                settled_build_state(
+                    &candidate,
+                    "foo",
+                    crate::scope::ValidationContext::Devel,
+                    None
+                ),
+                SettledBuildState::Unsettled,
+                "previous {previous_code:?}"
+            );
+        }
+        // A third duplicate never flips the cell back.
+        let candidate = dup(&["succeeded", "failed", "succeeded"]);
+        assert_eq!(
+            judge_build_parity(&candidate, None, "foo", None, 1000).0,
+            BuildWaitVerdict::Pending
+        );
+        // Identical duplicates collapse to one green cell.
+        let candidate = dup(&["succeeded", "succeeded"]);
+        assert_eq!(
+            judge_build_parity(&candidate, None, "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
+        assert_eq!(
+            settled_build_state(
+                &candidate,
+                "foo",
+                crate::scope::ValidationContext::Devel,
+                None
+            ),
+            SettledBuildState::Succeeded
+        );
     }
 
     #[test]
