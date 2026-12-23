@@ -27,8 +27,7 @@ use geectl::obs::{
     AddRepositoryOutcome, BuildResults, ChangeDevelPayload, DeletePayload, FiledRequest,
     HistoryEntry, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole,
     Owner, PackageDeps, Person, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec,
-    SrFiling,
-    SrPayload,
+    SrFiling, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2607,7 +2606,6 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 false,
             ))
         })
->>>>>>> 37c9e8b (feat(gate): duplicated-binaries leg over target repo listing)
     }
 
     fn dropped_name_rdeps(

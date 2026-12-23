@@ -3148,6 +3148,9 @@ impl<'a> Worker<'a> {
     /// list; a worker without it pre-approves no cycle.
     pub fn with_build_cycle_allowlist(mut self, allowlist: Vec<Vec<String>>) -> Self {
         self.build_cycle_allowlist = allowlist;
+        self
+    }
+
     /// Attach the operator's recorded intentional-downgrade
     /// decisions: a builder, so the existing `Worker::new`
     /// call sites don't change. Without it no downgrade is
