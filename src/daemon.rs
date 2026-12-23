@@ -9738,6 +9738,26 @@ mod tests {
     }
 
     #[test]
+    fn auth_breaker_trip_latches_the_shared_broker_state() {
+        // The breaker is process-global for brokers: a trip
+        // latches the shared state every running broker
+        // checks before presenting, a clear releases it, and
+        // a restored trip latches on sharing.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        assert!(!state.auth_latched());
+        breaker.trip(1000, FP, "rejected".to_string());
+        assert!(state.auth_latched());
+        breaker.clear();
+        assert!(!state.auth_latched());
+        breaker.trip(2000, FP, "rejected".to_string());
+        let restored_state = Arc::new(crate::worker_broker::BrokerState::default());
+        breaker.set_broker_state(restored_state.clone());
+        assert!(restored_state.auth_latched());
+    }
+
+    #[test]
     fn auth_breaker_blocks_same_credentials_until_probe_or_change() {
         let mut breaker = AuthBreaker::default();
         assert!(breaker.blocks(1_000, FP).is_none());

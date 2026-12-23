@@ -6014,10 +6014,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dispatch_terminal_spawn_does_not_hold_a_concurrency_slot() {
-        // An escalated entry keeps its spawn for triage, but the
-        // run is no longer live work the dispatcher owns: it must
-        // not starve dispatch forever.
+    fn dispatch_terminal_spawn_holds_a_concurrency_slot_until_resolved() {
+        // An escalated entry with an unfinished spawn is an
+        // unresolved worker: it holds its concurrency slot
+        // until resolution proves it finished, so dispatch
+        // never runs a second worker beside it.
         let dir = observer_dir();
         let path = dir.path().join("queue.json");
         let live = DryRun::new(false);
@@ -6035,8 +6036,8 @@ pub(crate) mod tests {
         let cfg = config(1, None);
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
-        assert_eq!(dispatcher.dispatch(&mut queue, None).unwrap().parked, 1);
-        assert!(queue.find("a").unwrap().spawn_record.is_some());
+        assert_eq!(dispatcher.dispatch(&mut queue, None).unwrap().parked, 0);
+        assert!(queue.find("a").unwrap().spawn_record.is_none());
     }
 
     #[test]
@@ -6313,6 +6314,58 @@ pub(crate) mod tests {
         assert!(
             queue.find("foo").unwrap().pending_filing.is_none(),
             "a waiting entry keeps no pending filing for the submitter"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn waiting_skip_preserves_pending_filing_beside_action_intent() {
+        // Every skip arm shares the preserve rule: beside an
+        // unresolved action intent the pending filing is
+        // reconciliation evidence and stands for the
+        // submitter, not only on the landed-stop arm.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", pending_filing("foo"), &live)
+            .unwrap();
+        queue
+            .lock_entry_for("foo", "", "worker-1", crate::queue::now_unix(), &live)
+            .unwrap();
+        queue
+            .record_action_intent("foo", "filed sr 1400001", &live)
+            .unwrap();
+        queue.unlock_entry_for("foo", "", &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
+        let cfg = config(4, Some(20));
+        let gate = FakeGateSource {
+            input: proceed_input("foo"),
+            results: results_for("foo", "scheduled"),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.outcomes[0].outcome, "waiting");
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_some(),
+            "skip cleared the filing beside an unresolved action intent"
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

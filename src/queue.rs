@@ -19646,6 +19646,150 @@ mod tests {
     }
 
     #[test]
+    fn compaction_unions_mode_testing_and_intents_toward_safe() {
+        use crate::live_gate::LiveGate;
+        let entry = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        // Mode: same-run spawn halves keep the restrictive
+        // stamp; intent halves likewise; from_spawn carries it.
+        let mut kept = entry();
+        let mut spawn = SpawnRecord::new("run-a", "cid-a", "renamed-a", "/srv/work/run-a");
+        spawn.mode = Some(LiveGate::Live);
+        kept.spawn_record = Some(spawn);
+        kept.testing_graduated = true;
+        kept.testing_graduation_streak = 5;
+        kept.action_intent = Some("filed sr 1".to_string());
+        let mut dropped = entry();
+        let mut spawn = SpawnRecord::new("run-a", "cid-a", "renamed-a", "/srv/work/run-a");
+        spawn.mode = Some(LiveGate::Testing);
+        spawn.finished = true;
+        dropped.spawn_record = Some(spawn);
+        dropped.testing = true;
+        dropped.testing_graduation_streak = 2;
+        dropped.action_intent = Some("commented".to_string());
+        dropped.cancellation = Some(Cancellation {
+            run_id: "run-a".to_string(),
+            generation: 3,
+            phase: CancelPhase::Requested,
+            requested_at: 1000,
+            reconciled_at: None,
+            updated_at: 1000,
+            kill: Default::default(),
+        });
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.spawn_record.as_ref().unwrap().mode,
+            Some(LiveGate::Testing),
+            "compaction upgraded the mode stamp"
+        );
+        assert!(
+            !kept.spawn_record.as_ref().unwrap().finished,
+            "one finished half does not finish the union"
+        );
+        assert!(kept.testing, "testing mark dropped in compaction");
+        assert!(!kept.testing_graduated, "graduation needs both halves");
+        assert_eq!(kept.testing_graduation_streak, 2);
+        let intent = kept.action_intent.as_deref().unwrap();
+        assert!(
+            intent.contains("filed sr 1") && intent.contains("commented"),
+            "second action intent discarded: {intent}"
+        );
+        assert!(kept.cancelling(), "cancellation dropped in compaction");
+        // Intent union + from_spawn carry the restrictive mode.
+        let mut intent = DispatchIntent::new("run-b", "1000").with_mode(Some(LiveGate::Live));
+        let other = DispatchIntent::new("run-b", "1000").with_mode(Some(LiveGate::DryRun));
+        intent.merge_identity(&other);
+        assert_eq!(intent.mode, Some(LiveGate::DryRun));
+        let mut spawn = SpawnRecord::new("run-b", "cid-b", "renamed-b", "/srv/work/run-b");
+        spawn.mode = Some(LiveGate::ReportOnly);
+        assert_eq!(
+            DispatchIntent::from_spawn(&spawn).mode,
+            Some(LiveGate::ReportOnly)
+        );
+        // Empty container id names nothing and shadows nothing.
+        spawn.container_id = Some(String::new());
+        assert_eq!(spawn.container(), Some("renamed-b"));
+        spawn.container_name = Some(String::new());
+        assert_eq!(spawn.container(), None);
+    }
+
+    #[test]
+    fn reset_stale_in_progress_skips_unresolved_intents() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for package in ["foo", "bar"] {
+            q.add(
+                QueueEntry::new(
+                    package,
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+            q.set_status(package, "in_progress", &live()).unwrap();
+        }
+        q.entries
+            .iter_mut()
+            .find(|e| e.package == "foo")
+            .unwrap()
+            .action_intent = Some("filed".to_string());
+        q.entries
+            .iter_mut()
+            .find(|e| e.package == "bar")
+            .unwrap()
+            .dispatch_intent = Some(DispatchIntent::new("run-bar", "1000"));
+        assert_eq!(q.reset_stale_in_progress(&live()).unwrap(), 0);
+        assert_eq!(q.find("foo").unwrap().status, "in_progress");
+        assert_eq!(q.find("bar").unwrap().status, "in_progress");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn srs_filed_today_counts_future_dated_filings() {
+        let _clock = crate::observer::PinnedToday::pin();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let future = (now_epoch() + 3 * DAY_SECS).to_string();
+        let entry = q.entries.iter_mut().find(|e| e.package == "foo").unwrap();
+        entry.sr_id = Some("1400001".to_string());
+        entry.filed_at = Some(future);
+        assert_eq!(
+            q.srs_filed_today(),
+            1,
+            "future-dated filing escapes the cap"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn mixed_pair_refuses_cancellation_and_take_spawn_unions() {
         // Cancellation stops exactly one identity, so a mixed
         // pair refuses it: a handover spawn whose matching
