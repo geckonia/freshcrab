@@ -2547,6 +2547,10 @@ pub struct FakeObsGateway {
     /// The validator refusal rule a canned `file_forward` error
     /// carries, if any — see `file_submit_refusal_rule`.
     pub file_forward_refusal_rule: Option<String>,
+    /// Hook run at POST time inside `file_forward`: tests pin
+    /// mid-loop state through it (e.g. a mode flip landing
+    /// between two forward candidates).
+    pub file_forward_hook: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
     /// Payloads `file_forward` was called with, in call order:
     /// the end-to-end forward tests assert the submitted source
     /// and target off these instead of the canned filed id.
@@ -2700,6 +2704,7 @@ impl FakeObsGateway {
             file_forward: Ok(None),
             file_forward_payloads: std::cell::RefCell::new(Vec::new()),
             file_forward_refusal_rule: None,
+            file_forward_hook: std::cell::RefCell::new(None),
             file_maintenance_update: Ok(None),
             maintenance_pool: Err(crate::obs_gateway::missing_gitea_arm()),
             gitea_login: Err(crate::obs_gateway::missing_gitea_arm()),
@@ -3419,6 +3424,11 @@ impl ObsGateway for FakeObsGateway {
         self.file_forward_payloads
             .borrow_mut()
             .push(payload.clone());
+        // Clone the hook out first, like `file_submit`.
+        let hook = self.file_forward_hook.borrow().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         Self::canned_filed(&self.file_forward, self.file_forward_refusal_rule.clone())
     }
 

@@ -163,6 +163,23 @@ struct BrokerAuth {
     latched: Option<Option<String>>,
 }
 
+/// What a breaker sync found in the auth latch, decided
+/// under one guard so a rejection landing during the sync
+/// is never erased by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthLatchSync {
+    /// No rejection latched.
+    Unlatched,
+    /// The latch bound a rotated-away generation and was
+    /// released: the current credential was never rejected,
+    /// so its immediate probe stands.
+    StaleReleased,
+    /// A rejection binds the current generation (or carries
+    /// no recorded generation and fails closed): the latch
+    /// stands for the breaker to trip on.
+    CurrentRejected,
+}
+
 impl Default for BrokerState {
     fn default() -> Self {
         Self::new(crate::live_gate::LiveGate::Live)
@@ -235,15 +252,44 @@ impl BrokerState {
     /// clears on a successful probe or the credential
     /// rotates.
     pub fn trip_auth_latch(&self) {
-        let generation = self.credential_generation();
-        self.trip_auth_latch_for(generation.as_deref());
+        let mut auth = self.auth();
+        let generation = auth.generation.clone();
+        Self::trip_auth_latch_locked(&mut auth, generation.as_deref());
     }
 
     /// Latch the refusal bound to one credential generation
     /// (`None`: unknown, fails closed against every
-    /// generation until cleared).
+    /// generation until cleared). A late rejection bound to
+    /// a rotated-away generation never overwrites a refusal
+    /// that binds the published generation: erasing the
+    /// current refusal would let the breaker sync release
+    /// the stale latch and present the refused credential
+    /// again.
     pub fn trip_auth_latch_for(&self, generation: Option<&str>) {
-        self.auth().latched = Some(generation.map(str::to_string));
+        Self::trip_auth_latch_locked(&mut self.auth(), generation);
+    }
+
+    fn trip_auth_latch_locked(auth: &mut BrokerAuth, generation: Option<&str>) {
+        // The standing latch binds unless it is proven stale
+        // against the published generation; the incoming
+        // rejection binds only when it is proven current (or
+        // carries no generation and fails closed).
+        let standing_binds = match &auth.latched {
+            None => false,
+            Some(None) => true,
+            Some(Some(bound)) => auth
+                .generation
+                .as_deref()
+                .is_none_or(|published| published == bound),
+        };
+        let incoming_binds = match generation {
+            None => true,
+            Some(bound) => auth.generation.as_deref() == Some(bound),
+        };
+        if standing_binds && !incoming_binds {
+            return;
+        }
+        auth.latched = Some(generation.map(str::to_string));
     }
 
     pub fn clear_auth_latch(&self) {
@@ -265,13 +311,23 @@ impl BrokerState {
         }
     }
 
-    /// The generation the latch is bound to: outer `None`
-    /// is unlatched, inner `None` is a rejection with no
-    /// recorded generation. The breaker sync reads this so
-    /// a rotation before the sync is not charged with the
-    /// old rejection.
-    pub fn latched_generation(&self) -> Option<Option<String>> {
-        self.auth().latched.clone()
+    /// Sync the latch against the current credential
+    /// generation under one guard: a latch bound to a
+    /// rotated-away generation is compare-and-cleared, so a
+    /// current-generation rejection landing during the sync
+    /// is preserved and reported instead of erased by an
+    /// unconditional clear.
+    pub fn sync_auth_latch(&self, current: &str) -> AuthLatchSync {
+        let mut auth = self.auth();
+        match &auth.latched {
+            None => AuthLatchSync::Unlatched,
+            Some(None) => AuthLatchSync::CurrentRejected,
+            Some(Some(bound)) if bound == current => AuthLatchSync::CurrentRejected,
+            Some(Some(_)) => {
+                auth.latched = None;
+                AuthLatchSync::StaleReleased
+            }
+        }
     }
 }
 
@@ -3197,6 +3253,44 @@ mod tests {
         assert!(err.contains("without presenting"), "{err}");
         state.clear_auth_latch();
         assert!(!state.auth_latched());
+    }
+
+    #[test]
+    fn auth_latch_sync_preserves_a_current_rejection() {
+        // The sync compare-and-clears a stale latch under
+        // one guard: a current-generation rejection that
+        // lands after the stale one is reported and stands,
+        // never erased by the stale release.
+        let state = BrokerState::default();
+        assert_eq!(state.sync_auth_latch("gen-b"), AuthLatchSync::Unlatched);
+        state.set_credential_generation("gen-b");
+        state.trip_auth_latch_for(Some("gen-a"));
+        assert_eq!(state.sync_auth_latch("gen-b"), AuthLatchSync::StaleReleased);
+        assert!(!state.auth_latched());
+        // Stale first, then the current rejection arrives
+        // before the sync: the sync sees the current one.
+        state.trip_auth_latch_for(Some("gen-a"));
+        state.trip_auth_latch_for(Some("gen-b"));
+        assert_eq!(
+            state.sync_auth_latch("gen-b"),
+            AuthLatchSync::CurrentRejected
+        );
+        assert!(state.auth_latched(), "current rejection erased by sync");
+        // A late stale rejection does not overwrite it.
+        state.trip_auth_latch_for(Some("gen-a"));
+        assert_eq!(
+            state.sync_auth_latch("gen-b"),
+            AuthLatchSync::CurrentRejected
+        );
+        assert!(state.auth_latched());
+        // An unrecorded generation fails closed.
+        state.clear_auth_latch();
+        state.trip_auth_latch_for(None);
+        assert_eq!(
+            state.sync_auth_latch("gen-b"),
+            AuthLatchSync::CurrentRejected
+        );
+        assert!(state.auth_latched());
     }
 
     #[test]

@@ -4523,8 +4523,9 @@ fn run_forward_evaluations(
         // Per-candidate boundary recheck, like the direct
         // leg: an auth latch stops presenting the credential,
         // a drain/dry flip drain-holds and stops, and a
-        // testing flip records the testing hold on this and
-        // every remaining candidate instead of filing live.
+        // testing flip records the testing hold on the
+        // remaining candidates graduation does not release,
+        // exactly like an initial testing run.
         if broker_state.is_some_and(|state| state.auth_latched()) {
             eprintln!(
                 "submitter: broker auth latch tripped mid-loop: forward evaluations stopped, forwards stand"
@@ -4538,11 +4539,32 @@ fn run_forward_evaluations(
         } else {
             BoundaryFlip::None
         };
-        if flip != BoundaryFlip::None {
+        if flip == BoundaryFlip::TestingHold {
+            // The flip binds like an initial testing run: the
+            // graduation release is decided from the pre-hold
+            // state, released candidates keep evaluating under
+            // testing, and only the rest take the recorded
+            // hold — a graduated forward never takes the
+            // sticky flag or a held report graduation releases.
             let remaining: Vec<_> = std::iter::once(candidate).chain(candidates).collect();
-            if flip == BoundaryFlip::TestingHold {
+            let released: Vec<bool> = remaining
+                .iter()
+                .map(|candidate| {
+                    reviews
+                        .get(queue, &candidate.instance, &candidate.reference)
+                        .is_some_and(|record| {
+                            forward_released_by_graduation(queue, &entries, record, filing_instance)
+                        })
+                })
+                .collect();
+            let mut kept = Vec::new();
+            {
                 let mut reviews = ReviewQueue::new(queue);
-                for candidate in &remaining {
+                for (candidate, released) in remaining.into_iter().zip(released) {
+                    if released {
+                        kept.push(candidate);
+                        continue;
+                    }
                     if reviews.record_testing_held(
                         &candidate.instance,
                         &candidate.reference,
@@ -4577,16 +4599,24 @@ fn run_forward_evaluations(
                     }
                 }
                 save_reviews(&mut reviews, dry_run)?;
-            } else {
-                let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
-                if direct + forwards > 0 {
-                    queue
-                        .save(dry_run)
-                        .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
-                }
-                report.direct_held += direct;
-                report.forwards_held += forwards;
             }
+            testing = true;
+            candidates = kept.into_iter().peekable();
+            eprintln!(
+                "submitter: mode flipped {} mid-loop: forward evaluations held",
+                gate_now.as_str()
+            );
+            continue;
+        }
+        if flip == BoundaryFlip::DrainHold {
+            let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+            if direct + forwards > 0 {
+                queue
+                    .save(dry_run)
+                    .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
+            }
+            report.direct_held += direct;
+            report.forwards_held += forwards;
             eprintln!(
                 "submitter: mode flipped {} mid-loop: forward evaluations held",
                 gate_now.as_str()
@@ -16422,6 +16452,86 @@ mod tests {
                 "{gate:?}"
             );
         }
+    }
+
+    #[test]
+    fn graduated_forward_files_when_testing_flip_lands_between_candidates() {
+        // A Live -> Testing flip between forward candidates
+        // holds the remaining forwards like an initial testing
+        // run: a graduated forward is released by the same
+        // decision and still files, a declined one stays held.
+        // Holding the graduated forward would set its sticky
+        // testing flag and report a hold graduation releases.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = true;
+        queue.add(entry, DedupChecks::none(), &dry).expect("add");
+        for reference in ["obs:1001", "obs:1002"] {
+            let mut record = forward_record();
+            record.reference = reference.to_string();
+            record.forward_verdict = Some("DUE".to_string());
+            record.signal_snapshot = Some(serde_json::json!({}));
+            queue.reviews_mut().push(record);
+        }
+        // The third forward was declined for its own tree:
+        // graduation does not release it.
+        let mut declined = forward_record();
+        declined.reference = "obs:1003".to_string();
+        declined.forward_verdict = Some("DUE".to_string());
+        declined.signal_snapshot = Some(serde_json::json!({}));
+        declined.testing_held = true;
+        let fingerprint = declined
+            .testing_review_fingerprint()
+            .expect("held forward has a fingerprint");
+        declined.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "rework the forward",
+            "tom",
+            None,
+            None,
+        ));
+        queue.reviews_mut().push(declined);
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let gateway = forward_filing_gateway();
+        let flip_state = state.clone();
+        *gateway.file_forward_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            flip_state.tighten_gate(crate::live_gate::LiveGate::Testing);
+        }));
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        // The first forward filed live, the graduated second
+        // filed under the flip, the declined third held.
+        assert_eq!(report.forwards_filed, 2, "{report:?}");
+        assert_eq!(report.forwards_held, 1, "{report:?}");
+        let graduated = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1002")
+            .expect("graduated record");
+        assert!(graduated.self_filed);
+        assert!(
+            !graduated.testing_held,
+            "graduated forward took the testing hold"
+        );
+        let declined = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1003")
+            .expect("declined record");
+        assert!(declined.testing_held);
+        assert!(!declined.self_filed);
     }
 
     #[test]

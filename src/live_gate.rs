@@ -104,7 +104,11 @@ impl LiveGate {
             1 => LiveGate::DryRun,
             2 => LiveGate::ReportOnly,
             3 => LiveGate::Testing,
-            _ => LiveGate::Live,
+            4 => LiveGate::Live,
+            // An unknown rank (corruption, a newer build)
+            // fails closed to the kill switch, like an
+            // unknown mode string — never to live.
+            _ => LiveGate::KillSwitch,
         }
     }
 
@@ -414,6 +418,25 @@ mod tests {
         assert!(!MayAct::resolve(&config(false, false), &live, true).paused_or_report_only());
         let live_token = MayAct::resolve(&config(false, false), &live, false);
         assert!(live_token.may_enforce_cleanup() && live_token.may_file());
+    }
+
+    #[test]
+    fn unknown_rank_fails_closed() {
+        // Every stored rank decodes to its own gate, and an
+        // out-of-range byte (corruption, a newer build) fails
+        // closed to the kill switch like an unknown mode
+        // string — never to live.
+        for gate in [
+            LiveGate::KillSwitch,
+            LiveGate::DryRun,
+            LiveGate::ReportOnly,
+            LiveGate::Testing,
+            LiveGate::Live,
+        ] {
+            assert_eq!(LiveGate::from_rank(gate.rank()), gate);
+        }
+        assert_eq!(LiveGate::from_rank(5), LiveGate::KillSwitch);
+        assert_eq!(LiveGate::from_rank(u8::MAX), LiveGate::KillSwitch);
     }
 
     #[test]
