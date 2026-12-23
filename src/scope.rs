@@ -54,16 +54,24 @@
 //!   pending, empty, unrecognized — is unsettled, so a package
 //!   status it carries is no evidence. Separately, a repository
 //!   cell whose own state is `broken` or `excluded` is OBS-side
-//!   state (`repository_carries_no_evidence`): the devel,
-//!   review and hygiene judges skip it — neither credit nor
-//!   failure nor wait there — while the maintenance 1:1 judge
-//!   does not skip it: the cell is unsettled evidence and the
-//!   comparison defers Pending until it settles. A `disabled`
-//!   repository is off in the devel judge alone; maintenance
-//!   defers on it the same way, review reads it unknown, and
-//!   hygiene keeps it as an unsettled veto.
+//!   state (`repository_carries_no_evidence`), and a `disabled`
+//!   repository is off: the devel and review judges skip both
+//!   under the one duplicate discipline
+//!   ([`dedupe_duplicate_cells`]) on the candidate side — a
+//!   skipped cell alone vanishes, a skipped duplicate beside
+//!   a retained cell of the same identity conflicts Unknown;
+//!   on the previous side a skipped duplicate vanishes, so
+//!   it never erases a proven baseline — while the
+//!   maintenance 1:1 judge skips neither: the cell is
+//!   unsettled evidence and the comparison defers Pending
+//!   until it settles. The hygiene sweep skips
+//!   broken/excluded repository cells for its own listing
+//!   purpose and keeps a `disabled` repository as an
+//!   unsettled veto.
 
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::LazyLock;
 
 /// Factory repos: `openSUSE_Factory`, `openSUSE_Factory_<word>`,
@@ -505,21 +513,143 @@ pub fn is_off(code: &str) -> bool {
 /// in the judges that skip it: a `broken` repository (e.g.
 /// unresolvable preinstalls in the repository itself) or an
 /// `excluded` one is OBS-side state, not the package's build.
-/// The devel bounded-wait judge, the review classify and the
-/// hygiene sweep skip such cells — neither green credit nor a
-/// failure, and never a wait there; a devel matrix whose only
-/// cells are skipped (or disabled-off) reads NoAnswer. The
-/// maintenance 1:1 judge never skips: it does not call this,
-/// and a broken, excluded or disabled repository cell is
-/// unsettled evidence there that defers Pending. This skip
-/// vocabulary is distinct from settled evidence
+/// The devel bounded-wait judge and the review classify skip
+/// such cells under the shared duplicate discipline
+/// ([`cell_carries_no_evidence`], [`dedupe_duplicate_cells`])
+/// on the candidate side: alone they vanish — neither green
+/// credit nor a failure, and a devel matrix whose only cells
+/// are skipped (or disabled-off) reads NoAnswer — beside a
+/// retained cell of the same identity they conflict
+/// Unknown; on the previous side they vanish beside
+/// retained evidence too. The hygiene
+/// sweep skips them for its long-broken listing, where a
+/// healthy cell in the same repository still judges alone
+/// and a repository with only such cells stays unproven.
+/// The maintenance 1:1 judge never skips: it does not call
+/// this, and a broken, excluded or disabled repository cell
+/// is unsettled evidence there that defers Pending. This
+/// skip vocabulary is distinct from settled evidence
 /// ([`repository_is_settled_evidence`]): a repository that is
 /// neither skipped/off nor settled (unknown, locked,
 /// pending, unrecognized) defers the devel and
-/// maintenance judges Pending and reads unknown in review; it
-/// does not vanish.
+/// maintenance judges Pending and reads unknown in review;
+/// it does not vanish.
 pub fn repository_carries_no_evidence(code: &str) -> bool {
     matches!(code, "broken" | "excluded")
+}
+
+/// Whether one devel/review build cell is skipped evidence:
+/// an off (`disabled`) or no-evidence (`broken`/`excluded`)
+/// repository cell, whatever package code it carries, or an
+/// `excluded`/`disabled`/`locked` package status in any
+/// repository. The one skip vocabulary the bounded-wait
+/// judge and the review classify share, fed to the one
+/// duplicate discipline ([`dedupe_duplicate_cells`]) on the
+/// candidate side: a skipped cell alone vanishes, a skipped
+/// duplicate beside a retained cell of the same identity is
+/// contradictory evidence and conflicts Unknown; on the
+/// previous side a skipped duplicate vanishes. The
+/// maintenance 1:1
+/// judge never skips a cell, and the hygiene sweep reads
+/// its own vocabulary for its listing purpose; neither
+/// calls this.
+pub fn cell_carries_no_evidence(repository_code: &str, package_code: &str) -> bool {
+    is_off(repository_code)
+        || repository_carries_no_evidence(repository_code)
+        || matches!(package_code, "excluded" | "disabled" | "locked")
+}
+
+/// How two retained evidence cells of one identity relate
+/// under the shared duplicate discipline
+/// ([`dedupe_duplicate_cells`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicateRelation {
+    /// Identical duplicates: one cell.
+    Equivalent,
+    /// Two in-flight building codes: one building cell,
+    /// canonicalized so whichever code came first never
+    /// decides a queued-stuck or blocked-upstream reading.
+    BuildingSynonyms,
+    /// Conflicting duplicates: contradictory evidence reads
+    /// as one canonical Unknown cell, never a coin flip —
+    /// a green duplicate must not earn credit beside a
+    /// broken, unknown or skipped one.
+    Conflict,
+}
+
+/// Collapse duplicate candidate cells by identity under
+/// the one discipline the devel bounded-wait judge and the
+/// review classify share, so the same candidate matrix
+/// cannot read settled in one and Unknown in the other
+/// (previous-side skipped duplicates vanish before any
+/// dedupe, in both judges):
+///
+/// * a skipped cell ([`cell_carries_no_evidence`], named by
+///   `skipped`) alone vanishes;
+/// * a skipped duplicate beside a retained cell of the same
+///   identity, in either order, conflicts: `conflict`
+///   canonicalizes the retained cell to Unknown;
+/// * identical retained duplicates are one cell, building
+///   synonyms canonicalize through `canonicalize_building`,
+///   and conflicting retained duplicates conflict the same
+///   way ([`DuplicateRelation`], judged by `relation`).
+///
+/// A third duplicate never flips a conflicted cell back:
+/// the canonical Unknown cell conflicts with any later
+/// evidence cell and with any later skipped duplicate.
+pub fn dedupe_duplicate_cells<T, K, Key, Skipped, Relation, Canonicalize, Conflict>(
+    cells: Vec<T>,
+    key: Key,
+    skipped: Skipped,
+    relation: Relation,
+    canonicalize_building: Canonicalize,
+    conflict: Conflict,
+) -> Vec<T>
+where
+    K: Eq + Hash,
+    Key: Fn(&T) -> K,
+    Skipped: Fn(&T) -> bool,
+    Relation: Fn(&T, &T) -> DuplicateRelation,
+    Canonicalize: Fn(&mut T),
+    Conflict: Fn(&mut T),
+{
+    let mut deduped: Vec<T> = Vec::new();
+    let mut index: HashMap<K, usize> = HashMap::new();
+    // Identities a skipped cell named with no retained cell
+    // yet: the skipped cell vanishes alone, but a retained
+    // cell of the same identity arriving later conflicts
+    // with it instead of standing on the surviving half.
+    let mut skipped_keys: HashSet<K> = HashSet::new();
+    for cell in cells {
+        let key = key(&cell);
+        if skipped(&cell) {
+            match index.get(&key) {
+                Some(&at) => conflict(&mut deduped[at]),
+                None => {
+                    skipped_keys.insert(key);
+                }
+            }
+            continue;
+        }
+        match index.get(&key) {
+            None => {
+                let conflicted = skipped_keys.contains(&key);
+                index.insert(key, deduped.len());
+                deduped.push(cell);
+                if conflicted {
+                    conflict(deduped.last_mut().expect("cell just pushed"));
+                }
+            }
+            Some(&at) => match relation(&deduped[at], &cell) {
+                DuplicateRelation::Equivalent => {}
+                DuplicateRelation::BuildingSynonyms => {
+                    canonicalize_building(&mut deduped[at]);
+                }
+                DuplicateRelation::Conflict => conflict(&mut deduped[at]),
+            },
+        }
+    }
+    deduped
 }
 
 /// Whether repo/arch of a build in `project` counts under the default
@@ -1202,5 +1332,37 @@ mod tests {
         assert!(!repository_carries_no_evidence("building"));
         assert!(!repository_carries_no_evidence("disabled"));
         assert!(!repository_carries_no_evidence(""));
+        // The shared skipped-cell vocabulary: off and
+        // no-evidence repository cells whatever package code
+        // they carry, and excluded/disabled/locked package
+        // statuses in any repository. A settled or in-flight
+        // package code in a settled or merely unsettled
+        // repository is retained evidence.
+        for (repository_code, package_code) in [
+            ("disabled", "succeeded"),
+            ("broken", "failed"),
+            ("excluded", "building"),
+            ("published", "excluded"),
+            ("published", "disabled"),
+            ("locked", "locked"),
+        ] {
+            assert!(
+                cell_carries_no_evidence(repository_code, package_code),
+                "{repository_code}/{package_code}"
+            );
+        }
+        for (repository_code, package_code) in [
+            ("published", "succeeded"),
+            ("published", "failed"),
+            ("published", "building"),
+            ("locked", "succeeded"),
+            ("unknown", "failed"),
+            ("", "unknown"),
+        ] {
+            assert!(
+                !cell_carries_no_evidence(repository_code, package_code),
+                "{repository_code}/{package_code}"
+            );
+        }
     }
 }

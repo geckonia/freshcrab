@@ -74,6 +74,12 @@ fn override_reasons(rule: &crate::config::PackageOverride) -> ScopeOverrideReaso
         if let Some(partner) = &rule.lockstep_with {
             reasons.push(format!("Updates only with {partner}"));
         }
+        if !rule.soname_removal_allow.is_empty() {
+            reasons.push(format!(
+                "Soname removals allowed: {}",
+                rule.soname_removal_allow.join(", ")
+            ));
+        }
     }
     ScopeOverrideReasonDto {
         package: rule.package.clone(),

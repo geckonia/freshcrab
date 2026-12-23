@@ -1030,9 +1030,28 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   skill-scripts, source_validator, download_files, rpmspec, prep,
   spec-cleaner, changelog-validate, branch-attestation,
   adversarial-audit, build-summary,
-  spec-notices, spec-header, spec-comments, patch-tags.
+  spec-notices, spec-header, spec-comments, patch-tags,
+  soname-abi.
   The list is the skill's `gate.sh` at the merged
-  skill state: `changes-patches` is gone —
+  skill state plus the daemon-side legs
+  (`branch-attestation`, `adversarial-audit` and
+  `soname-abi`: candidate binaries from every credited
+  repository — the specified repository for maintenance,
+  every Factory-arm repository in the candidate matrix
+  otherwise, a branch project's own `standard` earning no
+  credit — judged per common arch against the shipped
+  previous build, Factory for a devel filing and the Leap
+  update plus release projects for maintenance,
+  source RPMs off the surface, a previous package
+  confirmed absent from some declared arches judged on
+  the arches it carries, a candidate settled arch with
+  no installed binaries partial evidence reading
+  Unknown, fail-closed on unread evidence; a soname removed legitimately with no
+  successor and no version bump passes only when the
+  package's `soname_removal_allow:` override names that
+  exact soname, qualifiers as judged — the entry exempts
+  that proven removal only, never unread evidence, and a
+  dead entry fails config load): `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
   — and `source-binaries` is gone with the gate's `--rpms` flow
   (a shipped prebuilt binary is refused by the RPM check over the

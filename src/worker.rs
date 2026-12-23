@@ -55,13 +55,14 @@
 //! never files inline. The submitter files it, after re-checking
 //! the gate stamp for the filing's exact tree.
 
+use crate::config::PackageOverride;
 use crate::cve::changelog_names_cve;
 use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
 use crate::gates::{
-    CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, SpecCleanerRunner,
+    CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, PreviousAbi, SpecCleanerRunner,
     build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file, is_text_file,
-    spec_cleaner_outcome, validate_changelog_snapshots,
+    soname_abi_outcome, spec_cleaner_outcome, validate_changelog_snapshots,
 };
 pub use crate::live_executor::CompletionFile;
 use crate::live_executor::{VERDICT_FILE, WorkdirReadError, read_workdir_file};
@@ -72,10 +73,12 @@ use crate::queue::{
     HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
     Queue, QueueEntry, SpawnRecord, StampIdentity, UpdateKind, now_unix,
 };
-use crate::scope::{ValidationContext, specified_repository};
+use crate::scope::{
+    RepositoryArm, ValidationContext, repository_arm, repository_identity, specified_repository,
+};
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::landed_at_or_past;
-use crate::waits::BuildMatrix;
+use crate::waits::{BuildMatrix, JudgedCellDisposition, judged_main_cells};
 use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
@@ -1627,6 +1630,305 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
     }
 }
 
+/// The shipped previous projects the soname-abi leg judges
+/// against: Factory for a devel filing; for maintenance the
+/// update project and the release project it updates
+/// (`openSUSE:Leap:15.6:Update` and `openSUSE:Leap:15.6`) —
+/// absence from the update project alone proves nothing,
+/// the shipped package lives in the release project until
+/// an update supersedes it — or the Leap release project
+/// itself on the Gitea arm. The release baseline is the
+/// target's own OBS project, never derived by stripping a
+/// suffix from the update project's name: a differently
+/// named maintenance project still judges against the
+/// release it updates, and the update project is kept
+/// beside it whenever the two are distinct. Empty when
+/// the target has no maintenance route: no previous
+/// evidence exists to judge.
+fn soname_previous_projects(target: &Target, maintenance: bool) -> Vec<String> {
+    if !maintenance {
+        return vec![target.obs_project()];
+    }
+    let release = target.obs_project();
+    match target.maintenance_route() {
+        MaintenanceRoute::Obs { update_project } if update_project != release => {
+            vec![update_project, release]
+        }
+        MaintenanceRoute::Obs { .. } | MaintenanceRoute::Gitea => vec![release],
+        MaintenanceRoute::NotMaintained => Vec::new(),
+    }
+}
+
+/// The soname-abi gate leg, daemon-computed: candidate
+/// binaries from every credited repository of the branch
+/// project, each judged against the shipped previous
+/// build. Credited repositories are derived, never spelled
+/// at the call site: for maintenance the specified
+/// repository only; for a devel filing every repository in
+/// the candidate matrix on the Factory arm
+/// ([`repository_arm`]: `openSUSE_Factory`, its suffixed
+/// variants, `openSUSE_Tumbleweed`, case variants, and
+/// `standard` only inside a Factory/Tumbleweed project
+/// itself — a branch project's own `standard` earns no
+/// credit, its definition was never verified). Two
+/// spellings of one canonical identity
+/// (`openSUSE_Factory`/`openSUSE_Tumbleweed`, case variants)
+/// are two physical repositories whose surfaces can differ:
+/// each credited spelling is read for the settled arches of
+/// its identity and judged, never vanished unread because
+/// the judged-cell dedupe kept the other spelling. Every
+/// credited spelling's surface is read even when another
+/// already proves Fail; the Fail dominates after the reads.
+///
+/// Which cells of a credited repository are settled
+/// evidence is the shared judged-cell derivation
+/// ([`judged_main_cells`]), per [`ValidationContext`]: the
+/// devel judged subset (x86_64/aarch64; a skipped
+/// repository or status alone vanishes, a skipped duplicate
+/// beside a retained cell of the same identity conflicts
+/// Unknown) or the maintenance
+/// specified repository over every arch (no skip). The
+/// candidate surface is read for exactly the
+/// settled-succeeded main-package arches and filtered to
+/// them, so a locked, excluded, failed or out-of-scope
+/// arch cell's retained stale binaries never earn credit,
+/// and a credited repository whose cells all vanish
+/// beside settled evidence dead-legs nothing. A judged
+/// but unsettled cell (building, dirty, conflicting
+/// duplicates) dead-legs its repository as Unknown: its
+/// future surface is unknown. Settled-not-succeeded cells
+/// vanish from the surface — the parity or 1:1 build
+/// judge owns their status. No credited repository, no
+/// candidate project or matrix, a flavor package, no
+/// judgeable surface, or an unread candidate surface reads
+/// Unknown, never Pass, and the previous side is not read
+/// at all when no candidate surface can be judged. A
+/// candidate surface carrying installed binaries for only
+/// some settled arches — a requested cell whose listing is
+/// present but empty or source-RPM-only counts absent in
+/// the gateway read, and a surface missing a settled arch
+/// here is partial the same way — reads Unknown for the
+/// missing arch, never Pass on the common arches alone; a
+/// proven Fail on a present arch still dominates.
+/// `removal_allow` is the judged package's
+/// `soname_removal_allow:` exact names: it exempts only a
+/// proven removal of a named soname in the judge, never
+/// Unknown evidence here. The
+/// previous surface is the union over `previous_projects`,
+/// every one read: absent from every one is a new package,
+/// any unread one is Unread. An auth failure on any read
+/// propagates, a later project's included: it
+/// aborts the run, it does not escalate one package. A
+/// proven Fail in any credited repository dominates
+/// Unknown in another.
+#[allow(clippy::too_many_arguments)]
+fn soname_abi_leg(
+    gateway: &dyn ObsGateway,
+    candidate_matrix: Option<&BuildMatrix>,
+    build_package: &str,
+    package: &str,
+    maintenance: bool,
+    specified_repo: Option<&str>,
+    previous_projects: &[String],
+    removal_allow: &[String],
+) -> Result<CheckOutcome, GeectlError> {
+    let unknown = |reason: String| CheckOutcome::Unknown { reason };
+    if build_package.contains(':') {
+        return Ok(unknown(format!(
+            "flavor package {build_package} carries no judged soname surface"
+        )));
+    }
+    let Some(matrix) = candidate_matrix else {
+        return Ok(unknown(format!(
+            "no candidate build matrix names soname evidence for {package}"
+        )));
+    };
+    let candidate_project = matrix.project.as_str();
+    let context = if maintenance {
+        ValidationContext::Maintenance
+    } else {
+        ValidationContext::Devel
+    };
+    let credited: Vec<String> = if maintenance {
+        specified_repo
+            .map(|repo| vec![repo.to_string()])
+            .unwrap_or_default()
+    } else {
+        matrix
+            .results
+            .results
+            .iter()
+            .filter(|cell| cell.project == candidate_project)
+            .map(|cell| cell.repository.clone())
+            .filter(|repository| {
+                repository_arm(candidate_project, repository) == Some(RepositoryArm::Factory)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    if credited.is_empty() {
+        return Ok(unknown(format!(
+            "no credited repository in {candidate_project} carries soname evidence for {package}"
+        )));
+    }
+    // The shared judged-cell derivation for this context:
+    // one disposition per judged main-package cell, deduped
+    // by canonical repository identity. The devel derivation
+    // also names Leap-arm cells; the credited filter above
+    // is what earns a repository soname credit, so only
+    // credited identities' cells are read here, matched by
+    // identity so every credited spelling of one identity
+    // reads its own surface for that identity's settled
+    // arches.
+    let judged = judged_main_cells(context, matrix, build_package, specified_repo);
+    // Read every credited candidate surface first: the
+    // previous side is read only when at least one surface
+    // can actually be judged.
+    let mut outcomes: Vec<CheckOutcome> = Vec::new();
+    let mut judgeable: Vec<Vec<crate::gates::BinaryAbi>> = Vec::new();
+    for repository in &credited {
+        let identity = repository_identity(candidate_project, repository);
+        let cells: Vec<_> = judged
+            .iter()
+            .filter(|cell| repository_identity(candidate_project, &cell.repository) == identity)
+            .collect();
+        if cells
+            .iter()
+            .any(|cell| cell.disposition == JudgedCellDisposition::Unsettled)
+        {
+            outcomes.push(unknown(format!(
+                "credited repository {repository} in {candidate_project} carries unsettled judged cells for {build_package}"
+            )));
+            continue;
+        }
+        let settled_arches: BTreeSet<String> = cells
+            .iter()
+            .filter(|cell| cell.disposition == JudgedCellDisposition::SettledSucceeded)
+            .map(|cell| cell.arch.clone())
+            .collect();
+        if settled_arches.is_empty() {
+            // Every judged cell vanished or settled
+            // not-succeeded: no surface evidence here, and
+            // no dead leg beside settled evidence in
+            // another credited repository.
+            continue;
+        }
+        match gateway.binary_abi(
+            candidate_project,
+            build_package,
+            repository,
+            Some(&settled_arches),
+        ) {
+            Ok(Some(surface)) => {
+                // Filter to exactly the settled cells even
+                // though the read named them: a surface
+                // carrying another arch's binaries is stale
+                // evidence, never credit.
+                let surface: Vec<_> = surface
+                    .into_iter()
+                    .filter(|binary| settled_arches.contains(&binary.arch))
+                    .collect();
+                if surface.is_empty() {
+                    outcomes.push(unknown(format!(
+                        "candidate binaries in {candidate_project}/{repository} carry no settled surface to judge"
+                    )));
+                } else {
+                    // Every settled arch must carry installed
+                    // binaries in the surface: a settled arch
+                    // with none is partial evidence, Unknown
+                    // for that arch, never Pass on the arches
+                    // present. The present surface still
+                    // judges, so a proven Fail dominates.
+                    let surface_arches: BTreeSet<&str> =
+                        surface.iter().map(|binary| binary.arch.as_str()).collect();
+                    let missing: Vec<&str> = settled_arches
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|arch| !surface_arches.contains(arch))
+                        .collect();
+                    if !missing.is_empty() {
+                        outcomes.push(unknown(format!(
+                            "candidate binaries in {candidate_project}/{repository} carry no installed binaries for settled arch(es) {}: partial surface",
+                            missing.join(", ")
+                        )));
+                    }
+                    judgeable.push(surface);
+                }
+            }
+            Ok(None) => outcomes.push(unknown(format!(
+                "candidate binaries in {candidate_project}/{repository} carry no surface to judge"
+            ))),
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(e) => outcomes.push(unknown(format!(
+                "candidate binary metadata read failed for {candidate_project}/{repository}: {e}"
+            ))),
+        }
+    }
+    if judgeable.is_empty() {
+        return Ok(outcomes.into_iter().next().unwrap_or_else(|| {
+            unknown(format!(
+                "no credited repository in {candidate_project} carries settled soname evidence for {package}"
+            ))
+        }));
+    }
+    // The previous surface: union over the shipped
+    // projects, absent from all of them a new package, any
+    // unread one Unread (fail-closed: the readable side
+    // alone never proves the comparison).
+    let previous = if previous_projects.is_empty() {
+        PreviousAbi::Unread
+    } else {
+        let mut union: Vec<crate::gates::BinaryAbi> = Vec::new();
+        let mut present = false;
+        let mut unread = false;
+        for project in previous_projects {
+            match gateway.binary_abi(project, package, "standard", None) {
+                Ok(Some(surface)) => {
+                    present = true;
+                    for binary in surface {
+                        if !union.contains(&binary) {
+                            union.push(binary);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                // Read every shipped project even after an
+                // unread one: an auth failure in a later
+                // project still propagates, never hides
+                // behind the first unread read.
+                Err(_) => {
+                    unread = true;
+                }
+            }
+        }
+        if unread {
+            PreviousAbi::Unread
+        } else if present {
+            PreviousAbi::Surface(union)
+        } else {
+            PreviousAbi::NewPackage
+        }
+    };
+    for surface in &judgeable {
+        outcomes.push(soname_abi_outcome(&previous, Some(surface), removal_allow));
+    }
+    if let Some(fail) = outcomes
+        .iter()
+        .find(|outcome| matches!(outcome, CheckOutcome::Fail { .. }))
+    {
+        return Ok(fail.clone());
+    }
+    if let Some(unknown_outcome) = outcomes
+        .into_iter()
+        .find(|outcome| matches!(outcome, CheckOutcome::Unknown { .. }))
+    {
+        return Ok(unknown_outcome);
+    }
+    Ok(CheckOutcome::Pass)
+}
+
 /// The filing target project the daemon gate's
 /// version-downgrade rule classifies by: the resolved changelog
 /// target's project when one exists; on the Gitea arm, which
@@ -2186,6 +2488,11 @@ pub struct Worker<'a> {
     /// under test support, an injected runner in forged-claim
     /// probes. Never the worker's attested step.
     spec_cleaner: &'a dyn SpecCleanerRunner,
+    /// The per-package overrides from config, for the
+    /// `soname-abi` gate leg's exact-name removal allowlist.
+    /// Empty when the caller attached none: every uncovered
+    /// soname removal then fails that leg.
+    package_overrides: &'a [PackageOverride],
 }
 
 impl<'a> Worker<'a> {
@@ -2205,6 +2512,7 @@ impl<'a> Worker<'a> {
             spec_cleaner: &crate::test_support::CLEAN_SPEC_CLEANER,
             #[cfg(not(any(test, feature = "test-support")))]
             spec_cleaner: &crate::gates::SYSTEM_SPEC_CLEANER,
+            package_overrides: &[],
         }
     }
 
@@ -2222,6 +2530,17 @@ impl<'a> Worker<'a> {
     /// `Worker::new` call sites don't change.
     pub fn with_metrics(mut self, metrics: &'a Metrics) -> Self {
         self.metrics = Some(metrics);
+        self
+    }
+
+    /// Attach the config's per-package overrides: the judged
+    /// package's `soname_removal_allow:` exact names exempt
+    /// those proven soname removals from the daemon
+    /// `soname-abi` gate leg. A builder, so the existing
+    /// `Worker::new` call sites don't change; production
+    /// sites with config attach it.
+    pub fn with_package_overrides(mut self, overrides: &'a [PackageOverride]) -> Self {
+        self.package_overrides = overrides;
         self
     }
 
@@ -3919,12 +4238,17 @@ impl<'a> Worker<'a> {
         // only the two attested legs. An auth failure on the
         // build read propagates: it aborts the run, it does
         // not escalate one package.
-        let build = match plan.branch_project.as_deref() {
+        // The package both evidence reads judge, derived
+        // once: the build-state read and the soname-abi
+        // candidate read target the same package by
+        // construction, never by two matches staying in
+        // step through a routing change.
+        let build_package = match maintenance_target {
+            Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
+            _ => branch_package,
+        };
+        let (build, candidate_matrix, specified_repo) = match plan.branch_project.as_deref() {
             Some(candidate_project) => {
-                let build_package = match maintenance_target {
-                    Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
-                    _ => branch_package,
-                };
                 let (context, specified) = match maintenance_target {
                     Some(_) => (
                         ValidationContext::Maintenance,
@@ -3934,24 +4258,44 @@ impl<'a> Worker<'a> {
                     None => (ValidationContext::Devel, None),
                 };
                 match gateway.build_results(candidate_project, build_package) {
-                    Ok(results) => build_gate_outcome(
-                        &BuildMatrix::new(candidate_project, results),
-                        build_package,
-                        context,
-                        specified.as_deref(),
-                    ),
+                    Ok(results) => {
+                        // One matrix, judged by reference by
+                        // both the build leg here and the
+                        // soname-abi leg below: a large
+                        // repository matrix is never cloned
+                        // per judge.
+                        let matrix = BuildMatrix::new(candidate_project, results);
+                        let outcome = build_gate_outcome(
+                            &matrix,
+                            build_package,
+                            context,
+                            specified.as_deref(),
+                        );
+                        (outcome, Some(matrix), specified)
+                    }
                     Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
-                    Err(e) => CheckOutcome::Unknown {
-                        reason: format!("daemon build-state read failed for {}: {e}", plan.package),
-                    },
+                    Err(e) => (
+                        CheckOutcome::Unknown {
+                            reason: format!(
+                                "daemon build-state read failed for {}: {e}",
+                                plan.package
+                            ),
+                        },
+                        None,
+                        specified,
+                    ),
                 }
             }
-            None => CheckOutcome::Unknown {
-                reason: format!(
-                    "no candidate project names build evidence for {}",
-                    plan.package
-                ),
-            },
+            None => (
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "no candidate project names build evidence for {}",
+                        plan.package
+                    ),
+                },
+                None,
+                None,
+            ),
         };
         // The downgrade rule's target kind: the changelog
         // target's project, or — on the Gitea arm, which has no
@@ -3975,6 +4319,36 @@ impl<'a> Worker<'a> {
             }
             _ => Vec::new(),
         };
+        // The soname-abi leg: candidate binaries from every
+        // credited repository of the branch project (the
+        // specified repository for maintenance, every
+        // Factory-arm repository in the daemon-read matrix
+        // otherwise — a branch project's own `standard`
+        // earns no credit), each judged against the shipped
+        // previous build (Factory for a devel filing, the
+        // Leap update and release projects for maintenance,
+        // never the devel baseline). See `soname_abi_leg`
+        // for the evidence discipline; an auth failure
+        // propagates like the build read.
+        let soname_removal_allow: &[String] = self
+            .package_overrides
+            .iter()
+            .find(|entry| entry.package == plan.package)
+            .map(|entry| entry.soname_removal_allow.as_slice())
+            .unwrap_or(&[]);
+        let soname_abi = {
+            let maintenance = maintenance_target.is_some();
+            soname_abi_leg(
+                gateway,
+                candidate_matrix.as_ref(),
+                build_package,
+                &plan.package,
+                maintenance,
+                specified_repo.as_deref(),
+                &soname_previous_projects(&plan.target, maintenance),
+                soname_removal_allow,
+            )?
+        };
         let outcomes = daemon_gate_outcomes(
             DaemonGateEvidence {
                 listing: &files,
@@ -3985,6 +4359,7 @@ impl<'a> Worker<'a> {
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
                 sibling_packages: &sibling_packages,
+                soname_abi,
             },
             steps.adversarial_audit,
             steps.rpmcrab,
@@ -6807,6 +7182,1388 @@ mod tests {
         }
     }
 
+    fn abi_binary(name: &str, sonames: &[&str], arch: &str) -> crate::gates::BinaryAbi {
+        crate::gates::BinaryAbi {
+            name: name.to_string(),
+            sonames: sonames.iter().map(|s| s.to_string()).collect(),
+            obsoletes: Vec::new(),
+            evr: Some("1.9-1".to_string()),
+            arch: arch.to_string(),
+        }
+    }
+
+    type MatrixCell<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+    fn matrix_cells(project: &str, cells: &[MatrixCell<'_>]) -> geectl::obs::BuildResults {
+        geectl::obs::BuildResults {
+            state: None,
+            results: cells
+                .iter()
+                .map(|(repository, arch, statuses)| geectl::obs::BuildResult {
+                    project: project.to_string(),
+                    repository: repository.to_string(),
+                    arch: arch.to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: false,
+                    details: None,
+                    statuses: statuses
+                        .iter()
+                        .map(|(package, code)| geectl::obs::PackageBuildStatus {
+                            package: package.to_string(),
+                            code: code.to_string(),
+                            details: None,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn run_soname_abi_branch_standard_earns_no_credit_factory_judged() {
+        // The branch project carries both its own `standard`
+        // (soname kept there) and the Factory arm (soname
+        // dropped): only the Factory arm is credited, so the
+        // leg fails RED and `standard` is never read.
+        let dry = DryRun::new(false);
+        let mut gateway = forged_claim_gateway();
+        let branch = "home:scarabeus_iv:branches:foo-2.0";
+        gateway.build_results_by_key.insert(
+            (branch.to_string(), "foo".to_string()),
+            Ok(matrix_cells(
+                branch,
+                &[
+                    ("standard", "x86_64", &[("foo", "succeeded")]),
+                    ("openSUSE_Factory", "x86_64", &[("foo", "succeeded")]),
+                ],
+            )),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                branch.to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )])),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                branch.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Ok(Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.2()(64bit)"],
+                "x86_64",
+            )])),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "ppc64le"),
+            ])),
+        );
+        let executor = AllStepsExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match run_forged_claim(&worker, &dry) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("RED"), "{reason}");
+                assert!(reason.contains("soname-abi"), "{reason}");
+            }
+            other => panic!("expected Escalated on the Factory-arm soname drop, got {other:?}"),
+        }
+        assert!(
+            !gateway.binary_abi_calls.borrow().contains(&(
+                branch.to_string(),
+                "foo".to_string(),
+                "standard".to_string()
+            )),
+            "branch standard never read: {:?}",
+            gateway.binary_abi_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn run_soname_abi_multibuild_and_excluded_arch_cells_still_judge() {
+        // Main package succeeded on x86_64 with a failed
+        // flavor beside it and excluded on aarch64: the
+        // flavor and excluded cells are skipped, the judged
+        // arch keeps the soname, previous-only arches do not
+        // dead-leg the filing.
+        let dry = DryRun::new(false);
+        let mut gateway = forged_claim_gateway();
+        let branch = "home:scarabeus_iv:branches:foo-2.0";
+        gateway.build_results_by_key.insert(
+            (branch.to_string(), "foo".to_string()),
+            Ok(matrix_cells(
+                branch,
+                &[
+                    (
+                        "openSUSE_Factory",
+                        "x86_64",
+                        &[("foo", "succeeded"), ("foo:flavor", "failed")],
+                    ),
+                    ("openSUSE_Factory", "aarch64", &[("foo", "excluded")]),
+                ],
+            )),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                branch.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Ok(Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )])),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "s390x"),
+            ])),
+        );
+        let executor = AllStepsExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match run_forged_claim(&worker, &dry) {
+            WorkerOutcome::ReadyToFile { .. } => {}
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_soname_abi_removal_allow_from_package_override() {
+        // The Factory arm drops the soname with no version
+        // bump: RED by default, ReadyToFile only when the
+        // judged package's own override names the exact
+        // removed soname. Another package's allow entry
+        // exempts nothing here.
+        let dry = DryRun::new(false);
+        let branch = "home:scarabeus_iv:branches:foo-2.0";
+        let gateway_with_drop = || {
+            let mut gateway = forged_claim_gateway();
+            gateway.build_results_by_key.insert(
+                (branch.to_string(), "foo".to_string()),
+                Ok(matrix_cells(
+                    branch,
+                    &[("openSUSE_Factory", "x86_64", &[("foo", "succeeded")])],
+                )),
+            );
+            gateway.binary_abi_by_key.insert(
+                (
+                    branch.to_string(),
+                    "foo".to_string(),
+                    "openSUSE_Factory".to_string(),
+                ),
+                Ok(Some(vec![abi_binary("libfoo1", &[], "x86_64")])),
+            );
+            gateway.binary_abi_by_key.insert(
+                (
+                    "openSUSE:Factory".to_string(),
+                    "foo".to_string(),
+                    "standard".to_string(),
+                ),
+                Ok(Some(vec![abi_binary(
+                    "libfoo1",
+                    &["libfoo.so.1()(64bit)"],
+                    "x86_64",
+                )])),
+            );
+            gateway
+        };
+        let override_for = |package: &str| crate::config::PackageOverride {
+            package: package.to_string(),
+            track: None,
+            pin: None,
+            lockstep_with: None,
+            skip: None,
+            soname_removal_allow: vec!["libfoo.so.1()(64bit)".to_string()],
+        };
+        let executor = AllStepsExecutor;
+        let gateway = gateway_with_drop();
+        let overrides = vec![override_for("foo")];
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_package_overrides(&overrides);
+        match run_forged_claim(&worker, &dry) {
+            WorkerOutcome::ReadyToFile { .. } => {}
+            other => panic!("expected ReadyToFile with the exact allow, got {other:?}"),
+        }
+        let gateway = gateway_with_drop();
+        let overrides = vec![override_for("bar")];
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_package_overrides(&overrides);
+        match run_forged_claim(&worker, &dry) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("soname-abi"), "{reason}");
+            }
+            other => panic!("expected Escalated for another package's allow, got {other:?}"),
+        }
+    }
+
+    const LEG_BRANCH: &str = "home:alice:branches:foo-2.0";
+
+    fn pin_abi(
+        gateway: &mut FakeObsGateway,
+        project: &str,
+        repository: &str,
+        surface: Option<Vec<crate::gates::BinaryAbi>>,
+    ) {
+        gateway.binary_abi_by_key.insert(
+            (
+                project.to_string(),
+                "foo".to_string(),
+                repository.to_string(),
+            ),
+            Ok(surface),
+        );
+    }
+
+    fn leg(
+        gateway: &FakeObsGateway,
+        matrix: &geectl::obs::BuildResults,
+        maintenance: bool,
+        specified: Option<&str>,
+        previous_projects: &[&str],
+    ) -> Result<CheckOutcome, GeectlError> {
+        let previous: Vec<String> = previous_projects.iter().map(|p| p.to_string()).collect();
+        let matrix = BuildMatrix::new(LEG_BRANCH, matrix.clone());
+        soname_abi_leg(
+            gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            maintenance,
+            specified,
+            &previous,
+            &[],
+        )
+    }
+
+    fn settled_matrix(repositories: &[(&str, &str)]) -> geectl::obs::BuildResults {
+        let cells: Vec<MatrixCell<'_>> = repositories
+            .iter()
+            .map(|(repository, arch)| (*repository, *arch, &[("foo", "succeeded")][..]))
+            .collect();
+        matrix_cells(LEG_BRANCH, &cells)
+    }
+
+    #[test]
+    fn soname_leg_judges_every_factory_arm_repository() {
+        // Suffixed Factory and case-variant Tumbleweed are
+        // credited and each judged; the Leap 16 repository
+        // and the branch `standard` are not read. One
+        // credited repository dropping the soname fails the
+        // leg even though the other keeps it.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[
+            ("standard", "x86_64"),
+            ("openSUSE_Leap_16.0", "x86_64"),
+            ("openSUSE_Factory_ARM", "aarch64"),
+            ("OPENSUSE_TUMBLEWEED", "x86_64"),
+        ]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory_ARM",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "aarch64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "OPENSUSE_TUMBLEWEED",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.2()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+            ]),
+        );
+        let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        // Exact reads, each row's own project: the two
+        // credited branch repositories (sorted), then the
+        // previous Factory `standard` — the branch
+        // `standard` and the Leap repository are never read.
+        assert_eq!(
+            *gateway.binary_abi_calls.borrow(),
+            vec![
+                (
+                    LEG_BRANCH.to_string(),
+                    "foo".to_string(),
+                    "OPENSUSE_TUMBLEWEED".to_string()
+                ),
+                (
+                    LEG_BRANCH.to_string(),
+                    "foo".to_string(),
+                    "openSUSE_Factory_ARM".to_string()
+                ),
+                (
+                    "openSUSE:Factory".to_string(),
+                    "foo".to_string(),
+                    "standard".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn soname_leg_alias_spellings_of_one_identity_each_judged() {
+        // Two spellings of one canonical identity
+        // (openSUSE_Factory / openSUSE_Tumbleweed, and a case
+        // variant) are two physical repositories whose
+        // surfaces can differ: each credited spelling is read
+        // for the settled arches of its identity and judged,
+        // so the spelling dropping the soname fails the leg
+        // whichever spelling the judged-cell dedupe kept, and
+        // whichever order the matrix names them in.
+        for (keep, drop) in [
+            ("openSUSE_Factory", "openSUSE_Tumbleweed"),
+            ("openSUSE_Factory", "OPENSUSE_FACTORY"),
+        ] {
+            for repositories in [[keep, drop], [drop, keep]] {
+                let mut gateway = FakeObsGateway::new();
+                let matrix =
+                    settled_matrix(&[(repositories[0], "x86_64"), (repositories[1], "x86_64")]);
+                pin_abi(
+                    &mut gateway,
+                    LEG_BRANCH,
+                    keep,
+                    Some(vec![abi_binary(
+                        "libfoo1",
+                        &["libfoo.so.1()(64bit)"],
+                        "x86_64",
+                    )]),
+                );
+                pin_abi(
+                    &mut gateway,
+                    LEG_BRANCH,
+                    drop,
+                    Some(vec![abi_binary(
+                        "libfoo1",
+                        &["libfoo.so.2()(64bit)"],
+                        "x86_64",
+                    )]),
+                );
+                pin_abi(
+                    &mut gateway,
+                    "openSUSE:Factory",
+                    "standard",
+                    Some(vec![abi_binary(
+                        "libfoo1",
+                        &["libfoo.so.1()(64bit)"],
+                        "x86_64",
+                    )]),
+                );
+                let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+                assert!(
+                    matches!(outcome, CheckOutcome::Fail { .. }),
+                    "{keep} keeps, {drop} drops, matrix {repositories:?}: {outcome:?}"
+                );
+                let calls = gateway.binary_abi_calls.borrow();
+                for repository in [keep, drop] {
+                    assert!(
+                        calls.iter().any(|(project, _, read)| {
+                            project == LEG_BRANCH && read == repository
+                        }),
+                        "{repository} surface read: {calls:?}"
+                    );
+                }
+                assert_eq!(
+                    *gateway.binary_abi_arch_calls.borrow(),
+                    vec![
+                        Some(vec!["x86_64".to_string()]),
+                        Some(vec!["x86_64".to_string()]),
+                        None
+                    ],
+                    "each spelling read for the identity's settled arches"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn soname_leg_default_candidate_surface_follows_settled_arches() {
+        // The fake's unpinned candidate surface is generated
+        // for the requested settled arches: an aarch64-only
+        // credited repository judges its aarch64 surface,
+        // never an x86_64 fixture the leg filters away as
+        // no settled surface. Explicit canned surfaces
+        // (including absent/unread) still win over the
+        // default in the tests that pin them.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[("openSUSE_Factory", "aarch64")]);
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary("foo", &[], "aarch64")]),
+        );
+        assert_eq!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+            CheckOutcome::Pass
+        );
+        assert_eq!(
+            *gateway.binary_abi_arch_calls.borrow(),
+            vec![Some(vec!["aarch64".to_string()]), None]
+        );
+    }
+
+    #[test]
+    fn soname_leg_no_credited_repository_reads_nothing() {
+        // Branch `standard` plus a Leap repository: no
+        // Factory-arm evidence, Unknown, and neither side is
+        // read.
+        let gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[("standard", "x86_64"), ("openSUSE_Leap_16.0", "x86_64")]);
+        let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert!(gateway.binary_abi_calls.borrow().is_empty());
+        // Maintenance without a specified repository likewise.
+        let outcome = leg(&gateway, &matrix, true, None, &["openSUSE:Leap:15.6"]).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert!(gateway.binary_abi_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn soname_leg_maintenance_judges_specified_repository_only() {
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[
+            ("openSUSE_Factory", "x86_64"),
+            ("openSUSE_Leap_15.6_Update", "x86_64"),
+        ]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(&mut gateway, "openSUSE:Leap:15.6:Update", "standard", None);
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Leap:15.6",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        let outcome = leg(
+            &gateway,
+            &matrix,
+            true,
+            Some("openSUSE_Leap_15.6_Update"),
+            &["openSUSE:Leap:15.6:Update", "openSUSE:Leap:15.6"],
+        )
+        .unwrap();
+        assert_eq!(outcome, CheckOutcome::Pass);
+        let calls = gateway.binary_abi_calls.borrow();
+        assert_eq!(
+            *calls,
+            vec![
+                (
+                    LEG_BRANCH.to_string(),
+                    "foo".to_string(),
+                    "openSUSE_Leap_15.6_Update".to_string()
+                ),
+                (
+                    "openSUSE:Leap:15.6:Update".to_string(),
+                    "foo".to_string(),
+                    "standard".to_string()
+                ),
+                (
+                    "openSUSE:Leap:15.6".to_string(),
+                    "foo".to_string(),
+                    "standard".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn soname_leg_maintenance_previous_union_shapes() {
+        let matrix = settled_matrix(&[("openSUSE_Leap_15.6_Update", "x86_64")]);
+        let previous = ["openSUSE:Leap:15.6:Update", "openSUSE:Leap:15.6"];
+        let candidate = || {
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )])
+        };
+        let shipped = |soname: &str| Some(vec![abi_binary("libfoo1", &[soname], "x86_64")]);
+        // Absent from :Update, shipped in the release
+        // project with a dropped soname: Fail, never the
+        // new-package Pass.
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            candidate(),
+        );
+        pin_abi(&mut gateway, previous[0], "standard", None);
+        pin_abi(
+            &mut gateway,
+            previous[1],
+            "standard",
+            shipped("libfoo.so.0()(64bit)"),
+        );
+        assert!(matches!(
+            leg(
+                &gateway,
+                &matrix,
+                true,
+                Some("openSUSE_Leap_15.6_Update"),
+                &previous
+            )
+            .unwrap(),
+            CheckOutcome::Fail { .. }
+        ));
+        // Union: each shipped project provides a soname the
+        // other does not; keeping only one fails.
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            candidate(),
+        );
+        pin_abi(
+            &mut gateway,
+            previous[0],
+            "standard",
+            shipped("libfoo.so.1()(64bit)"),
+        );
+        pin_abi(
+            &mut gateway,
+            previous[1],
+            "standard",
+            shipped("libbar.so.1()(64bit)"),
+        );
+        assert!(matches!(
+            leg(
+                &gateway,
+                &matrix,
+                true,
+                Some("openSUSE_Leap_15.6_Update"),
+                &previous
+            )
+            .unwrap(),
+            CheckOutcome::Fail { .. }
+        ));
+        // Absent from both: a new package passes.
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            candidate(),
+        );
+        pin_abi(&mut gateway, previous[0], "standard", None);
+        pin_abi(&mut gateway, previous[1], "standard", None);
+        assert_eq!(
+            leg(
+                &gateway,
+                &matrix,
+                true,
+                Some("openSUSE_Leap_15.6_Update"),
+                &previous
+            )
+            .unwrap(),
+            CheckOutcome::Pass
+        );
+        // Any unread shipped project is Unread, whichever
+        // side carries the surface.
+        for unread in previous {
+            let mut gateway = FakeObsGateway::new();
+            pin_abi(
+                &mut gateway,
+                LEG_BRANCH,
+                "openSUSE_Leap_15.6_Update",
+                candidate(),
+            );
+            for project in previous {
+                if project == unread {
+                    gateway.binary_abi_by_key.insert(
+                        (
+                            project.to_string(),
+                            "foo".to_string(),
+                            "standard".to_string(),
+                        ),
+                        Err(GeectlError::new(ErrorKind::InternalError, "read failed")),
+                    );
+                } else {
+                    pin_abi(
+                        &mut gateway,
+                        project,
+                        "standard",
+                        shipped("libfoo.so.1()(64bit)"),
+                    );
+                }
+            }
+            assert!(
+                matches!(
+                    leg(
+                        &gateway,
+                        &matrix,
+                        true,
+                        Some("openSUSE_Leap_15.6_Update"),
+                        &previous
+                    )
+                    .unwrap(),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "unread {unread} must not pass"
+            );
+        }
+    }
+
+    #[test]
+    fn soname_leg_cells_settled_discipline() {
+        // Flavor statuses and excluded/disabled/locked main
+        // statuses are skipped; the judged main cell settles.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                (
+                    "openSUSE_Factory",
+                    "x86_64",
+                    &[("foo", "succeeded"), ("foo:flavor", "locked")],
+                ),
+                ("openSUSE_Factory", "aarch64", &[("foo", "disabled")]),
+                ("openSUSE_Factory", "ppc64le", &[("foo", "locked")]),
+            ],
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        assert_eq!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+            CheckOutcome::Pass
+        );
+        // All main statuses skipped is not settled, and the
+        // previous side is not read.
+        let gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                ("openSUSE_Factory", "x86_64", &[("foo", "excluded")]),
+                (
+                    "openSUSE_Factory",
+                    "aarch64",
+                    &[("foo:flavor", "succeeded")],
+                ),
+            ],
+        );
+        let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert!(gateway.binary_abi_calls.borrow().is_empty());
+        // A dirty or building main cell, or an unsettled
+        // repository code, is not settled either.
+        for (code, dirty, status) in [
+            ("published", true, "succeeded"),
+            ("published", false, "building"),
+            ("locked", false, "succeeded"),
+            ("unknown", false, "succeeded"),
+        ] {
+            let gateway = FakeObsGateway::new();
+            let mut matrix = settled_matrix(&[("openSUSE_Factory", "x86_64")]);
+            matrix.results[0].code = code.to_string();
+            matrix.results[0].dirty = dirty;
+            matrix.results[0].statuses[0].code = status.to_string();
+            let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{code} dirty={dirty} {status}: {outcome:?}"
+            );
+            assert!(gateway.binary_abi_calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn soname_leg_stale_locked_arch_surface_earns_no_credit() {
+        // x86_64 main status locked (its listing still
+        // carries the previous binaries), aarch64 succeeded:
+        // the candidate surface is filtered to the settled
+        // aarch64 cell, so the stale x86_64 soname cannot
+        // cover the previous x86_64 surface — no common
+        // judged arch reads Unknown, never Pass.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                ("openSUSE_Factory", "x86_64", &[("foo", "locked")]),
+                ("openSUSE_Factory", "aarch64", &[("foo", "succeeded")]),
+            ],
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+            ]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "stale locked-arch surface must not pass: {outcome:?}"
+        );
+        // The candidate read named exactly the settled
+        // aarch64 cell; the previous read named every arch.
+        assert_eq!(
+            *gateway.binary_abi_arch_calls.borrow(),
+            vec![Some(vec!["aarch64".to_string()]), None]
+        );
+    }
+
+    #[test]
+    fn soname_leg_skipped_repository_vanishes_beside_settled() {
+        // A credited repository whose main cells are all
+        // skipped (excluded here; the suffixed Factory repo
+        // is its own identity) vanishes beside a settled
+        // credited repository, as judge_cells lets a skipped
+        // cell alone vanish: Pass on the settled evidence, and
+        // the skipped repository is never read.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                ("openSUSE_Factory", "x86_64", &[("foo", "succeeded")]),
+                ("openSUSE_Factory_ARM", "x86_64", &[("foo", "excluded")]),
+                ("openSUSE_Factory_ARM", "armv7l", &[("foo", "excluded")]),
+            ],
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        assert_eq!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+            CheckOutcome::Pass
+        );
+        assert!(
+            gateway
+                .binary_abi_calls
+                .borrow()
+                .iter()
+                .all(|(_, _, repository)| repository != "openSUSE_Factory_ARM"),
+            "skipped repository never read: {:?}",
+            gateway.binary_abi_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn soname_leg_out_of_scope_arch_cells_do_not_dead_leg() {
+        // The devel judged subset is x86_64/aarch64: a
+        // failed ppc64le and a building s390x cell in the
+        // credited Factory repository neither unsettle the
+        // settled x86_64 cell nor enter its surface.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                ("openSUSE_Factory", "x86_64", &[("foo", "succeeded")]),
+                ("openSUSE_Factory", "ppc64le", &[("foo", "failed")]),
+                ("openSUSE_Factory", "s390x", &[("foo", "building")]),
+            ],
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "ppc64le"),
+            ]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "ppc64le"),
+            ]),
+        );
+        assert_eq!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn soname_leg_repository_code_skips_vanish_beside_settled() {
+        // A broken/excluded/disabled repository-code cell
+        // carrying a succeeded status is skipped by the
+        // devel judge: it neither unsettles the settled
+        // x86_64 cell nor lends its stale aarch64 surface.
+        for code in ["broken", "excluded", "disabled"] {
+            let mut gateway = FakeObsGateway::new();
+            let mut matrix = matrix_cells(
+                LEG_BRANCH,
+                &[
+                    ("openSUSE_Factory", "x86_64", &[("foo", "succeeded")]),
+                    ("openSUSE_Factory", "aarch64", &[("foo", "succeeded")]),
+                ],
+            );
+            matrix.results[1].code = code.to_string();
+            matrix.results[1].state = code.to_string();
+            pin_abi(
+                &mut gateway,
+                LEG_BRANCH,
+                "openSUSE_Factory",
+                Some(vec![
+                    abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                    abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+                ]),
+            );
+            pin_abi(
+                &mut gateway,
+                "openSUSE:Factory",
+                "standard",
+                Some(vec![
+                    abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                    abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+                ]),
+            );
+            assert_eq!(
+                leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+                CheckOutcome::Pass,
+                "repository code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn soname_leg_conflicting_duplicate_cells_read_unknown() {
+        // Succeeded + excluded duplicates for one repo/arch
+        // are contradictory evidence: the repository reads
+        // Unknown and its surface is never read, even with
+        // a settled aarch64 cell beside the conflict.
+        let gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                (
+                    "openSUSE_Factory",
+                    "x86_64",
+                    &[("foo", "succeeded"), ("foo", "excluded")],
+                ),
+                ("openSUSE_Factory", "aarch64", &[("foo", "succeeded")]),
+            ],
+        );
+        let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert!(gateway.binary_abi_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn soname_leg_unsettled_judged_arch_still_dead_legs() {
+        // A building in-scope arch beside a settled one is
+        // unsettled evidence: its future surface is unknown,
+        // so the repository reads Unknown and is not read.
+        // A settled failed arch is final: the parity judge
+        // owns it, its stale surface is filtered, and the
+        // settled arch judges.
+        let gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                ("openSUSE_Factory", "x86_64", &[("foo", "succeeded")]),
+                ("openSUSE_Factory", "aarch64", &[("foo", "building")]),
+            ],
+        );
+        let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert!(gateway.binary_abi_calls.borrow().is_empty());
+
+        let mut gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                ("openSUSE_Factory", "x86_64", &[("foo", "succeeded")]),
+                ("openSUSE_Factory", "aarch64", &[("foo", "failed")]),
+            ],
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+            ]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+            ]),
+        );
+        assert_eq!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn soname_leg_maintenance_judges_every_arch_of_specified_repository() {
+        // Maintenance is 1:1 over every arch of the
+        // specified repository: a ppc64le drop fails even
+        // though x86_64 keeps the soname and the s390x cell
+        // is excluded (its stale surface filtered). A
+        // building flavor does not gate the main surface —
+        // flavor binaries list under the flavor package and
+        // the 1:1 judge owns flavor status.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                (
+                    "openSUSE_Leap_15.6_Update",
+                    "x86_64",
+                    &[("foo", "succeeded"), ("foo:flavor", "building")],
+                ),
+                (
+                    "openSUSE_Leap_15.6_Update",
+                    "ppc64le",
+                    &[("foo", "succeeded")],
+                ),
+                ("openSUSE_Leap_15.6_Update", "s390x", &[("foo", "excluded")]),
+            ],
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.2()(64bit)"], "ppc64le"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "s390x"),
+            ]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Leap:15.6",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "ppc64le"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "s390x"),
+            ]),
+        );
+        let outcome = leg(
+            &gateway,
+            &matrix,
+            true,
+            Some("openSUSE_Leap_15.6_Update"),
+            &["openSUSE:Leap:15.6"],
+        )
+        .unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        // A broken repository code in maintenance is
+        // unsettled evidence, never skipped: Unknown.
+        let gateway = FakeObsGateway::new();
+        let mut matrix = settled_matrix(&[("openSUSE_Leap_15.6_Update", "x86_64")]);
+        matrix.results[0].code = "broken".to_string();
+        matrix.results[0].state = "broken".to_string();
+        let outcome = leg(
+            &gateway,
+            &matrix,
+            true,
+            Some("openSUSE_Leap_15.6_Update"),
+            &["openSUSE:Leap:15.6"],
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert!(gateway.binary_abi_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn soname_leg_auth_propagates_and_unread_candidate_skips_previous() {
+        let matrix = settled_matrix(&[("openSUSE_Factory", "x86_64")]);
+        // Candidate auth failure propagates.
+        let mut gateway = FakeObsGateway::new();
+        gateway.binary_abi_by_key.insert(
+            (
+                LEG_BRANCH.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+        );
+        assert_eq!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        // Candidate unread: Unknown, previous never read.
+        let mut gateway = FakeObsGateway::new();
+        gateway.binary_abi_by_key.insert(
+            (
+                LEG_BRANCH.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Err(GeectlError::new(ErrorKind::InternalError, "read failed")),
+        );
+        let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(gateway.binary_abi_calls.borrow().len(), 1);
+        // Previous auth failure propagates.
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+        );
+        assert_eq!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+    }
+
+    #[test]
+    fn soname_leg_partial_settled_arch_surface_reads_unknown() {
+        // Settled-succeeded on both judged arches, but the
+        // candidate surface carries installed binaries on
+        // only one: the missing arch's soname drop is
+        // unjudged, so the leg reads Unknown, never Pass on
+        // the common arch alone — in either arch direction,
+        // and in maintenance over every arch of the
+        // specified repository.
+        for present in ["x86_64", "aarch64"] {
+            let mut gateway = FakeObsGateway::new();
+            let matrix = settled_matrix(&[
+                ("openSUSE_Factory", "x86_64"),
+                ("openSUSE_Factory", "aarch64"),
+            ]);
+            pin_abi(
+                &mut gateway,
+                LEG_BRANCH,
+                "openSUSE_Factory",
+                Some(vec![abi_binary(
+                    "libfoo1",
+                    &["libfoo.so.1()(64bit)"],
+                    present,
+                )]),
+            );
+            pin_abi(
+                &mut gateway,
+                "openSUSE:Factory",
+                "standard",
+                Some(vec![
+                    abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                    abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+                ]),
+            );
+            let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "only {present} surface present: {outcome:?}"
+            );
+        }
+        // A proven drop on the present arch still fails:
+        // partial evidence dead-legs Pass, it does not mask
+        // a proven Fail.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[
+            ("openSUSE_Factory", "x86_64"),
+            ("openSUSE_Factory", "aarch64"),
+        ]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary("libfoo1", &[], "x86_64")]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+            ]),
+        );
+        assert!(matches!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+            CheckOutcome::Fail { .. }
+        ));
+        // Maintenance: settled on x86_64 and ppc64le of the
+        // specified repository, surface on x86_64 only.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[
+            ("openSUSE_Leap_15.6_Update", "x86_64"),
+            ("openSUSE_Leap_15.6_Update", "ppc64le"),
+        ]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Leap:15.6",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "ppc64le"),
+            ]),
+        );
+        let outcome = leg(
+            &gateway,
+            &matrix,
+            true,
+            Some("openSUSE_Leap_15.6_Update"),
+            &["openSUSE:Leap:15.6"],
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "maintenance partial surface: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn soname_leg_flavor_package_reads_unknown_and_reads_nothing() {
+        // A flavor build package carries no judged main
+        // surface: Unknown before any read, never Pass.
+        let gateway = FakeObsGateway::new();
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[("openSUSE_Factory", "x86_64")]),
+        );
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let outcome = soname_abi_leg(
+            &gateway,
+            Some(&matrix),
+            "foo:flavor",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        match outcome {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("flavor package foo:flavor"), "{reason}");
+            }
+            other => panic!("expected Unknown for flavor package, got {other:?}"),
+        }
+        assert!(gateway.binary_abi_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn soname_leg_previous_auth_after_unread_propagates() {
+        // The previous union reads every shipped project: a
+        // non-auth unread first project does not hide an
+        // auth failure in a later one.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[("openSUSE_Leap_15.6_Update", "x86_64")]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Err(GeectlError::new(ErrorKind::InternalError, "read failed")),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Leap:15.6".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+        );
+        assert_eq!(
+            leg(
+                &gateway,
+                &matrix,
+                true,
+                Some("openSUSE_Leap_15.6_Update"),
+                &["openSUSE:Leap:15.6:Update", "openSUSE:Leap:15.6"],
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::AuthFailed
+        );
+        assert_eq!(
+            gateway.binary_abi_calls.borrow().len(),
+            3,
+            "candidate plus both previous projects read: {:?}",
+            gateway.binary_abi_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn soname_previous_projects_shapes() {
+        assert_eq!(
+            soname_previous_projects(&Target::Factory, false),
+            vec!["openSUSE:Factory".to_string()]
+        );
+        assert_eq!(
+            soname_previous_projects(
+                &Target::Leap {
+                    version: "15.6".to_string()
+                },
+                true
+            ),
+            vec![
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "openSUSE:Leap:15.6".to_string()
+            ]
+        );
+        assert_eq!(
+            soname_previous_projects(
+                &Target::Leap {
+                    version: "16.0".to_string()
+                },
+                true
+            ),
+            vec!["openSUSE:Leap:16.0".to_string()]
+        );
+    }
+
     #[test]
     fn format_changes_date_known_day() {
         assert_eq!(
@@ -9194,6 +10951,124 @@ mod tests {
             )),
             "maintenance build read key: {:?}",
             gateway.build_results_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn run_maintenance_soname_absent_from_update_judged_against_release() {
+        // First maintenance update of a shipped library:
+        // absent from :Update, present in the release
+        // project, candidate drops its soname. The leg reads
+        // both shipped projects and fails RED, never the
+        // new-package Pass absence from :Update alone gave.
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_foo();
+        gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no listing canned"));
+        gateway.source_files_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            gate_tree_files_for(&changelog_spec("1.9"), &changelog_branch_changes_backport()),
+        );
+        for (project, package, name, text) in [
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo",
+                "foo.openSUSE_Leap_15.6_Update",
+                "foo.spec",
+                changelog_spec("1.9"),
+            ),
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo",
+                "foo.openSUSE_Leap_15.6_Update",
+                "foo.changes",
+                changelog_branch_changes_backport(),
+            ),
+            (
+                "openSUSE:Leap:15.6:Update",
+                "foo",
+                "foo.spec",
+                changelog_spec("1.9"),
+            ),
+            (
+                "openSUSE:Leap:15.6:Update",
+                "foo",
+                "foo.changes",
+                changelog_target_changes(),
+            ),
+        ] {
+            gateway.source_file_by_key.insert(
+                (project.to_string(), package.to_string(), name.to_string()),
+                text,
+            );
+        }
+        gateway.binary_abi_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            Ok(Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.2()(64bit)"],
+                "x86_64",
+            )])),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(None),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Leap:15.6".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )])),
+        );
+        let executor = AllStepsExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("RED"), "{reason}");
+                assert!(reason.contains("soname-abi"), "{reason}");
+            }
+            other => panic!("expected Escalated on the release soname drop, got {other:?}"),
+        }
+        let calls = gateway.binary_abi_calls.borrow();
+        assert!(
+            calls.contains(&(
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "standard".to_string()
+            )) && calls.contains(&(
+                "openSUSE:Leap:15.6".to_string(),
+                "foo".to_string(),
+                "standard".to_string()
+            )),
+            "both shipped projects read: {calls:?}"
         );
     }
 

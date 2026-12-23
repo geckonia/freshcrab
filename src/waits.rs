@@ -20,9 +20,15 @@
 //! zero regression — the devel subset sampling never applies
 //! there, and equality of unsettled cells is no evidence.
 //! A package with no judged cells — none in scope, or only
-//! disabled-off or broken/excluded-repository cells, which
-//! this devel judge skips — reads NoAnswer: nothing judged
-//! builds it there, so there is nothing to wait on. The
+//! skipped cells (disabled-off or broken/excluded-repository
+//! cells and excluded/disabled/locked statuses, which this
+//! devel judge skips alone; on the candidate side a skipped
+//! duplicate beside a retained cell of the same identity
+//! conflicts Unknown under the shared duplicate discipline,
+//! while on the previous side it vanishes so it never
+//! erases a proven baseline) — reads NoAnswer:
+//! nothing judged builds it there, so there is nothing to
+//! wait on. The
 //! maintenance judge skips no repository state: a
 //! broken/excluded/disabled repository cell is unsettled
 //! evidence there and defers Pending.
@@ -37,9 +43,10 @@
 
 use crate::notify::strip_newlines;
 use crate::scope::{
-    CellBuildState, CellParity, MaintenanceSide, Scope, ValidationContext,
-    cell_is_settled_evidence, cell_key, cell_parity, flavor_suffix, is_off,
-    maintenance_repository_key, repository_carries_no_evidence, repository_is_settled_evidence,
+    CellBuildState, CellParity, DuplicateRelation, MaintenanceSide, Scope, ValidationContext,
+    cell_carries_no_evidence, cell_is_settled_evidence, cell_key, cell_parity,
+    dedupe_duplicate_cells, flavor_suffix, maintenance_repository_key,
+    repository_is_settled_evidence,
 };
 #[cfg(test)]
 use geectl::obs::BuildResult;
@@ -144,6 +151,29 @@ struct JudgeCell<'a> {
     state: CellBuildState,
     dirty: bool,
     settled_repository: bool,
+    skipped: bool,
+}
+
+/// Which side of a parity comparison a matrix is read for.
+/// The skipped-duplicate conflict is candidate-side
+/// discipline: a candidate green must not earn credit
+/// beside a skipped duplicate of the same identity. The
+/// previous side is a baseline, not credit: a skipped
+/// duplicate there vanishes, so it never erases a proven
+/// previous green (the vanished-arch guard and the
+/// regression read stand) or a proven previous broken
+/// (parity stands). Retained conflicting duplicates read
+/// Unknown on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JudgeCellsSide {
+    Candidate,
+    Previous,
+}
+
+/// The package's in-scope candidate cells in one matrix
+/// ([`judge_cells_for`] with [`JudgeCellsSide::Candidate`]).
+fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>> {
+    judge_cells_for(JudgeCellsSide::Candidate, matrix, package)
 }
 
 /// The package's in-scope cells in one matrix, multibuild
@@ -151,8 +181,18 @@ struct JudgeCell<'a> {
 /// is off and a broken or excluded repository cell is OBS-side
 /// state, not this package's build: this devel judge skips
 /// both, as it skips an excluded/disabled/locked package
-/// status, so a matrix whose only cells are off or skipped
-/// has no judged cells and reads NoAnswer. A dirty cell
+/// status ([`cell_carries_no_evidence`]), under the shared
+/// duplicate discipline ([`dedupe_duplicate_cells`], the same
+/// one the review classify reads) on the candidate side: a
+/// skipped cell alone vanishes, so a matrix whose only cells
+/// are off or skipped has no judged cells and reads
+/// NoAnswer, and a skipped duplicate beside a retained cell
+/// of the same identity is contradictory evidence — a
+/// succeeded cell beside an excluded one for one repo/arch —
+/// that conflicts Unknown, never settled on the surviving
+/// half. On the previous
+/// side ([`JudgeCellsSide::Previous`]) a skipped cell
+/// vanishes beside retained evidence too. A dirty cell
 /// carries the previous build's statuses, so its code is
 /// never settled evidence: a dirty green or broken code reads
 /// Building/Unknown, not a verdict for either version. The
@@ -166,7 +206,11 @@ struct JudgeCell<'a> {
 /// vanish into NoAnswer. Duplicate cells collapse by identity
 /// ([`dedupe_judge_cells`]): conflicting duplicates read
 /// Unknown.
-fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>> {
+fn judge_cells_for<'a>(
+    side: JudgeCellsSide,
+    matrix: &'a BuildMatrix,
+    package: &str,
+) -> Vec<JudgeCell<'a>> {
     let scope = Scope::default();
     let mut cells = Vec::new();
     for cell in &matrix.results.results {
@@ -176,16 +220,10 @@ fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>>
         if !scope.judged(&cell.project, &cell.repository, &cell.arch) {
             continue;
         }
-        if is_off(&cell.code) || repository_carries_no_evidence(&cell.code) {
-            continue;
-        }
         for status in &cell.statuses {
             let Some(flavor) = flavor_suffix(&status.package, package) else {
                 continue;
             };
-            if matches!(status.code.as_str(), "excluded" | "disabled" | "locked") {
-                continue;
-            }
             let settled_repository = repository_is_settled_evidence(&cell.code);
             let state = match status.code.as_str() {
                 "succeeded" if !cell.dirty && settled_repository => CellBuildState::Green,
@@ -205,67 +243,72 @@ fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>>
                 state,
                 dirty: cell.dirty,
                 settled_repository,
+                skipped: cell_carries_no_evidence(&cell.code, &status.code),
             });
         }
+    }
+    if side == JudgeCellsSide::Previous {
+        // Baseline side: skipped cells vanish outright, so
+        // a skipped duplicate never conflicts a proven
+        // previous green or broken into Unknown.
+        cells.retain(|cell| !cell.skipped);
     }
     dedupe_judge_cells(cells)
 }
 
-/// Collapse duplicate candidate cells by cell identity:
-/// identical duplicates are one cell, conflicting duplicates
-/// (a different code, state, dirty flag, or repository
-/// settledness for the same cell) read as one Unknown cell —
-/// contradictory evidence is never a coin flip, and a green
-/// duplicate must not earn credit beside a broken one.
-/// Building-code duplicates agree with each other, mirroring
-/// the review-queue classify dedupe: two in-flight codes are
-/// one building cell, canonicalized to the `building` code so
-/// a scheduled/building pair never reads queued-stuck (or a
+/// Collapse duplicate candidate cells by cell identity
+/// under the shared duplicate discipline
+/// ([`dedupe_duplicate_cells`]): identical duplicates are
+/// one cell, building-code duplicates agree with each other
+/// and canonicalize to the `building` code so a
+/// scheduled/building pair never reads queued-stuck (or a
 /// blocked/building pair blocked-upstream) on whichever code
-/// came first. The conflict cell is likewise canonical —
-/// unknown code and state, not dirty, settled repository —
-/// in either order, as in the review-queue dedupe. The
-/// previous-version side and the maintenance judge already
-/// read conflicting duplicates as unknown; the candidate side
-/// shares the rule so parity and the settled-state read
-/// cannot drift. A third duplicate never flips the cell back.
+/// came first, and conflicting duplicates — a different
+/// code, state, dirty flag, or repository settledness for
+/// the same cell, or a skipped duplicate beside a retained
+/// cell — read as one canonical Unknown cell (unknown code
+/// and state, not dirty, settled repository) in either
+/// order. Retained conflicting duplicates read Unknown on
+/// the previous-version side too (its skipped duplicates
+/// vanish before the dedupe, [`judge_cells_for`]); the
+/// candidate side and the review classify share this rule
+/// so parity, the settled-state read and the review signal
+/// cannot drift. A third duplicate never flips the cell
+/// back.
 fn dedupe_judge_cells(cells: Vec<JudgeCell<'_>>) -> Vec<JudgeCell<'_>> {
-    let mut deduped: Vec<JudgeCell<'_>> = Vec::new();
-    let mut index: HashMap<(String, String, String), usize> = HashMap::new();
-    for cell in cells {
-        let key = cell_key(cell.project, cell.repository, cell.arch, cell.flavor);
-        match index.get(&key) {
-            None => {
-                index.insert(key, deduped.len());
-                deduped.push(cell);
+    dedupe_duplicate_cells(
+        cells,
+        |cell| cell_key(cell.project, cell.repository, cell.arch, cell.flavor),
+        |cell| cell.skipped,
+        |existing, cell| {
+            let building = |code: &str| geectl::obs::is_pending_code(code);
+            if existing.state != cell.state
+                || existing.dirty != cell.dirty
+                || existing.settled_repository != cell.settled_repository
+            {
+                DuplicateRelation::Conflict
+            } else if existing.code == cell.code {
+                DuplicateRelation::Equivalent
+            } else if building(&existing.code) && building(&cell.code) {
+                DuplicateRelation::BuildingSynonyms
+            } else {
+                DuplicateRelation::Conflict
             }
-            Some(&at) => {
-                let existing = &mut deduped[at];
-                let building = |code: &str| geectl::obs::is_pending_code(code);
-                let equivalent = existing.state == cell.state
-                    && existing.dirty == cell.dirty
-                    && existing.settled_repository == cell.settled_repository
-                    && (existing.code == cell.code
-                        || (building(&existing.code) && building(&cell.code)));
-                if equivalent {
-                    if existing.code != cell.code {
-                        // Building synonyms: the canonical
-                        // building code, no detail either side
-                        // can claim.
-                        existing.code = std::borrow::Cow::Borrowed("building");
-                        existing.detail = None;
-                    }
-                } else {
-                    existing.code = std::borrow::Cow::Borrowed("unknown");
-                    existing.detail = None;
-                    existing.state = CellBuildState::Unknown;
-                    existing.dirty = false;
-                    existing.settled_repository = true;
-                }
-            }
-        }
-    }
-    deduped
+        },
+        |cell| {
+            // Building synonyms: the canonical building code,
+            // no detail either side can claim.
+            cell.code = std::borrow::Cow::Borrowed("building");
+            cell.detail = None;
+        },
+        |cell| {
+            cell.code = std::borrow::Cow::Borrowed("unknown");
+            cell.detail = None;
+            cell.state = CellBuildState::Unknown;
+            cell.dirty = false;
+            cell.settled_repository = true;
+        },
+    )
 }
 
 /// The settled build state of one package in one matrix, for
@@ -293,8 +336,9 @@ pub enum SettledBuildState {
 
 /// Extract [`SettledBuildState`] for `package` from `matrix`
 /// under `context`: the devel arm reads the judged subset
-/// ([`judge_cells`]: Factory/Leap 16 scope, off and
-/// no-evidence repositories skipped); the maintenance arm
+/// ([`judge_cells`]: Factory/Leap 16 scope, skipped cells
+/// alone vanishing and skipped duplicates beside retained
+/// cells conflicting Unknown); the maintenance arm
 /// reads every arch and flavor of the specified repository
 /// only ([`maintenance_cells`], exact-shape candidate side),
 /// so a success in any other repository — the devel subset
@@ -373,7 +417,9 @@ pub fn judge_build(
 /// cell (absent, excluded, disabled, locked) is a regression
 /// too — the survivors never Green over a vanished arch; only
 /// an excluded flavor in a settled, non-dirty repository cell
-/// is subset vocabulary — and broken with
+/// is subset vocabulary; a skipped duplicate beside a proven
+/// previous cell vanishes on the previous side, so it never
+/// disarms that guard — and broken with
 /// no settled previous evidence is undetermined. Regression and undetermined both settle Failed
 /// with an hourly recheck: determination is required before
 /// filing, never a silent pass and never an unbounded wait.
@@ -399,7 +445,7 @@ pub fn judge_build_parity(
     // duplicate cells are unknown evidence, never a coin flip.
     let mut previous_states: HashMap<(String, String, String), CellBuildState> = HashMap::new();
     if let Some(previous_results) = previous_results {
-        for cell in judge_cells(previous_results, package) {
+        for cell in judge_cells_for(JudgeCellsSide::Previous, previous_results, package) {
             let key = cell_key(cell.project, cell.repository, cell.arch, cell.flavor);
             match previous_states.get(&key) {
                 Some(existing) if *existing != cell.state => {
@@ -722,6 +768,117 @@ fn maintenance_cells(
         }
     }
     cells
+}
+
+/// How one judged main-package cell stands as surface
+/// evidence for a judge that reads built binaries (the
+/// soname-abi leg): the shared disposition every such
+/// consumer reads, derived once per [`ValidationContext`]
+/// from the same cells the build judges judge — never a
+/// per-consumer scan of the matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JudgedCellDisposition {
+    /// Settled succeeded: the cell's binaries are the
+    /// candidate build's and may be read and judged.
+    SettledSucceeded,
+    /// Settled, but not succeeded (failed, unresolvable,
+    /// broken, excluded, disabled): final for this build.
+    /// The build judges own the status (parity or exact
+    /// 1:1); the cell's retained binaries are stale and
+    /// earn no surface credit, and the cell does not
+    /// dead-leg beside settled-succeeded evidence.
+    SettledNotSucceeded,
+    /// Not settled (building, dirty, locked, unknown, an
+    /// unsettled repository, conflicting duplicates): the
+    /// cell's future surface is unknown, so it dead-legs
+    /// its repository beside settled evidence.
+    Unsettled,
+}
+
+/// One judged main-package cell: its repository as spelled
+/// in the matrix (the specified repository name in the
+/// maintenance context), its arch, and its disposition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JudgedMainCell {
+    pub repository: String,
+    pub arch: String,
+    pub disposition: JudgedCellDisposition,
+}
+
+/// The judged main-package cells of `package` in `matrix`
+/// under `context`, the one derivation shared by the build
+/// judges and the binary-surface judge:
+///
+/// * `Devel` — [`judge_cells`]: the judged subset
+///   (Factory/Leap 16 arms, x86_64/aarch64), off and
+///   broken/excluded-repository cells skipped,
+///   excluded/disabled/locked statuses skipped, conflicting
+///   duplicates Unknown. A skipped cell alone and an
+///   out-of-scope cell are absent here and vanish beside
+///   settled evidence, exactly as they vanish for the parity
+///   judge; a skipped duplicate beside a retained cell of
+///   the same identity conflicts that cell Unknown, so it
+///   reads Unsettled here and dead-legs its repository.
+/// * `Maintenance` — [`maintenance_cells`] on the candidate
+///   side: every arch of the specified repository, no
+///   subset and no repository-state skip, exact-shape
+///   matching. Without a specified repository there are no
+///   judged cells: the specified repository is the
+///   evidence identity.
+///
+/// Multibuild flavor cells are not main-package cells and
+/// are absent: flavor binaries list under the flavor
+/// package, never the main package's listing, and flavor
+/// status is the build judges' evidence, not a gate on the
+/// main surface.
+pub(crate) fn judged_main_cells(
+    context: ValidationContext,
+    matrix: &BuildMatrix,
+    package: &str,
+    specified_repository: Option<&str>,
+) -> Vec<JudgedMainCell> {
+    match context {
+        ValidationContext::Devel => judge_cells(matrix, package)
+            .into_iter()
+            .filter(|cell| cell.flavor.is_empty())
+            .map(|cell| JudgedMainCell {
+                repository: cell.repository.to_string(),
+                arch: cell.arch.to_string(),
+                disposition: match cell.state {
+                    CellBuildState::Green => JudgedCellDisposition::SettledSucceeded,
+                    CellBuildState::Broken => JudgedCellDisposition::SettledNotSucceeded,
+                    CellBuildState::Building | CellBuildState::Unknown => {
+                        JudgedCellDisposition::Unsettled
+                    }
+                },
+            })
+            .collect(),
+        ValidationContext::Maintenance => {
+            let Some(repository) = specified_repository else {
+                return Vec::new();
+            };
+            maintenance_cells(
+                MaintenanceSide::Candidate,
+                matrix,
+                package,
+                Some(repository),
+            )
+            .into_iter()
+            .filter(|((_, _, flavor), _)| flavor.is_empty())
+            .map(|((_, arch, _), cell)| JudgedMainCell {
+                repository: repository.to_string(),
+                arch,
+                disposition: if !cell.settled {
+                    JudgedCellDisposition::Unsettled
+                } else if cell.code == "succeeded" {
+                    JudgedCellDisposition::SettledSucceeded
+                } else {
+                    JudgedCellDisposition::SettledNotSucceeded
+                },
+            })
+            .collect()
+        }
+    }
 }
 
 /// Judge a maintenance candidate by 100% 1:1 comparison with
@@ -1830,6 +1987,285 @@ mod tests {
             judge_build(&mixed, "foo", None, 1000).0,
             BuildWaitVerdict::Green
         );
+    }
+
+    #[test]
+    fn skipped_duplicate_beside_settled_cell_defers_pending() {
+        // A skipped duplicate (excluded/disabled/locked
+        // package code, or an off/broken/excluded repository
+        // cell) beside a retained cell of the same identity —
+        // under any spelling of the arm, in either order — is
+        // contradictory evidence: the parity judge defers
+        // Pending, never Green on the surviving half and never
+        // a vanished-cell regression against a green previous
+        // version, and the settled-state read is Unsettled.
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        for (repository_code, package_code) in [
+            ("published", "excluded"),
+            ("published", "disabled"),
+            ("published", "locked"),
+            ("broken", "succeeded"),
+            ("excluded", "succeeded"),
+            ("disabled", "succeeded"),
+        ] {
+            let settled = cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            );
+            let duplicate = cell(
+                "devel:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                repository_code,
+                false,
+                vec![status("foo", package_code)],
+            );
+            let other_arch = cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            );
+            for cells in [
+                vec![settled.clone(), duplicate.clone(), other_arch.clone()],
+                vec![duplicate, settled, other_arch],
+            ] {
+                let matrix = results(cells);
+                assert_eq!(
+                    judge_build_parity(&matrix, Some(&previous), "foo", None, 1000).0,
+                    BuildWaitVerdict::Pending,
+                    "{repository_code}/{package_code} duplicate"
+                );
+                assert_eq!(
+                    settled_build_state(&matrix, "foo", ValidationContext::Devel, None),
+                    SettledBuildState::Succeeded,
+                    "{repository_code}/{package_code}: the other arch still settles"
+                );
+                let judged = judged_main_cells(ValidationContext::Devel, &matrix, "foo", None);
+                assert!(
+                    judged.iter().any(|cell| {
+                        cell.arch == "x86_64"
+                            && cell.disposition == JudgedCellDisposition::Unsettled
+                    }),
+                    "{repository_code}/{package_code}: {judged:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn previous_skipped_duplicate_does_not_defeat_vanished_guard() {
+        // The skipped-duplicate conflict is candidate-side
+        // discipline: a candidate green must not earn credit
+        // beside a skipped duplicate. On the previous side
+        // the skipped duplicate vanishes, so a proven
+        // previous green still arms the vanished-arch guard
+        // and the regression read, and a proven previous
+        // broken still proves parity — a skipped duplicate
+        // never erases the baseline it duplicates.
+        for (repository_code, package_code) in [
+            ("published", "excluded"),
+            ("published", "disabled"),
+            ("published", "locked"),
+            ("broken", "succeeded"),
+            ("excluded", "succeeded"),
+            ("disabled", "succeeded"),
+        ] {
+            let green = cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            );
+            let duplicate = cell(
+                "devel:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                repository_code,
+                false,
+                vec![status("foo", package_code)],
+            );
+            let other_arch = cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            );
+            // Candidate loses x86_64: vanished regression,
+            // never Green on the surviving arch.
+            let candidate = results(vec![other_arch.clone()]);
+            for cells in [
+                vec![green.clone(), duplicate.clone(), other_arch.clone()],
+                vec![duplicate.clone(), green.clone(), other_arch.clone()],
+            ] {
+                let previous = results(cells);
+                let (verdict, reason) =
+                    judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+                assert_eq!(
+                    verdict,
+                    BuildWaitVerdict::Failed,
+                    "{repository_code}/{package_code} previous duplicate: {reason}"
+                );
+                assert!(reason.contains("vanished"), "{reason}");
+            }
+            // Candidate breaks x86_64: regression against the
+            // proven previous green, not undetermined.
+            let candidate = results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "failed")],
+                ),
+                other_arch.clone(),
+            ]);
+            let previous = results(vec![green, duplicate, other_arch]);
+            let (verdict, reason) =
+                judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+            assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+            assert!(
+                reason.contains("previous version built there"),
+                "{repository_code}/{package_code}: {reason}"
+            );
+        }
+        // Previous broken beside a skipped duplicate is
+        // still proven parity for a broken candidate.
+        let candidate = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "excluded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
+        // A skipped previous cell alone creates no baseline:
+        // a broken candidate against it is undetermined.
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "excluded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(reason.contains("undetermined"), "{reason}");
+        // Flavor identity alike: a proven previous flavor
+        // green beside a skipped flavor duplicate still
+        // arms the vanished guard when the candidate flavor
+        // is absent.
+        let candidate = results(vec![cell(
+            "devel:foo",
+            "openSUSE_Factory",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![
+                    status("foo", "succeeded"),
+                    status("foo:flavor", "succeeded"),
+                ],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo:flavor", "excluded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(reason.contains("vanished"), "{reason}");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! integer, boolean) and top-level `key:` followed by `  - item` string
 //! lists, plus the `observer:`, `planner:`, and `agent:` sections and the
 //! `package_overrides:` section (one nested map per package, with a `track:`
-//! map inside it). The file is
+//! map and a `soname_removal_allow:` list inside it). The file is
 //! parsed with noyalib; a lexical pre-pass (`check_subset_syntax`)
 //! rejects the YAML the subset never allowed (inline flow syntax,
 //! `0x`/`0o`/`0b` integers, leading-zero integers, YAML 1.1 booleans,
@@ -257,6 +257,12 @@ pub struct PackageOverride {
     /// Skip the package: the reason it never yields an entry. The
     /// reason rides the feed note, so the skip is never silent.
     pub skip: Option<String>,
+    /// Exact sonames the daemon `soname-abi` gate leg allows
+    /// this package to stop providing without a version-bump
+    /// successor or an Obsoletes cover (a library removed
+    /// upstream): exact names only, qualifiers as judged, no
+    /// globs. Empty when the field is absent.
+    pub soname_removal_allow: Vec<String>,
 }
 
 /// The upstream stream a package tracks (the `track:` map of a
@@ -1519,6 +1525,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
     let mut seen_track_fields: HashSet<String> = HashSet::new();
     let mut in_package = false;
     let mut in_track = false;
+    let mut in_allow_list = false;
     for (lineno, raw_line) in text.lines().enumerate() {
         let lineno = lineno + 1;
         if raw_line.contains('\t') {
@@ -1561,11 +1568,21 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             in_package_overrides = false;
             in_package = false;
             in_track = false;
+            in_allow_list = false;
         }
         // A list item belongs to the most recent `key:` with no
         // value, at the top level or inside a section.
         if let Some(item) = trimmed.strip_prefix("- ") {
             if in_package_overrides {
+                // The one list in the section: the exact
+                // sonames under a `soname_removal_allow:`
+                // field, items at 6 spaces like `track:`
+                // fields.
+                let indent = line.len() - line.trim_start().len();
+                if in_allow_list && indent == 6 {
+                    check_subset_scalar(item, lineno)?;
+                    continue;
+                }
                 return Err(ConfigError(format!(
                     "line {lineno}: list items are not allowed in package_overrides"
                 )));
@@ -1642,9 +1659,9 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             // the flat section machine never allowed, so this
             // section has its own depth rules instead of the flat
             // duplicate and list state below: package keys at 2
-            // spaces, override fields at 4, track fields at 6. A
-            // list never opens here; the shared value check below
-            // still runs for the field values.
+            // spaces, override fields at 4, track fields and
+            // `soname_removal_allow:` items at 6. The shared
+            // value check below still runs for the field values.
             let trimmed_value = value.trim();
             let indent = line.len() - line.trim_start().len();
             match indent {
@@ -1666,6 +1683,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                     seen_track_fields.clear();
                     in_package = true;
                     in_track = false;
+                    in_allow_list = false;
                     list_open = false;
                     list_key = None;
                 }
@@ -1680,23 +1698,31 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                             "line {lineno}: duplicate package_overrides field {key:?}"
                         )));
                     }
-                    // Only `track:` opens a nested map; every
+                    // `track:` opens a nested map and
+                    // `soname_removal_allow:` a list; every
                     // other field takes its value on the line.
                     if trimmed_value.is_empty() {
-                        if key != "track" {
+                        if key != "track" && key != "soname_removal_allow" {
                             return Err(ConfigError(format!(
                                 "line {lineno}: package_overrides field {key:?} needs a value"
                             )));
                         }
                         seen_track_fields.clear();
-                        in_track = true;
+                        in_track = key == "track";
+                        in_allow_list = key == "soname_removal_allow";
                     } else {
                         in_track = false;
+                        in_allow_list = false;
                     }
                     list_open = false;
                     list_key = None;
                 }
                 6 => {
+                    if in_allow_list {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: soname_removal_allow items must be list items"
+                        )));
+                    }
                     if !in_track {
                         return Err(ConfigError(format!(
                             "line {lineno}: package_overrides track field {key:?} without a track: above it"
@@ -1717,7 +1743,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 }
                 _ => {
                     return Err(ConfigError(format!(
-                        "line {lineno}: unexpected indentation in package_overrides (package keys at 2 spaces, fields at 4, track fields at 6)"
+                        "line {lineno}: unexpected indentation in package_overrides (package keys at 2 spaces, fields at 4, track fields and soname_removal_allow items at 6)"
                     )));
                 }
             }
@@ -1736,6 +1762,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             in_package_overrides = false;
             in_package = false;
             in_track = false;
+            in_allow_list = false;
             if value.is_empty() {
                 if key == "observer" || key == "planner" || key == "agent" {
                     section_open = true;
@@ -1746,6 +1773,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                     seen_packages.clear();
                     seen_override_fields.clear();
                     seen_track_fields.clear();
+                    in_allow_list = false;
                 } else {
                     list_open = true;
                     list_key = Some(key);
@@ -1779,11 +1807,13 @@ fn is_null_scalar(value: &str) -> bool {
 }
 
 /// Whether `key` takes a list or a section value: the top-level
-/// list keys and the four sections, plus `prices:` inside the
-/// `observer:` section (`in_section`).
-fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
-    if in_section {
-        key == "prices"
+/// list keys and the four sections, plus the indented list keys
+/// `prices:` (inside `observer:`) and `soname_removal_allow:`
+/// (inside a `package_overrides:` entry); `indented` says the
+/// key line is indented, not which section it sits in.
+fn is_list_or_section_key(key: &str, indented: bool) -> bool {
+    if indented {
+        key == "prices" || key == "soname_removal_allow"
     } else {
         matches!(
             key,
@@ -2496,7 +2526,13 @@ fn validate_priority_overrides(
 }
 
 /// The known keys of one `package_overrides:` entry.
-const OVERRIDE_KEYS: &[&str] = &["track", "pin", "lockstep_with", "skip"];
+const OVERRIDE_KEYS: &[&str] = &[
+    "track",
+    "pin",
+    "lockstep_with",
+    "skip",
+    "soname_removal_allow",
+];
 
 /// The known keys of a `track:` map. `subdirectory` is known
 /// but unsupported — `parse_track` rejects it outright, so a
@@ -2618,9 +2654,16 @@ fn validate_package_overrides(
                 )));
             }
         };
-        if track.is_none() && pin.is_none() && lockstep_with.is_none() && skip.is_none() {
+        let soname_removal_allow =
+            require_soname_removal_allow(&package, override_map.get("soname_removal_allow"))?;
+        if track.is_none()
+            && pin.is_none()
+            && lockstep_with.is_none()
+            && skip.is_none()
+            && soname_removal_allow.is_empty()
+        {
             return Err(ConfigError(format!(
-                "package_overrides {package}: the override names no field (pin, track, lockstep_with, or skip)"
+                "package_overrides {package}: the override names no field (pin, track, lockstep_with, skip, or soname_removal_allow)"
             )));
         }
         overrides.push(PackageOverride {
@@ -2629,6 +2672,7 @@ fn validate_package_overrides(
             pin,
             lockstep_with,
             skip,
+            soname_removal_allow,
         });
     }
     // Membership prepared once: the checks below ask per
@@ -2711,6 +2755,55 @@ fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<String, Confi
         )));
     }
     Ok(pin.to_string())
+}
+
+/// The `soname_removal_allow:` value: the exact sonames the
+/// daemon `soname-abi` gate leg allows this package to stop
+/// providing. Exact names only — qualifiers as judged, no
+/// globs — so the exemption stays auditable and a typo fails
+/// load instead of silently exempting nothing (or
+/// everything): every entry must be a soname the leg judges
+/// ([`crate::gates::judged_soname`], the grammar the surface
+/// read uses), so a bare devel symlink name, a path, or a
+/// glob is a dead entry and fails load, as do duplicates
+/// and an empty list.
+fn require_soname_removal_allow(
+    package: &str,
+    value: Option<&serde_yaml::Value>,
+) -> Result<Vec<String>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let serde_yaml::Value::Sequence(items) = value else {
+        return Err(ConfigError(format!(
+            "package_overrides {package} soname_removal_allow: expected a list of exact soname names"
+        )));
+    };
+    if items.is_empty() {
+        return Err(ConfigError(format!(
+            "package_overrides {package} soname_removal_allow: the list must name at least one soname"
+        )));
+    }
+    let mut names: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let serde_yaml::Value::String(name) = item else {
+            return Err(ConfigError(format!(
+                "package_overrides {package} soname_removal_allow: expected a string soname name"
+            )));
+        };
+        if crate::gates::judged_soname(name).as_deref() != Some(name.as_str()) {
+            return Err(ConfigError(format!(
+                "package_overrides {package} soname_removal_allow: {name:?} is not an exact judged soname name (qualifiers as recorded, no paths, globs, or surrounding whitespace); it would exempt nothing"
+            )));
+        }
+        if names.contains(name) {
+            return Err(ConfigError(format!(
+                "package_overrides {package} soname_removal_allow: duplicate soname name {name:?}"
+            )));
+        }
+        names.push(name.clone());
+    }
+    Ok(names)
 }
 
 /// Validate one `track:` map (see `Track`): unknown sub-keys
@@ -7103,6 +7196,7 @@ mod tests {
                     pin: Some("4.7.1".to_string()),
                     lockstep_with: None,
                     skip: None,
+                    soname_removal_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "bar".to_string(),
@@ -7110,6 +7204,7 @@ mod tests {
                     pin: None,
                     lockstep_with: Some("foo".to_string()),
                     skip: None,
+                    soname_removal_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "ffmpeg-4".to_string(),
@@ -7117,6 +7212,7 @@ mod tests {
                     pin: Some("4.7".to_string()),
                     lockstep_with: None,
                     skip: None,
+                    soname_removal_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "rust".to_string(),
@@ -7130,6 +7226,7 @@ mod tests {
                     pin: None,
                     lockstep_with: None,
                     skip: None,
+                    soname_removal_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "requests".to_string(),
@@ -7143,6 +7240,7 @@ mod tests {
                     pin: None,
                     lockstep_with: None,
                     skip: None,
+                    soname_removal_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "qux".to_string(),
@@ -7156,6 +7254,7 @@ mod tests {
                     pin: None,
                     lockstep_with: None,
                     skip: None,
+                    soname_removal_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "skipped".to_string(),
@@ -7163,6 +7262,7 @@ mod tests {
                     pin: None,
                     lockstep_with: None,
                     skip: Some("deliberately pinned upstream".to_string()),
+                    soname_removal_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "both".to_string(),
@@ -7170,6 +7270,7 @@ mod tests {
                     pin: Some("1.0".to_string()),
                     lockstep_with: None,
                     skip: Some("skip wins over the pin".to_string()),
+                    soname_removal_allow: Vec::new(),
                 },
             ]
         );
@@ -7240,7 +7341,67 @@ mod tests {
         let end = rest.find("\n```").expect("runbook example block end");
         let cfg = load_config_text(rest[..end].trim_start_matches('\n')).unwrap();
         assert_eq!(cfg.concurrency, 4);
-        assert_eq!(cfg.package_overrides.len(), 6);
+        assert_eq!(cfg.package_overrides.len(), 7);
+    }
+
+    #[test]
+    fn soname_removal_allow_parses_and_rejects() {
+        // The allowlist alone is a valid override, combines
+        // with other fields in either order, and the section
+        // keeps parsing after the list (next package,
+        // top-level key). Entries are exact judged sonames,
+        // qualifiers kept.
+        let cfg = load_config_text(
+            "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    soname_removal_allow:\n      - libfoo.so.1()(64bit)\n      - libbar.so.3(V1)(64bit)\n    pin: 1.0\n  bar:\n    pin: 2.0\n    soname_removal_allow:\n      - libbaz.so()(32bit)\nconcurrency: 4\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.package_override("foo").unwrap().soname_removal_allow,
+            vec![
+                "libfoo.so.1()(64bit)".to_string(),
+                "libbar.so.3(V1)(64bit)".to_string()
+            ]
+        );
+        assert_eq!(
+            cfg.package_override("bar").unwrap().soname_removal_allow,
+            vec!["libbaz.so()(32bit)".to_string()]
+        );
+        assert_eq!(cfg.concurrency, 4);
+        // The list composes with a `track:` map in either
+        // order, and comments/blank lines inside it load.
+        for text in [
+            "package_overrides:\n  foo:\n    track:\n      registry: pypi\n    soname_removal_allow:\n      - libfoo.so.1()(64bit)\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      # gone upstream\n      - libfoo.so.1()(64bit)\n\n    track:\n      registry: pypi\n",
+        ] {
+            let cfg = load_config_text(text).unwrap();
+            let entry = cfg.package_override("foo").unwrap();
+            assert_eq!(
+                entry.soname_removal_allow,
+                vec!["libfoo.so.1()(64bit)".to_string()]
+            );
+            assert!(entry.track.is_some());
+        }
+        // Malformed, duplicate and dead entries fail load: an
+        // entry the judge never sees (a bare devel symlink
+        // name, a path, a glob, a non-numeric suffix) would
+        // exempt nothing and must not load silently.
+        for text in [
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n    pin: 1.0\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow: libfoo.so.1()(64bit)\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow: null\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - libfoo.so.1()(64bit)\n      - libfoo.so.1()(64bit)\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - \"libfoo.so.*\"\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - \"/usr/lib64/libfoo.so.1\"\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - libfoo.so\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - libfoo.so.txt\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - \"libfoo.so.1 (64bit)\"\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - \"\"\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - 123\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      libfoo.so.1: 1\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n    - libfoo.so.1()(64bit)\n",
+        ] {
+            assert!(load_config_text(text).is_err(), "{text:?} must not load");
+        }
     }
 
     #[test]
