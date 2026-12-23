@@ -59,7 +59,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: stable
-      - uses: geckonia/shared-ci-actions/lockfile-refresh@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/lockfile-refresh@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           token-name: SKILL_TAG_BUMP_PAT
