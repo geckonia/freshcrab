@@ -69,7 +69,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// the whole run.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// The most concurrent proxy connections one run may hold.
-const MAX_CONNECTIONS: usize = 64;
+pub(crate) const MAX_CONNECTIONS: usize = 64;
 /// The pump read timeout: short, so the stop flag, the run
 /// deadline, and the idle bound are re-checked promptly.
 const PUMP_POLL: Duration = Duration::from_millis(500);
@@ -484,7 +484,7 @@ fn valid_token(token: &str) -> bool {
 /// How the proxy resolves a judged name. Production resolves
 /// daemon-side through the system resolver; tests inject a
 /// canned answer, including mixed public/private answers.
-pub(crate) type Resolver = Arc<dyn Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync>;
+pub(crate) type Resolver = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<IpAddr>> + Send + Sync>;
 /// How the proxy connects to a judged address. Production
 /// connects to the resolved public address itself; tests map
 /// the judged address onto a local upstream.
@@ -499,7 +499,7 @@ fn production_resolver() -> Resolver {
         (host, port)
             .to_socket_addrs()
             .map(|addrs| addrs.map(|addr| addr.ip()).collect())
-            .map_err(|e| format!("cannot resolve {host}: {e}"))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("cannot resolve {host}: {e}")))
     })
 }
 
@@ -887,6 +887,21 @@ fn read_header_block_deadline<S: HeaderStream>(
             if end > MAX_HEADER_BYTES {
                 return Err(invalid_data("proxy headers exceed the size bound"));
             }
+            // The stop or the deadline can land while the
+            // completing read is in flight: the block is
+            // refused at delivery, not handed over late.
+            if stop.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "proxy headers stopped",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "proxy headers exceeded their total deadline",
+                ));
+            }
             let leftover = buf.split_off(end);
             return Ok((buf, leftover));
         }
@@ -894,7 +909,13 @@ fn read_header_block_deadline<S: HeaderStream>(
             return Err(invalid_data("proxy headers exceed the size bound"));
         }
         let now = Instant::now();
-        if stop.load(Ordering::SeqCst) || now >= deadline {
+        if stop.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "proxy headers stopped",
+            ));
+        }
+        if now >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "proxy headers exceeded their total deadline",
@@ -1125,7 +1146,9 @@ impl PumpStream for TcpStream {
 }
 
 /// Copy one direction until EOF, the stop flag, the run
-/// deadline, or the shared idle bound. EOF half-closes the
+/// deadline, or the shared idle bound; a chunk whose read
+/// was in flight when the stop or the deadline landed is
+/// dropped, not written. EOF half-closes the
 /// peer so the other direction can drain its answer. With a
 /// framed limiter (the plain-HTTP client direction) copying
 /// stops at the exact end of the one framed body — or at the
@@ -1156,6 +1179,12 @@ fn pump_direction<R: PumpStream, W: PumpStream>(
         match from.read(&mut buf) {
             Ok(0) => break,
             Ok(read) => {
+                // The stop or the deadline can land while the
+                // read is in flight: the chunk it returned is
+                // dropped, never written after either.
+                if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    break;
+                }
                 *crate::worker_broker::lock_recovering(activity) = Instant::now();
                 // Unframed bytes write straight from the read
                 // buffer; only the framed limiter allocates,
@@ -1657,7 +1686,14 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
         }) {
             Ok(resolved) => resolved,
             Err(_) => {
-                respond(&mut stream, 502, "Bad Gateway", &[]);
+                // Abandon or the run deadline during resolve
+                // is a refusal (403), a resolver failure or
+                // its own bound is a gateway error (502).
+                if ctx.expired() {
+                    respond(&mut stream, 403, "Forbidden", &[]);
+                } else {
+                    respond(&mut stream, 502, "Bad Gateway", &[]);
+                }
                 return;
             }
         };
@@ -1684,7 +1720,14 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
         move |addr, timeout| connector(addr, timeout),
     );
     let Ok(mut upstream) = upstream else {
-        respond(&mut stream, 502, "Bad Gateway", &[]);
+        // Abandon or the run deadline during connect is a
+        // refusal (403), a connect failure or its own budget
+        // is a gateway error (502).
+        if ctx.expired() {
+            respond(&mut stream, 403, "Forbidden", &[]);
+        } else {
+            respond(&mut stream, 502, "Bad Gateway", &[]);
+        }
         return;
     };
     // The attempt in flight when abandon (or the run
@@ -3249,11 +3292,10 @@ mod proxy_tests {
                 elapsed < Duration::from_secs(2),
                 "hanging resolver held the slot for {elapsed:?} (abandon_first={abandon_first})"
             );
-            // Fail closed: never a tunnel.
-            assert!(
-                response.contains(" 403 ") || response.contains(" 502 "),
-                "unexpected status"
-            );
+            // Fail closed: never a tunnel. Abandon and the
+            // run deadline during resolve are refusals (403),
+            // not gateway errors.
+            assert_status(&response, 403);
             abandon(&run_id);
             handle.stop();
         }
@@ -3422,6 +3464,175 @@ mod proxy_tests {
                 "attempt timeouts must draw down one budget: {timeouts:?}"
             );
         }
+        handle.stop();
+    }
+    /// A pump source whose first read sets the stop flag and
+    /// then returns a chunk: the stop lands while the read is
+    /// in flight, deterministically.
+    struct StopOnRead {
+        stop: Arc<AtomicBool>,
+        served: bool,
+    }
+
+    impl Read for StopOnRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.served {
+                return Ok(0);
+            }
+            self.served = true;
+            self.stop.store(true, Ordering::SeqCst);
+            buf[..4].copy_from_slice(b"ping");
+            Ok(4)
+        }
+    }
+
+    impl Write for StopOnRead {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PumpStream for StopOnRead {
+        fn shutdown_write(&self) {}
+        fn set_pump_timeouts(&self) {}
+        fn try_clone_stream(&self) -> std::io::Result<Self> {
+            Err(std::io::Error::other("not cloneable"))
+        }
+    }
+
+    impl HeaderStream for StopOnRead {
+        fn set_header_read_timeout(&self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingWriter {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for RecordingWriter {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PumpStream for RecordingWriter {
+        fn shutdown_write(&self) {}
+        fn set_pump_timeouts(&self) {}
+        fn try_clone_stream(&self) -> std::io::Result<Self> {
+            Ok(self.clone())
+        }
+    }
+
+    #[test]
+    fn pump_chunk_read_as_stop_lands_is_not_written() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let from = StopOnRead {
+            stop: Arc::clone(&stop),
+            served: false,
+        };
+        let to = RecordingWriter::default();
+        let activity = Mutex::new(Instant::now());
+        pump_direction(
+            from,
+            to.clone(),
+            &stop,
+            Instant::now() + Duration::from_secs(30),
+            &activity,
+            None,
+        );
+        assert!(
+            to.bytes.lock().unwrap().is_empty(),
+            "chunk delivered after the stop landed during its read"
+        );
+    }
+
+    #[test]
+    fn header_block_completed_as_stop_lands_is_not_delivered() {
+        // The read that completes the header block also sets
+        // the stop: the block is refused, with the stop kind.
+        struct StopOnHeaderRead {
+            stop: Arc<AtomicBool>,
+            served: bool,
+        }
+        impl Read for StopOnHeaderRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.served {
+                    return Ok(0);
+                }
+                self.served = true;
+                self.stop.store(true, Ordering::SeqCst);
+                let head = b"GET http://api.example.com/ HTTP/1.1\r\n\r\n";
+                buf[..head.len()].copy_from_slice(head);
+                Ok(head.len())
+            }
+        }
+        impl HeaderStream for StopOnHeaderRead {
+            fn set_header_read_timeout(&self, _timeout: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut stream = StopOnHeaderRead {
+            stop: Arc::clone(&stop),
+            served: false,
+        };
+        let err = read_header_block_deadline(
+            &mut stream,
+            Instant::now() + Duration::from_secs(30),
+            &stop,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn resolver_failure_is_a_gateway_error_not_a_refusal() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let upstream = upstream_echo();
+        let resolver: Resolver = Arc::new(|host, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cannot resolve {host}"),
+            ))
+        });
+        let connector: Connector =
+            Arc::new(move |_, timeout| TcpStream::connect_timeout(&upstream.addr, timeout));
+        let handle = serve_with(
+            dir.path(),
+            "egress-resolve-fail-test",
+            parse_allowlist(&["api.example.com".to_string()]).unwrap(),
+            TOKEN.to_string(),
+            Duration::from_secs(30),
+            resolver,
+            connector,
+        )
+        .unwrap();
+        let mut client = proxy_client(dir.path());
+        client
+            .write_all(
+                format!(
+                    "CONNECT api.example.com:443 HTTP/1.1\r\nProxy-Authorization: Bearer {TOKEN}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let response = read_until(&mut client, "\r\n\r\n");
+        assert_status(&response, 502);
         handle.stop();
     }
 }

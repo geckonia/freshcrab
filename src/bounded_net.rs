@@ -26,6 +26,16 @@
 //! attempt gets only the time left until the caller's
 //! deadline, never a fresh per-address timeout, so N resolved
 //! addresses cannot hold a caller for N timeouts.
+//!
+//! Neither helper delivers an answer that arrives after the
+//! stop flag or the deadline: both are re-checked at delivery,
+//! so a success landing just after a stop is refused, not
+//! handed to a caller that has already been abandoned.
+//! Errors keep their kind: a genuine deadline expiry is
+//! `TimedOut`, a stop is `Interrupted`, a full resolver cap
+//! is `ResourceBusy`, and a resolver or connect failure
+//! passes through with its own kind — an immediate DNS
+//! failure never reads as a timeout.
 
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,24 +43,27 @@ use std::time::{Duration, Instant};
 
 /// The most resolver threads (including abandoned ones still
 /// inside getaddrinfo) this process carries at once. Sized
-/// for the whole daemon, not one run: default concurrency
-/// is 3 runs and each run's egress proxy holds up to 64
-/// connection slots (192 slots total), so 256 covers every
-/// slot resolving at once plus headroom for abandoned
-/// threads still lingering while their replacements start.
-/// Healthy slow DNS at default concurrency therefore never
-/// sees the cap. Above default concurrency, or when a hung
-/// resolver is churned across runs, the cap can still fill:
-/// past it, resolution fails closed for every run in the
-/// process until threads return — the cross-run denial
-/// trade-off for bounding the lingering-thread leak when a
-/// resolver hangs forever.
+/// for the whole daemon, not one run: it covers every egress
+/// connection slot at default concurrency
+/// (`crate::config::DEFAULT_CONCURRENCY` runs, each holding
+/// up to `crate::worker_egress::MAX_CONNECTIONS` slots) plus
+/// headroom for abandoned threads still lingering while their
+/// replacements start, so healthy slow DNS at default
+/// concurrency never sees the cap. Above default concurrency,
+/// or when a hung resolver is churned across runs, the cap
+/// can still fill: past it, resolution fails closed for every
+/// run in the process until threads return — the cross-run
+/// denial trade-off for bounding the lingering-thread leak
+/// when a resolver hangs forever.
 const MAX_RESOLVER_THREADS: usize = 256;
 
 // The cap must cover the default multi-run slot total
-// above; a smaller cap refuses healthy slow DNS at default
-// concurrency.
-const _: () = assert!(MAX_RESOLVER_THREADS >= 3 * 64);
+// above, read from the real limits; a smaller cap refuses
+// healthy slow DNS at default concurrency.
+const _: () = assert!(
+    MAX_RESOLVER_THREADS
+        >= crate::config::DEFAULT_CONCURRENCY as usize * crate::worker_egress::MAX_CONNECTIONS
+);
 
 /// How often a bounded wait re-checks the stop flag.
 const POLL: Duration = Duration::from_millis(100);
@@ -86,21 +99,44 @@ fn claim_resolver_thread(cap: usize) -> Option<ResolverThreadGuard> {
     }
 }
 
+/// The refusal for a bound that has already landed, if any:
+/// a stop is `Interrupted`, a passed deadline is `TimedOut`.
+/// Checked before starting work and again at delivery, so no
+/// answer — success or failure — is handed over after either.
+fn expiry_error(what: &str, deadline: Instant, stop: &AtomicBool) -> Option<std::io::Error> {
+    if stop.load(Ordering::SeqCst) {
+        Some(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            format!("{what} stopped"),
+        ))
+    } else if Instant::now() >= deadline {
+        Some(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{what} exceeded its time bound"),
+        ))
+    } else {
+        None
+    }
+}
+
 /// Run `resolve` on a detached, counted thread and wait for
 /// its answer only until `deadline` or `stop`. A timeout, a
 /// stop, a full resolver-thread cap, a failed spawn, and a
 /// panicking resolver all fail closed with an error; the
-/// caller never blocks past its bound. `what` names the
-/// target for the error text.
+/// caller never blocks past its bound, and an answer arriving
+/// after the stop or the deadline is refused at delivery
+/// instead of handed over. The resolver's own error passes
+/// through with its kind intact. `what` names the target for
+/// the error text.
 pub fn resolve_bounded<T, F>(
     what: &str,
     deadline: Instant,
     stop: &AtomicBool,
     resolve: F,
-) -> Result<T, String>
+) -> std::io::Result<T>
 where
     T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
 {
     resolve_bounded_with_cap(what, deadline, stop, MAX_RESOLVER_THREADS, resolve)
 }
@@ -114,17 +150,22 @@ fn resolve_bounded_with_cap<T, F>(
     stop: &AtomicBool,
     cap: usize,
     resolve: F,
-) -> Result<T, String>
+) -> std::io::Result<T>
 where
     T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
 {
-    if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
-        return Err(format!("resolving {what} exceeded its time bound"));
+    let what = format!("resolving {what}");
+    if let Some(err) = expiry_error(&what, deadline, stop) {
+        return Err(err);
     }
     let Some(guard) = claim_resolver_thread(cap) else {
-        return Err(format!(
-            "resolving {what} refused: too many resolver threads are already outstanding"
+        if let Some(err) = expiry_error(&what, deadline, stop) {
+            return Err(err);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::ResourceBusy,
+            format!("{what} refused: too many resolver threads are already outstanding"),
         ));
     };
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -137,22 +178,38 @@ where
             // late to a caller that has moved on.
             let _ = sender.send(resolve());
         });
-    if spawned.is_err() {
-        return Err(format!(
-            "resolving {what} refused: cannot spawn a resolver thread"
+    if let Err(e) = spawned {
+        if let Some(err) = expiry_error(&what, deadline, stop) {
+            return Err(err);
+        }
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!("{what} refused: cannot spawn a resolver thread: {e}"),
         ));
     }
     loop {
-        let now = Instant::now();
-        if stop.load(Ordering::SeqCst) || now >= deadline {
-            return Err(format!("resolving {what} exceeded its time bound"));
+        if let Some(err) = expiry_error(&what, deadline, stop) {
+            return Err(err);
         }
-        let wait = deadline.saturating_duration_since(now).min(POLL);
+        let wait = deadline.saturating_duration_since(Instant::now()).min(POLL);
         match receiver.recv_timeout(wait) {
-            Ok(answer) => return answer,
+            Ok(answer) => {
+                // The stop or the deadline can land during
+                // the wait, after the answer was sent: refuse
+                // delivery rather than hand it over late.
+                if let Some(err) = expiry_error(&what, deadline, stop) {
+                    return Err(err);
+                }
+                return answer;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(format!("resolving {what} failed: the resolver thread died"));
+                if let Some(err) = expiry_error(&what, deadline, stop) {
+                    return Err(err);
+                }
+                return Err(std::io::Error::other(format!(
+                    "{what} failed: the resolver thread died"
+                )));
             }
         }
     }
@@ -166,10 +223,12 @@ where
 /// in flight is bounded by the timeout it was given (the
 /// time left when it started), so the whole loop returns by
 /// the deadline even if the stop flag lands mid-attempt —
-/// but such an attempt can still succeed after the stop
-/// lands, so a caller that must not deliver after a stop
-/// re-checks its stop/deadline after this returns `Ok`,
-/// before writing anything.
+/// and a stream that connects after the stop or the deadline
+/// lands is dropped and refused at delivery, never handed to
+/// the caller. A stop between attempts is `Interrupted`, a
+/// budget spent before any attempt is `TimedOut`, an empty
+/// address list is `InvalidInput`, and an attempt failure
+/// inside the budget passes through with its own kind.
 pub fn connect_bounded<F>(
     addrs: &[SocketAddr],
     deadline: Instant,
@@ -179,18 +238,44 @@ pub fn connect_bounded<F>(
 where
     F: Fn(SocketAddr, Duration) -> std::io::Result<TcpStream>,
 {
+    if let Some(err) = expiry_error("connect", deadline, stop) {
+        return Err(err);
+    }
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "connect has no addresses to try",
+        ));
+    }
     let mut last_err = None;
     for addr in addrs {
-        if stop.load(Ordering::SeqCst) {
+        if let Some(err) = expiry_error("connect", deadline, stop) {
+            // A stop refuses even though an earlier attempt
+            // failed on its own; a spent budget with no
+            // attempt yet is the timeout. A spent budget
+            // after attempts keeps the last attempt failure:
+            // the deadline landed between attempts, not
+            // during one.
+            if err.kind() == std::io::ErrorKind::Interrupted || last_err.is_none() {
+                return Err(err);
+            }
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
         match connector(*addr, remaining) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = Some(e),
+            Ok(stream) => {
+                if let Some(err) = expiry_error("connect", deadline, stop) {
+                    drop(stream);
+                    return Err(err);
+                }
+                return Ok(stream);
+            }
+            Err(e) => {
+                if let Some(err) = expiry_error("connect", deadline, stop) {
+                    return Err(err);
+                }
+                last_err = Some(e);
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| {
@@ -210,7 +295,7 @@ mod tests {
     fn hanging_resolver_times_out_at_the_deadline() {
         let stop = AtomicBool::new(false);
         let started = Instant::now();
-        let answer: Result<Vec<SocketAddr>, String> = resolve_bounded(
+        let answer: std::io::Result<Vec<SocketAddr>> = resolve_bounded(
             "hung.example.com",
             started + Duration::from_millis(300),
             &stop,
@@ -219,7 +304,11 @@ mod tests {
                 Ok(Vec::new())
             },
         );
-        assert!(answer.is_err());
+        assert_eq!(
+            answer.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "a genuine deadline expiry is a timeout"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "caller waited {:?}",
@@ -236,7 +325,7 @@ mod tests {
             flip.store(true, Ordering::SeqCst);
         });
         let started = Instant::now();
-        let answer: Result<Vec<SocketAddr>, String> = resolve_bounded(
+        let answer: std::io::Result<Vec<SocketAddr>> = resolve_bounded(
             "hung.example.com",
             started + Duration::from_secs(30),
             &stop,
@@ -245,7 +334,11 @@ mod tests {
                 Ok(Vec::new())
             },
         );
-        assert!(answer.is_err());
+        assert_eq!(
+            answer.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted,
+            "a stop is not a timeout"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "caller waited {:?}",
@@ -318,7 +411,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let ran = Arc::new(AtomicBool::new(false));
         let ran_flag = Arc::clone(&ran);
-        let answer: Result<Vec<SocketAddr>, String> = resolve_bounded_with_cap(
+        let answer: std::io::Result<Vec<SocketAddr>> = resolve_bounded_with_cap(
             "capped.example.com",
             Instant::now() + Duration::from_secs(5),
             &stop,
@@ -329,8 +422,13 @@ mod tests {
             },
         );
         let err = answer.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ResourceBusy,
+            "a cap refusal is not a timeout: {err}"
+        );
         assert!(
-            err.contains("too many resolver threads"),
+            err.to_string().contains("too many resolver threads"),
             "cap refusal must name the cap: {err}"
         );
         assert!(
@@ -364,11 +462,151 @@ mod tests {
                 ))
             },
         );
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted,
+            "a stop between attempts is not the attempt failure"
+        );
         assert_eq!(
             attempts.load(Ordering::SeqCst),
             1,
             "stop between attempts must start no further attempt"
         );
+    }
+    #[test]
+    fn stop_set_just_before_resolver_success_delivers_nothing() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&stop);
+        let answer: std::io::Result<Vec<SocketAddr>> = resolve_bounded(
+            "api.example.com",
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+            move || {
+                flip.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        );
+        assert_eq!(
+            answer.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted,
+            "an answer landing after the stop is refused at delivery"
+        );
+    }
+
+    #[test]
+    fn connect_success_after_stop_delivers_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&stop);
+        let result = connect_bounded(
+            &[addr],
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+            move |addr, timeout| {
+                flip.store(true, Ordering::SeqCst);
+                TcpStream::connect_timeout(&addr, timeout)
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted,
+            "a stream connecting after the stop is refused at delivery"
+        );
+    }
+
+    #[test]
+    fn resolver_error_kind_passes_through_beside_a_timeout() {
+        // An immediate DNS failure keeps its own kind; only a
+        // genuine deadline expiry (pinned above) is TimedOut.
+        let stop = AtomicBool::new(false);
+        let answer: std::io::Result<Vec<SocketAddr>> = resolve_bounded(
+            "missing.example.com",
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "cannot resolve missing.example.com: name or service not known",
+                ))
+            },
+        );
+        assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn resolver_error_after_stop_is_refused_as_stopped() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&stop);
+        let answer: std::io::Result<Vec<SocketAddr>> = resolve_bounded(
+            "api.example.com",
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+            move || {
+                flip.store(true, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "cannot resolve api.example.com",
+                ))
+            },
+        );
+        assert_eq!(
+            answer.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted,
+            "no answer is delivered after the stop, failure included"
+        );
+    }
+
+    #[test]
+    fn pre_stopped_and_pre_expired_resolves_refuse_with_their_kinds() {
+        let stopped = AtomicBool::new(true);
+        let answer: std::io::Result<Vec<SocketAddr>> = resolve_bounded(
+            "api.example.com",
+            Instant::now() + Duration::from_secs(5),
+            &stopped,
+            || Ok(Vec::new()),
+        );
+        assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        let stop = AtomicBool::new(false);
+        let answer: std::io::Result<Vec<SocketAddr>> = resolve_bounded(
+            "api.example.com",
+            Instant::now() - Duration::from_secs(1),
+            &stop,
+            || Ok(Vec::new()),
+        );
+        assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn connect_success_after_the_deadline_delivers_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        let result = connect_bounded(
+            &[addr],
+            Instant::now() + Duration::from_millis(50),
+            &stop,
+            move |addr, timeout| {
+                std::thread::sleep(Duration::from_millis(200));
+                TcpStream::connect_timeout(&addr, timeout)
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "a stream connecting after the deadline is refused at delivery"
+        );
+    }
+
+    #[test]
+    fn connect_with_no_addresses_is_not_a_timeout() {
+        let stop = AtomicBool::new(false);
+        let result = connect_bounded(
+            &[],
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+            |addr, timeout| TcpStream::connect_timeout(&addr, timeout),
+        );
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 }

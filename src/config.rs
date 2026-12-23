@@ -578,6 +578,11 @@ pub const DEFAULT_UI_BIND: &str = "127.0.0.1";
 pub const DEFAULT_UI_PORT: u16 = 8080;
 pub const DEFAULT_API_BIND: &str = "127.0.0.1";
 pub const DEFAULT_API_PORT: u16 = 8081;
+/// The default number of concurrent runs. One home for the
+/// number: the `Config::default` value, the `require_int`
+/// absent-key default, and the resolver-thread cap sizing in
+/// `crate::bounded_net` all read this.
+pub const DEFAULT_CONCURRENCY: u32 = 3;
 
 /// Validated configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -901,7 +906,7 @@ impl Default for Config {
             exclusions: Vec::new(),
             watch_all_packages: false,
             targets: vec![Target::Factory],
-            concurrency: 3,
+            concurrency: DEFAULT_CONCURRENCY,
             daily_sr_cap: Some(10),
             max_review_actions_per_run: Some(DEFAULT_MAX_REVIEW_ACTIONS_PER_RUN),
             max_review_actions_per_day: Some(DEFAULT_MAX_REVIEW_ACTIONS_PER_DAY),
@@ -2167,7 +2172,7 @@ fn require_int(
     maximum: i64,
 ) -> Result<i64, ConfigError> {
     let default = match name {
-        "concurrency" => 3,
+        "concurrency" => DEFAULT_CONCURRENCY as i64,
         "review_canary_size" => DEFAULT_REVIEW_CANARY_SIZE as i64,
         "handoff_max_respawns" => 1,
         "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
