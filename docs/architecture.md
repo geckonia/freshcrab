@@ -1444,7 +1444,8 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   a malformed epoch or version reading UNKNOWN, and the
   release deciding only an epoch+version tie (there a one-sided
   missing or malformed release reads UNKNOWN, never a pass; the
-  same absence or build-counter spelling on both sides ties). The
+  same absence or literal build-counter spelling on both sides
+  ties; a macro-carrying spelling never ties). The
   Gitea arm names the Leap release project against the pool
   base snapshot, and no target named reads UNKNOWN in the
   source leg, never a proven Pass over an unjudged downgrade.
