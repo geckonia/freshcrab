@@ -14,7 +14,10 @@ use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
 use crate::duplicated_binaries::{CandidateBinaries, PublishedBinaryRow, parse_rpm_file_name};
 use crate::forward::ReviewerRole;
-use crate::gates::{BinaryAbi, CheckOutcome, GroupLookup, PersonLookup, judged_soname};
+use crate::gates::{
+    BinaryAbi, CheckOutcome, GroupLookup, OwnershipHolder, OwnershipRead, PersonLookup,
+    judged_soname, ownership_outcome,
+};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{
     GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution,
@@ -108,13 +111,16 @@ pub(crate) fn person_liveness(
     if let Some(lookup) = cache.get(login) {
         return Ok(lookup.clone());
     }
+    // Normalize once before classifying: a padded
+    // `confirmed` is confirmed, a padded inactive state
+    // names its trimmed state, and blank is unread.
     let lookup = match gateway.person(login) {
-        Ok(person) if person.state == "confirmed" => PersonLookup::Active,
+        Ok(person) if person.state.trim() == "confirmed" => PersonLookup::Active,
         Ok(person) if person.state.trim().is_empty() => PersonLookup::Unread {
             reason: "person read carries no account state".to_string(),
         },
         Ok(person) => PersonLookup::Inactive {
-            state: person.state,
+            state: person.state.trim().to_string(),
         },
         Err(e) if e.kind() == ErrorKind::NotFound => PersonLookup::Missing,
         Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
@@ -145,7 +151,7 @@ pub(crate) fn group_liveness(
         Ok(members) => {
             let members: Vec<&String> = members.iter().filter(|m| !m.trim().is_empty()).collect();
             if members.is_empty() {
-                GroupLookup::Members(0)
+                GroupLookup::Empty
             } else {
                 let mut unread: Option<String> = None;
                 let mut active = false;
@@ -178,6 +184,122 @@ pub(crate) fn group_liveness(
     };
     group_cache.insert(name.to_string(), lookup.clone());
     Ok(lookup)
+}
+
+/// The `ownership` outcome for a package new to Factory,
+/// judged on the devel pair's effective ownership: the
+/// package- and project-scoped owner entries' bugowner and
+/// maintainer holders, read package-scoped first and only
+/// until each role carries a live holder
+/// ([`ownership_outcome`] judges). The one judge the worker
+/// gate leg and the forward introduction path share: the
+/// worker reaches it only for a package Factory's meta
+/// already names, the forward candidate knows its devel
+/// pair independently of a Factory package, so a package
+/// absent from Factory is judged where its introduction is
+/// actually filed. `acting_login` needs no read:
+/// authentication already proves that holder live. An auth
+/// failure on any holder read propagates.
+pub(crate) fn ownership_outcome_for_owners(
+    gateway: &dyn ObsGateway,
+    owners: &[Owner],
+    devel_package: &str,
+    acting_login: Option<&str>,
+) -> Result<CheckOutcome, GeectlError> {
+    // Effective holders: package-scoped entries for this
+    // package plus project-scoped entries (the devel project
+    // and its ancestors, as the owner search walks them).
+    // Entries for another package name someone else's
+    // ownership. Package-scoped holders read first — the
+    // metadata the submitter controls — and each role stops
+    // reading at its first live holder, so a large ancestor
+    // list behind a live package holder costs no reads and
+    // cannot red the filing. Holders dedupe by (role, kind,
+    // name): a name holding a role at both levels reads once.
+    let mut ordered: Vec<(&str, bool, String)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(&str, bool, String)> =
+        std::collections::BTreeSet::new();
+    for package_scoped in [true, false] {
+        for owner in owners {
+            let scoped = owner.package.as_deref() == Some(devel_package);
+            if owner.package.is_some() && !scoped {
+                continue;
+            }
+            if scoped != package_scoped {
+                continue;
+            }
+            for (is_group, roles) in [(false, &owner.persons), (true, &owner.groups)] {
+                for role in roles {
+                    if role.role != "bugowner" && role.role != "maintainer" {
+                        continue;
+                    }
+                    if role.name.trim().is_empty() {
+                        continue;
+                    }
+                    let key = (
+                        if role.role == "bugowner" {
+                            "bugowner"
+                        } else {
+                            "maintainer"
+                        },
+                        is_group,
+                        role.name.clone(),
+                    );
+                    if seen.insert(key.clone()) {
+                        ordered.push(key);
+                    }
+                }
+            }
+        }
+    }
+    let mut person_cache: BTreeMap<String, PersonLookup> = BTreeMap::new();
+    let mut group_cache: BTreeMap<String, GroupLookup> = BTreeMap::new();
+    let mut read_role = |wanted: &str| -> Result<Vec<OwnershipHolder>, GeectlError> {
+        let mut holders = Vec::new();
+        for (role, is_group, name) in ordered.iter().filter(|(role, _, _)| *role == wanted) {
+            let _ = role;
+            let (holder, live) = if *is_group {
+                let lookup = group_liveness(gateway, &mut person_cache, &mut group_cache, name)?;
+                let live = matches!(lookup, GroupLookup::Members(_));
+                (
+                    OwnershipHolder::Group {
+                        name: name.clone(),
+                        lookup,
+                    },
+                    live,
+                )
+            } else if acting_login == Some(name.as_str()) {
+                (
+                    OwnershipHolder::Person {
+                        login: name.clone(),
+                        lookup: PersonLookup::Active,
+                    },
+                    true,
+                )
+            } else {
+                let lookup = person_liveness(gateway, &mut person_cache, name)?;
+                let live = lookup == PersonLookup::Active;
+                (
+                    OwnershipHolder::Person {
+                        login: name.clone(),
+                        lookup,
+                    },
+                    live,
+                )
+            };
+            holders.push(holder);
+            if live {
+                break;
+            }
+        }
+        Ok(holders)
+    };
+    let bugowners = read_role("bugowner")?;
+    let maintainers = read_role("maintainer")?;
+    Ok(ownership_outcome(&OwnershipRead {
+        bugowners,
+        maintainers,
+    }))
 }
 
 /// The refusal for a label with no OBS client: the instance is
@@ -3020,6 +3142,51 @@ pub use crate::test_support::FakeObsGateway;
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::test_support::FakeObsGateway;
+
+    #[test]
+    fn person_liveness_normalizes_the_account_state() {
+        // The state is trimmed once before classifying: a
+        // padded confirmed is active, a padded inactive state
+        // names its trimmed state, blank is unread.
+        let mut gateway = FakeObsGateway::new();
+        for (login, state) in [
+            ("padded", " confirmed "),
+            ("locked", " locked "),
+            ("blank", "  "),
+        ] {
+            gateway.persons.insert(
+                login.to_string(),
+                Ok(geectl::obs::Person {
+                    login: login.to_string(),
+                    email: None,
+                    realname: None,
+                    state: state.to_string(),
+                }),
+            );
+        }
+        let mut cache = BTreeMap::new();
+        assert_eq!(
+            person_liveness(&gateway, &mut cache, "padded").unwrap(),
+            PersonLookup::Active
+        );
+        assert_eq!(
+            person_liveness(&gateway, &mut cache, "locked").unwrap(),
+            PersonLookup::Inactive {
+                state: "locked".to_string()
+            }
+        );
+        assert!(matches!(
+            person_liveness(&gateway, &mut cache, "blank").unwrap(),
+            PersonLookup::Unread { .. }
+        ));
+        assert_eq!(
+            person_liveness(&gateway, &mut cache, "ghost").unwrap(),
+            PersonLookup::Missing
+        );
+    }
+
     #[test]
     fn judged_soname_strict_grammar() {
         for provide in [
@@ -3842,7 +4009,6 @@ mod tests {
             ScmsyncBinding::Unproven
         );
     }
-    use super::*;
     use crate::credential_policy::SshObsClient;
     use crate::http::FakeHttpClient;
     use geectl::gitea::PrCreateOptions;

@@ -265,7 +265,10 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.acting_login = Some("alice".to_string());
         gateway.devel_project = Ok(Some((PROJECT.to_string(), PACKAGE.to_string())));
-        gateway.owners = Ok(vec![owner(Some(PACKAGE), vec![("alice", "maintainer")])]);
+        gateway.owners = Ok(vec![owner(
+            Some(PACKAGE),
+            vec![("alice", "maintainer"), ("alice", "bugowner")],
+        )]);
         gateway.source_files_err_by_key.insert(
             (FACTORY_PROJECT.to_string(), PACKAGE.to_string()),
             GeectlError::new(ErrorKind::NotFound, "no such package"),
