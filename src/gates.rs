@@ -153,6 +153,11 @@ use crate::notify::strip_newlines;
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry, StampIdentity};
 use crate::scope::ValidationContext;
+#[cfg(test)]
+use crate::validate::{ARTIFACT_WRAPPER_SUFFIXES, PREBUILT_BINARY_SUFFIXES};
+use crate::validate::{
+    ListingMetadata, generated_plain_name, is_prebuilt_binary_artifact, listing_metadata,
+};
 use crate::waits::{BuildMatrix, SettledBuildState, settled_build_state};
 #[cfg(test)]
 use geectl::changelog::validate::ValidationReport;
@@ -1281,16 +1286,6 @@ pub struct DaemonGateEvidence<'a> {
     pub source_binaries_allow: &'a [String],
 }
 
-/// The plain name a service-generated listing entry carries in
-/// the expanded view: `_service:<service>:<file>` is `<file>`.
-/// `None` for a plain committed name or a malformed service
-/// entry with no generated file part.
-fn generated_plain_name(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix("_service:")?;
-    let (_service, file) = rest.split_once(':')?;
-    (!file.is_empty()).then_some(file)
-}
-
 /// Whether `name` ends with `suffix`, ASCII case-insensitively,
 /// without allocating or slicing on a char boundary.
 fn has_suffix_ignore_case(name: &str, suffix: &str) -> bool {
@@ -1377,25 +1372,6 @@ pub(crate) fn is_text_file(name: &str) -> bool {
     is_spec_file(name) || is_changes_file(name)
 }
 
-/// The OBS listing metadata names the gate legs classify the
-/// same way: `_link` names linked sources the plain listing
-/// does not carry, `_aggregate` is binary-aggregation metadata
-/// in the package itself. Both stay out of every judged name
-/// set; only `_link` leaves contents unjudged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ListingMetadata {
-    Link,
-    Aggregate,
-}
-
-fn listing_metadata(name: &str) -> Option<ListingMetadata> {
-    match name {
-        "_link" => Some(ListingMetadata::Link),
-        "_aggregate" => Some(ListingMetadata::Aggregate),
-        _ => None,
-    }
-}
-
 /// The spec/changes files in the listing whose bytes the
 /// snapshot does not carry: a plain text file the snapshot
 /// never read, or a service-generated spec/changes (its
@@ -1437,9 +1413,11 @@ fn unread_text_files(listing: &BTreeMap<String, String>, local: &PackageSnapshot
 /// rest — the source-files validator judges names and spec
 /// entries, never tarball bytes. The `_service` definition
 /// itself stays in, so generated-source resolution can see it;
-/// `_link` and `_aggregate` stay out (the snapshot read already
-/// fails closed when the stem spec is not in the listing, and
-/// aggregation metadata is no stray source file). A committed
+/// `_link` and `_aggregate` stay out, committed or
+/// service-generated under their plain names (the snapshot
+/// read already fails closed when the stem spec is not in the
+/// listing, and aggregation metadata is no stray source
+/// file). A committed
 /// and a generated namesake collapse to one entry, as in the
 /// expanded listing.
 fn listing_package(
@@ -1448,7 +1426,10 @@ fn listing_package(
 ) -> EffectivePackage {
     let mut pairs: BTreeMap<String, String> = BTreeMap::new();
     for name in listing.keys() {
-        if listing_metadata(name).is_some() {
+        if matches!(
+            listing_metadata(name),
+            Some(ListingMetadata::Link | ListingMetadata::Aggregate)
+        ) {
             continue;
         }
         let plain = generated_plain_name(name).unwrap_or(name.as_str());
@@ -1863,269 +1844,22 @@ pub fn spec_cleaner_outcome(
     unknown.unwrap_or(CheckOutcome::Pass)
 }
 
-/// Prebuilt-binary artifact suffixes: compiled code,
-/// binary packages, disk/filesystem/firmware images, and
-/// debug artifacts by extension. The exhaustive test
-/// iterates this table, so an addition here is covered
-/// without a second list to keep in sync.
-const PREBUILT_BINARY_SUFFIXES: &[&str] = &[
-    ".rpm",
-    ".deb",
-    ".apk",
-    ".msi",
-    ".dmg",
-    ".ko",
-    ".o",
-    ".obj",
-    ".a",
-    ".lib",
-    ".so",
-    ".dll",
-    ".exe",
-    ".com",
-    ".sys",
-    ".dylib",
-    ".class",
-    ".jar",
-    ".war",
-    ".ear",
-    ".aar",
-    ".dex",
-    ".pyc",
-    ".pyo",
-    ".wasm",
-    ".node",
-    ".pyd",
-    ".whl",
-    ".egg",
-    ".gem",
-    ".nupkg",
-    ".rlib",
-    ".efi",
-    ".elf",
-    ".bin",
-    ".appimage",
-    ".pkg",
-    ".aab",
-    ".ipa",
-    ".msix",
-    ".appx",
-    ".pdb",
-    ".snap",
-    ".flatpak",
-    ".xpi",
-    ".crx",
-    ".vsix",
-    ".phar",
-    ".ipk",
-    ".xbps",
-    ".squashfs",
-    ".iso",
-    ".img",
-    ".qcow2",
-    ".vmdk",
-    ".mo",
-    ".elc",
-    ".beam",
-    ".luac",
-    ".odex",
-    ".oat",
-    ".vdex",
-    ".dwo",
-    ".dwp",
-    ".dbg",
-    ".lo",
-    ".bc",
-    ".ocx",
-    ".scr",
-    ".cpl",
-    ".tlb",
-    ".bundle",
-    ".fw",
-    ".rom",
-    ".cap",
-    ".gmo",
-    ".qm",
-    ".rcc",
-    ".dtb",
-    ".dtbo",
-    ".vdi",
-    ".vhd",
-    ".vhdx",
-    ".ova",
-    ".jmod",
-    ".msixbundle",
-    ".appxbundle",
-    ".snupkg",
-    ".conda",
-    ".sfs",
-    ".cramfs",
-    ".erofs",
-    ".pch",
-    ".gch",
-    ".uf2",
-    ".eopkg",
-    ".tcz",
-    ".cab",
-    ".cpio",
-    ".wim",
-    ".esd",
-    ".swm",
-    ".msp",
-    ".mst",
-    ".msm",
-    ".winmd",
-    ".drv",
-    ".msixupload",
-    ".appxupload",
-    ".ddeb",
-    ".udeb",
-    ".mpkg",
-    ".apex",
-    ".apks",
-    ".apkm",
-    ".xapk",
-    ".obb",
-    ".cdex",
-    ".hpkg",
-    ".gpkg",
-    ".box",
-    ".nar",
-    ".pyz",
-    ".par",
-    ".pex",
-    ".asar",
-    ".oxt",
-    ".jpi",
-    ".hpi",
-    ".rmeta",
-    ".cwasm",
-    ".qmlc",
-    ".eln",
-    ".ez",
-    ".jimage",
-    ".cmi",
-    ".cmo",
-    ".cmx",
-    ".cma",
-    ".cmxa",
-    ".hi",
-    ".dfu",
-    ".itb",
-    ".wic",
-    ".swu",
-    ".raucb",
-    ".jffs2",
-    ".ubi",
-    ".ubifs",
-    ".ext4",
-    ".qcow",
-    ".sparseimage",
-];
-
-/// Compression/archive wrapper suffixes stripped while
-/// judging an artifact name, every stage judged (a bare
-/// cab/cpio archive is itself an artifact, so both also
-/// appear in [`PREBUILT_BINARY_SUFFIXES`]). The exhaustive
-/// test iterates this table like the suffix table.
-const ARTIFACT_WRAPPER_SUFFIXES: &[&str] = &[
-    ".gz",
-    ".xz",
-    ".bz2",
-    ".bz",
-    ".zst",
-    ".zip",
-    ".7z",
-    ".tgz",
-    ".tbz2",
-    ".tbz",
-    ".txz",
-    ".tar",
-    ".tar.zstd",
-    ".tzst",
-    ".rar",
-    ".lzma",
-    ".br",
-    ".zstd",
-    ".lz4",
-    ".z",
-    ".lzo",
-    ".lzop",
-    ".lz",
-    ".sz",
-    ".cpio",
-    ".cab",
-    ".arj",
-    ".taz",
-    ".tlz",
-    ".lha",
-    ".lzh",
-    ".ace",
-    ".zpaq",
-];
-
-/// Whether a listing name is a prebuilt binary artifact: a
-/// compiled-code or binary-package suffix, matched
-/// case-insensitively, plus versioned shared libraries
-/// (`libfoo.so.1`). Bound: mainstream compiled code, binary
-/// packages, disk/filesystem/firmware images, and debug
-/// artifacts by extension. Deliberately excluded as ambiguous
-/// or text: source archives (`.crate`), text descriptors
-/// (`.flatpakref`, `.appinstaller`, `.ovf`), text-encoded
-/// firmware (`.hex`), script installers (`.run`, `.shar`),
-/// signatures, fonts, and media assets. Source archives,
-/// patches, and text are not artifacts; their contents are
-/// not listing evidence.
-fn is_prebuilt_binary_artifact(name: &str) -> bool {
-    // A compressed artifact is still an artifact: strip
-    // wrapper suffixes, judging every stage.
-    let lower = name.to_ascii_lowercase();
-    let mut unwrapped = lower.as_str();
-    loop {
-        if PREBUILT_BINARY_SUFFIXES
-            .iter()
-            .any(|suffix| unwrapped.ends_with(suffix))
-        {
-            return true;
-        }
-        let stripped = ARTIFACT_WRAPPER_SUFFIXES
-            .iter()
-            .find_map(|wrapper| unwrapped.strip_suffix(wrapper));
-        match stripped {
-            Some(inner) => unwrapped = inner,
-            None => break,
-        }
-    }
-    // Versioned shared library: `.so.`/`.dylib.` followed by a
-    // version tail starting with a digit.
-    [".so.", ".dylib."].iter().any(|marker| {
-        unwrapped.rsplit_once(marker).is_some_and(|(_, version)| {
-            // Anchored version tail: digits and dots, optional
-            // single letter (`1a`); `1.bak` is a lookalike.
-            let tail = version
-                .strip_suffix(|c: char| c.is_ascii_alphabetic())
-                .unwrap_or(version);
-            !tail.is_empty()
-                && tail.bytes().next().is_some_and(|b| b.is_ascii_digit())
-                && tail.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        })
-    })
-}
-
 /// The `source-binaries` outcome, computed by the daemon over
 /// the exact branch listing: every entry under its expanded
 /// plain name (a service-generated artifact is still a prebuilt
-/// binary in the sources), `_link`/`_aggregate` excluded like
-/// the other listing legs (see [`listing_metadata`]). A prebuilt
+/// binary in the sources), `_link`/`_aggregate`/`_service`
+/// metadata excluded by plain name like the other listing
+/// legs (see [`listing_metadata`]). A prebuilt
 /// artifact is Fail naming it, except an exact plain name in
 /// `allow` (the package's `source_binaries_allow:` override: a
 /// legitimately shipped firmware/blob file, still a judged
 /// name, exempt by exact spelling only). A `_link` leaves the
 /// linked files unjudged, so a clean plain scan beside one
-/// reads Unknown naming them; `_aggregate` is metadata in the
-/// package itself and blocks nothing by itself. An empty
-/// listing, and an aggregate-only listing, prove nothing and
-/// read Unknown with distinct reasons.
+/// reads Unknown naming them; `_aggregate` and the `_service`
+/// definition are metadata in the package itself and block
+/// nothing by themselves. An empty listing, and a listing
+/// carrying only aggregate/service metadata, prove nothing
+/// and read Unknown with distinct reasons.
 fn source_binaries_outcome(listing: &BTreeMap<String, String>, allow: &[String]) -> CheckOutcome {
     let mut artifacts = BTreeSet::new();
     let mut judged = 0usize;
@@ -2141,7 +1875,12 @@ fn source_binaries_outcome(listing: &BTreeMap<String, String>, allow: &[String])
         if listing_metadata(name).is_some() {
             continue;
         }
-        judged += 1;
+        // A malformed service entry (no generated file part)
+        // is not a judged source either, but its name still
+        // fails closed below when it is an artifact.
+        if !(name.starts_with("_service:") && generated_plain_name(name).is_none()) {
+            judged += 1;
+        }
         let plain = generated_plain_name(name).unwrap_or(name.as_str());
         if is_prebuilt_binary_artifact(plain) && !allow.iter().any(|allowed| allowed == plain) {
             artifacts.insert(strip_newlines(plain));
@@ -2169,7 +1908,7 @@ fn source_binaries_outcome(listing: &BTreeMap<String, String>, allow: &[String])
         }
     } else if judged == 0 {
         CheckOutcome::Unknown {
-            reason: "branch listing carries only _aggregate metadata: no source tree to scan for prebuilt binaries"
+            reason: "branch listing carries only _aggregate/_service metadata: no source tree to scan for prebuilt binaries"
                 .to_string(),
         }
     } else {
@@ -4862,8 +4601,71 @@ mod tests {
         assert!(matches!(
             source_binaries_outcome(&listing(&["_aggregate"]), &[]),
             CheckOutcome::Unknown { reason }
-                if reason.contains("only _aggregate metadata")
+                if reason.contains("only _aggregate/_service metadata")
                     && !reason.contains("links another package")
+        ));
+        // The `_service` definition is metadata, not a judged
+        // source: alone (or with an aggregate) it proves no
+        // source tree, like aggregate-only; beside clean
+        // sources it blocks nothing.
+        for names in [
+            &["_service"][..],
+            &["_service", "_aggregate"][..],
+            &["_service:generate:_service"][..],
+            &["_service:generate"][..],
+        ] {
+            assert!(
+                matches!(
+                    source_binaries_outcome(&listing(names), &[]),
+                    CheckOutcome::Unknown { reason }
+                        if reason.contains("only _aggregate/_service metadata")
+                ),
+                "{names:?} must read Unknown with no source tree to scan"
+            );
+        }
+        assert_eq!(
+            source_binaries_outcome(&listing(&["foo.spec", "_service"]), &[]),
+            CheckOutcome::Pass
+        );
+        // A malformed service entry still fails closed when its
+        // name is an artifact.
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["foo.spec", "_service:firmware.bin"]), &[]),
+            CheckOutcome::Fail { .. }
+        ));
+        // Service-generated metadata classifies by its plain
+        // name, exactly like the committed namesake: a
+        // generated `_link` leaves linked files unjudged, a
+        // generated `_aggregate` blocks nothing beside clean
+        // sources and proves nothing alone.
+        for names in [
+            &["foo.spec", "_service:generate:_link"][..],
+            &["_service:generate:_link"][..],
+        ] {
+            assert!(
+                matches!(
+                    source_binaries_outcome(&listing(names), &[]),
+                    CheckOutcome::Unknown { reason }
+                        if reason.contains("links another package")
+                ),
+                "{names:?} must read Unknown for unavailable linked contents"
+            );
+        }
+        assert!(matches!(
+            source_binaries_outcome(
+                &listing(&["foo.spec", "_service:generate:_link", "libfoo.so"]),
+                &[]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        assert_eq!(
+            source_binaries_outcome(&listing(&["foo.spec", "_service:generate:_aggregate"]), &[]),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            source_binaries_outcome(&listing(&["_service:generate:_aggregate"]), &[]),
+            CheckOutcome::Unknown { reason }
+                if reason.contains("only _aggregate/_service metadata")
         ));
         // Linked files are unjudged: a clean plain listing
         // beside a link reads Unknown, while an artifact in the
@@ -4892,7 +4694,7 @@ mod tests {
         // artifact beside an allowlisted one still fails named,
         // and an allowlisted name that is absent changes
         // nothing. The allowlist never turns an unjudged
-        // listing (empty, link-only, aggregate-only) into Pass.
+        // listing (empty, link-only, metadata-only) into Pass.
         let allow = vec!["firmware.bin".to_string()];
         assert_eq!(
             source_binaries_outcome(&listing(&["foo.spec", "firmware.bin"]), &allow),
@@ -4927,7 +4729,14 @@ mod tests {
             source_binaries_outcome(&listing(&["foo.spec"]), &allow),
             CheckOutcome::Pass
         );
-        for names in [&[][..], &["_link"][..], &["_aggregate"][..]] {
+        for names in [
+            &[][..],
+            &["_link"][..],
+            &["_aggregate"][..],
+            &["_service"][..],
+            &["_service:generate:_link"][..],
+            &["_service:generate:_aggregate"][..],
+        ] {
             assert!(
                 matches!(
                     source_binaries_outcome(&listing(names), &allow),
@@ -4975,10 +4784,17 @@ mod tests {
         let (mut listing, local) = clean_listing_and_snapshot();
         listing.insert("_aggregate".to_string(), "d".repeat(32));
         listing.insert("_link".to_string(), "e".repeat(32));
+        // Service-generated metadata classifies by its plain
+        // name too; the `_service` definition itself stays in
+        // so generated-source resolution can see it.
+        listing.insert("_service:generate:_aggregate".to_string(), "f".repeat(32));
+        listing.insert("_service:generate:_link".to_string(), "0".repeat(32));
+        listing.insert("_service".to_string(), "1".repeat(32));
         let package = listing_package(&listing, &local);
         let names = package.names();
         assert!(!names.contains(&"_aggregate"), "{names:?}");
         assert!(!names.contains(&"_link"), "{names:?}");
+        assert!(names.contains(&"_service"), "{names:?}");
         assert!(names.contains(&"foo.spec"), "{names:?}");
         assert!(unread_text_files(&listing, &local).is_empty());
     }
