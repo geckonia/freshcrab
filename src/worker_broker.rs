@@ -144,40 +144,120 @@ pub struct BrokerScope {
 /// before starting an operation, so a safe flip or a rejected
 /// credential binds workers already running instead of only
 /// the next dispatch. Tests construct isolated instances.
+///
+/// The auth latch is one state machine with one transition
+/// API on this type: publish, resolve, trip, snapshot-clear
+/// and sync. No caller clears the latch unconditionally, and
+/// no rejection binds a generation captured before the
+/// credential it presented was resolved.
 #[derive(Debug)]
 pub struct BrokerState {
     gate: AtomicU8,
-    /// The credential generation the daemon last published
-    /// (its salted fingerprint) and the generation a latched
-    /// auth rejection is bound to. A rejection binds to the
-    /// generation that was presented, so a rotation between
-    /// the rejection and the breaker sync is never charged
-    /// with the old credential's refusal. `None` generation
-    /// is unknown evidence and fails closed.
     auth: Mutex<BrokerAuth>,
 }
 
-#[derive(Debug, Default)]
-struct BrokerAuth {
+/// Recomputes the daemon credential generation from the
+/// current credential sources. The daemon publishes it with
+/// each cycle's generation, so a broker resolving a rotated
+/// credential mid-cycle binds its rejection to the generation
+/// it actually presented, in the same identity space the
+/// breaker syncs against.
+pub type CredentialGenerationResolver = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// The sequence stamp of one credential-generation
+/// publication or resolution. Stamps order evidence: a sync
+/// carrying an older stamp than the published generation
+/// judges a stale fingerprint and must not release a latch
+/// bound to the newer resolved generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GenerationStamp {
+    sequence: u64,
+}
+
+impl GenerationStamp {
+    /// No publication yet: older than every real stamp.
+    pub const UNPUBLISHED: Self = GenerationStamp { sequence: 0 };
+}
+
+/// One broker credential resolution's generation evidence:
+/// the generation recomputed after the credential resolved
+/// (`None` when no resolver is published: unknown evidence,
+/// fails closed) and the stamp ordering it against the
+/// daemon's cycle publication.
+#[derive(Debug, Clone)]
+pub struct ResolvedGeneration {
     generation: Option<String>,
+    stamp: GenerationStamp,
+}
+
+/// A snapshot of the auth latch at one instant. A clear
+/// carrying it lands only when the latch is unchanged since
+/// the snapshot: a rejection landing after it is newer
+/// evidence and stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthLatchSnapshot {
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct BrokerAuth {
+    /// The credential generation last published or resolved
+    /// (its salted fingerprint), with the stamp that ordered
+    /// it. A rejection binds to the generation that was
+    /// presented, so a rotation between the rejection and
+    /// the breaker sync is never charged with the old
+    /// credential's refusal. `None` generation is unknown
+    /// evidence and fails closed.
+    generation: Option<String>,
+    generation_stamp: GenerationStamp,
+    /// The generation a latched rejection is bound to:
+    /// `None` outer is unlatched, `Some(None)` is a rejection
+    /// with no recorded generation (fails closed).
     latched: Option<Option<String>>,
+    /// Bumped on every latch transition, so a snapshot-clear
+    /// or a breaker sync can tell a newer rejection from the
+    /// one it already judged.
+    epoch: u64,
+    sequence: u64,
+    resolver: Option<CredentialGenerationResolver>,
+}
+
+impl Default for GenerationStamp {
+    fn default() -> Self {
+        Self::UNPUBLISHED
+    }
+}
+
+impl std::fmt::Debug for BrokerAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerAuth")
+            .field("generation", &self.generation)
+            .field("generation_stamp", &self.generation_stamp)
+            .field("latched", &self.latched)
+            .field("epoch", &self.epoch)
+            .field("resolver", &self.resolver.is_some())
+            .finish()
+    }
 }
 
 /// What a breaker sync found in the auth latch, decided
 /// under one guard so a rejection landing during the sync
-/// is never erased by it.
+/// is never erased by it. Each arm carries the latch epoch
+/// it judged, so the breaker re-arms on a newer rejection
+/// and never refreshes an unchanged one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthLatchSync {
     /// No rejection latched.
-    Unlatched,
+    Unlatched { epoch: u64 },
     /// The latch bound a rotated-away generation and was
     /// released: the current credential was never rejected,
     /// so its immediate probe stands.
-    StaleReleased,
-    /// A rejection binds the current generation (or carries
-    /// no recorded generation and fails closed): the latch
-    /// stands for the breaker to trip on.
-    CurrentRejected,
+    StaleReleased { epoch: u64 },
+    /// A rejection binds the current generation, binds the
+    /// newer resolved generation a stale sync fingerprint
+    /// predates, or carries no recorded generation and fails
+    /// closed: the latch stands for the breaker to trip on.
+    CurrentRejected { epoch: u64 },
 }
 
 impl Default for BrokerState {
@@ -224,37 +304,70 @@ impl BrokerState {
     }
 
     /// Publish the credential generation the daemon presents
-    /// this cycle. A latch bound to an older generation
-    /// releases: the rotated credential was never rejected,
-    /// so its immediate probe stands.
-    pub fn set_credential_generation(&self, generation: &str) {
+    /// this cycle, with the resolver a broker recomputes it
+    /// through after resolving a credential. A latch bound
+    /// to an older generation releases: the rotated
+    /// credential was never rejected, so its immediate probe
+    /// stands. Returns the publication stamp the cycle's
+    /// boundary syncs carry.
+    pub fn set_credential_generation(
+        &self,
+        generation: &str,
+        resolver: Option<CredentialGenerationResolver>,
+    ) -> GenerationStamp {
         let mut auth = self.auth();
+        auth.sequence += 1;
+        let stamp = GenerationStamp {
+            sequence: auth.sequence,
+        };
         if auth
             .latched
             .as_ref()
             .is_some_and(|latched| latched.as_deref().is_some_and(|bound| bound != generation))
         {
             auth.latched = None;
+            auth.epoch += 1;
         }
         auth.generation = Some(generation.to_string());
+        auth.generation_stamp = stamp;
+        auth.resolver = resolver;
+        stamp
     }
 
-    /// The generation currently published, captured by a
-    /// broker operation before it presents the credential
-    /// so a rejection binds to what it presented.
-    pub fn credential_generation(&self) -> Option<String> {
-        self.auth().generation.clone()
+    /// The generation evidence for one resolved credential:
+    /// recomputed through the published resolver after the
+    /// credential resolved, never the cycle's published
+    /// generation captured before resolution. A rotation
+    /// landing between resolution and recomputation binds
+    /// the newer generation, which fails closed; the reverse
+    /// order would bind the stale generation and release the
+    /// refused credential at the next publish.
+    pub fn resolve_credential_generation(&self) -> ResolvedGeneration {
+        let (resolver, stamp) = {
+            let mut auth = self.auth();
+            auth.sequence += 1;
+            (
+                auth.resolver.clone(),
+                GenerationStamp {
+                    sequence: auth.sequence,
+                },
+            )
+        };
+        ResolvedGeneration {
+            generation: resolver.map(|resolve| resolve()),
+            stamp,
+        }
     }
 
     /// Latch the daemon-shared auth refusal for the
     /// currently published generation: a rejected credential
     /// is presented by no broker again until the breaker
     /// clears on a successful probe or the credential
-    /// rotates.
-    pub fn trip_auth_latch(&self) {
+    /// rotates. Returns the latch epoch after the transition.
+    pub fn trip_auth_latch(&self) -> u64 {
         let mut auth = self.auth();
         let generation = auth.generation.clone();
-        Self::trip_auth_latch_locked(&mut auth, generation.as_deref());
+        Self::trip_auth_latch_locked(&mut auth, generation.as_deref())
     }
 
     /// Latch the refusal bound to one credential generation
@@ -264,12 +377,32 @@ impl BrokerState {
     /// that binds the published generation: erasing the
     /// current refusal would let the breaker sync release
     /// the stale latch and present the refused credential
-    /// again.
-    pub fn trip_auth_latch_for(&self, generation: Option<&str>) {
-        Self::trip_auth_latch_locked(&mut self.auth(), generation);
+    /// again. Returns the latch epoch after the transition.
+    pub fn trip_auth_latch_for(&self, generation: Option<&str>) -> u64 {
+        Self::trip_auth_latch_locked(&mut self.auth(), generation)
     }
 
-    fn trip_auth_latch_locked(auth: &mut BrokerAuth, generation: Option<&str>) {
+    /// Latch a broker rejection bound to the generation its
+    /// resolved credential presented. The resolved generation
+    /// becomes the published one when its stamp is at least
+    /// the standing publication's, so later brokers refuse
+    /// locally and a boundary sync on the stale cycle
+    /// fingerprint keeps the latch; a late rejection from an
+    /// earlier resolution never regresses the publication
+    /// past a newer resolved generation. Returns the latch
+    /// epoch after the transition.
+    pub fn trip_auth_latch_for_resolved(&self, resolved: &ResolvedGeneration) -> u64 {
+        let mut auth = self.auth();
+        if let Some(generation) = &resolved.generation
+            && resolved.stamp >= auth.generation_stamp
+        {
+            auth.generation = Some(generation.clone());
+            auth.generation_stamp = resolved.stamp;
+        }
+        Self::trip_auth_latch_locked(&mut auth, resolved.generation.as_deref())
+    }
+
+    fn trip_auth_latch_locked(auth: &mut BrokerAuth, generation: Option<&str>) -> u64 {
         // The standing latch binds unless it is proven stale
         // against the published generation; the incoming
         // rejection binds only when it is proven current (or
@@ -287,13 +420,38 @@ impl BrokerState {
             Some(bound) => auth.generation.as_deref() == Some(bound),
         };
         if standing_binds && !incoming_binds {
-            return;
+            return auth.epoch;
         }
         auth.latched = Some(generation.map(str::to_string));
+        auth.epoch += 1;
+        auth.epoch
     }
 
-    pub fn clear_auth_latch(&self) {
-        self.auth().latched = None;
+    /// Snapshot the latch before a probe: the clear after
+    /// the probe carries it, so only the rejection that
+    /// stood before the probe can clear.
+    pub fn auth_latch_snapshot(&self) -> AuthLatchSnapshot {
+        AuthLatchSnapshot {
+            epoch: self.auth().epoch,
+        }
+    }
+
+    /// Clear the latch only when it is unchanged since
+    /// `snapshot`: a rejection landing after the snapshot is
+    /// newer evidence than the probe that proved the old
+    /// credential and stands for the boundary sync. Returns
+    /// the latch epoch after the clear, or `None` when the
+    /// latch changed and nothing cleared.
+    pub fn clear_auth_latch_if_unchanged(&self, snapshot: AuthLatchSnapshot) -> Option<u64> {
+        let mut auth = self.auth();
+        if auth.epoch != snapshot.epoch {
+            return None;
+        }
+        if auth.latched.is_some() {
+            auth.latched = None;
+            auth.epoch += 1;
+        }
+        Some(auth.epoch)
     }
 
     /// Whether the latch refuses the currently published
@@ -316,16 +474,28 @@ impl BrokerState {
     /// rotated-away generation is compare-and-cleared, so a
     /// current-generation rejection landing during the sync
     /// is preserved and reported instead of erased by an
-    /// unconditional clear.
-    pub fn sync_auth_latch(&self, current: &str) -> AuthLatchSync {
+    /// unconditional clear. A sync whose stamp predates the
+    /// published generation judges a stale fingerprint: a
+    /// latch bound to that newer resolved generation is a
+    /// current rejection, never a stale release.
+    pub fn sync_auth_latch(&self, current: &str, stamp: GenerationStamp) -> AuthLatchSync {
         let mut auth = self.auth();
         match &auth.latched {
-            None => AuthLatchSync::Unlatched,
-            Some(None) => AuthLatchSync::CurrentRejected,
-            Some(Some(bound)) if bound == current => AuthLatchSync::CurrentRejected,
+            None => AuthLatchSync::Unlatched { epoch: auth.epoch },
+            Some(None) => AuthLatchSync::CurrentRejected { epoch: auth.epoch },
+            Some(Some(bound)) if bound == current => {
+                AuthLatchSync::CurrentRejected { epoch: auth.epoch }
+            }
+            Some(Some(bound))
+                if auth.generation.as_deref() == Some(bound.as_str())
+                    && stamp < auth.generation_stamp =>
+            {
+                AuthLatchSync::CurrentRejected { epoch: auth.epoch }
+            }
             Some(Some(_)) => {
                 auth.latched = None;
-                AuthLatchSync::StaleReleased
+                auth.epoch += 1;
+                AuthLatchSync::StaleReleased { epoch: auth.epoch }
             }
         }
     }
@@ -2375,20 +2545,8 @@ impl BrokerOps for GeectlBrokerOps {
                     .to_string(),
             );
         }
-        // Capture the generation before presenting: a
-        // rotation landing during the operation must not
-        // inherit this operation's rejection.
-        let generation = self.state.credential_generation();
         let auth_failed = std::cell::Cell::new(false);
-        let result = self.execute_inner(scope, op, &auth_failed);
-        if auth_failed.get() {
-            self.auth_failed = true;
-            // Process-global: every other running broker
-            // refuses locally from here, and the daemon
-            // breaker reads the same latch.
-            self.state.trip_auth_latch_for(generation.as_deref());
-        }
-        result
+        self.execute_inner(scope, op, &auth_failed)
     }
 }
 
@@ -2401,8 +2559,20 @@ impl GeectlBrokerOps {
     ) -> Result<serde_json::Value, String> {
         let http = geectl::http::UreqClient::new(geectl::http::Timeout::default())
             .map_err(|e| e.to_string())?;
-        let scoped = scoped_client(&http, scope, auth_failed)?;
-        self.execute_with_client(
+        let scoped = match scoped_client(&http, scope, auth_failed) {
+            Ok(scoped) => scoped,
+            Err(e) => {
+                // A resolution or policy refusal latches like
+                // a presented rejection, bound to the
+                // generation recomputed after the resolution
+                // attempt.
+                if auth_failed.get() {
+                    self.latch_resolved_auth_failure();
+                }
+                return Err(e);
+            }
+        };
+        self.execute_resolved(
             scope,
             op,
             &ScopedExecution {
@@ -2412,8 +2582,41 @@ impl GeectlBrokerOps {
                 file_config: &scoped.file_config,
                 config: &scoped.config,
             },
-            auth_failed,
         )
+    }
+
+    /// Execute one authorized operation whose credential is
+    /// already resolved: the generation evidence is
+    /// recomputed here, after resolution and before
+    /// presentation, so a rejection binds the generation
+    /// actually presented. The one latch transition for a
+    /// presented rejection; a resolution refusal latches
+    /// through `latch_resolved_auth_failure`.
+    fn execute_resolved(
+        &mut self,
+        scope: &BrokerScope,
+        op: &BrokerOp,
+        execution: &ScopedExecution,
+    ) -> Result<serde_json::Value, String> {
+        let resolved = self.state.resolve_credential_generation();
+        let auth_failed = std::cell::Cell::new(false);
+        let result = self.execute_with_client(scope, op, execution, &auth_failed);
+        if auth_failed.get() {
+            self.auth_failed = true;
+            // Daemon-shared: every other running broker
+            // refuses locally from here, and the daemon
+            // breaker reads the same latch.
+            self.state.trip_auth_latch_for_resolved(&resolved);
+        }
+        result
+    }
+
+    /// Latch a credential resolution or policy refusal bound
+    /// to the generation recomputed after the attempt.
+    fn latch_resolved_auth_failure(&mut self) {
+        let resolved = self.state.resolve_credential_generation();
+        self.auth_failed = true;
+        self.state.trip_auth_latch_for_resolved(&resolved);
     }
 
     /// Execute one authorized operation against the resolved
@@ -3251,7 +3454,8 @@ mod tests {
             .execute(&scope(), &BrokerOp::PrjconfShow)
             .expect_err("global latch refuses every broker");
         assert!(err.contains("without presenting"), "{err}");
-        state.clear_auth_latch();
+        let snapshot = state.auth_latch_snapshot();
+        assert!(state.clear_auth_latch_if_unchanged(snapshot).is_some());
         assert!(!state.auth_latched());
     }
 
@@ -3262,33 +3466,98 @@ mod tests {
         // lands after the stale one is reported and stands,
         // never erased by the stale release.
         let state = BrokerState::default();
-        assert_eq!(state.sync_auth_latch("gen-b"), AuthLatchSync::Unlatched);
-        state.set_credential_generation("gen-b");
+        assert!(matches!(
+            state.sync_auth_latch("gen-b", GenerationStamp::UNPUBLISHED),
+            AuthLatchSync::Unlatched { .. }
+        ));
+        let stamp = state.set_credential_generation("gen-b", None);
         state.trip_auth_latch_for(Some("gen-a"));
-        assert_eq!(state.sync_auth_latch("gen-b"), AuthLatchSync::StaleReleased);
+        assert!(matches!(
+            state.sync_auth_latch("gen-b", stamp),
+            AuthLatchSync::StaleReleased { .. }
+        ));
         assert!(!state.auth_latched());
         // Stale first, then the current rejection arrives
         // before the sync: the sync sees the current one.
         state.trip_auth_latch_for(Some("gen-a"));
         state.trip_auth_latch_for(Some("gen-b"));
-        assert_eq!(
-            state.sync_auth_latch("gen-b"),
-            AuthLatchSync::CurrentRejected
-        );
+        assert!(matches!(
+            state.sync_auth_latch("gen-b", stamp),
+            AuthLatchSync::CurrentRejected { .. }
+        ));
         assert!(state.auth_latched(), "current rejection erased by sync");
         // A late stale rejection does not overwrite it.
         state.trip_auth_latch_for(Some("gen-a"));
-        assert_eq!(
-            state.sync_auth_latch("gen-b"),
-            AuthLatchSync::CurrentRejected
-        );
+        assert!(matches!(
+            state.sync_auth_latch("gen-b", stamp),
+            AuthLatchSync::CurrentRejected { .. }
+        ));
         assert!(state.auth_latched());
         // An unrecorded generation fails closed.
-        state.clear_auth_latch();
+        let snapshot = state.auth_latch_snapshot();
+        assert!(state.clear_auth_latch_if_unchanged(snapshot).is_some());
         state.trip_auth_latch_for(None);
-        assert_eq!(
-            state.sync_auth_latch("gen-b"),
-            AuthLatchSync::CurrentRejected
+        assert!(matches!(
+            state.sync_auth_latch("gen-b", stamp),
+            AuthLatchSync::CurrentRejected { .. }
+        ));
+        assert!(state.auth_latched());
+    }
+
+    #[test]
+    fn broker_rejection_binds_the_resolved_credential_generation() {
+        // The daemon published gen-a at cycle start; the
+        // credential rotated mid-cycle and the broker resolved
+        // and presented gen-b. The rejection binds gen-b, the
+        // generation actually presented: the boundary sync on
+        // the stale cycle fingerprint does not release it as
+        // stale, and the next cycle publishing gen-b keeps it
+        // latched instead of presenting gen-b again.
+        let state = Arc::new(BrokerState::default());
+        let stamp_a =
+            state.set_credential_generation("gen-a", Some(Arc::new(|| "gen-b".to_string())));
+        let mut ops = GeectlBrokerOps::with_state(PathBuf::from("/nonexistent"), state.clone());
+        let http = crate::http::FakeHttpClient::new().with_status(
+            "https://api.opensuse.org/source/home:me:branches:foo-2.0/_config",
+            401,
+            "unauthorized",
+        );
+        let client = crate::test_support::test_obs_client(&http);
+        let config = geectl::config::Config::default();
+        let err = ops
+            .execute_resolved(
+                &scope(),
+                &BrokerOp::PrjconfShow,
+                &ScopedExecution {
+                    http: &http,
+                    client: &client,
+                    instance_url: "https://api.opensuse.org",
+                    file_config: &config,
+                    config: &config,
+                },
+            )
+            .expect_err("401 refuses");
+        assert!(err.contains("401"), "{err}");
+        assert!(ops.auth_failed);
+        assert!(
+            state.auth_latched(),
+            "resolved gen-b rejection does not refuse later presentations"
+        );
+        assert!(
+            matches!(
+                state.sync_auth_latch("gen-a", stamp_a),
+                AuthLatchSync::CurrentRejected { .. }
+            ),
+            "stale cycle fingerprint released the resolved rejection"
+        );
+        let stamp_b =
+            state.set_credential_generation("gen-b", Some(Arc::new(|| "gen-b".to_string())));
+        assert!(
+            matches!(
+                state.sync_auth_latch("gen-b", stamp_b),
+                AuthLatchSync::CurrentRejected { .. }
+            ),
+            "next cycle released the gen-b latch and re-presents gen-b"
         );
         assert!(state.auth_latched());
     }

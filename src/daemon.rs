@@ -129,6 +129,10 @@ pub struct AuthBreaker {
     /// breaker trip refuses every running broker's next
     /// credential presentation, not only the next cycle's.
     broker_state: Option<std::sync::Arc<crate::worker_broker::BrokerState>>,
+    /// The latch epoch this breaker last judged: a sync
+    /// re-arms only on a newer rejection, never refreshes
+    /// the trip an unchanged latch already caused.
+    seen_latch_epoch: u64,
 }
 
 impl Default for AuthBreaker {
@@ -137,6 +141,7 @@ impl Default for AuthBreaker {
             tripped: None,
             salt: new_breaker_salt(),
             broker_state: None,
+            seen_latch_epoch: 0,
         }
     }
 }
@@ -234,18 +239,21 @@ impl AuthBreaker {
     /// auth failure latches the shared state from its thread,
     /// and the daemon stages must stop presenting the same
     /// credential instead of waiting for a noted rejection
-    /// at cycle end. A breaker tripped on the current
-    /// fingerprint stands as-is — its probe cycle is the one
-    /// presentation that can clear both, and `clear`
-    /// releases the latch with it — but a trip left from a
-    /// rotated-away credential never swallows the current
-    /// rejection: `blocks` reads the stored fingerprint, so
-    /// the stale trip is replaced.
+    /// at cycle end. A newer latch epoch re-arms the breaker
+    /// even when it already tripped on this fingerprint: the
+    /// probe that stood open is consumed by the fresh
+    /// rejection, never presented past it. An unchanged latch
+    /// never refreshes the trip it already caused, and a trip
+    /// left from a rotated-away credential never swallows the
+    /// current rejection. `stamp` orders this cycle's
+    /// fingerprint against a generation a broker resolved
+    /// after the cycle published.
     pub fn sync_broker_auth_latch(
         &mut self,
         state: &crate::worker_broker::BrokerState,
         now: u64,
         fingerprint: &str,
+        stamp: crate::worker_broker::GenerationStamp,
     ) {
         // The latch binds to the generation that was
         // rejected: a rotation between the broker rejection
@@ -257,13 +265,17 @@ impl AuthBreaker {
         // state, so a current-generation rejection landing
         // during the sync is preserved, not erased.
         use crate::worker_broker::AuthLatchSync;
-        match state.sync_auth_latch(fingerprint) {
-            AuthLatchSync::StaleReleased => {
+        match state.sync_auth_latch(fingerprint, stamp) {
+            AuthLatchSync::StaleReleased { epoch } => {
+                self.seen_latch_epoch = epoch;
                 eprintln!(
                     "broker auth latch bound to a rotated credential: released, probe stands"
                 );
             }
-            AuthLatchSync::CurrentRejected if self.tripped_fingerprint() != Some(fingerprint) => {
+            AuthLatchSync::CurrentRejected { epoch }
+                if epoch != self.seen_latch_epoch
+                    || self.tripped_fingerprint() != Some(fingerprint) =>
+            {
                 self.trip(
                     now,
                     fingerprint,
@@ -273,7 +285,9 @@ impl AuthBreaker {
                     "broker auth latch tripped: auth circuit breaker tripped, forge work stopped"
                 );
             }
-            AuthLatchSync::Unlatched | AuthLatchSync::CurrentRejected => {}
+            AuthLatchSync::Unlatched { epoch } | AuthLatchSync::CurrentRejected { epoch } => {
+                self.seen_latch_epoch = epoch;
+            }
         }
     }
 
@@ -292,7 +306,7 @@ impl AuthBreaker {
             reason,
         });
         if let Some(state) = &self.broker_state {
-            state.trip_auth_latch_for(Some(fingerprint));
+            self.seen_latch_epoch = state.trip_auth_latch_for(Some(fingerprint));
         }
     }
 
@@ -300,8 +314,12 @@ impl AuthBreaker {
     /// the breaker from here on, including a trip restored
     /// at startup, bound to the tripped fingerprint.
     pub fn set_broker_state(&mut self, state: std::sync::Arc<crate::worker_broker::BrokerState>) {
+        // A new state's epoch space starts unjudged: a latch
+        // already standing there trips this breaker at the
+        // next sync instead of reading as already seen.
+        self.seen_latch_epoch = 0;
         if let Some(fingerprint) = self.tripped_fingerprint().map(str::to_string) {
-            state.trip_auth_latch_for(Some(&fingerprint));
+            self.seen_latch_epoch = state.trip_auth_latch_for(Some(&fingerprint));
         }
         self.broker_state = Some(state);
     }
@@ -320,15 +338,45 @@ impl AuthBreaker {
             tripped.fingerprint = fingerprint.to_string();
         }
         if let Some(state) = &self.broker_state {
-            state.trip_auth_latch_for(Some(fingerprint));
+            self.seen_latch_epoch = state.trip_auth_latch_for(Some(fingerprint));
         }
     }
 
-    /// A poll succeeded: the credentials work, close the breaker.
-    pub fn clear(&mut self) {
-        self.tripped = None;
-        if let Some(state) = &self.broker_state {
-            state.clear_auth_latch();
+    /// Snapshot the shared latch before a probe poll: the
+    /// clear after the poll carries it, so the poll clears
+    /// only the rejection that stood before it.
+    pub fn latch_snapshot(&self) -> Option<crate::worker_broker::AuthLatchSnapshot> {
+        self.broker_state
+            .as_ref()
+            .map(|state| state.auth_latch_snapshot())
+    }
+
+    /// A poll succeeded: the credentials it presented work,
+    /// so close the breaker and clear the latch that stood
+    /// before the poll. A latch that changed during the poll
+    /// is newer evidence than the poll and stands, breaker
+    /// included, for the boundary sync to trip on. Returns
+    /// whether the breaker cleared.
+    pub fn clear_proved(
+        &mut self,
+        snapshot: Option<crate::worker_broker::AuthLatchSnapshot>,
+    ) -> bool {
+        match (&self.broker_state, snapshot) {
+            (Some(state), Some(snapshot)) => match state.clear_auth_latch_if_unchanged(snapshot) {
+                Some(epoch) => {
+                    self.seen_latch_epoch = epoch;
+                    self.tripped = None;
+                    true
+                }
+                None => false,
+            },
+            (None, _) => {
+                self.tripped = None;
+                true
+            }
+            // A shared latch with no snapshot was never proved
+            // unchanged: fail closed.
+            (Some(_), None) => false,
         }
     }
 
@@ -426,6 +474,7 @@ impl AuthBreaker {
             }),
             salt,
             broker_state: None,
+            seen_latch_epoch: 0,
         }
     }
 
@@ -3141,13 +3190,18 @@ fn pipeline_by_forge_line(
 /// rejection into it: a swallowed enrichment rejection is not
 /// credentials working. The note stays for the pipeline's
 /// opening auth stop, which trips the breaker.
-fn clear_breaker_after_poll(breaker: &mut AuthBreaker) {
+fn clear_breaker_after_poll(
+    breaker: &mut AuthBreaker,
+    snapshot: Option<crate::worker_broker::AuthLatchSnapshot>,
+) {
     if crate::error::auth_rejection_noted() {
         eprintln!(
             "poll: a stage noted an auth rejection; the breaker is not cleared and the pipeline stops on it"
         );
-    } else {
-        breaker.clear();
+    } else if !breaker.clear_proved(snapshot) {
+        eprintln!(
+            "poll: a broker auth rejection landed during the poll; the breaker is not cleared and the pipeline stops on it"
+        );
     }
 }
 
@@ -3233,9 +3287,19 @@ fn cycle_with_state(
 ) {
     // Publish this cycle's credential generation before any
     // latch sync: a broker rejection binds to the generation
-    // it presented, and a rotation releases a latch bound
-    // to the old one instead of blocking the probe.
-    broker_state.set_credential_generation(fingerprint);
+    // it presented, recomputed through the resolver after
+    // resolution, and a rotation releases a latch bound to
+    // the old one instead of blocking the probe. The stamp
+    // orders this fingerprint against a generation resolved
+    // after the publication.
+    let resolver_config = config.clone();
+    let resolver_salt = *breaker.salt();
+    let generation_stamp = broker_state.set_credential_generation(
+        fingerprint,
+        Some(std::sync::Arc::new(move || {
+            credential_fingerprint(&resolver_config, &resolver_salt)
+        })),
+    );
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
     // restart. The ledger, reservations, and carried remainders
@@ -3266,7 +3330,7 @@ fn cycle_with_state(
         }
     }
     let now = now_unix();
-    breaker.sync_broker_auth_latch(broker_state, now, fingerprint);
+    breaker.sync_broker_auth_latch(broker_state, now, fingerprint, generation_stamp);
     if config.kill_switch {
         // The brake drains: finished in-flight runs collect
         // into the testing hold and recorded filings are held,
@@ -3523,6 +3587,10 @@ fn cycle_with_state(
     // cycle is the single probe, consumed whatever its outcome
     // unless the poll succeeds and clears the breaker.
     let probing = breaker.is_tripped();
+    // The latch as it stands before the poll: a successful
+    // poll clears only this rejection, never one a broker
+    // lands while the poll runs.
+    let latch_snapshot = breaker.latch_snapshot();
     let poll_timer = metrics.timer(STAGE_POLL);
     let (poll_failed, down_set, poll_summary) = match poll_and_ingest(
         geectl_http,
@@ -3545,7 +3613,7 @@ fn cycle_with_state(
                 summary.skipped_unknown,
                 summary.skipped_out_of_scope
             );
-            clear_breaker_after_poll(breaker);
+            clear_breaker_after_poll(breaker, latch_snapshot);
             let down = summary.down.clone();
             (
                 false,
@@ -3599,7 +3667,7 @@ fn cycle_with_state(
     // A poll auth rejection this cycle stops the pipeline too:
     // discovery and collect would present the same rejected
     // credentials again within the cycle.
-    breaker.sync_broker_auth_latch(broker_state, now_unix(), fingerprint);
+    breaker.sync_broker_auth_latch(broker_state, now_unix(), fingerprint, generation_stamp);
     let auth_stopped = breaker.blocks(now_unix(), fingerprint).is_some();
     let mut coverage = None;
     let (pipeline_failed, pipeline_save_failed) = if auth_stopped {
@@ -3691,7 +3759,7 @@ fn cycle_with_state(
             broker_state.gate().as_str()
         );
     }
-    breaker.sync_broker_auth_latch(broker_state, now_unix(), fingerprint);
+    breaker.sync_broker_auth_latch(broker_state, now_unix(), fingerprint, generation_stamp);
     let run = if breaker.blocks(now_unix(), fingerprint).is_some() {
         CleanupRun::not_run(queue, None)
     } else {
@@ -9865,7 +9933,8 @@ mod tests {
         assert!(!state.auth_latched());
         breaker.trip(1000, FP, "rejected".to_string());
         assert!(state.auth_latched());
-        breaker.clear();
+        let snapshot = breaker.latch_snapshot();
+        assert!(breaker.clear_proved(snapshot));
         assert!(!state.auth_latched());
         breaker.trip(2000, FP, "rejected".to_string());
         let restored_state = Arc::new(crate::worker_broker::BrokerState::default());
@@ -9947,10 +10016,16 @@ mod tests {
         let mut breaker = AuthBreaker::default();
         breaker.set_broker_state(state.clone());
         state.trip_auth_latch();
-        breaker.sync_broker_auth_latch(&state, 1000, FP);
+        breaker.sync_broker_auth_latch(
+            &state,
+            1000,
+            FP,
+            crate::worker_broker::GenerationStamp::UNPUBLISHED,
+        );
         assert!(breaker.is_tripped());
         assert!(breaker.blocks(1000, FP).is_some());
-        breaker.clear();
+        let snapshot = breaker.latch_snapshot();
+        assert!(breaker.clear_proved(snapshot));
         assert!(!state.auth_latched());
         assert!(!breaker.is_tripped());
     }
@@ -9958,29 +10033,30 @@ mod tests {
     #[test]
     fn broker_auth_latch_rotation_before_sync_keeps_the_probe() {
         // The broker rejected the old credential; the
-        // credential rotated before the daemon sync. The
-        // latch binds to the rejected generation, so the
-        // sync releases it instead of tripping the breaker
-        // on the new fingerprint and blocking its probe.
+        // credential rotated before the next cycle. The
+        // cycle publishes the rotated generation before its
+        // sync, releasing the latch bound to the rejected
+        // generation instead of tripping the breaker on the
+        // new fingerprint and blocking its probe.
         let state = Arc::new(crate::worker_broker::BrokerState::default());
         let mut breaker = AuthBreaker::default();
         breaker.set_broker_state(state.clone());
-        state.set_credential_generation(FP);
+        state.set_credential_generation(FP, None);
         state.trip_auth_latch();
         assert!(state.auth_latched());
-        breaker.sync_broker_auth_latch(&state, 1000, FP_OTHER);
+        let stamp = state.set_credential_generation(FP_OTHER, None);
+        breaker.sync_broker_auth_latch(&state, 1000, FP_OTHER, stamp);
         assert!(!breaker.is_tripped(), "rotated credential charged");
         assert!(breaker.blocks(1000, FP_OTHER).is_none());
         assert!(!state.auth_latched(), "stale latch stands");
         // The same generation still trips on sync.
-        state.set_credential_generation(FP_OTHER);
         state.trip_auth_latch();
-        breaker.sync_broker_auth_latch(&state, 1000, FP_OTHER);
+        breaker.sync_broker_auth_latch(&state, 1000, FP_OTHER, stamp);
         assert!(breaker.is_tripped());
         assert!(breaker.blocks(1000, FP_OTHER).is_some());
         // A rotation after the trip permits the probe and
         // the latch no longer refuses the new generation.
-        state.set_credential_generation(FP);
+        state.set_credential_generation(FP, None);
         assert!(!state.auth_latched());
         assert!(breaker.blocks(1000, FP).is_none());
     }
@@ -9995,11 +10071,11 @@ mod tests {
         let state = Arc::new(crate::worker_broker::BrokerState::default());
         let mut breaker = AuthBreaker::default();
         breaker.set_broker_state(state.clone());
-        state.set_credential_generation(FP);
+        state.set_credential_generation(FP, None);
         breaker.trip(1000, FP, "obs rejected".to_string());
-        state.set_credential_generation(FP_OTHER);
+        let stamp = state.set_credential_generation(FP_OTHER, None);
         state.trip_auth_latch();
-        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER);
+        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER, stamp);
         assert_eq!(breaker.tripped_fingerprint(), Some(FP_OTHER));
         assert!(
             breaker.blocks(2000, FP_OTHER).is_some(),
@@ -10017,11 +10093,11 @@ mod tests {
         let state = Arc::new(crate::worker_broker::BrokerState::default());
         let mut breaker = AuthBreaker::default();
         breaker.set_broker_state(state.clone());
-        state.set_credential_generation(FP_OTHER);
+        let stamp = state.set_credential_generation(FP_OTHER, None);
         state.trip_auth_latch_for(Some(FP_OTHER));
         state.trip_auth_latch_for(Some(FP));
         assert!(state.auth_latched(), "current latch erased by a stale one");
-        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER);
+        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER, stamp);
         assert!(
             breaker.blocks(2000, FP_OTHER).is_some(),
             "current-generation rejection erased by a late stale rejection"
@@ -10037,10 +10113,10 @@ mod tests {
         let state = Arc::new(crate::worker_broker::BrokerState::default());
         let mut breaker = AuthBreaker::default();
         breaker.set_broker_state(state.clone());
-        state.set_credential_generation(FP);
+        let stamp = state.set_credential_generation(FP, None);
         state.trip_auth_latch();
-        breaker.sync_broker_auth_latch(&state, 1000, FP);
-        breaker.sync_broker_auth_latch(&state, 1000 + AUTH_BREAKER_PROBE_SECONDS - 1, FP);
+        breaker.sync_broker_auth_latch(&state, 1000, FP, stamp);
+        breaker.sync_broker_auth_latch(&state, 1000 + AUTH_BREAKER_PROBE_SECONDS - 1, FP, stamp);
         assert!(
             breaker
                 .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, FP)
@@ -10079,7 +10155,8 @@ mod tests {
             Some("still bad")
         );
         // Success clears.
-        breaker.clear();
+        let snapshot = breaker.latch_snapshot();
+        assert!(breaker.clear_proved(snapshot));
         assert!(breaker.blocks(2_000, FP).is_none());
     }
 
@@ -10139,7 +10216,8 @@ mod tests {
         );
         // Clearing removes the state file.
         let mut restored = restored;
-        restored.clear();
+        let snapshot = restored.latch_snapshot();
+        assert!(restored.clear_proved(snapshot));
         restored.save(&path).unwrap();
         assert!(!path.exists());
         assert!(!AuthBreaker::load(&path, 1000, &|_| FP.to_string()).is_tripped());
@@ -10250,13 +10328,52 @@ mod tests {
         let mut breaker = AuthBreaker::default();
         breaker.trip(1000, FP, "rejected".to_string());
         crate::error::note_auth_rejection("enrichment rejected".to_string());
-        clear_breaker_after_poll(&mut breaker);
+        let snapshot = breaker.latch_snapshot();
+        clear_breaker_after_poll(&mut breaker, snapshot);
         assert!(breaker.is_tripped(), "poll Ok cleared a noted rejection");
         // The note survives for the pipeline auth stop.
         assert!(crate::error::auth_rejection_noted());
         let _ = crate::error::take_auth_rejection();
-        clear_breaker_after_poll(&mut breaker);
+        let snapshot = breaker.latch_snapshot();
+        clear_breaker_after_poll(&mut breaker, snapshot);
         assert!(!breaker.is_tripped());
+    }
+
+    #[test]
+    fn poll_ok_does_not_clear_a_broker_latch_that_landed_during_the_poll() {
+        // A broker rejection landing while the poll runs is
+        // newer evidence than the poll: the poll success
+        // clears only the rejection that stood before it, and
+        // the boundary sync re-arms the breaker on the latch
+        // instead of presenting the refused credential again
+        // in the same cycle.
+        let _ = crate::error::take_auth_rejection();
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        state.set_credential_generation(FP, None);
+        breaker.trip(1000, FP, "rejected".to_string());
+        let snapshot = breaker.latch_snapshot();
+        // The broker presents the same credential during the
+        // poll and is refused again.
+        state.trip_auth_latch_for(Some(FP));
+        clear_breaker_after_poll(&mut breaker, snapshot);
+        assert!(
+            state.auth_latched(),
+            "poll Ok erased a broker latch that landed during the poll"
+        );
+        assert!(breaker.is_tripped(), "poll Ok cleared the breaker");
+        let probe_at = 1000 + AUTH_BREAKER_PROBE_SECONDS;
+        breaker.sync_broker_auth_latch(
+            &state,
+            probe_at,
+            FP,
+            crate::worker_broker::GenerationStamp::UNPUBLISHED,
+        );
+        assert!(
+            breaker.blocks(probe_at, FP).is_some(),
+            "refused credential re-presented after the boundary sync"
+        );
     }
 
     #[test]
@@ -10368,7 +10485,8 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         let mut breaker = AuthBreaker::load(&path, 5000, &|_| FP.to_string());
         assert!(quarantine.exists());
-        breaker.clear();
+        let snapshot = breaker.latch_snapshot();
+        assert!(breaker.clear_proved(snapshot));
         breaker.save(&path).unwrap();
         assert!(!path.exists());
         assert!(!quarantine.exists());
@@ -11051,7 +11169,8 @@ mod tests {
             &DryRun::new(true)
         ));
         assert_eq!(std::fs::read_to_string(&live_path).unwrap(), "live-bytes");
-        breaker.clear();
+        let snapshot = breaker.latch_snapshot();
+        assert!(breaker.clear_proved(snapshot));
         assert!(!persist_auth_breaker(
             &breaker,
             &live_path,
