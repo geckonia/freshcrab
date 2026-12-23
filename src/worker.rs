@@ -59,14 +59,15 @@ use crate::cve::changelog_names_cve;
 use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
 use crate::gates::{
-    CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, SpecCleanerRunner,
-    build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file, is_text_file,
-    spec_cleaner_outcome, validate_changelog_snapshots,
+    CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, GroupLookup, OwnershipHolder,
+    OwnershipRead, PersonLookup, SpecCleanerRunner, build_gate_outcome, daemon_gate_outcomes,
+    evaluate_gate, is_changes_file, is_text_file, ownership_outcome, spec_cleaner_outcome,
+    validate_changelog_snapshots,
 };
 pub use crate::live_executor::CompletionFile;
 use crate::live_executor::{VERDICT_FILE, WorkdirReadError, read_workdir_file};
 use crate::metrics::{Metrics, STAGE_SPAWN};
-use crate::obs_gateway::{ObsGateway, is_missing_gitea_arm};
+use crate::obs_gateway::{ObsGateway, group_liveness, is_missing_gitea_arm, person_liveness};
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{
     HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
@@ -1645,6 +1646,152 @@ fn gate_target_project(
         None if gitea_arm => maintenance_release_project(target),
         None => None,
     }
+}
+
+/// The `ownership` gate outcome for one plan, daemon-read
+/// through the gateway. A maintenance filing introduces no
+/// package (the package already lives in the Leap target), and
+/// neither does a Factory filing for a package Factory already
+/// holds: both pass. A package Factory does not hold yet is
+/// judged on the devel pair's effective ownership — the
+/// package- and project-scoped owner entries' bugowner and
+/// maintainer holders, read package-scoped first and only
+/// until each role carries a live holder
+/// ([`ownership_outcome`] judges). A failed read is Unknown,
+/// never a pass and never proven-empty; an auth failure
+/// propagates and aborts the run, like the build leg.
+fn ownership_gate_outcome(
+    gateway: &dyn ObsGateway,
+    plan: &UpdatePlan,
+    maintenance: bool,
+) -> Result<CheckOutcome, GeectlError> {
+    if maintenance {
+        return Ok(CheckOutcome::Pass);
+    }
+    let Some(devel_project) = plan.devel_project.as_deref() else {
+        return Ok(CheckOutcome::Unknown {
+            reason: format!(
+                "no devel project names ownership evidence for {}",
+                plan.package
+            ),
+        });
+    };
+    let devel_package = plan.devel_package.as_deref().unwrap_or(&plan.package);
+    match gateway.source_files(geectl::obs::FACTORY_PROJECT, &plan.package) {
+        Ok(_) => return Ok(CheckOutcome::Pass),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+        Err(e) => {
+            return Ok(CheckOutcome::Unknown {
+                reason: format!(
+                    "daemon Factory-existence read failed for {}: {e}",
+                    plan.package
+                ),
+            });
+        }
+    }
+    let owners = match gateway.owners(devel_project, devel_package) {
+        Ok(owners) => owners,
+        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+        Err(e) => {
+            return Ok(CheckOutcome::Unknown {
+                reason: format!(
+                    "daemon ownership read failed for {devel_project}/{devel_package}: {e}"
+                ),
+            });
+        }
+    };
+    // Effective holders: package-scoped entries for this
+    // package plus project-scoped entries (the devel project
+    // and its ancestors, as the owner search walks them).
+    // Entries for another package name someone else's
+    // ownership. Package-scoped holders read first — the
+    // metadata the submitter controls — and each role stops
+    // reading at its first live holder, so a large ancestor
+    // list behind a live package holder costs no reads and
+    // cannot red the filing. Holders dedupe by (role, kind,
+    // name): a name holding a role at both levels reads once.
+    let mut ordered: Vec<(&str, bool, String)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(&str, bool, String)> =
+        std::collections::BTreeSet::new();
+    for package_scoped in [true, false] {
+        for owner in &owners {
+            let scoped = owner.package.as_deref() == Some(devel_package);
+            if owner.package.is_some() && !scoped {
+                continue;
+            }
+            if scoped != package_scoped {
+                continue;
+            }
+            for (is_group, roles) in [(false, &owner.persons), (true, &owner.groups)] {
+                for role in roles {
+                    if role.role != "bugowner" && role.role != "maintainer" {
+                        continue;
+                    }
+                    if role.name.trim().is_empty() {
+                        continue;
+                    }
+                    let key = (
+                        if role.role == "bugowner" {
+                            "bugowner"
+                        } else {
+                            "maintainer"
+                        },
+                        is_group,
+                        role.name.clone(),
+                    );
+                    if seen.insert(key.clone()) {
+                        ordered.push(key);
+                    }
+                }
+            }
+        }
+    }
+    let mut person_cache: std::collections::BTreeMap<String, PersonLookup> =
+        std::collections::BTreeMap::new();
+    let mut group_cache: std::collections::BTreeMap<String, GroupLookup> =
+        std::collections::BTreeMap::new();
+    let read_role = |wanted: &str,
+                     person_cache: &mut std::collections::BTreeMap<String, PersonLookup>,
+                     group_cache: &mut std::collections::BTreeMap<String, GroupLookup>|
+     -> Result<Vec<OwnershipHolder>, GeectlError> {
+        let mut holders = Vec::new();
+        for (role, is_group, name) in ordered.iter().filter(|(role, _, _)| *role == wanted) {
+            let _ = role;
+            let (holder, live) = if *is_group {
+                let lookup = group_liveness(gateway, person_cache, group_cache, name)?;
+                let live = matches!(lookup, GroupLookup::Members(n) if n > 0);
+                (
+                    OwnershipHolder::Group {
+                        name: name.clone(),
+                        lookup,
+                    },
+                    live,
+                )
+            } else {
+                let lookup = person_liveness(gateway, person_cache, name)?;
+                let live = lookup == PersonLookup::Active;
+                (
+                    OwnershipHolder::Person {
+                        login: name.clone(),
+                        lookup,
+                    },
+                    live,
+                )
+            };
+            holders.push(holder);
+            if live {
+                break;
+            }
+        }
+        Ok(holders)
+    };
+    let bugowners = read_role("bugowner", &mut person_cache, &mut group_cache)?;
+    let maintainers = read_role("maintainer", &mut person_cache, &mut group_cache)?;
+    Ok(ownership_outcome(&OwnershipRead {
+        bugowners,
+        maintainers,
+    }))
 }
 
 /// The specified-repository definition the candidate branch
@@ -3975,6 +4122,7 @@ impl<'a> Worker<'a> {
             }
             _ => Vec::new(),
         };
+        let ownership = ownership_gate_outcome(gateway, plan, maintenance_target.is_some())?;
         let outcomes = daemon_gate_outcomes(
             DaemonGateEvidence {
                 listing: &files,
@@ -3984,6 +4132,7 @@ impl<'a> Worker<'a> {
                 changelog,
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
+                ownership,
                 sibling_packages: &sibling_packages,
             },
             steps.adversarial_audit,
@@ -6076,6 +6225,265 @@ mod tests {
         );
         assert_eq!(gate_target_project(None, false, &leap), None);
         assert_eq!(gate_target_project(None, false, &Target::Factory), None);
+    }
+
+    fn ownership_owner(persons: &[(&str, &str)], groups: &[(&str, &str)]) -> geectl::obs::Owner {
+        let role = |(name, role): &(&str, &str)| geectl::obs::NamedRole {
+            name: name.to_string(),
+            role: role.to_string(),
+            email: None,
+            realname: None,
+        };
+        geectl::obs::Owner {
+            root_project: "openSUSE:Factory".to_string(),
+            project: "devel:languages:python".to_string(),
+            package: Some("foo".to_string()),
+            persons: persons.iter().map(role).collect(),
+            groups: groups.iter().map(role).collect(),
+        }
+    }
+
+    fn new_package_gateway() -> FakeObsGateway {
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        gateway
+    }
+
+    fn confirmed_person(login: &str) -> geectl::obs::Person {
+        geectl::obs::Person {
+            login: login.to_string(),
+            email: None,
+            realname: None,
+            state: "confirmed".to_string(),
+        }
+    }
+
+    #[test]
+    fn ownership_leg_passes_existing_and_maintenance_filings() {
+        // Factory already holds foo (the fake's default listing
+        // reads Ok): no ownership read decides, empty owners
+        // still pass. Maintenance introduces nothing either.
+        let gateway = FakeObsGateway::new();
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            CheckOutcome::Pass
+        );
+        let gateway = new_package_gateway();
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), true).unwrap(),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn ownership_leg_judges_new_package_holders() {
+        let mut gateway = new_package_gateway();
+        gateway.owners = Ok(vec![ownership_owner(
+            &[("alice", "bugowner"), ("alice", "maintainer")],
+            &[],
+        )]);
+        gateway
+            .persons
+            .insert("alice".to_string(), Ok(confirmed_person("alice")));
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            CheckOutcome::Pass
+        );
+
+        // No holders at all: proven-empty, refuse.
+        let gateway = new_package_gateway();
+        match ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap() {
+            CheckOutcome::Fail { reason } => assert!(reason.contains("bugowner"), "{reason}"),
+            other => panic!("expected Fail, got {other:?}"),
+        }
+
+        // A bugowner who does not exist (person read 404s in
+        // the fake) refuses even with a live maintainer.
+        let mut gateway = new_package_gateway();
+        gateway.owners = Ok(vec![ownership_owner(
+            &[("ghost", "bugowner"), ("alice", "maintainer")],
+            &[],
+        )]);
+        gateway
+            .persons
+            .insert("alice".to_string(), Ok(confirmed_person("alice")));
+        match ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap() {
+            CheckOutcome::Fail { reason } => assert!(reason.contains("ghost"), "{reason}"),
+            other => panic!("expected Fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ownership_leg_group_needs_an_active_member() {
+        let mut gateway = new_package_gateway();
+        gateway.owners = Ok(vec![ownership_owner(
+            &[("alice", "maintainer")],
+            &[("team", "bugowner")],
+        )]);
+        gateway
+            .persons
+            .insert("alice".to_string(), Ok(confirmed_person("alice")));
+        gateway.group_members = Ok(vec!["ghost".to_string()]);
+        match ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap() {
+            CheckOutcome::Fail { reason } => {
+                assert!(reason.contains("team"), "{reason}");
+                assert!(reason.contains("active"), "{reason}");
+            }
+            other => panic!("expected Fail, got {other:?}"),
+        }
+        gateway
+            .persons
+            .insert("ghost".to_string(), Ok(confirmed_person("ghost")));
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn ownership_leg_counts_project_scoped_and_ignores_other_packages() {
+        // Project-scoped holders (devel project / ancestors)
+        // count; an entry for another package names someone
+        // else's ownership and never counts.
+        let mut gateway = new_package_gateway();
+        let mut project_entry =
+            ownership_owner(&[("alice", "bugowner"), ("alice", "maintainer")], &[]);
+        project_entry.package = None;
+        let mut other_entry = ownership_owner(&[("mallory", "bugowner")], &[]);
+        other_entry.package = Some("bar".to_string());
+        gateway.owners = Ok(vec![project_entry, other_entry]);
+        gateway
+            .persons
+            .insert("alice".to_string(), Ok(confirmed_person("alice")));
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            CheckOutcome::Pass
+        );
+        // Only the other package's entry: proven-empty here.
+        let mut gateway = new_package_gateway();
+        let mut other_entry =
+            ownership_owner(&[("alice", "bugowner"), ("alice", "maintainer")], &[]);
+        other_entry.package = Some("bar".to_string());
+        gateway.owners = Ok(vec![other_entry]);
+        gateway
+            .persons
+            .insert("alice".to_string(), Ok(confirmed_person("alice")));
+        assert!(matches!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn ownership_leg_auth_failure_propagates_and_unread_factory_is_unknown() {
+        let auth = || GeectlError::new(ErrorKind::AuthFailed, "unauthorized");
+        // Factory-existence read auth failure aborts.
+        let mut gateway = FakeObsGateway::new();
+        gateway
+            .source_files_err_by_key
+            .insert(("openSUSE:Factory".to_string(), "foo".to_string()), auth());
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        // Factory listing unread for another reason: Unknown,
+        // never judged as new or existing.
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::ServerError, "boom"),
+        );
+        assert!(matches!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Owner-search auth failure aborts.
+        let mut gateway = new_package_gateway();
+        gateway.owners = Err(auth());
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        // Person-read auth failure aborts.
+        let mut gateway = new_package_gateway();
+        gateway.owners = Ok(vec![ownership_owner(
+            &[("alice", "bugowner"), ("alice", "maintainer")],
+            &[],
+        )]);
+        gateway.persons.insert("alice".to_string(), Err(auth()));
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        // Group-read auth failure aborts.
+        let mut gateway = new_package_gateway();
+        gateway.owners = Ok(vec![ownership_owner(
+            &[("alice", "maintainer")],
+            &[("team", "bugowner")],
+        )]);
+        gateway
+            .persons
+            .insert("alice".to_string(), Ok(confirmed_person("alice")));
+        gateway.group_members = Err(auth());
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+    }
+
+    #[test]
+    fn ownership_leg_dead_ancestor_beside_live_package_holder_passes_unread() {
+        // Package-scoped alice holds both roles live; ancestor
+        // entries name holders whose person read would abort on
+        // auth failure. A proven-live role reads no further
+        // holders, so the ancestor holders are never read and
+        // cannot red (or abort) a well-owned filing.
+        let mut gateway = new_package_gateway();
+        let mut ancestor = ownership_owner(
+            &[
+                ("locked-ancestor", "bugowner"),
+                ("locked-ancestor", "maintainer"),
+            ],
+            &[("ancestor-team", "maintainer")],
+        );
+        ancestor.package = None;
+        gateway.owners = Ok(vec![
+            ownership_owner(&[("alice", "bugowner"), ("alice", "maintainer")], &[]),
+            ancestor,
+        ]);
+        gateway
+            .persons
+            .insert("alice".to_string(), Ok(confirmed_person("alice")));
+        gateway.persons.insert(
+            "locked-ancestor".to_string(),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+        );
+        gateway.group_members = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        assert_eq!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn ownership_leg_unread_owners_is_unknown() {
+        let mut gateway = new_package_gateway();
+        gateway.owners = Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        assert!(matches!(
+            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            CheckOutcome::Unknown { .. }
+        ));
     }
 
     #[test]

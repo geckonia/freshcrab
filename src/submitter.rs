@@ -74,10 +74,12 @@ use crate::forward::{
     ForwardState, ForwardVerdict, ReviewerRole, autoforward_gate, evaluate_forward,
     gate_input_from_authority,
 };
-use crate::gates::{PoolRoute, pool_gate_input, pool_route, record_pool_stamp_from_gate};
+use crate::gates::{
+    GroupLookup, PersonLookup, PoolRoute, pool_gate_input, pool_route, record_pool_stamp_from_gate,
+};
 use crate::hygiene::is_branch_of;
 use crate::ident::split_repository;
-use crate::obs_gateway::{FilingError, ObsGateway};
+use crate::obs_gateway::{FilingError, ObsGateway, group_liveness, person_liveness};
 use crate::queue::{
     DecisionRecord, EntryIndex, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue,
     QueueEntry, ReviewIndex, VerdictProof, graduation_releases, instance_key,
@@ -5207,6 +5209,88 @@ fn forward_input_for_project(
     )
 }
 
+/// Align the forward gate's "has a maintainer" with the
+/// ownership leg's liveness rule: a package-scoped maintainer
+/// holder counts only when live (a `confirmed` person, or a
+/// group with an active member; git-file names are persons).
+/// Proven-dead holders are stripped before the gate input is
+/// built, so a package whose only maintainer is gone reads as
+/// having none and the project-maintainer leg can open —
+/// instead of a dead name blocking autoforward here and only
+/// refusing at the ownership leg. An unread holder still
+/// counts (fail-closed: the maintainer-decision path, never
+/// an opened leg on an unread name), and the acting login
+/// needs no read: authentication already proves that holder
+/// live. Reads stop at the first live-or-unread holder: past
+/// it, dead holders beside it change neither gate leg.
+fn strip_proven_dead_package_maintainers(
+    gateway: &dyn ObsGateway,
+    devel_package: &str,
+    acting_login: &str,
+    owners: &mut [Owner],
+    git_package_maintainers: &mut Vec<String>,
+) -> Result<(), GeectlError> {
+    let mut persons: Vec<String> = Vec::new();
+    let mut groups: Vec<String> = Vec::new();
+    for owner in owners.iter() {
+        if owner.package.as_deref() != Some(devel_package) {
+            continue;
+        }
+        for role in &owner.persons {
+            if role.role == "maintainer" && !role.name.trim().is_empty() {
+                persons.push(role.name.clone());
+            }
+        }
+        for role in &owner.groups {
+            if role.role == "maintainer" && !role.name.trim().is_empty() {
+                groups.push(role.name.clone());
+            }
+        }
+    }
+    for name in git_package_maintainers.iter() {
+        if name.trim().is_empty() {
+            continue;
+        }
+        // An unread git `@group` kept its name through
+        // expansion: classify it as the group holder it is.
+        match name.strip_prefix('@') {
+            Some(group) => groups.push(group.to_string()),
+            None => persons.push(name.clone()),
+        }
+    }
+    if persons.iter().any(|name| name == acting_login) {
+        return Ok(());
+    }
+    let mut person_cache: std::collections::BTreeMap<String, PersonLookup> =
+        std::collections::BTreeMap::new();
+    let mut group_cache: std::collections::BTreeMap<String, GroupLookup> =
+        std::collections::BTreeMap::new();
+    for name in &persons {
+        match person_liveness(gateway, &mut person_cache, name)? {
+            PersonLookup::Active | PersonLookup::Unread { .. } => return Ok(()),
+            PersonLookup::Inactive { .. } | PersonLookup::Missing => {}
+        }
+    }
+    for name in &groups {
+        match group_liveness(gateway, &mut person_cache, &mut group_cache, name)? {
+            GroupLookup::Members(n) if n > 0 => return Ok(()),
+            GroupLookup::Unread { .. } => return Ok(()),
+            GroupLookup::Members(_) | GroupLookup::NoActiveMembers | GroupLookup::Missing => {}
+        }
+    }
+    // Every named package maintainer is proven dead (or none
+    // is named): strip them so the gate reads no maintainer.
+    for owner in owners.iter_mut() {
+        if owner.package.as_deref() != Some(devel_package) {
+            continue;
+        }
+        owner.persons.retain(|role| role.role != "maintainer");
+        owner.groups.retain(|role| role.role != "maintainer");
+    }
+    git_package_maintainers.clear();
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_forward_input_with_role(
     gateway: &dyn ObsGateway,
@@ -5222,11 +5306,18 @@ fn build_forward_input_with_role(
     factory_files_older: bool,
     devel: DevelRelation,
     link_exception: bool,
-    owners: Vec<Owner>,
+    mut owners: Vec<Owner>,
     project_maintainers: Vec<String>,
-    git_package_maintainers: Vec<String>,
+    mut git_package_maintainers: Vec<String>,
     reviewer_role: ReviewerRole,
 ) -> Result<Option<ForwardInputs>, GeectlError> {
+    strip_proven_dead_package_maintainers(
+        gateway,
+        devel_package,
+        acting_login,
+        &mut owners,
+        &mut git_package_maintainers,
+    )?;
     let project_maintainers: std::collections::BTreeSet<String> =
         project_maintainers.into_iter().collect();
     let git_package_maintainers: std::collections::BTreeSet<String> =
@@ -5684,14 +5775,21 @@ fn search_requests(
 
 /// The owners with their groups expanded into persons: a group
 /// maintainer counts for every member, with the group's role, and
-/// the group id itself never appears as a person. A failed group
-/// read is an error — never substitute an empty member list on a
-/// read error.
+/// the group id itself never appears as a person. A missing
+/// group is proven-dead and expands to nobody — the liveness
+/// rule the ownership leg judges by. An unread group stays
+/// unexpanded in the groups list: it still counts as a named
+/// holder (fail-closed), grants no identity, and the forward
+/// strip classifies it unread. An auth failure propagates.
 fn expand_owners(gateway: &dyn ObsGateway, owners: Vec<Owner>) -> Result<Vec<Owner>, GeectlError> {
     let mut expanded = Vec::new();
     for mut owner in owners {
         for group in owner.groups.clone() {
-            let members = gateway.group_members(&group.name)?;
+            let members = match gateway.group_members(&group.name) {
+                Ok(members) => members,
+                Err(err) if err.kind() == ErrorKind::AuthFailed => return Err(err),
+                Err(_) => continue,
+            };
             for member in members {
                 owner.persons.push(NamedRole {
                     name: member,
@@ -5707,7 +5805,11 @@ fn expand_owners(gateway: &dyn ObsGateway, owners: Vec<Owner>) -> Result<Vec<Own
 }
 
 /// A maintainership name list with its `@group` entries expanded
-/// into members. A failed group read is an error.
+/// into members. A missing group is proven-dead and expands to
+/// nobody; an unread group keeps its `@group` name, which
+/// grants no identity and which the forward liveness strip
+/// classifies as an unread group holder. An auth failure
+/// propagates.
 fn expand_maintainers(
     gateway: &dyn ObsGateway,
     names: &[String],
@@ -5715,8 +5817,12 @@ fn expand_maintainers(
     let mut expanded = Vec::new();
     for name in names {
         if let Some(group) = name.strip_prefix('@') {
-            let members = gateway.group_members(group)?;
-            expanded.extend(members);
+            match gateway.group_members(group) {
+                Ok(members) => expanded.extend(members),
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) if err.kind() == ErrorKind::AuthFailed => return Err(err),
+                Err(_) => expanded.push(name.clone()),
+            }
         } else {
             expanded.push(name.clone());
         }
@@ -11022,6 +11128,193 @@ mod tests {
         let input = build(vec![own], false);
         let decision = evaluate_forward(&input, &ForwardProof::default(), "", "", "alice");
         assert_eq!(decision.verdict, ForwardVerdict::Due);
+    }
+
+    #[test]
+    fn forward_builder_dead_package_maintainer_opens_project_leg() {
+        // The ownership leg's liveness rule in the forward
+        // gate: a package whose only maintainer does not exist
+        // (person read 404s in the fake) has no maintainer, so
+        // the project-maintainer caller is eligible; a live
+        // package maintainer still blocks that leg.
+        let owner = |login: &str| geectl::obs::Owner {
+            root_project: "openSUSE:Factory".to_string(),
+            project: "devel:languages:python".to_string(),
+            package: Some("foo".to_string()),
+            persons: vec![geectl::obs::NamedRole {
+                name: login.to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+            groups: Vec::new(),
+        };
+        let build = |gateway: &FakeObsGateway, owners: Vec<geectl::obs::Owner>| {
+            build_forward_input_with_role(
+                gateway,
+                "devel:languages:python",
+                "foo",
+                "foo",
+                "alice",
+                false,
+                false,
+                false,
+                true,
+                true,
+                true,
+                DevelRelation::FactoryDevel,
+                false,
+                owners,
+                vec!["alice".to_string()],
+                Vec::new(),
+                ReviewerRole::None,
+            )
+            .expect("build forward input")
+            .expect("decidable")
+            .gate
+        };
+        let gateway = FakeObsGateway::new();
+        let gate = build(&gateway, vec![owner("ghost")]);
+        assert!(!gate.package_has_any_maintainer, "gate was: {gate:?}");
+        assert!(gate.caller_project_maintainer, "gate was: {gate:?}");
+        let mut gateway = FakeObsGateway::new();
+        gateway.persons.insert(
+            "bob".to_string(),
+            Ok(geectl::obs::Person {
+                login: "bob".to_string(),
+                email: None,
+                realname: None,
+                state: "confirmed".to_string(),
+            }),
+        );
+        let gate = build(&gateway, vec![owner("bob")]);
+        assert!(gate.package_has_any_maintainer, "gate was: {gate:?}");
+    }
+
+    #[test]
+    fn forward_group_maintainer_missing_or_unread_never_errors() {
+        // Production path: owners are group-expanded before the
+        // forward input is built. A missing package-maintainer
+        // group is proven-dead (expands to nobody, has-any
+        // false); an unread group still counts (has-any true,
+        // fail-closed); neither errors the build, beside a live
+        // holder or alone.
+        let owner = |persons: &[&str]| geectl::obs::Owner {
+            root_project: "openSUSE:Factory".to_string(),
+            project: "devel:languages:python".to_string(),
+            package: Some("foo".to_string()),
+            persons: persons
+                .iter()
+                .map(|login| geectl::obs::NamedRole {
+                    name: login.to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                })
+                .collect(),
+            groups: vec![geectl::obs::NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        };
+        let build = |gateway: &FakeObsGateway, owners: Vec<geectl::obs::Owner>| {
+            let owners = expand_owners(gateway, owners).expect("expand owners");
+            build_forward_input_with_role(
+                gateway,
+                "devel:languages:python",
+                "foo",
+                "foo",
+                "alice",
+                false,
+                false,
+                false,
+                true,
+                true,
+                true,
+                DevelRelation::FactoryDevel,
+                false,
+                owners,
+                vec!["alice".to_string()],
+                Vec::new(),
+                ReviewerRole::None,
+            )
+            .expect("build forward input")
+            .expect("decidable")
+            .gate
+        };
+        // Sole maintainer group missing: no maintainer.
+        let mut gateway = FakeObsGateway::new();
+        gateway.group_members = Err(GeectlError::new(ErrorKind::NotFound, "no group"));
+        let gate = build(&gateway, vec![owner(&[])]);
+        assert!(!gate.package_has_any_maintainer, "gate was: {gate:?}");
+        // Missing group beside a live direct maintainer: counts.
+        gateway.persons.insert(
+            "bob".to_string(),
+            Ok(geectl::obs::Person {
+                login: "bob".to_string(),
+                email: None,
+                realname: None,
+                state: "confirmed".to_string(),
+            }),
+        );
+        let gate = build(&gateway, vec![owner(&["bob"])]);
+        assert!(gate.package_has_any_maintainer, "gate was: {gate:?}");
+        // Sole maintainer group unread: counts, never errors.
+        let mut gateway = FakeObsGateway::new();
+        gateway.group_members = Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        let gate = build(&gateway, vec![owner(&[])]);
+        assert!(gate.package_has_any_maintainer, "gate was: {gate:?}");
+        // Git @group missing expands to nobody; unread keeps
+        // the group name for the liveness strip to count.
+        let mut gateway = FakeObsGateway::new();
+        gateway.group_members = Err(GeectlError::new(ErrorKind::NotFound, "no group"));
+        assert_eq!(
+            expand_maintainers(&gateway, &["@team".to_string()]).unwrap(),
+            Vec::<String>::new()
+        );
+        gateway.group_members = Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        assert_eq!(
+            expand_maintainers(&gateway, &["@team".to_string()]).unwrap(),
+            vec!["@team".to_string()]
+        );
+        // The git leg through expansion, strip and gate: a
+        // missing @group leaves no maintainer, an unread one
+        // counts as a group holder.
+        let build_git = |gateway: &FakeObsGateway| {
+            let git = expand_maintainers(gateway, &["@team".to_string()])
+                .expect("expand git maintainers");
+            build_forward_input_with_role(
+                gateway,
+                "devel:languages:python",
+                "foo",
+                "foo",
+                "alice",
+                false,
+                false,
+                false,
+                true,
+                true,
+                true,
+                DevelRelation::FactoryDevel,
+                false,
+                Vec::new(),
+                vec!["alice".to_string()],
+                git,
+                ReviewerRole::None,
+            )
+            .expect("build forward input")
+            .expect("decidable")
+            .gate
+        };
+        let mut gateway = FakeObsGateway::new();
+        gateway.group_members = Err(GeectlError::new(ErrorKind::NotFound, "no group"));
+        let gate = build_git(&gateway);
+        assert!(!gate.package_has_any_maintainer, "gate was: {gate:?}");
+        gateway.group_members = Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        let gate = build_git(&gateway);
+        assert!(gate.package_has_any_maintainer, "gate was: {gate:?}");
     }
 
     #[test]

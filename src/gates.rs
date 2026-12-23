@@ -31,9 +31,10 @@
 //! (never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags` — plus two
-//! daemon-side checks, `branch-attestation` and
-//! `adversarial-audit`. Sixteen red-able checks in all.
+//! `spec-header`, `spec-comments`, `patch-tags` — plus three
+//! daemon-side checks, `branch-attestation`,
+//! `adversarial-audit` and `ownership`. Seventeen red-able
+//! checks in all.
 //! Four checks are absent from the inventory, and the inventory
 //! is pinned to the merged skill state: `changes-patches` is
 //! not a gate check — the patch-mention rule is rule V4
@@ -58,7 +59,20 @@
 //! itself. Two legs remain attested, named: `adversarial-audit`
 //! and `spec-notices` (rpmcrab over built RPMs the daemon does
 //! not hold); an unattested residual stays NOT-PROVEN and stamps
-//! nothing, however clean the daemon legs read.
+//! nothing, however clean the daemon legs read. The
+//! `ownership` leg judges a filing that would introduce a
+//! package to Factory: each of the devel package's effective
+//! bugowner and maintainer roles (package- and project-scoped
+//! owner entries) must carry at least one live holder — a
+//! `confirmed` person, or a group with an active member. One
+//! rule for persons and groups at every scope: dead holders
+//! beside a live one do not refuse, the same way inactive
+//! group members are ignored beside one active member, so a
+//! locked ancestor maintainer cannot red a well-owned filing.
+//! A role with no holder, or no live holder, refuses; a role
+//! whose holders could not be read and none read live is
+//! Unknown, never a pass. A package Factory already holds,
+//! and a maintenance filing, introduce nothing and pass.
 //! A gate that ends UNKNOWN-not-red (no verified snapshot, an
 //! unread spec in the listing, no settled build cell, the pinned
 //! tool unavailable) surfaces as "not proven" and is never read
@@ -157,6 +171,9 @@ pub enum GateCheck {
     SpecComments,
     /// The patch tags are sound.
     PatchTags,
+    /// A package new to Factory carries a live bugowner and
+    /// maintainership (see [`ownership_outcome`]).
+    Ownership,
     /// The parse surface (always rc 0, never red).
     ParseSurface,
     /// The changes range (a note, never red).
@@ -183,12 +200,13 @@ impl GateCheck {
             GateCheck::SpecHeader => "spec-header",
             GateCheck::SpecComments => "spec-comments",
             GateCheck::PatchTags => "patch-tags",
+            GateCheck::Ownership => "ownership",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
     }
 
-    /// True when the check can turn a run RED: the 16 checks. The
+    /// True when the check can turn a run RED: the 17 checks. The
     /// other two never redden a run — `parse-surface` always
     /// passes, `changes-range` is a note only.
     pub fn is_red_able(&self) -> bool {
@@ -219,6 +237,7 @@ impl GateCheck {
             GateCheck::SpecHeader,
             GateCheck::SpecComments,
             GateCheck::PatchTags,
+            GateCheck::Ownership,
         ]
     }
 }
@@ -373,7 +392,7 @@ impl GateRun {
             .filter(|result| result.check.is_red_able())
             .collect();
         // Exact-once coverage: a missing check duplicated over by
-        // another still counts to sixteen and proves nothing.
+        // another still counts to seventeen and proves nothing.
         let covered = GateCheck::all()
             .iter()
             .filter(|check| check.is_red_able())
@@ -861,6 +880,11 @@ pub struct DaemonGateEvidence<'a> {
     /// The daemon-run pinned spec-cleaner outcome
     /// ([`spec_cleaner_outcome`]).
     pub spec_cleaner: CheckOutcome,
+    /// The daemon-read new-package ownership outcome
+    /// ([`ownership_outcome`] over the gateway owner/person/
+    /// group reads, Pass when the filing introduces no package
+    /// to Factory, or Unknown when a read failed).
+    pub ownership: CheckOutcome,
     /// Filing source packages beyond the branch package this
     /// evidence binds (a multi-package maintenance payload):
     /// their source, download, spec-cleaner, changelog,
@@ -1192,6 +1216,180 @@ pub fn build_gate_outcome(
     }
 }
 
+/// One holder of an ownership role, as the daemon read it: a
+/// person with the outcome of reading that person, or a group
+/// with the outcome of reading its members. A holder is never
+/// substituted for a failed read: the lookup outcome travels
+/// with the holder so the judge can tell proven-absent from
+/// unread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnershipHolder {
+    /// A person holder and the read of that person.
+    Person {
+        /// The login the owner entry names.
+        login: String,
+        /// What reading the person proved.
+        lookup: PersonLookup,
+    },
+    /// A group holder and the read of its members.
+    Group {
+        /// The group id the owner entry names.
+        name: String,
+        /// What reading the group proved.
+        lookup: GroupLookup,
+    },
+}
+
+/// What reading one ownership person proved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonLookup {
+    /// The person exists and is active (`confirmed`).
+    Active,
+    /// The person exists in a non-active state (`locked`,
+    /// `deleted`, `unconfirmed`, …): named, never read as
+    /// active.
+    Inactive {
+        /// The account state the read returned.
+        state: String,
+    },
+    /// The person does not exist (the read 404ed).
+    Missing,
+    /// The person could not be read: UNKNOWN, never exists.
+    Unread {
+        /// Why the read failed.
+        reason: String,
+    },
+}
+
+/// What reading one ownership group proved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupLookup {
+    /// The group exists with this many members, at least one
+    /// of them active.
+    Members(usize),
+    /// The group exists and has members, but every member read
+    /// missing or inactive: no live holder behind the group.
+    NoActiveMembers,
+    /// The group does not exist (the read 404ed).
+    Missing,
+    /// The group could not be read: UNKNOWN, never exists.
+    Unread {
+        /// Why the read failed.
+        reason: String,
+    },
+}
+
+/// The effective ownership of a package new to Factory, as read:
+/// the bugowner and maintainer holders over the package- and
+/// project-scoped owner entries. An empty list is proven-empty
+/// (the owner search ran and named no holder), never a failed
+/// read — a failed owner search is the caller's Unknown and
+/// never reaches this struct. A list may stop at the first live
+/// holder: once a role is proven held, its remaining holders
+/// need no read, so their absence proves nothing either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnershipRead {
+    /// Holders of role `bugowner`.
+    pub bugowners: Vec<OwnershipHolder>,
+    /// Holders of role `maintainer`.
+    pub maintainers: Vec<OwnershipHolder>,
+}
+
+/// The `ownership` outcome for a package new to Factory: the
+/// package must land owned. Each role is held when at least
+/// one holder is live — a `confirmed` person, or a group with
+/// an active member. Dead holders (missing, inactive, empty
+/// name, group with no active member) beside a live one do
+/// not refuse, at any scope: the rule is the group rule
+/// applied uniformly, so ancestor metadata the submitter does
+/// not control cannot red a well-owned package. A role with
+/// no holder at all, or with holders all proven dead, refuses
+/// (Fail, naming the role and the dead holders). A role with
+/// no live holder and at least one unread holder is Unknown,
+/// never a pass and never a proven refusal: the unread holder
+/// might be the live one. Proven failures dominate Unknown
+/// across roles, so a proven-unowned role beside an unread
+/// one is RED, not merely not-proven.
+pub fn ownership_outcome(read: &OwnershipRead) -> CheckOutcome {
+    let mut failures: BTreeSet<String> = BTreeSet::new();
+    let mut unknowns: BTreeSet<String> = BTreeSet::new();
+    for (role, holders) in [
+        ("bugowner", &read.bugowners),
+        ("maintainer", &read.maintainers),
+    ] {
+        let mut live = false;
+        let mut dead: Vec<String> = Vec::new();
+        let mut unread: Vec<String> = Vec::new();
+        for holder in holders {
+            match holder {
+                OwnershipHolder::Person { login, lookup } => {
+                    if login.trim().is_empty() {
+                        dead.push(format!("{role} holder name is empty"));
+                        continue;
+                    }
+                    match lookup {
+                        PersonLookup::Active => live = true,
+                        PersonLookup::Inactive { state } => {
+                            dead.push(format!("{role} {login:?} is inactive (state {state:?})"));
+                        }
+                        PersonLookup::Missing => {
+                            dead.push(format!("{role} {login:?} does not exist"));
+                        }
+                        PersonLookup::Unread { reason } => {
+                            unread.push(format!("could not read {role} {login:?}: {reason}"));
+                        }
+                    }
+                }
+                OwnershipHolder::Group { name, lookup } => {
+                    if name.trim().is_empty() {
+                        dead.push(format!("{role} holder name is empty"));
+                        continue;
+                    }
+                    match lookup {
+                        GroupLookup::Members(0) => {
+                            dead.push(format!("{role} group {name:?} has no members"));
+                        }
+                        GroupLookup::Members(_) => live = true,
+                        GroupLookup::NoActiveMembers => {
+                            dead.push(format!("{role} group {name:?} has no active members"));
+                        }
+                        GroupLookup::Missing => {
+                            dead.push(format!("{role} group {name:?} does not exist"));
+                        }
+                        GroupLookup::Unread { reason } => {
+                            unread.push(format!("could not read {role} group {name:?}: {reason}"));
+                        }
+                    }
+                }
+            }
+        }
+        if live {
+            continue;
+        }
+        if holders.is_empty() {
+            failures.insert(format!(
+                "new package has no {role} holder: it would land unowned"
+            ));
+        } else if unread.is_empty() {
+            failures.extend(dead);
+        } else {
+            unknowns.extend(unread);
+            unknowns.extend(dead);
+        }
+    }
+    if !failures.is_empty() {
+        CheckOutcome::Fail {
+            reason: failures.into_iter().collect::<Vec<_>>().join("; "),
+        }
+    } else if !unknowns.is_empty() {
+        CheckOutcome::Unknown {
+            reason: unknowns.into_iter().collect::<Vec<_>>().join("; "),
+        }
+    } else {
+        CheckOutcome::Pass
+    }
+}
+
 /// Runs the pinned spec-cleaner over one spec's exact bytes and
 /// judges whether full mode would change it. The daemon image
 /// carries the pinned tool beside the worker tooling; a host
@@ -1452,6 +1650,7 @@ pub fn daemon_gate_outcomes(
     };
     let build = guard_siblings(evidence.build);
     let spec_cleaner = guard_siblings(spec_cleaner);
+    let ownership = guard_siblings(evidence.ownership);
     vec![
         GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass),
         GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
@@ -1483,6 +1682,7 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::SpecHeader, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::PatchTags, spec_cleaner),
+        GateOutcome::proven(GateCheck::Ownership, ownership),
     ]
 }
 
@@ -1793,6 +1993,7 @@ mod tests {
             changelog: CheckOutcome::Pass,
             build,
             spec_cleaner,
+            ownership: CheckOutcome::Pass,
             sibling_packages: &[],
         }
     }
@@ -1984,8 +2185,13 @@ mod tests {
                 GateCheck::SourceValidator
                     | GateCheck::DownloadFiles
                     | GateCheck::Rpmspec
+                    | GateCheck::Prep
                     | GateCheck::BuildSummary
                     | GateCheck::SpecCleaner
+                    | GateCheck::SpecHeader
+                    | GateCheck::SpecComments
+                    | GateCheck::PatchTags
+                    | GateCheck::Ownership
                     | GateCheck::ChangelogValidate
                     | GateCheck::BranchAttestation
             ) {
@@ -2730,7 +2936,7 @@ mod tests {
         );
         let stamp = entry.gate_stamp.as_ref().unwrap();
         assert_eq!(stamp.provenance, EvidenceProvenance::Attested);
-        assert_eq!(stamp.checks.len(), 16);
+        assert_eq!(stamp.checks.len(), 17);
         assert!(
             stamp
                 .checks
@@ -3051,11 +3257,218 @@ mod tests {
         assert!(matches!(run.verdict, GateVerdict::Red { .. }));
     }
 
+    fn person_holder(login: &str, lookup: PersonLookup) -> OwnershipHolder {
+        OwnershipHolder::Person {
+            login: login.to_string(),
+            lookup,
+        }
+    }
+
+    fn group_holder(name: &str, lookup: GroupLookup) -> OwnershipHolder {
+        OwnershipHolder::Group {
+            name: name.to_string(),
+            lookup,
+        }
+    }
+
     #[test]
-    fn check_list_is_the_skills_sixteen_plus_two() {
+    fn ownership_passes_only_with_live_holders_in_both_roles() {
+        let read = OwnershipRead {
+            bugowners: vec![person_holder("alice", PersonLookup::Active)],
+            maintainers: vec![
+                person_holder("alice", PersonLookup::Active),
+                group_holder("team", GroupLookup::Members(3)),
+            ],
+        };
+        assert_eq!(ownership_outcome(&read), CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn ownership_refuses_empty_roles() {
+        // Empty bugowner or empty maintainership lands unowned:
+        // refuse, naming the empty role. Both empty names both.
+        for (bugowners, maintainers, named) in [
+            (
+                vec![],
+                vec![person_holder("alice", PersonLookup::Active)],
+                "bugowner",
+            ),
+            (
+                vec![person_holder("alice", PersonLookup::Active)],
+                vec![],
+                "maintainer",
+            ),
+            (vec![], vec![], "bugowner"),
+        ] {
+            let read = OwnershipRead {
+                bugowners,
+                maintainers,
+            };
+            match ownership_outcome(&read) {
+                CheckOutcome::Fail { reason } => {
+                    assert!(reason.contains(named), "{reason}");
+                    assert!(reason.contains("unowned"), "{reason}");
+                }
+                other => panic!("expected Fail, got {other:?}"),
+            }
+        }
+        let both_empty = OwnershipRead {
+            bugowners: vec![],
+            maintainers: vec![],
+        };
+        match ownership_outcome(&both_empty) {
+            CheckOutcome::Fail { reason } => {
+                assert!(reason.contains("no bugowner"), "{reason}");
+                assert!(reason.contains("no maintainer"), "{reason}");
+            }
+            other => panic!("expected Fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ownership_refuses_missing_inactive_and_empty_holders() {
+        let live = || vec![person_holder("alice", PersonLookup::Active)];
+        for (holder, named) in [
+            (person_holder("ghost", PersonLookup::Missing), "ghost"),
+            (
+                person_holder(
+                    "locked-user",
+                    PersonLookup::Inactive {
+                        state: "locked".to_string(),
+                    },
+                ),
+                "locked-user",
+            ),
+            (
+                group_holder("empty-team", GroupLookup::Members(0)),
+                "empty-team",
+            ),
+            (group_holder("gone-team", GroupLookup::Missing), "gone-team"),
+            (
+                group_holder("stale-team", GroupLookup::NoActiveMembers),
+                "stale-team",
+            ),
+            (person_holder("", PersonLookup::Active), "empty"),
+            (group_holder("  ", GroupLookup::Members(2)), "empty"),
+        ] {
+            // The sole holder is broken: no live holder holds
+            // the role, so the filing refuses naming it.
+            let read = OwnershipRead {
+                bugowners: vec![holder],
+                maintainers: live(),
+            };
+            match ownership_outcome(&read) {
+                CheckOutcome::Fail { reason } => assert!(reason.contains(named), "{reason}"),
+                other => panic!("expected Fail for {named}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_unread_lookup_is_unknown_never_pass() {
+        let read = OwnershipRead {
+            bugowners: vec![person_holder(
+                "alice",
+                PersonLookup::Unread {
+                    reason: "server error".to_string(),
+                },
+            )],
+            maintainers: vec![group_holder(
+                "team",
+                GroupLookup::Unread {
+                    reason: "timeout".to_string(),
+                },
+            )],
+        };
+        match ownership_outcome(&read) {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("alice"), "{reason}");
+                assert!(reason.contains("team"), "{reason}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ownership_proven_failure_dominates_unread() {
+        let read = OwnershipRead {
+            bugowners: vec![],
+            maintainers: vec![person_holder(
+                "alice",
+                PersonLookup::Unread {
+                    reason: "server error".to_string(),
+                },
+            )],
+        };
+        assert!(matches!(
+            ownership_outcome(&read),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn ownership_dead_or_unread_holder_beside_live_one_passes() {
+        // One rule for persons and groups, package- and
+        // project-scoped alike: a role is held when at least one
+        // holder is live. A locked ancestor maintainer beside a
+        // live package maintainer does not red the filing, the
+        // same way inactive group members are ignored beside one
+        // active member; an unread holder beside a live one does
+        // not either.
+        let read = OwnershipRead {
+            bugowners: vec![
+                person_holder("alice", PersonLookup::Active),
+                person_holder(
+                    "locked-ancestor",
+                    PersonLookup::Inactive {
+                        state: "locked".to_string(),
+                    },
+                ),
+                group_holder("gone-team", GroupLookup::Missing),
+            ],
+            maintainers: vec![
+                group_holder("team", GroupLookup::Members(2)),
+                person_holder(
+                    "unread-ancestor",
+                    PersonLookup::Unread {
+                        reason: "timeout".to_string(),
+                    },
+                ),
+            ],
+        };
+        assert_eq!(ownership_outcome(&read), CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn ownership_no_live_holder_dead_and_unread_is_unknown() {
+        // No live holder, some proven dead and some unread: the
+        // unread one might be live, so Unknown, never Fail and
+        // never Pass.
+        let read = OwnershipRead {
+            bugowners: vec![
+                person_holder("ghost", PersonLookup::Missing),
+                person_holder(
+                    "alice",
+                    PersonLookup::Unread {
+                        reason: "server error".to_string(),
+                    },
+                ),
+            ],
+            maintainers: vec![person_holder("alice", PersonLookup::Active)],
+        };
+        match ownership_outcome(&read) {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("alice"), "{reason}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_list_is_the_skills_sixteen_plus_three() {
         let all = GateCheck::all();
-        assert_eq!(all.len(), 18);
-        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 16);
+        assert_eq!(all.len(), 19);
+        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 17);
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right
