@@ -678,6 +678,17 @@ pub trait ObsGateway {
     /// production caller yet (a caller is a separate
     /// decision), but the seam is the complete maintenance-request
     /// surface so an admin flow never reaches past the gateway.
+    /// A package delete is judged by the shared reverse-dependency
+    /// judge (`crate::rdeps`) before filing, dry-run included: a
+    /// dependent in any repository of the target project on a
+    /// judged arch, or an unread cell, refuses. The two refusals
+    /// stay distinct by error kind — a proven dependent is
+    /// `ValidationFailed` (a policy refusal), unavailable rdeps
+    /// evidence is `ServerError` — so a caller never parses the
+    /// message to tell them apart. Repository and whole-project
+    /// deletes name no single package the judge can clear, so
+    /// they refuse unjudged (`InvalidInput`) rather than file
+    /// past the gate.
     fn file_delete_request(
         &self,
         payload: &DeletePayload,
@@ -2141,6 +2152,57 @@ impl ObsGateway for GeectlObsGateway<'_> {
         payload: &DeletePayload,
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
+        match payload.target() {
+            geectl::obs::DeleteTarget::Package(package) => {
+                match crate::rdeps::delete_rdeps_outcome(
+                    self.obs,
+                    payload.target_project(),
+                    package,
+                )? {
+                    crate::rdeps::DeleteRdepsOutcome::Clear => {}
+                    // A proven dependent is a policy refusal;
+                    // unavailable evidence is not — the kinds
+                    // keep them apart for the caller, and both
+                    // block filing.
+                    crate::rdeps::DeleteRdepsOutcome::Dependent { reason } => {
+                        return Err(GeectlError::new(
+                            ErrorKind::ValidationFailed,
+                            format!(
+                                "refusing to file delete request for {}/{package}: {reason}",
+                                payload.target_project()
+                            ),
+                        ));
+                    }
+                    crate::rdeps::DeleteRdepsOutcome::Unknown { reason } => {
+                        return Err(GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "refusing to file delete request for {}/{package}: {reason}",
+                                payload.target_project()
+                            ),
+                        ));
+                    }
+                }
+            }
+            geectl::obs::DeleteTarget::Repository(repository) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to file delete request for repository {}/{repository}: delete-rdeps judges package deletes only, so this delete is unjudged",
+                        payload.target_project()
+                    ),
+                ));
+            }
+            geectl::obs::DeleteTarget::WholeProject => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to file delete request for project {}: delete-rdeps judges package deletes only, so this delete is unjudged",
+                        payload.target_project()
+                    ),
+                ));
+            }
+        }
         crate::error::guarded_geectl(|| {
             let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
             let filing = SrFiling::new(
@@ -4456,6 +4518,21 @@ mod tests {
             .with(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
                 "foo devel:languages:python\n",
+            )
+            // The delete-rdeps judge reads the target meta and
+            // every repository cell on a judged arch: clear on
+            // both.
+            .with(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>",
+            )
+            .with(
+                "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/x86_64/_builddepinfo?view=revpkgnames&package=foo",
+                "<builddepinfo/>",
+            )
+            .with(
+                "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/aarch64/_builddepinfo?view=revpkgnames&package=foo",
+                "<builddepinfo/>",
             );
         let obs = crate::test_support::test_obs_client(&http);
         let gateway = GeectlObsGateway::new(&obs);
@@ -4570,6 +4647,98 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("file delete request for")),
             "delete filing line missing from plan: {:?}",
+            dry.plan()
+        );
+    }
+
+    #[test]
+    fn file_delete_request_refuses_dependent_and_unjudged_targets() {
+        // A dependent on aarch64 alone refuses the package
+        // delete; a whole-project delete names no package the
+        // judge can clear and refuses unjudged.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><repository name=\"standard\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>",
+            )
+            .with(
+                "https://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/_builddepinfo?view=revpkgnames&package=foo",
+                "<builddepinfo/>",
+            )
+            .with(
+                "https://api.opensuse.org/build/openSUSE:Factory/standard/aarch64/_builddepinfo?view=revpkgnames&package=foo",
+                "<builddepinfo><package name=\"bar\"><pkgdep>foo</pkgdep></package></builddepinfo>",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let dry = DryRun::new(true);
+        let delete = DeletePayload::new(
+            "openSUSE:Factory",
+            geectl::obs::DeleteTarget::Package("foo".to_string()),
+            "Delete foo",
+        )
+        .unwrap();
+        let err = gateway
+            .file_delete_request(&delete, &dry)
+            .expect_err("a dependent must refuse the delete");
+        assert!(err.to_string().contains("bar (standard/aarch64)"), "{err}");
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let repository = DeletePayload::new(
+            "openSUSE:Factory",
+            geectl::obs::DeleteTarget::Repository("standard".to_string()),
+            "Delete the repository",
+        )
+        .unwrap();
+        let err = gateway
+            .file_delete_request(&repository, &dry)
+            .expect_err("an unjudged repository delete must refuse");
+        assert!(err.to_string().contains("unjudged"), "{err}");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let whole = DeletePayload::new(
+            "openSUSE:Factory",
+            geectl::obs::DeleteTarget::WholeProject,
+            "Delete the project",
+        )
+        .unwrap();
+        let err = gateway
+            .file_delete_request(&whole, &dry)
+            .expect_err("an unjudged delete must refuse");
+        assert!(err.to_string().contains("unjudged"), "{err}");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn file_delete_request_unknown_rdeps_refuses_without_filing() {
+        // The aarch64 cell has no canned read: evidence is
+        // unavailable, not a proven dependent. The gateway
+        // refuses, names the unread cell, distinguishes the
+        // unavailable evidence by kind, and files nothing.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><repository name=\"standard\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>",
+            )
+            .with(
+                "https://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/_builddepinfo?view=revpkgnames&package=foo",
+                "<builddepinfo/>",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let dry = DryRun::new(true);
+        let delete = DeletePayload::new(
+            "openSUSE:Factory",
+            geectl::obs::DeleteTarget::Package("foo".to_string()),
+            "Delete foo",
+        )
+        .unwrap();
+        let err = gateway
+            .file_delete_request(&delete, &dry)
+            .expect_err("unread rdeps evidence must refuse the delete");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("standard/aarch64"), "{err}");
+        assert!(
+            !dry.plan().iter().any(|l| l.contains("file delete request")),
+            "unknown evidence added a filing to the plan: {:?}",
             dry.plan()
         );
     }

@@ -11030,6 +11030,22 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with(
+                // The delete-rdeps judge: clear on every
+                // repository cell of home:alice on a judged
+                // arch (the Leap repositories included, not
+                // only the Tumbleweed one).
+                "https://api.opensuse.org/build/home:alice/openSUSE_Tumbleweed/x86_64/_builddepinfo?view=revpkgnames&package=broken",
+                "<builddepinfo/>",
+            )
+            .with(
+                "https://api.opensuse.org/build/home:alice/openSUSE_Leap_15.6/x86_64/_builddepinfo?view=revpkgnames&package=broken",
+                "<builddepinfo/>",
+            )
+            .with(
+                "https://api.opensuse.org/build/home:alice/openSUSE_Leap_15.5/x86_64/_builddepinfo?view=revpkgnames&package=broken",
+                "<builddepinfo/>",
+            )
+            .with(
                 // The delete guard also unions the Factory
                 // devel-packages index; broken is recorded there with
                 // no devel project, so the union finds nothing and
