@@ -6194,6 +6194,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dispatch_guard_evaluation_keeps_cursor_before_skipped_fresh() {
+        // Fresh A, fresh B, residue, one fresh slot: A
+        // dispatches, B is skipped at the dispatch limit,
+        // and the guard candidate behind B still evaluates.
+        // The guard evaluation must not overwrite the scan
+        // cursor: the next cycle resumes after A and
+        // evaluates B first, not after the residue.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        for pkg in ["a", "b"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        // Concurrency 2 beside the residue worker leaves one
+        // fresh slot.
+        let cfg = config(2, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 1, "residue slot spent on fresh work");
+        assert!(queue.find("a").unwrap().spawn_record.is_some());
+        assert!(queue.find("b").unwrap().spawn_record.is_none());
+        assert_eq!(report.escalated, 1, "residue never reached the guard");
+        assert_eq!(queue.find("held").unwrap().status, "escalated");
+        assert_eq!(
+            queue.scan_cursor(),
+            Some("a"),
+            "guard evaluation moved the cursor past the skipped fresh entry"
+        );
+    }
+
+    #[test]
     fn dispatch_guard_evaluates_residue_when_no_fresh_slots_free() {
         // A full batch still evaluates one residue entry
         // guard-only: concurrency 1 beside one unfinished

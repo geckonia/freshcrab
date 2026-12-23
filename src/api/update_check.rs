@@ -743,6 +743,74 @@ mod tests {
     }
 
     #[test]
+    fn update_check_no_testing_override_never_publishes_testing_gate() {
+        // A daemon pinned `--no-testing` beside a config file
+        // saying `testing: true`: the router clamps the served
+        // config to the shared boundary (the override pins
+        // testing off there), and the per-attempt reload in
+        // the check must publish that same effective gate.
+        // Publishing Testing would tighten the broker
+        // restriction, which no later Live cycle can release.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        queue.lock().unwrap().check_instance = Some(INSTANCE.into());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            "dry_run: false\nreport_only: false\ntesting: true\n",
+        )
+        .unwrap();
+        let startup = load_config(config.to_str().unwrap()).unwrap();
+        let boundary =
+            crate::config::SharedModeBoundary::new(&startup, None, Some(false));
+        assert_eq!(boundary.gate(), crate::live_gate::LiveGate::Live);
+        // The router reload clamp the request arrives with.
+        let mut served = load_config(config.to_str().unwrap()).unwrap();
+        boundary.clamp_reload(&mut served);
+        let broker_state = crate::worker_broker::BrokerState::default();
+        let request = HttpRequest {
+            update_check_v1: true,
+            worker_protocol: false,
+            authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
+            path: PATH.into(),
+            method: "POST".into(),
+            query: vec![],
+            content_type: Some("application/json".into()),
+            body: BODY.as_bytes().to_vec(),
+            loopback_trusted: false,
+            forwarded_present: false,
+            origin_null: false,
+        };
+        let response = handle_with(
+            &request,
+            &queue,
+            path.to_str().unwrap(),
+            &published,
+            Some(INSTANCE),
+            config.to_str().unwrap(),
+            &served,
+            None,
+            None,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            None,
+            &broker_state,
+            || Some(INSTANCE.into()),
+        );
+        assert_eq!(response.status, 202, "{}", response.body);
+        assert_eq!(
+            broker_state.gate(),
+            crate::live_gate::LiveGate::Live,
+            "update check published a Testing restriction under --no-testing"
+        );
+        assert_eq!(boundary.gate(), crate::live_gate::LiveGate::Live);
+    }
+
+    #[test]
     fn update_check_authorizes_reloads_and_only_acknowledges_durable_intent() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");

@@ -35577,6 +35577,51 @@ third"
     }
 
     #[test]
+    fn spawn_union_with_legacy_intent_keeps_derived_container_marker() {
+        // A handover spawn merged with a same-run legacy
+        // intent (unknown backend evidence, no recorded
+        // container identity) keeps the derived-container
+        // marker: the intent clears in the union, so its
+        // fail-closed container bearing must stand on the
+        // spawn, or a single-identity resolver clears the
+        // pair by handover revoke beside a possible derived
+        // container.
+        let legacy: DispatchIntent =
+            serde_json::from_str(r#"{"run_id":"run-1","recorded_at":"1000"}"#).unwrap();
+        assert_eq!(legacy.backend, IntentBackend::Unknown);
+        assert!(legacy.container_bearing());
+        assert!(legacy.container_id.is_none() && legacy.container_name.is_none());
+        for mut spawn in [
+            SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work"),
+            SpawnRecord::new_external("run-1", "/srv/handover/run-1.json", "/srv/work"),
+        ] {
+            assert!(!spawn.container_bearing());
+            spawn.union_intent_identity(&legacy);
+            assert!(
+                spawn.container_bearing(),
+                "legacy intent bearing lost in the spawn union: {spawn:?}"
+            );
+            assert!(
+                spawn
+                    .extra_container_targets
+                    .iter()
+                    .any(|target| target == "freshcrab-worker-run-1"),
+                "derived-container marker missing: {spawn:?}"
+            );
+            assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        }
+        // A no-spawn intent beside a handover spawn names no
+        // container and adds no marker.
+        let no_spawn =
+            DispatchIntent::new("run-1", "1000").with_backend(None);
+        let mut spawn =
+            SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work");
+        spawn.union_intent_identity(&no_spawn);
+        assert!(!spawn.container_bearing());
+        assert!(spawn.extra_container_targets.is_empty());
+    }
+
+    #[test]
     fn record_spawn_for_refuses_a_second_live_spawn() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -41550,6 +41595,73 @@ third"
         );
         assert_eq!(names(&batch), vec!["held1"]);
         assert_eq!(*calls.borrow(), vec!["held1"]);
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_matching_bounded_rejected_beside_guard_keeps_cursor_on_prefix() {
+        // A scope-rejected beside guard past the evaluated
+        // bound must not advance the scan cursor over the
+        // unevaluated entries between the bound and the
+        // guard: the empty-batch caller saves the cursor, so
+        // a cursor on the guard keeps the gap at the tail of
+        // every rotation and those entries never evaluate.
+        // The cursor advances only over the contiguous
+        // evaluated prefix, so repeated scans walk the gap.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for name in ["a", "b", "c", "held"] {
+            add_entry(&mut q, name, UpdateKind::Routine);
+        }
+        let config = crate::config::Config::default();
+        let calls = std::cell::RefCell::new(Vec::new());
+        fn scan<'q>(
+            q: &'q Queue,
+            config: &crate::config::Config,
+            calls: &std::cell::RefCell<Vec<String>>,
+        ) -> (Vec<&'q QueueEntry>, Option<String>) {
+            q.pending_matching_bounded(
+                config,
+                0,
+                PendingScanBounds {
+                    urgent_cap: 1,
+                    max_evaluated: 2,
+                    max_eligible: 2,
+                },
+                |entry| entry.package == "held",
+                |entry| {
+                    calls.borrow_mut().push(entry.package.clone());
+                    PendingScan::Ineligible
+                },
+            )
+        }
+        // First scan: a, b evaluate inside the bound, c is
+        // the unevaluated gap, the rejected guard evaluates
+        // beside the bound. The cursor names b, not held.
+        let (batch, last) = scan(&q, &config, &calls);
+        assert!(batch.is_empty());
+        assert_eq!(*calls.borrow(), vec!["a", "b", "held"]);
+        assert_eq!(
+            last.as_deref(),
+            Some("b"),
+            "rejected beside guard advanced the cursor over the gap"
+        );
+        // The empty-batch caller saves the cursor; the next
+        // scan resumes at the gap and evaluates it.
+        q.set_scan_cursor(last);
+        calls.borrow_mut().clear();
+        let (batch, last) = scan(&q, &config, &calls);
+        assert!(batch.is_empty());
+        assert_eq!(*calls.borrow(), vec!["c", "held"]);
+        assert_eq!(last.as_deref(), Some("held"));
+        q.set_scan_cursor(last);
+        calls.borrow_mut().clear();
+        let (batch, last) = scan(&q, &config, &calls);
+        assert!(batch.is_empty());
+        assert_eq!(*calls.borrow(), vec!["a", "b", "held"]);
+        assert_eq!(last.as_deref(), Some("b"));
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
