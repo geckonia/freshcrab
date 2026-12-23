@@ -28,7 +28,7 @@
 //!
 //! The check list is the skill's 14 red-able checks, in `gate.sh`
 //! order — `target`, `tracked`, `skill-scripts`, `parse-surface`
-//! (never red), `source_validator`, `download_files`, `rpmspec`,
+//! (a note, never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
 //! `spec-header`, `spec-comments`, `patch-tags` — plus three
@@ -71,7 +71,12 @@
 //! itself. Two legs remain attested, named: `adversarial-audit`
 //! and `spec-notices` (rpmcrab over built RPMs the daemon does
 //! not hold); an unattested residual stays NOT-PROVEN and stamps
-//! nothing, however clean the daemon legs read.
+//! nothing, however clean the daemon legs read. `parse-surface`
+//! records a note with unknown provenance: the parse evidence
+//! the stamp carries is the `rpmspec` build-cell leg and the
+//! pinned spec-cleaner over every spec in the snapshot, and the
+//! note claims no parse of every spec in the listing beyond
+//! those legs.
 //! A gate that ends UNKNOWN-not-red (no verified snapshot, an
 //! unread spec in the listing, no settled build cell, the pinned
 //! tool unavailable) surfaces as "not proven" and is never read
@@ -173,7 +178,11 @@ pub enum GateCheck {
     /// The submission closes no build dependency cycle in its
     /// target project (`crate::build_cycle`).
     BuildCycle,
-    /// The parse surface (always rc 0, never red).
+    /// The parse surface: a note with unknown provenance,
+    /// never red and never proof. The daemon runs no parse
+    /// scan over every spec in the listing; the parse evidence
+    /// is the `rpmspec` build-cell leg and the pinned
+    /// spec-cleaner over every spec in the snapshot.
     ParseSurface,
     /// The changes range (a note, never red).
     ChangesRange,
@@ -206,8 +215,8 @@ impl GateCheck {
     }
 
     /// True when the check can turn a run RED. The other two
-    /// never redden a run — `parse-surface` always passes,
-    /// `changes-range` is a note only.
+    /// never redden a run — `parse-surface` and
+    /// `changes-range` are notes only.
     pub fn is_red_able(&self) -> bool {
         !matches!(self, GateCheck::ParseSurface | GateCheck::ChangesRange)
     }
@@ -311,6 +320,16 @@ impl GateOutcome {
             check,
             outcome,
             provenance: EvidenceProvenance::Attested,
+        }
+    }
+
+    /// An outcome no evidence stands behind: recorded for the
+    /// inventory, claiming no proof.
+    pub fn unknown(check: GateCheck, outcome: CheckOutcome) -> Self {
+        Self {
+            check,
+            outcome,
+            provenance: EvidenceProvenance::Unknown,
         }
     }
 }
@@ -1417,7 +1436,13 @@ pub fn spec_cleaner_outcome(
 /// executor's attested step and carry `attested`; unattested they
 /// read Unknown and the run stays NOT-PROVEN. `branch-attestation`
 /// is proven by construction here: the daemon itself read the
-/// exact branch tree this evidence binds. A filing naming
+/// exact branch tree this evidence binds. `parse-surface` and
+/// `changes-range` record notes, never proof: `parse-surface`
+/// carries unknown provenance, because no daemon parse scan
+/// judges every spec in the listing — the build cell parses
+/// the package spec on OBS and the pinned spec-cleaner formats
+/// every spec in the snapshot, and neither leg is a parse of
+/// every spec. A filing naming
 /// sibling source packages beyond the branch package
 /// ([`DaemonGateEvidence::sibling_packages`]) is a named
 /// NOT-PROVEN residual, not a third attested leg: the
@@ -1487,7 +1512,14 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass),
         GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
         GateOutcome::proven(GateCheck::SkillScripts, CheckOutcome::Pass),
-        GateOutcome::proven(GateCheck::ParseSurface, CheckOutcome::Pass),
+        GateOutcome::unknown(
+            GateCheck::ParseSurface,
+            CheckOutcome::Note {
+                detail: "no daemon parse scan over every spec in the listing; \
+                         parse evidence is the rpmspec and spec-cleaner legs"
+                    .to_string(),
+            },
+        ),
         GateOutcome::proven(GateCheck::SourceValidator, guard_siblings(source_validator)),
         GateOutcome::proven(GateCheck::DownloadFiles, guard_siblings(download_files)),
         GateOutcome::proven(GateCheck::Rpmspec, build.clone()),
@@ -1868,6 +1900,47 @@ mod tests {
             vec!["adversarial-audit", "spec-notices"]
         );
         assert_eq!(run.provenance(), EvidenceProvenance::Attested);
+    }
+
+    #[test]
+    fn daemon_gate_parse_surface_is_a_note_never_a_proven_pass() {
+        // No daemon parse scan judges every spec in the listing:
+        // the build cell parses the package spec on OBS and the
+        // pinned spec-cleaner formats every snapshot spec, and
+        // neither is a parse of every spec. The leg therefore
+        // records a note with unknown provenance — never a
+        // proven Pass — and the note neither reddens nor proves
+        // the run.
+        let (listing, local) = clean_listing_and_snapshot();
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        );
+        let parse_surface = outcomes
+            .iter()
+            .find(|result| result.check == GateCheck::ParseSurface)
+            .expect("parse-surface outcome recorded");
+        assert!(
+            matches!(parse_surface.outcome, CheckOutcome::Note { .. }),
+            "parse-surface reads Note, got {:?}",
+            parse_surface.outcome
+        );
+        assert_eq!(parse_surface.provenance, EvidenceProvenance::Unknown);
+        let run = evaluate_gate(outcomes);
+        assert_eq!(run.verdict, GateVerdict::Green, "{run:?}");
+        assert_eq!(run.provenance(), EvidenceProvenance::Attested);
+        assert!(
+            !run.check_provenance()
+                .iter()
+                .any(|record| record.check == "parse-surface"),
+            "the stamp carries no parse-surface provenance claim"
+        );
     }
 
     #[test]
