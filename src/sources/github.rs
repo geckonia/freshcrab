@@ -309,10 +309,10 @@ fn split_repo_entry(repo: &str) -> Option<(&str, &str)> {
 /// is a request made, a malformed entry is a loop step spent, and
 /// neither may run past the cap for free. Returns true when the
 /// budget is spent and the repo loop must stop.
-fn count_skip(pages: &mut u32, ledger: &mut PollLedger) -> bool {
+fn count_skip(pages: &mut u32, budget: u32, ledger: &mut PollLedger) -> bool {
     ledger.note_truncated();
     *pages = pages.saturating_add(1);
-    *pages >= MAX_POLL_PAGES
+    *pages >= budget
 }
 
 /// The GitHub source: polls GitHub for open pull requests into the
@@ -1121,22 +1121,23 @@ impl<'a> GitHubSource<'a> {
         // so an out-of-scope repo is never read — its pages stay
         // in the shared budget for the repos that are in scope —
         // and in-scope items past the first window are found
-        // instead of hidden by it. The sweep is capped at
-        // MAX_POLL_PAGES pages shared across the repos: a narrow
-        // scope over many repos must not turn one poll into an
-        // unbounded sweep, and hitting the cap reports truncated
-        // (more may exist). Each repo's cap is its fair share of
-        // that budget plus the unused share of the repos before
-        // it, so a repo with uneven needs may spend pages earlier
-        // repos left behind — but never the share reserved for
-        // the repos after it, so a busy first repo cannot starve
-        // the tail repos: the sources are rebuilt each cycle, so
-        // no rotation state survives to carry a start offset, and
-        // the cap is what bounds one repo within a single poll.
-        // The shares sum exactly to the cap: the first
-        // MAX_POLL_PAGES % n in-scope repos get one page over the
-        // floor, the rest get the floor, so every in-scope repo
-        // gets at least one page while n stays within the cap.
+        // instead of hidden by it. The sweep is capped at a page
+        // budget shared across the repos: MAX_POLL_PAGES, or one
+        // page per in-scope repo when there are more repos than
+        // that (the Redmine rule), so a wide repo list never
+        // starves its tail forever — with a fixed budget the
+        // repos past it got a zero share every cycle, since the
+        // sources are rebuilt each cycle and no rotation state
+        // survives to carry a start offset. Hitting the cap
+        // reports truncated (more may exist). Each repo's cap is
+        // its fair share of that budget plus the unused share of
+        // the repos before it, so a repo with uneven needs may
+        // spend pages earlier repos left behind — but never the
+        // share reserved for the repos after it, so a busy first
+        // repo cannot starve the tail repos. The shares sum
+        // exactly to the budget: the first budget % n in-scope
+        // repos get one page over the floor, the rest get the
+        // floor, so every in-scope repo gets at least one page.
         // A repo the poll
         // could not read reports truncated too: a 404 skips the
         // repo, and a malformed entry is never read, so the list
@@ -1171,7 +1172,8 @@ impl<'a> GitHubSource<'a> {
         // the divisor is clamped to one rather than dividing by
         // zero; the loop's continues only keep `allocated_through`
         // uncomputed on that path.
-        let shares = PageShares::new(MAX_POLL_PAGES, repo_count);
+        let budget = MAX_POLL_PAGES.max(repo_count);
+        let shares = PageShares::new(budget, repo_count);
         let mut pending: Vec<PendingPull> = Vec::new();
         // The shared partial-failure rule: one repo's list
         // failure keeps the repos that answered (truncated),
@@ -1191,7 +1193,7 @@ impl<'a> GitHubSource<'a> {
                 eprintln!(
                     "github: skipping malformed github_repos entry {repo:?}: expected owner/repo"
                 );
-                if count_skip(&mut pages, &mut ledger) {
+                if count_skip(&mut pages, budget, &mut ledger) {
                     break 'repos;
                 }
                 continue;
@@ -1221,7 +1223,7 @@ impl<'a> GitHubSource<'a> {
             let mut page: u32 = 1;
             let mut repo_pages: u32 = 0;
             loop {
-                if pages >= MAX_POLL_PAGES {
+                if pages >= budget {
                     ledger.note_truncated();
                     break 'repos;
                 }
@@ -1246,7 +1248,7 @@ impl<'a> GitHubSource<'a> {
                             // poll failure.
                             partial.note_answered();
                             eprintln!("github: skipping repo {target}: not found");
-                            if count_skip(&mut pages, &mut ledger) {
+                            if count_skip(&mut pages, budget, &mut ledger) {
                                 break 'repos;
                             }
                             break;
@@ -1255,7 +1257,7 @@ impl<'a> GitHubSource<'a> {
                             eprintln!("github: list failed for {target} ({error})");
                             ledger.note_truncated();
                             let cont = partial.note_failure(error)?;
-                            if count_skip(&mut pages, &mut ledger) || !cont {
+                            if count_skip(&mut pages, budget, &mut ledger) || !cont {
                                 break 'repos;
                             }
                             break;
@@ -5271,10 +5273,11 @@ mod tests {
 
     #[test]
     fn poll_skipped_repos_consume_the_page_budget() {
-        // Ten 404 repos spend the shared budget, so the eleventh
-        // repo — good — is never read this poll: a skip is a
-        // request made, and the poll reports truncated instead of
-        // sweeping past the cap.
+        // Ten 404 repos each spend a page of the shared budget
+        // (a skip is a request made) and report truncated, but
+        // the budget scales to one page per repo, so the
+        // eleventh repo — good — is still read this poll instead
+        // of starving behind the skips every cycle.
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         let mut many_repos = Vec::new();
         for index in 0..MAX_POLL_PAGES {
@@ -5294,10 +5297,9 @@ mod tests {
         let source = new_source(&http, &many_repos);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.truncated);
-        assert!(page.items.is_empty());
+        assert_eq!(page.items.len(), 2);
         assert!(
-            !http
-                .bearer_gets()
+            http.bearer_gets()
                 .iter()
                 .any(|url| url.contains("repos/geckonia/freshcrab/pulls"))
         );
@@ -5448,10 +5450,12 @@ mod tests {
     }
 
     #[test]
-    fn poll_caps_the_page_sweep() {
-        // A narrow scope over many repos stops after
-        // MAX_POLL_PAGES pages and reports truncated instead of
-        // sweeping every repo in one poll.
+    fn poll_wide_repo_list_gets_a_page_per_repo() {
+        // More repos than MAX_POLL_PAGES: every repo still polls
+        // its first page, so the tail repo is never permanently
+        // invisible and a small result completes (the Redmine
+        // rule). A fixed budget gave the tail a zero share every
+        // cycle.
         let mut http = FakeHttpClient::new().with(&user_url(), user_json());
         let mut many_repos = Vec::new();
         for index in 0..MAX_POLL_PAGES + 1 {
@@ -5464,8 +5468,8 @@ mod tests {
         }
         let source = new_source(&http, &many_repos);
         let page = source.poll(&PollScope::default()).unwrap();
-        assert!(page.truncated);
-        assert_eq!(page.items.len(), MAX_POLL_PAGES as usize);
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), (MAX_POLL_PAGES + 1) as usize);
     }
 
     #[test]
