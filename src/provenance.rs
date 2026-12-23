@@ -102,4 +102,11 @@ mod tests {
         assert_eq!(legacy, EvidenceProvenance::Unknown);
         assert!(!legacy.is_known());
     }
+
+    #[test]
+    fn labels_name_each_provenance() {
+        assert_eq!(EvidenceProvenance::Proven.label(), "proven");
+        assert_eq!(EvidenceProvenance::Attested.label(), "attested");
+        assert_eq!(EvidenceProvenance::Unknown.label(), "unknown");
+    }
 }

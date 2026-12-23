@@ -711,4 +711,57 @@ mod tests {
         assert!(seed_shadow(&live, true).is_err());
         assert_eq!(std::fs::read_to_string(&shadow).unwrap(), "preview");
     }
+
+    #[test]
+    fn validate_live_path_str_refuses_the_shadow_suffix() {
+        assert!(validate_live_path_str("queue.json", "queue").is_ok());
+        let err = validate_live_path_str("queue.json.dry-run", "queue").unwrap_err();
+        assert!(err.contains("must not end in .dry-run"), "{err}");
+    }
+
+    #[test]
+    fn shadow_dir_validation_and_ensure_refuse_non_directories() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let shadow = dir.path().join("handover.dry-run");
+        // Missing: validation refuses, ensure creates.
+        assert!(validate_shadow_dir(&shadow).is_err());
+        ensure_shadow_dir(&shadow).unwrap();
+        assert!(shadow.is_dir());
+        validate_shadow_dir(&shadow).unwrap();
+        ensure_shadow_dir(&shadow).unwrap();
+        // A regular file at the shadow path refuses both ways:
+        // it is never followed or recreated over.
+        let file = dir.path().join("repology.dry-run");
+        std::fs::write(&file, "planted").unwrap();
+        assert!(validate_shadow_dir(&file).is_err());
+        assert!(ensure_shadow_dir(&file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "planted");
+        // An uninspectable path (through a regular file) is an
+        // inspection refusal, not a creation attempt.
+        let through_file = file.join("nested.dry-run");
+        let err = ensure_shadow_dir(&through_file).unwrap_err();
+        assert!(err.contains("cannot inspect"), "{err}");
+    }
+
+    #[test]
+    fn seed_shadow_file_error_guards_fail_closed() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        // Reseed over a verified-absent live file cannot clear
+        // a shadow that is a directory: that removal error is
+        // not absence and must surface.
+        let live = dir.path().join("queue.json");
+        let shadow = dir.path().join("queue.json.dry-run");
+        std::fs::create_dir(&shadow).unwrap();
+        let err = seed_shadow_file(&live, &shadow, true).unwrap_err();
+        assert!(err.contains("cannot clear stale shadow"), "{err}");
+        // A shadow that cannot be inspected (through a regular
+        // file) refuses on a keep-existing open instead of
+        // seeding over the unverifiable path.
+        std::fs::write(&live, "live").unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+        let through_file = blocker.join("queue.json.dry-run");
+        let err = seed_shadow_file(&live, &through_file, false).unwrap_err();
+        assert!(err.contains("cannot inspect dry-run shadow"), "{err}");
+    }
 }

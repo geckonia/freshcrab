@@ -698,4 +698,98 @@ mod tests {
         });
         assert_unproven(&capture);
     }
+
+    #[test]
+    fn listing_floats_on_each_signal_alone() {
+        // Each floating signal marks the listing on its own
+        // (the service legs necessarily carry their
+        // serviceinfo): the
+        // bracket judges a floating expansion only when the
+        // plain listing names the expanded identity, so no
+        // single signal may read as a fixed revision.
+        let base = listing(PLAIN, plain_files());
+        assert!(!listing_identity(&base).unwrap().floats);
+
+        let mut variants: Vec<DirectoryListing> = Vec::new();
+        let mut by_link_present = base.clone();
+        by_link_present.link_present = true;
+        variants.push(by_link_present);
+        let mut by_linkinfo = base.clone();
+        by_linkinfo.linkinfo = Some(("devel:foo".to_string(), "foo".to_string()));
+        variants.push(by_linkinfo);
+        let service = |lsrcmd5: Option<&str>, xsrcmd5: Option<&str>| ServiceState {
+            code: ServiceCode::Succeeded,
+            xsrcmd5: xsrcmd5.map(str::to_string),
+            lsrcmd5: lsrcmd5.map(str::to_string),
+            error: None,
+        };
+        let mut by_serviceinfo = base.clone();
+        by_serviceinfo.serviceinfo = Some(service(None, None));
+        variants.push(by_serviceinfo);
+        for name in ["_link", "_service", "_service:tar_scm:foo.tar.gz"] {
+            let mut files = plain_files();
+            files.push(entry(name, LINK_MD5));
+            variants.push(listing(PLAIN, files));
+        }
+        let mut by_link_lsrcmd5 = base.clone();
+        by_link_lsrcmd5.link_lsrcmd5 = Some(PLAIN.to_string());
+        variants.push(by_link_lsrcmd5);
+        let mut by_link_xsrcmd5 = base.clone();
+        by_link_xsrcmd5.link_xsrcmd5 = Some(EXPANDED.to_string());
+        variants.push(by_link_xsrcmd5);
+        let mut by_service_lsrcmd5 = base.clone();
+        by_service_lsrcmd5.serviceinfo = Some(service(Some(PLAIN), None));
+        variants.push(by_service_lsrcmd5);
+        let mut by_service_xsrcmd5 = base.clone();
+        by_service_xsrcmd5.serviceinfo = Some(service(None, Some(EXPANDED)));
+        variants.push(by_service_xsrcmd5);
+
+        for variant in &variants {
+            let identity =
+                listing_identity(variant).unwrap_or_else(|| panic!("{variant:?} must normalize"));
+            assert!(identity.floats, "{variant:?} must float");
+        }
+    }
+
+    #[test]
+    fn listing_refuses_bad_legs_and_entry_names() {
+        // An identity leg that is not a digest, and an empty or
+        // path-like entry name, prove no identity.
+        let mut bad_leg = listing(PLAIN, plain_files());
+        bad_leg.link_xsrcmd5 = Some("not-a-digest".to_string());
+        assert!(listing_identity(&bad_leg).is_none());
+        let mut bad_service_leg = listing(PLAIN, plain_files());
+        bad_service_leg.serviceinfo = Some(ServiceState {
+            code: ServiceCode::Succeeded,
+            xsrcmd5: Some("not-a-digest".to_string()),
+            lsrcmd5: None,
+            error: None,
+        });
+        assert!(listing_identity(&bad_service_leg).is_none());
+        for name in ["", "sub/foo.spec"] {
+            let mut files = plain_files();
+            files.push(entry(name, SPEC_MD5));
+            assert!(
+                listing_identity(&listing(PLAIN, files)).is_none(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_sided_float_without_a_named_identity_proves_nothing() {
+        // Floating on either side of the bracket alone still
+        // requires the plain listing to name the expanded
+        // identity.
+        let files = plain_files();
+        let tree = tree_of(&files);
+        let mut expanded = listing(PLAIN, files.clone());
+        expanded.link_present = true;
+        let (capture, _) = run_capture("foo", &tree, listing(PLAIN, files.clone()), expanded);
+        assert_unproven(&capture);
+        let mut plain = listing(PLAIN, files.clone());
+        plain.link_present = true;
+        let (capture, _) = run_capture("foo", &tree, plain, listing(PLAIN, files));
+        assert_unproven(&capture);
+    }
 }

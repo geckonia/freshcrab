@@ -455,4 +455,56 @@ mod tests {
         assert!(http.authed_gets().is_empty());
         assert!(http.bearer_gets().is_empty());
     }
+
+    #[test]
+    fn descriptor_refusal_passes_only_the_signature_form() {
+        // The descriptor leg of the policy: a resolved form
+        // other than Signature refuses before it is presented
+        // or forwarded, whatever surface resolved it.
+        fn descriptor(form: CredentialForm) -> ResolvedCredential {
+            let signature = form == CredentialForm::ObsSignature;
+            let source_var = match form {
+                CredentialForm::ObsSignature => "GEECTL_OBS_SSH_KEY",
+                CredentialForm::ObsBasic => "GEECTL_OBS_PASSWORD",
+                CredentialForm::ObsBearer => "GEECTL_OBS_APIKEY",
+                _ => "GEECTL_GITEA_TOKEN",
+            };
+            let username_var = matches!(
+                form,
+                CredentialForm::ObsSignature | CredentialForm::ObsBasic
+            )
+            .then_some(serde_json::json!(
+                {"name": "GEECTL_OBS_USERNAME", "origin": "caller-supplied"}
+            ));
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "effective_scope": "plain",
+                "winning_form": form.as_str(),
+                "source_var": {"name": source_var, "origin": "caller-supplied"},
+                "username_var": username_var,
+                "file_path": signature.then_some("/home/alice/.ssh/id_ed25519.pub"),
+                "key_fingerprint": null,
+                "key_kind": signature.then_some("public-key-file"),
+            }))
+            .unwrap()
+        }
+        assert_eq!(
+            obs_descriptor_refusal(&descriptor(CredentialForm::ObsSignature)),
+            None
+        );
+        for (form, named) in [
+            (CredentialForm::ObsBasic, "username/password Basic pair"),
+            (CredentialForm::ObsBearer, "Bearer"),
+            (CredentialForm::GiteaBearer, "gitea"),
+        ] {
+            let refusal = obs_descriptor_refusal(&descriptor(form))
+                .unwrap_or_else(|| panic!("{form:?} descriptor must refuse"));
+            // The refusal names the refused form itself, not
+            // just the policy: a deleted match arm falling
+            // through to the catch-all would name it
+            // differently.
+            assert!(refusal.contains("SSH"), "{refusal}");
+            assert!(refusal.contains(named), "{refusal}");
+        }
+    }
 }
