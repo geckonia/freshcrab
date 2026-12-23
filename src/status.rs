@@ -105,8 +105,8 @@ impl SourceHead for NoHeads {
 /// dropping — its own copy.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DegradedReason {
-    /// The failing surface: `queue`, `config`, `budget`,
-    /// `instance`, or `forge`.
+    /// The failing surface: `queue`, `config`, `mode`,
+    /// `budget`, `instance`, or `forge`.
     pub source: String,
     /// The file the surface read, when it read one.
     pub path: Option<String>,
@@ -393,6 +393,19 @@ impl StatusData {
     /// The store-read verdict (no live legs).
     pub(crate) fn verdict(&self) -> StatusVerdict {
         StatusVerdict::from_reasons(self.degraded_reasons())
+    }
+
+    /// The degradation reasons that affect which namespace was
+    /// read: an unreadable config (the namespace fell back to
+    /// live, so the answer may read the wrong fork) and an
+    /// invalid dry-run mode selection (the namespace fell back
+    /// to the config value). A budget-ledger failure names no
+    /// namespace and is not one: it must not block a restart.
+    pub(crate) fn namespace_reasons(&self) -> Vec<DegradedReason> {
+        self.degraded_reasons()
+            .into_iter()
+            .filter(|reason| matches!(reason.source.as_str(), "config" | "mode"))
+            .collect()
     }
 
     /// The dry-run shadow banner one text status surface
@@ -1405,9 +1418,10 @@ pub(crate) struct InFlightEntry {
     pub since: u64,
 }
 
-/// The in-flight entries (#632): an entry with a live
-/// (non-reclaimable) lock, whatever its phase, an `in_progress`
-/// entry with a spawn record, or a dispatch-intent orphan (an
+/// The in-flight entries (#632): an entry or review record
+/// with a live (non-reclaimable) lock, whatever its phase, an
+/// `in_progress` entry with a spawn record, or a
+/// dispatch-intent orphan (an
 /// intent naming no spawn record's run: the crash shape, where a
 /// worker may be running beside the entry). A live lock is work
 /// in progress even on a pending entry — a filing the submitter
@@ -1460,6 +1474,23 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
                 step: Some("dispatch-intent-orphan".to_string()),
                 locked_by: intent.run_id.clone(),
                 since: intent.recorded_at.parse::<u64>().unwrap_or(0),
+            });
+        }
+    }
+    // Review records hold the same assignment lock for
+    // server-act work: a live one is in flight exactly like an
+    // entry lock, whatever the record status. The row names
+    // the record by its location; records carry no package.
+    for record in queue.reviews() {
+        if let Some(lock) = &record.lock
+            && !lock.reclaimable(now)
+        {
+            out.push(InFlightEntry {
+                package: record.location(),
+                instance: record.instance.clone(),
+                step: lock.step.clone(),
+                locked_by: lock.locked_by.clone(),
+                since: lock.locked_at.parse::<u64>().unwrap_or(0),
             });
         }
     }
@@ -1671,7 +1702,10 @@ pub fn run_status_json(
     // the store did not read, not because no work is in flight.
     // A missing store fails closed like an unreadable one: it
     // proves nothing about work in flight.
-    let in_flight_busy = data.queue_missing || data.queue_error.is_some() || !in_flight.is_empty();
+    let in_flight_busy = data.queue_missing
+        || data.queue_error.is_some()
+        || !data.namespace_reasons().is_empty()
+        || !in_flight.is_empty();
     let verdict = data.verdict();
     let mut doc = serde_json::json!({
         "open": null,
@@ -1742,7 +1776,11 @@ fn in_flight_json(
 /// cannot be loaded fails closed, never idle: without JSON the
 /// load error is returned, so the caller exits 1; with JSON
 /// the document carries the error and reports busy, so a JSON
-/// consumer sees the failure and the restart timer waits. The
+/// consumer sees the failure and the restart timer waits.
+/// Namespace-affecting degradation (an unreadable config or
+/// an invalid dry-run mode selection: the answer may have
+/// read the wrong fork) fails closed the same way, naming
+/// the reason; a budget-ledger failure does not block. The
 /// answer labels its namespace like every status surface: in
 /// dry-run the JSON carries `shadow: true` and the shadow
 /// `queue_path`, the text answer carries the shadow banner,
@@ -1776,17 +1814,44 @@ pub fn run_status_in_flight(
         ));
     }
     let entries = in_flight_entries(&data, crate::queue::now_unix());
-    let busy = !entries.is_empty();
+    // Namespace-affecting degradation fails closed like an
+    // unreadable queue: the answer may have read the wrong
+    // fork, so idle is unprovable. Budget degradation is not
+    // namespace-affecting and never blocks (see
+    // `namespace_reasons`).
+    let namespace_reasons = data.namespace_reasons();
+    let busy = !entries.is_empty() || !namespace_reasons.is_empty();
     if json {
-        Ok((in_flight_json(&data, busy, entries, None)?, busy))
+        let error = if namespace_reasons.is_empty() {
+            None
+        } else {
+            Some(
+                namespace_reasons
+                    .iter()
+                    .map(|reason| format!("{}: {}", reason.source, reason.detail))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        };
+        Ok((
+            in_flight_json(&data, busy, entries, error.as_deref())?,
+            busy,
+        ))
     } else if busy {
         let mut out = data.shadow_banner("the in-flight answer reads");
+        for reason in &namespace_reasons {
+            out.push_str(&format!(
+                "in flight: cannot prove idle: degraded: {}: {}\n",
+                strip_newlines(&reason.source),
+                strip_newlines(&reason.detail)
+            ));
+        }
         for entry in &entries {
             out.push_str(&format!(
                 "in flight: {} ({}), held by {} since {}\n",
-                entry.package,
-                entry.step.as_deref().unwrap_or("no step"),
-                entry.locked_by,
+                strip_newlines(&entry.package),
+                strip_newlines(entry.step.as_deref().unwrap_or("no step")),
+                strip_newlines(&entry.locked_by),
                 entry.since
             ));
         }
@@ -7360,6 +7425,168 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["in_flight"], true);
         assert_eq!(doc["entries"][0]["package"], "alpha");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn in_flight_counts_a_live_review_record_lock() {
+        // A review record holding a live lock is server-act work
+        // in flight: the restart gate must wait for it like an
+        // entry lock, in text, in `--in-flight --json`, and in
+        // the `status --json` in-flight answer. A reclaimable
+        // review lock is dead work and must not block.
+        for (locked_at, busy_expected) in [(crate::queue::now_unix(), true), (1000, false)] {
+            let (queue_path, config_path) = budget_paths();
+            {
+                let mut queue = Queue::open(&queue_path).unwrap();
+                let mut records = ReviewQueue::new(&mut queue);
+                records.upsert(ReviewRecord::new(
+                    "obs:42",
+                    "default",
+                    "obs",
+                    "Some title",
+                    "author",
+                    None,
+                ));
+                records
+                    .lock_record("default", "obs:42", "worker-2", locked_at, &live())
+                    .unwrap();
+                records.save(&live()).unwrap();
+                drop(records);
+                queue.save(&live()).unwrap();
+            }
+            std::fs::write(&config_path, "dry_run: false\n").unwrap();
+            let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+            assert_eq!(busy, busy_expected, "text was: {text}");
+            let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(doc["in_flight"], busy_expected, "doc was: {text}");
+            if busy_expected {
+                assert_eq!(doc["entries"][0]["package"], "default obs:42");
+                assert_eq!(doc["entries"][0]["instance"], "default");
+                assert_eq!(doc["entries"][0]["locked_by"], "worker-2");
+            }
+            let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+            assert_eq!(busy, busy_expected, "text was: {text}");
+            if busy_expected {
+                assert!(
+                    text.contains("in flight: default obs:42"),
+                    "text was: {text}"
+                );
+            } else {
+                assert!(text.contains("idle"), "text was: {text}");
+            }
+            let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+            let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+            assert_eq!(
+                status_doc["in_flight"]["in_flight"], busy_expected,
+                "status doc was: {status_text}"
+            );
+            let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+            let _ = std::fs::remove_file(&config_path);
+        }
+    }
+
+    #[test]
+    fn in_flight_fails_closed_on_namespace_degradation_not_budget() {
+        // A config that cannot be read selects the live
+        // namespace by fallback: the gate may be reading the
+        // wrong fork, so idle is unprovable and the answer
+        // fails closed naming the config. A budget-ledger
+        // failure does not affect which namespace was read and
+        // must not block a restart.
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
+        std::fs::write(&config_path, "dry_run: [not-a-bool\n").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["in_flight"], true, "doc was: {text}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("config")),
+            "doc was: {text}"
+        );
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        assert!(busy, "text was: {text}");
+        assert!(text.contains("config"), "text was: {text}");
+        assert!(!text.contains("idle: no work"), "text was: {text}");
+        let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+        assert_eq!(
+            status_doc["in_flight"]["in_flight"], true,
+            "status doc was: {status_text}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+
+        // Budget-only degradation: idle still answers idle.
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
+        std::fs::write(&config_path, "dry_run: false\n").unwrap();
+        std::fs::write(budget_dir(&queue_path).join("budget.json"), "not json").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(!busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["in_flight"], false, "doc was: {text}");
+        assert_eq!(doc["verdict"]["state"], "degraded", "doc was: {text}");
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        assert!(!busy, "text was: {text}");
+        assert!(text.contains("idle"), "text was: {text}");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn namespace_reasons_name_mode_but_not_budget() {
+        // An invalid dry-run mode selection is
+        // namespace-affecting; a budget failure is not. The
+        // in-flight gate reads exactly this split.
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
+        std::fs::write(&config_path, "dry_run: false\n").unwrap();
+        std::fs::write(budget_dir(&queue_path).join("budget.json"), "not json").unwrap();
+        let data = StatusData::load_with_env(&queue_path, &config_path, Some("maybe".to_string()));
+        let sources: Vec<String> = data
+            .namespace_reasons()
+            .iter()
+            .map(|reason| reason.source.clone())
+            .collect();
+        assert_eq!(sources, ["mode"]);
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn in_flight_text_rows_strip_store_controlled_fields() {
+        // Package, step, and holder are store-controlled: a
+        // newline in any of them must not forge an extra
+        // in-flight row in the restart gate's text answer.
+        let (queue_path, config_path) = budget_paths();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let mut entry = QueueEntry::new(
+                "alpha\nin flight: forged",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            let mut lock = ItemLock::new("worker\nforged", crate::queue::now_unix());
+            lock.step = Some("build\nforged".to_string());
+            entry.lock = Some(lock);
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "dry_run: false\n").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        assert!(busy, "text was: {text}");
+        assert_eq!(text.lines().count(), 1, "text was: {text}");
+        assert!(!text.contains("\nforged"), "text was: {text}");
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }
