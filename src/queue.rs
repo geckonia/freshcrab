@@ -28,7 +28,7 @@
 //! human clears it.
 
 use crate::cli::HEARTBEAT_STEPS;
-use crate::config::{AgentBackend, PreparedWatchScope, Priority};
+use crate::config::{AgentBackend, PreparedPriorityOverrides, PreparedWatchScope, Priority};
 use crate::digest::is_gate_tree_prefix;
 use crate::discovery::{LegOutcome, UnknownItem};
 use crate::dry_run::DryRun;
@@ -6677,6 +6677,16 @@ pub(crate) struct PendingScanBounds {
     pub max_eligible: usize,
 }
 
+/// Whether an entry scans in the Routine phase: its effective
+/// priority (config override over kind class) is Routine. The
+/// one phase classification the queue scan and the dispatcher
+/// share: the scan rotates only the Routine list, so the scan
+/// cursor is Routine-phase state and only a Routine-phase
+/// entry may advance it or close its evaluated prefix.
+pub(crate) fn is_routine_phase(overrides: &PreparedPriorityOverrides, entry: &QueueEntry) -> bool {
+    overrides.effective(&entry.package, entry.kind.default_priority()) == Priority::Routine
+}
+
 impl Queue {
     pub(crate) fn report_progress(&self) {
         if let Some(report) = &self.on_progress {
@@ -10850,12 +10860,7 @@ impl Queue {
         // cannot invert the scan order.
         let urgent_cap = urgent_cap.max(1);
         let overrides = config.prepare_priority_overrides();
-        let is_urgent = |e: &QueueEntry| {
-            overrides
-                .effective(&e.package, e.kind.default_priority())
-                .rank()
-                < Priority::Routine.rank()
-        };
+        let is_urgent = |e: &QueueEntry| !is_routine_phase(&overrides, e);
         let (urgent, routine): (Vec<&QueueEntry>, Vec<&QueueEntry>) = self
             .pending_prioritized(config, now)
             .into_iter()
