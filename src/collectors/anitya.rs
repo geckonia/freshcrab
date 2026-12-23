@@ -121,10 +121,10 @@ pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candida
         .filter(|project| project.name.eq_ignore_ascii_case(package))
     {
         let version = project.candidate_version()?;
-        // Duplicate agreement is by version order, not string
-        // equality: `2.0` and `2.0.0` name one release, and a
-        // string compare read them as a disagreement (Lost)
-        // forever.
+        // Duplicate agreement is by `versions_equal`, not
+        // string equality: `2.0` and `2.0.0` name one release,
+        // so a spelling difference is agreement, not a
+        // disagreement.
         let agrees = match (&candidate, &version) {
             (None, _) => false,
             (Some(None), None) => true,

@@ -410,9 +410,6 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     package: &str,
     tag_filter: Option<&upstream::TagFilter>,
 ) -> Confirmation {
-    // Newest first; the stable sort keeps priority order among
-    // equal versions, so the source reported for an agreed version
-    // is the highest-priority collector that produced it.
     let mut ordered: Vec<&Candidate> = eligible.iter().collect();
     // Stable candidates are tried before prerelease-shaped ones,
     // whatever the raw version order says: `compare_versions` is
@@ -424,7 +421,10 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     // prerelease) applied to the generic collectors, without
     // dropping a prerelease-shaped version outright: a release
     // merely named like one can still confirm when it is the
-    // only candidate.
+    // only candidate. The sort is stable, so priority order
+    // breaks ties among candidates equal on class and version:
+    // the source reported for an agreed version is the
+    // highest-priority collector that produced it.
     ordered.sort_by(|a, b| {
         is_prerelease_shaped_version(&a.version)
             .cmp(&is_prerelease_shaped_version(&b.version))
@@ -570,7 +570,8 @@ pub fn pypi_name(package: &str) -> Option<String> {
 /// spelling rules the non-registry collectors share: a hyphen
 /// suffix carrying a word (`2.0-rc1`, `2.0-alpha`), a known
 /// prerelease marker as a separated or attached segment
-/// (`1.0rc1`, `1.0_beta2`, `1.0.preview1`, `1.0a1`, `1.0m1`,
+/// (`1.0rc1`, `1.0.0.CR1`, `1.0candidate1`, `1.0ea1`,
+/// `1.0_beta2`, `1.0.preview1`, `1.0a1`, `1.0m1`,
 /// `1.0nightly`), or a tilde segment (`2.0~rc1`, which RPM
 /// order already sorts before the release). This is a shape
 /// test, not a grammar: the registries classify by their own
@@ -587,17 +588,25 @@ pub fn pypi_name(package: &str) -> Option<String> {
 /// letter is a letter release (`3.8a`, `1.0m`), and build
 /// metadata after `+` carries no prerelease meaning
 /// (`1.0+beta`). A stable suffix never hides a later
-/// prerelease segment (`1.0-lts-rc1`).
+/// prerelease segment (`1.0-lts-rc1`,
+/// `1.0-release-candidate`); `release` alone stays stable.
+/// Markers match a whole letter run, so `ea`/`cr` inside a
+/// longer word (`1.0seal1`, `1.0cream1`) are not markers.
 pub(crate) fn is_prerelease_shaped_version(version: &str) -> bool {
     const MARKERS: &[&str] = &[
         "alpha",
         "beta",
+        "candidate",
+        "releasecandidate",
         "preview",
         "snapshot",
         "prerelease",
         "milestone",
         "nightly",
+        "earlyaccess",
         "rc",
+        "cr",
+        "ea",
         "dev",
         "pre",
     ];
@@ -840,6 +849,26 @@ mod tests {
             "1.0-patch1rc1",
             "1.0-r1-rc1",
             "3.8b1",
+            // Candidate / early-access markers, attached or
+            // separated: `CR` is the JBoss-style candidate
+            // release, `ea` early access. A stable `release`
+            // segment does not hide a following `candidate`.
+            "1.0.0.CR1",
+            "1.0.0.CR",
+            "1.0.cr1",
+            "1.0candidate1",
+            "1.0.0.candidate1",
+            "1.0_candidate1",
+            "1.0candidate",
+            "1.0-release-candidate",
+            "1.0-release-candidate1",
+            "1.0releasecandidate1",
+            "1.0ea1",
+            "1.0.0.EA2",
+            "1.0_ea1",
+            "1.0ea",
+            "1.0earlyaccess1",
+            "1.0c1",
         ] {
             assert!(is_prerelease_shaped_version(version), "{version}");
         }
@@ -872,6 +901,24 @@ mod tests {
             "1.0-lts1",
             "1.0-sp1.2",
             "1.0+nightly",
+            // `release` alone is a stable suffix, and the
+            // JBoss-style stable counterparts of `CR` stay
+            // stable.
+            "1.0-release",
+            "1.0.0.GA",
+            "1.0.0.SP1",
+            "1.0.0.Final",
+            // `ea`/`cr` inside a longer word are not markers:
+            // the letter run must match exactly.
+            "1.0cream1",
+            "1.0scrap1",
+            "1.0seal1",
+            "1.0ear1",
+            // Markers in build metadata carry no meaning, and
+            // a bare trailing `c` is a letter release.
+            "1.0+ea1",
+            "1.0+candidate1",
+            "3.8c",
         ] {
             assert!(!is_prerelease_shaped_version(version), "{version}");
         }
