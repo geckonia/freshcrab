@@ -73,7 +73,10 @@
 //! exact checked tree, never worker-attested: the daemon
 //! recomputes the source validators over the expanded listing
 //! view (service-generated files under their plain names, every
-//! spec read), runs the pinned spec-cleaner over every spec,
+//! spec read) beside the source-policy judge (`_service`
+//! modes, stray generated files, `Name:`/spec/target match)
+//! and the URL enforce comparison, runs the pinned
+//! spec-cleaner over every spec,
 //! reads OBS build state for `rpmspec`/`prep`/`build-summary`,
 //! and proves `branch-attestation` by the branch tree it read
 //! itself. The `adversarial-audit` leg is the daemon-run grader
@@ -170,14 +173,17 @@ use crate::validate::{ARTIFACT_WRAPPER_SUFFIXES, PREBUILT_BINARY_SUFFIXES};
 use crate::validate::{
     ListingMetadata, generated_plain_name, is_prebuilt_binary_artifact, listing_metadata,
 };
+use crate::source_policy::{ListingCommitted, ListingKind, judge_source_policy};
 use crate::waits::{BuildMatrix, SettledBuildState, settled_build_state};
 #[cfg(test)]
 use geectl::changelog::validate::ValidationReport;
 use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
+use geectl::local_build::UrlDownloader;
 use geectl::validators::{
     ChangelogInputs, ChangelogValidator, CopyrightHolderValidator, EffectivePackage, Severity,
-    SourceFilesValidator, SourceValidator, ValidationCtx, target_kind_for,
+    SourceFilesValidator, SourceUrlValidator, SourceValidator, ValidationCtx,
+    target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -1308,6 +1314,24 @@ pub struct DaemonGateEvidence<'a> {
     /// group reads, Pass when the filing introduces no package
     /// to Factory, or Unknown when a read failed).
     pub ownership: CheckOutcome,
+    /// The package the filing submits as: the target the
+    /// source-policy `Name:`/spec/changes stem match judges
+    /// against (the devel name on the Factory arm, the
+    /// entry name on maintenance/Gitea). Distinct from
+    /// `package`, the OBS identity a downgrade override
+    /// binds. `None` leaves that rule unjudged, so the
+    /// source leg reads Unknown rather than stamping a
+    /// proven Pass over it.
+    pub filing_package: Option<&'a str>,
+    /// The URL downloader the source leg's URL enforce
+    /// comparison fetches through. `None` leaves a pending
+    /// URL download unjudged, so the source leg reads Unknown
+    /// over it instead of passing silently.
+    pub url_downloader: Option<&'a (dyn UrlDownloader + Send + Sync)>,
+    /// What the listing's `_service:*` entries are: stored
+    /// service output on the OBS arms, committed files in
+    /// the Gitea arm's git tree.
+    pub listing_kind: ListingKind,
     /// Filing source packages beyond the branch package this
     /// evidence binds (a multi-package maintenance payload):
     /// their source, download, spec-cleaner, changelog,
@@ -1496,31 +1520,71 @@ fn listing_package(
 }
 
 /// The `source_validator` outcome, computed by the daemon through
-/// geectl's typed validators — copyright holder, source files —
-/// plus freshcrab's EVR downgrade guard, over the exact listing
-/// and snapshot. The guard judges the submitted EVR against the
-/// target EVR on every target kind, Factory included: the
-/// registry's version-only downgrade validator never runs on a
-/// Tumbleweed target and reads no epoch or release, so it is not
-/// the downgrade leg here. An error finding or a downgrade is
+/// geectl's typed validators — copyright holder, source files
+/// (the unmentioned-file rule) and the URL enforce
+/// comparison — beside freshcrab's EVR downgrade guard and
+/// the source-policy judge (`_service` modes, stray
+/// generated files, `Name:`/spec/target match), over the
+/// exact listing and snapshot. The guard judges the
+/// submitted EVR against the target EVR on every target
+/// kind, Factory included: the registry's version-only
+/// downgrade validator never runs on a Tumbleweed target
+/// and reads no epoch or release, so it is not the
+/// downgrade leg here. An error finding or a downgrade is
 /// Fail; warnings alone pass (the registry's own severity
 /// contract: a warning is reported, an error refuses). The
-/// changelog validator is the separate `changelog-validate` leg
-/// and the source-URL download comparison does not run here: the
-/// daemon holds no downloader or committed-bytes input for it, so
-/// that rule stays unjudged rather than attested. A missing
-/// snapshot is Unknown, never Pass; so is a comparison that never
-/// ran or could not be judged — no target named, no base snapshot
-/// read, or a malformed/missing deciding EVR input.
+/// changelog validator is the separate `changelog-validate`
+/// leg. A missing snapshot is Unknown, never Pass; so is a
+/// comparison that never ran or could not be judged — no
+/// target named, no base snapshot read, a malformed/missing
+/// deciding EVR input, a source-policy rule the evidence
+/// cannot judge, or a URL download no downloader fetched.
+/// The URL validator's pure skips (a non-http(s) URL, an
+/// unresolved macro, a service-generated tarball, a
+/// committed name with no md5) are its own contract, judged
+/// the same at filing; only a pending download reads
+/// Unknown here. The no-md5 skip is arm-wide on the Gitea
+/// arm, whose git listing carries blob SHAs, never md5s:
+/// URL enforce does not judge there, and the filing leg
+/// judges the download instead.
 fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let Some(local) = evidence.local else {
         return CheckOutcome::Unknown {
             reason: "no verified branch snapshot to validate".to_string(),
         };
     };
+    // The policy judge runs before the spec check: a
+    // spec-less package (kiwi, Dockerfile, mkosi) still
+    // carries service rules, and a proven policy refusal is
+    // Fail even though the spec legs cannot judge it.
+    let policy = judge_source_policy(
+        evidence.filing_package,
+        evidence.listing_kind,
+        &evidence.listing.keys().cloned().collect(),
+        &local.files,
+    );
     if !local.files.keys().any(|name| is_spec_file(name)) {
+        if !policy.findings.is_empty() {
+            let pairs: Vec<(String, String)> = policy
+                .findings
+                .iter()
+                .map(|finding| (finding.rule.to_string(), finding.message.clone()))
+                .collect();
+            return CheckOutcome::Fail {
+                reason: fail_reason(
+                    &pairs,
+                    &policy
+                        .unknowns
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                ),
+            };
+        }
+        let mut reasons = vec!["branch snapshot carries no spec to validate".to_string()];
+        reasons.extend(policy.unknowns.iter().cloned());
         return CheckOutcome::Unknown {
-            reason: "branch snapshot carries no spec to validate".to_string(),
+            reason: reasons.join("; "),
         };
     }
     let unread = unread_text_files(evidence.listing, local);
@@ -1537,13 +1601,19 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         .target
         .map(|target| EffectivePackage::new(snapshot_pairs(target)));
     let target_kind = evidence.target_project.map(target_kind_for);
+    let committed = ListingCommitted {
+        listing: evidence.listing,
+    };
     let ctx = ValidationCtx {
         target_kind,
+        downloader: evidence.url_downloader,
+        committed: Some(&committed),
         ..ValidationCtx::default()
     };
     let findings: Vec<_> = [
         &CopyrightHolderValidator as &dyn SourceValidator,
         &SourceFilesValidator,
+        &SourceUrlValidator,
     ]
     .iter()
     .flat_map(|validator| validator.validate(&new_files, base_files.as_ref(), ctx))
@@ -1576,11 +1646,48 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .iter()
             .map(|message| ("version-downgrade".to_string(), message.clone())),
     );
+    pairs.extend(
+        policy
+            .findings
+            .iter()
+            .map(|finding| (finding.rule.to_string(), finding.message.clone())),
+    );
     if !pairs.is_empty() {
         // A proven red on the bytes read stays Fail whatever
         // comparison could not run beside it.
         return CheckOutcome::Fail {
             reason: fail_reason(&pairs, &[]),
+        };
+    }
+    if !policy.unknowns.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: policy.unknowns.join("; "),
+        };
+    }
+    // A download past the size cap warns in the validator;
+    // the comparison never ran, so the leg reads Unknown
+    // like a pending download, never a proven Pass.
+    if findings
+        .iter()
+        .any(|finding| finding.rule == "source-url-skipped")
+    {
+        return CheckOutcome::Unknown {
+            reason: "a URL Source download passed the size cap, so the URL enforce comparison did not run"
+                .to_string(),
+        };
+    }
+    // A URL download the validator could not fetch is an
+    // unjudged comparison, never a silent Pass. Its pure
+    // skips are the validator's contract and pass.
+    let url_skipped = SourceUrlValidator.skipped(&new_files, base_files.as_ref(), ctx);
+    if url_skipped
+        .iter()
+        .any(|line| line == "skipped: source-urls: no downloader")
+    {
+        return CheckOutcome::Unknown {
+            reason:
+                "a URL Source download was not fetched, so the URL enforce comparison did not run"
+                    .to_string(),
         };
     }
     // No error finding is a proven Pass only when every
@@ -3178,6 +3285,9 @@ mod tests {
             target: local,
             target_project: Some("openSUSE:Factory"),
             package: Some("foo"),
+            filing_package: Some("foo"),
+            url_downloader: None,
+            listing_kind: ListingKind::Obs,
             changelog: CheckOutcome::Pass,
             build,
             spec_cleaner,
@@ -4369,12 +4479,16 @@ mod tests {
         // service name. The expanded view names it plain, so the
         // source leg resolves it and the download leg agrees —
         // no false RED for the generated class.
-        let (mut listing, local) = clean_listing_and_snapshot();
+        let (mut listing, mut local) = clean_listing_and_snapshot();
         listing.remove("foo-2.0.tar.gz");
         listing.insert("_service".to_string(), "d".repeat(32));
         listing.insert(
             "_service:download_files:foo-2.0.tar.gz".to_string(),
             "e".repeat(32),
+        );
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"download_files\" mode=\"manual\"/></services>".to_string(),
         );
         let run = evaluate_gate(daemon_gate_outcomes(
             daemon_evidence(
@@ -7920,5 +8034,213 @@ mod tests {
         assert!(input.build_green);
         assert!(input.review_pass);
         assert_eq!(pool_route(&input), PoolRoute::Open);
+    }
+
+    #[test]
+    fn daemon_gate_source_policy_refusals_redden_the_source_leg() {
+        // A server-side _service mode, a stray generated file,
+        // and a Name naming another package each Fail the
+        // source leg on daemon evidence.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("_service".to_string(), "d".repeat(32));
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"tar_scm\"/></services>".to_string(),
+        );
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        ));
+        assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
+
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert(
+            "_service:tar_scm:foo-2.0.tar.gz".to_string(),
+            "d".repeat(32),
+        );
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        ));
+        assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
+
+        let (listing, mut local) = clean_listing_and_snapshot();
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name: bar\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n".to_string(),
+        );
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        ));
+        assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
+    }
+
+    #[test]
+    fn daemon_gate_unmentioned_file_reddens_the_source_leg() {
+        // The unmentioned-file rule is the source-files
+        // validator's: a committed file no Source:/Patch:
+        // entry names Fails beside the policy judge.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("stray.patch".to_string(), "d".repeat(32));
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        ));
+        assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
+    }
+
+    /// A downloader answering every URL with one canned md5.
+    struct CannedDownloader(String);
+
+    impl geectl::local_build::UrlDownloader for CannedDownloader {
+        fn download_urls(
+            &self,
+            _workdir: &std::path::Path,
+            urls: &[String],
+        ) -> Result<Vec<geectl::local_build::ServiceUrlOutcome>, geectl::error::GeectlError>
+        {
+            Ok(urls
+                .iter()
+                .map(|_| geectl::local_build::ServiceUrlOutcome::Downloaded {
+                    md5: self.0.clone(),
+                    size: 1,
+                })
+                .collect())
+        }
+    }
+
+    fn url_listing_and_snapshot() -> (BTreeMap<String, String>, PackageSnapshot) {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n";
+        let listing = BTreeMap::from([
+            ("foo.spec".to_string(), "a".repeat(32)),
+            ("foo.changes".to_string(), "b".repeat(32)),
+            ("foo-2.0.tar.gz".to_string(), "c".repeat(32)),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([
+                ("foo.spec".to_string(), spec.to_string()),
+                ("foo.changes".to_string(), "entry".to_string()),
+            ]),
+        };
+        (listing, local)
+    }
+
+    #[test]
+    fn daemon_gate_spec_less_service_mode_refuses() {
+        // A kiwi/Dockerfile/mkosi package carries no spec,
+        // but its service rules still judge: a server-side
+        // mode is Fail, not Unknown-with-no-spec.
+        let listing = BTreeMap::from([
+            ("_service".to_string(), "a".repeat(32)),
+            ("config.kiwi".to_string(), "b".repeat(32)),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([(
+                "_service".to_string(),
+                "<services><service name=\"tar_scm\"/></services>".to_string(),
+            )]),
+        };
+        let evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { ref reason } if reason.contains("service-mode-not-allowed")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn daemon_gate_url_enforce_judges_the_download() {
+        let (listing, local) = url_listing_and_snapshot();
+        // No downloader: the pending download is unjudged and
+        // the leg reads Unknown, never a silent Pass.
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        );
+        let source = outcomes
+            .iter()
+            .find(|outcome| outcome.check == GateCheck::SourceValidator)
+            .unwrap();
+        assert!(
+            matches!(&source.outcome, CheckOutcome::Unknown { reason } if reason.contains("URL enforce")),
+            "{source:?}"
+        );
+        // A download matching the committed md5 passes; a
+        // differing download refuses.
+        for (md5, passes) in [("c".repeat(32), true), ("d".repeat(32), false)] {
+            let downloader = CannedDownloader(md5);
+            let mut evidence = daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            );
+            evidence.url_downloader = Some(&downloader);
+            let outcomes = daemon_gate_outcomes(evidence, true, true);
+            let source = outcomes
+                .iter()
+                .find(|outcome| outcome.check == GateCheck::SourceValidator)
+                .unwrap();
+            if passes {
+                assert_eq!(source.outcome, CheckOutcome::Pass, "{source:?}");
+            } else {
+                assert!(source.outcome.is_fail(), "{source:?}");
+            }
+        }
+        // A download past the size cap never proved the
+        // comparison: Unknown, not a warning-only Pass.
+        let downloader = &crate::source_policy::TOO_LARGE_URL_DOWNLOADER;
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.url_downloader = Some(downloader);
+        let outcomes = daemon_gate_outcomes(evidence, true, true);
+        let source = outcomes
+            .iter()
+            .find(|outcome| outcome.check == GateCheck::SourceValidator)
+            .unwrap();
+        assert!(
+            matches!(&source.outcome, CheckOutcome::Unknown { reason } if reason.contains("size cap")),
+            "{source:?}"
+        );
     }
 }
