@@ -112,14 +112,6 @@ impl LiveGate {
         }
     }
 
-    /// Whether a mutating external operation may start under
-    /// this gate: testing and live do the real work (testing
-    /// holds only the filing); kill, dry-run and report-only
-    /// refuse new mutations while reads and completion stand.
-    pub fn may_mutate(self) -> bool {
-        matches!(self, LiveGate::Testing | LiveGate::Live)
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             LiveGate::KillSwitch => "kill-switch",
@@ -189,14 +181,14 @@ impl LiveGate {
     /// filing bind at their boundaries; reads and
     /// completion stand.
     pub fn flipped_safe(snapshot: LiveGate, current: LiveGate) -> bool {
-        snapshot.may_mutate() && !Self::most_restrictive(snapshot, current).may_mutate()
+        snapshot.may_act() && !Self::most_restrictive(snapshot, current).may_act()
     }
 
     /// A mid-cycle Live -> Testing flip: mutations stand
     /// (testing does the real work), but the filing hold
     /// engages — new dispatches stamp testing and the
     /// submitter holds filings instead of filing them live.
-    /// Keying the flip on `may_mutate` alone misses this:
+    /// Keying the flip on `may_act` alone misses this:
     /// testing mutates, so the cycle would file live.
     pub fn flipped_to_testing(snapshot: LiveGate, current: LiveGate) -> bool {
         snapshot == LiveGate::Live && Self::most_restrictive(snapshot, current) == LiveGate::Testing

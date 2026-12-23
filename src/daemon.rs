@@ -3460,6 +3460,8 @@ fn cycle_with_state(
             dry_run,
             testing.enabled(),
             metrics,
+            gate,
+            broker_state,
         )
         .unwrap_or_else(|e| {
             eprintln!("cancellation collection failed: {e}");
@@ -4234,16 +4236,18 @@ pub fn run_daemon(
         // boundary ratchet and the dry/testing flips above
         // bind mutating broker operations from here, and the
         // API reload path tightens between cycles. The cycle
-        // reset is the one loosening publication (a held dry
+        // reset loosens only the cycle component (a held dry
         // flip's forced kill switch releases once the hold
-        // persists); tightening to the boundary right after
-        // it closes the race where an API ratchet landed
-        // between the boundary read above and the reset.
+        // persists); the boundary publishes as a separate
+        // tighten-only restriction, so an API clamp landing
+        // between the boundary read above and this reset
+        // stands at every instant, with no overwrite window.
         api_state
             .broker_state
-            .set_gate(crate::live_gate::LiveGate::most_restrictive(
-                crate::live_gate::LiveGate::resolve(&current, dry_run, testing.enabled()),
-                api_state.mode_boundary.gate(),
+            .set_gate(crate::live_gate::LiveGate::resolve(
+                &current,
+                dry_run,
+                testing.enabled(),
             ));
         api_state
             .broker_state

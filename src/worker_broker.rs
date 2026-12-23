@@ -152,7 +152,17 @@ pub struct BrokerScope {
 /// credential it presented was resolved.
 #[derive(Debug)]
 pub struct BrokerState {
-    gate: AtomicU8,
+    /// The daemon cycle's gate: the one publication that may
+    /// loosen (a held dry flip forcing the kill switch for
+    /// one cycle releases when the hold persists).
+    cycle_gate: AtomicU8,
+    /// The restriction published beside the cycle gate (an
+    /// API reload's boundary ratchet): tighten-only, so a
+    /// cycle reset storing a stale boundary read can never
+    /// overwrite a clamp that landed after the read. The
+    /// boundary ratchets toward safe for the process
+    /// lifetime, so the restriction never loosens either.
+    restriction: AtomicU8,
     auth: Mutex<BrokerAuth>,
 }
 
@@ -269,7 +279,8 @@ impl Default for BrokerState {
 impl BrokerState {
     pub fn new(gate: crate::live_gate::LiveGate) -> Self {
         BrokerState {
-            gate: AtomicU8::new(gate.rank()),
+            cycle_gate: AtomicU8::new(gate.rank()),
+            restriction: AtomicU8::new(crate::live_gate::LiveGate::Live.rank()),
             auth: Mutex::new(BrokerAuth::default()),
         }
     }
@@ -283,24 +294,35 @@ impl BrokerState {
     }
 
     /// Record the daemon cycle's gate: the cycle reset is
-    /// the one publication that may loosen (a held dry flip
-    /// forcing the kill switch for one cycle releases when
-    /// the hold persists), so only the daemon loop calls
-    /// this; every other publisher tightens.
+    /// the one publication that may loosen its own component
+    /// (a held dry flip forcing the kill switch for one
+    /// cycle releases when the hold persists), so only the
+    /// daemon loop calls this; every other publisher
+    /// tightens. Loosening the cycle component never erases
+    /// a published restriction, whatever order a reset and
+    /// an API clamp race in.
     pub fn set_gate(&self, gate: crate::live_gate::LiveGate) {
-        self.gate.store(gate.rank(), Ordering::SeqCst);
+        self.cycle_gate.store(gate.rank(), Ordering::SeqCst);
     }
 
-    /// Tighten the shared gate toward safe, atomically: a
-    /// publisher that only observed the boundary (an API
-    /// reload) never erases a stricter gate the daemon
-    /// cycle forced locally, whatever order the two race in.
+    /// Publish a restriction beside the cycle gate,
+    /// tighten-only: a publisher that only observed the
+    /// boundary (an API reload) never erases a stricter
+    /// gate the daemon cycle forced locally, and the cycle
+    /// reset never erases the restriction.
     pub fn tighten_gate(&self, gate: crate::live_gate::LiveGate) {
-        self.gate.fetch_min(gate.rank(), Ordering::SeqCst);
+        self.restriction.fetch_min(gate.rank(), Ordering::SeqCst);
     }
 
+    /// The gate a broker authorizes under: the more
+    /// restrictive of the cycle gate and the published
+    /// restriction, combined at authorization so neither
+    /// publisher can overwrite the other.
     pub fn gate(&self) -> crate::live_gate::LiveGate {
-        crate::live_gate::LiveGate::from_rank(self.gate.load(Ordering::SeqCst))
+        crate::live_gate::LiveGate::most_restrictive(
+            crate::live_gate::LiveGate::from_rank(self.cycle_gate.load(Ordering::SeqCst)),
+            crate::live_gate::LiveGate::from_rank(self.restriction.load(Ordering::SeqCst)),
+        )
     }
 
     /// Publish the credential generation the daemon presents
@@ -969,7 +991,7 @@ pub fn authorize_at(
 ) -> Result<(), String> {
     authorize(scope, op)?;
     let effective = crate::live_gate::LiveGate::effective(scope.mode, current);
-    if op.mutating() && !effective.may_mutate() {
+    if op.mutating() && !effective.may_act() {
         return Err(format!(
             "{} refused: the daemon is in {} mode; mutating OBS operations do not start under a safe gate",
             op.name(),
@@ -3752,6 +3774,24 @@ mod tests {
         assert!(call_at(&socket, "token-1", &BrokerOp::PrjconfShow).is_ok());
         assert_eq!(seen.lock().unwrap().as_slice(), ["branch", "prjconf-show"]);
         handle.stop();
+    }
+
+    #[test]
+    fn cycle_reset_never_loosens_a_published_restriction() {
+        // The cycle gate and the published restriction are
+        // separate: resetting the cycle toward live releases
+        // a cycle-forced kill switch, but a restriction an
+        // API reload published stands until restart.
+        use crate::live_gate::LiveGate;
+        let state = BrokerState::new(LiveGate::Live);
+        state.tighten_gate(LiveGate::DryRun);
+        assert_eq!(state.gate(), LiveGate::DryRun);
+        state.set_gate(LiveGate::Live);
+        assert_eq!(state.gate(), LiveGate::DryRun);
+        state.set_gate(LiveGate::KillSwitch);
+        assert_eq!(state.gate(), LiveGate::KillSwitch);
+        state.set_gate(LiveGate::Live);
+        assert_eq!(state.gate(), LiveGate::DryRun);
     }
 
     #[test]
