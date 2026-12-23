@@ -414,7 +414,12 @@ pub(crate) fn parked(entries: &[QueueEntry]) -> Parked {
         .collect()
 }
 
-pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
+/// Retire the parked runs no record stands for anymore.
+/// Returns the runs whose broker abandon was unconfirmed:
+/// the caller keeps them in its retry set, because no
+/// later capture names a run no record stands for — the
+/// next save or reload reconciles them again.
+pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) -> Parked {
     // A run still standing in any record — spawn or
     // dispatch-intent/orphan — keeps its broker and receiver:
     // clearing only the duplicate half of a same-run pair, or
@@ -435,15 +440,18 @@ pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
     // authorizes no further OBS operation.
     // Only a quiesced run retires its log receiver: an
     // unconfirmed abandon keeps the receiver (and the
-    // broker registry entry), so the next reconcile retries
+    // broker registry entry) and returns the run for the
+    // caller's retry set, so the next reconcile retries
     // the same run instead of retiring beside a mutation
     // still landing.
-    before.retain(|id, _| {
+    let mut unconfirmed = Parked::new();
+    before.retain(|id, identity| {
         let quiesced = crate::worker_broker::abandon(id);
         if !quiesced {
             eprintln!(
                 "broker operation for cleared run {id} still in flight; keeping its log receiver for the retry"
             );
+            unconfirmed.insert(id.clone(), identity.clone());
         }
         crate::worker_egress::abandon(id);
         quiesced
@@ -453,6 +461,7 @@ pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
     {
         retire_removed(&mut runs, before, Instant::now());
     }
+    unconfirmed
 }
 
 fn retire_removed(runs: &mut VecDeque<Run>, mut removed: Parked, now: Instant) {

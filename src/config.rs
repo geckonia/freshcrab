@@ -4874,13 +4874,6 @@ impl ModeBoundary {
         !refused.is_empty()
     }
 
-    /// Hold `config` to the boundary without ratcheting:
-    /// every away-from-safe field is forced back to the
-    /// boundary value. Returns the names of the fields that
-    /// were refused, in a stable order, so the caller can log
-    /// the refusal. Serving a cached config goes through
-    /// this too, so a boundary another holder ratcheted binds
-    /// a config loaded before the ratchet.
     /// The gate this boundary resolves to: the ratcheted
     /// safe-mode flags as one `LiveGate`, testing included.
     /// The shared broker state publishes it, so a flip the
@@ -4900,6 +4893,13 @@ impl ModeBoundary {
         }
     }
 
+    /// Hold `config` to the boundary without ratcheting:
+    /// every away-from-safe field is forced back to the
+    /// boundary value. Returns the names of the fields that
+    /// were refused, in a stable order, so the caller can log
+    /// the refusal. Serving a cached config goes through
+    /// this too, so a boundary another holder ratcheted binds
+    /// a config loaded before the ratchet.
     pub fn enforce(&self, config: &mut Config) -> Vec<&'static str> {
         let mut refused = Vec::new();
         let mut toward_on = |name: &'static str, boundary_on: bool, field: &mut bool| {

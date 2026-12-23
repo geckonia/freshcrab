@@ -1166,10 +1166,7 @@ fn render_in_progress_at(snapshot: &QueueSnapshot, now: u64) -> String {
             escape_html(&item_href_updater(entry)),
             escape_html(&entry.package),
             escape_html(&intent.run_id),
-            intent
-                .backend
-                .map(|backend| backend.as_str())
-                .unwrap_or("none"),
+            intent.backend.as_str().unwrap_or("none"),
             escape_html(&format_cycle_time(&intent.recorded_at)),
         ));
     }

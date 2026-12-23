@@ -243,15 +243,30 @@ impl AuthBreaker {
         now: u64,
         fingerprint: &str,
     ) {
-        if state.auth_latched() && !self.is_tripped() {
-            self.trip(
-                now,
-                fingerprint,
-                "broker authentication failed; credential refused".to_string(),
-            );
-            eprintln!(
-                "broker auth latch tripped: auth circuit breaker tripped, forge work stopped"
-            );
+        // The latch binds to the generation that was
+        // rejected: a rotation between the broker rejection
+        // and this sync releases it instead of charging the
+        // new credential with the old refusal, so the
+        // immediate probe `blocks` permits still runs. An
+        // unrecorded generation fails closed.
+        match state.latched_generation() {
+            Some(Some(bound)) if bound != fingerprint => {
+                state.clear_auth_latch();
+                eprintln!(
+                    "broker auth latch bound to a rotated credential: released, probe stands"
+                );
+            }
+            Some(_) if !self.is_tripped() => {
+                self.trip(
+                    now,
+                    fingerprint,
+                    "broker authentication failed; credential refused".to_string(),
+                );
+                eprintln!(
+                    "broker auth latch tripped: auth circuit breaker tripped, forge work stopped"
+                );
+            }
+            _ => {}
         }
     }
 
@@ -270,16 +285,16 @@ impl AuthBreaker {
             reason,
         });
         if let Some(state) = &self.broker_state {
-            state.trip_auth_latch();
+            state.trip_auth_latch_for(Some(fingerprint));
         }
     }
 
     /// Share the daemon's broker state: the latch mirrors
     /// the breaker from here on, including a trip restored
-    /// at startup.
+    /// at startup, bound to the tripped fingerprint.
     pub fn set_broker_state(&mut self, state: std::sync::Arc<crate::worker_broker::BrokerState>) {
-        if self.is_tripped() {
-            state.trip_auth_latch();
+        if let Some(fingerprint) = self.tripped_fingerprint().map(str::to_string) {
+            state.trip_auth_latch_for(Some(&fingerprint));
         }
         self.broker_state = Some(state);
     }
@@ -298,7 +313,7 @@ impl AuthBreaker {
             tripped.fingerprint = fingerprint.to_string();
         }
         if let Some(state) = &self.broker_state {
-            state.trip_auth_latch();
+            state.trip_auth_latch_for(Some(fingerprint));
         }
     }
 
@@ -2936,18 +2951,6 @@ pub(crate) fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: 
     dry_run_override.unwrap_or(config_dry_run)
 }
 
-/// Apply the boundary-clamped dry-run gate to the running
-/// daemon. The gate may turn on, never off: turning it on
-/// over the live namespace engages would-do for external
-/// actions and refuses state mutations against the live fork
-/// (see `Queue::state_allowed`), so nothing live is written
-/// and nothing files — but the store stays the live fork the
-/// process opened at startup, so the preview does not
-/// persist until a restart opens the shadow namespace and
-/// reseeds it. Turning it off is refused outright (the mode
-/// boundary already clamps it; this is the second lock), so
-/// a shadow daemon never goes live in-process. Returns true
-/// when the gate flipped on.
 /// Persist the drain hold a dry-run flip over the live
 /// namespace needs before the gate turns: hold recorded and
 /// in-flight work while the store still writes live, with
@@ -2990,6 +2993,18 @@ pub(crate) fn persist_dry_drain_hold(
     }
 }
 
+/// Apply the boundary-clamped dry-run gate to the running
+/// daemon. The gate may turn on, never off: turning it on
+/// over the live namespace engages would-do for external
+/// actions and refuses state mutations against the live fork
+/// (see `Queue::state_allowed`), so nothing live is written
+/// and nothing files — but the store stays the live fork the
+/// process opened at startup, so the preview does not
+/// persist until a restart opens the shadow namespace and
+/// reseeds it. Turning it off is refused outright (the mode
+/// boundary already clamps it; this is the second lock), so
+/// a shadow daemon never goes live in-process. Returns true
+/// when the gate flipped on.
 pub(crate) fn apply_dry_run_reload(
     dry_run: &DryRun,
     effective: bool,
@@ -3209,6 +3224,11 @@ fn cycle_with_state(
     Option<PollAttempt>,
     Option<crate::api_dto::CoverageHealthDto>,
 ) {
+    // Publish this cycle's credential generation before any
+    // latch sync: a broker rejection binds to the generation
+    // it presented, and a rotation releases a latch bound
+    // to the old one instead of blocking the probe.
+    broker_state.set_credential_generation(fingerprint);
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
     // restart. The ledger, reservations, and carried remainders
@@ -4138,13 +4158,21 @@ pub fn run_daemon(
         // Publish the cycle's gate to running brokers: the
         // boundary ratchet and the dry/testing flips above
         // bind mutating broker operations from here, and the
-        // API reload path publishes between cycles.
+        // API reload path tightens between cycles. The cycle
+        // reset is the one loosening publication (a held dry
+        // flip's forced kill switch releases once the hold
+        // persists); tightening to the boundary right after
+        // it closes the race where an API ratchet landed
+        // between the boundary read above and the reset.
         api_state
             .broker_state
             .set_gate(crate::live_gate::LiveGate::most_restrictive(
                 crate::live_gate::LiveGate::resolve(&current, dry_run, testing.enabled()),
                 api_state.mode_boundary.gate(),
             ));
+        api_state
+            .broker_state
+            .tighten_gate(api_state.mode_boundary.gate());
         let cycle_started = now_unix();
         api_state.mark_cycle_started(cycle_started);
         // Rebuild the OBS client from the current credential
@@ -9918,6 +9946,36 @@ mod tests {
         breaker.clear();
         assert!(!state.auth_latched());
         assert!(!breaker.is_tripped());
+    }
+
+    #[test]
+    fn broker_auth_latch_rotation_before_sync_keeps_the_probe() {
+        // The broker rejected the old credential; the
+        // credential rotated before the daemon sync. The
+        // latch binds to the rejected generation, so the
+        // sync releases it instead of tripping the breaker
+        // on the new fingerprint and blocking its probe.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        state.set_credential_generation(FP);
+        state.trip_auth_latch();
+        assert!(state.auth_latched());
+        breaker.sync_broker_auth_latch(&state, 1000, FP_OTHER);
+        assert!(!breaker.is_tripped(), "rotated credential charged");
+        assert!(breaker.blocks(1000, FP_OTHER).is_none());
+        assert!(!state.auth_latched(), "stale latch stands");
+        // The same generation still trips on sync.
+        state.set_credential_generation(FP_OTHER);
+        state.trip_auth_latch();
+        breaker.sync_broker_auth_latch(&state, 1000, FP_OTHER);
+        assert!(breaker.is_tripped());
+        assert!(breaker.blocks(1000, FP_OTHER).is_some());
+        // A rotation after the trip permits the probe and
+        // the latch no longer refuses the new generation.
+        state.set_credential_generation(FP);
+        assert!(!state.auth_latched());
+        assert!(breaker.blocks(1000, FP).is_none());
     }
 
     #[test]

@@ -198,6 +198,12 @@ impl LiveGate {
         snapshot == LiveGate::Live && Self::most_restrictive(snapshot, current) == LiveGate::Testing
     }
 
+    /// The testing hold applies to a filing judged by this gate:
+    /// testing holds by design, drain modes hold because the
+    /// operator pulled the brake mid-flight, and dry-run holds
+    /// because adding dry-run beside kill/report-only resolves
+    /// to dry-run (it outranks report-only) and must not remove
+    /// the drain hold the brake had already engaged.
     pub fn holds_filing(self) -> bool {
         matches!(
             self,

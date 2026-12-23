@@ -1641,7 +1641,7 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
             .map(|intent| {
                 serde_json::json!({
                     "run_id": intent.run_id,
-                    "backend": intent.backend.map(|backend| backend.as_str()),
+                    "backend": intent.backend.as_str(),
                     "recorded_at": intent.recorded_at,
                 })
             })
@@ -2866,10 +2866,7 @@ fn in_progress_section(data: &StatusData, packages: Option<&[String]>) -> String
                 "{} dispatch-intent orphan \u{2014} run {} \u{2014} backend {} \u{2014} recorded {}",
                 strip_newlines(&entry.package),
                 strip_newlines(&intent.run_id),
-                intent
-                    .backend
-                    .map(|backend| backend.as_str())
-                    .unwrap_or("none"),
+                intent.backend.as_str().unwrap_or("none"),
                 strip_newlines(&format_cycle_time(&intent.recorded_at))
             ));
         }
@@ -7922,7 +7919,7 @@ mod tests {
             open["dispatch_intents"],
             serde_json::json!([{
                 "run_id": "run-orphan",
-                "backend": "opencode",
+                "backend": "unknown",
                 "recorded_at": "1700000000",
             }]),
             "status doc was: {status_text}"
@@ -8048,7 +8045,7 @@ mod tests {
         let intent = |run: &str, recorded_at: u64| {
             serde_json::json!({
                 "run_id": run,
-                "backend": "opencode",
+                "backend": "unknown",
                 "recorded_at": recorded_at.to_string(),
             })
         };

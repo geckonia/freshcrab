@@ -147,7 +147,20 @@ pub struct BrokerScope {
 #[derive(Debug)]
 pub struct BrokerState {
     gate: AtomicU8,
-    auth_latched: AtomicBool,
+    /// The credential generation the daemon last published
+    /// (its salted fingerprint) and the generation a latched
+    /// auth rejection is bound to. A rejection binds to the
+    /// generation that was presented, so a rotation between
+    /// the rejection and the breaker sync is never charged
+    /// with the old credential's refusal. `None` generation
+    /// is unknown evidence and fails closed.
+    auth: Mutex<BrokerAuth>,
+}
+
+#[derive(Debug, Default)]
+struct BrokerAuth {
+    generation: Option<String>,
+    latched: Option<Option<String>>,
 }
 
 impl Default for BrokerState {
@@ -160,34 +173,105 @@ impl BrokerState {
     pub fn new(gate: crate::live_gate::LiveGate) -> Self {
         BrokerState {
             gate: AtomicU8::new(gate.rank()),
-            auth_latched: AtomicBool::new(false),
+            auth: Mutex::new(BrokerAuth::default()),
         }
     }
 
-    /// Record the daemon's current gate after a reload or a
-    /// mode flip: running brokers refuse new mutating
-    /// operations from this point when the gate is safe.
+    fn auth(&self) -> std::sync::MutexGuard<'_, BrokerAuth> {
+        // A poisoned latch still holds its state; serving
+        // the last state beats dropping the refusal.
+        self.auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record the daemon cycle's gate: the cycle reset is
+    /// the one publication that may loosen (a held dry flip
+    /// forcing the kill switch for one cycle releases when
+    /// the hold persists), so only the daemon loop calls
+    /// this; every other publisher tightens.
     pub fn set_gate(&self, gate: crate::live_gate::LiveGate) {
         self.gate.store(gate.rank(), Ordering::SeqCst);
+    }
+
+    /// Tighten the shared gate toward safe, atomically: a
+    /// publisher that only observed the boundary (an API
+    /// reload) never erases a stricter gate the daemon
+    /// cycle forced locally, whatever order the two race in.
+    pub fn tighten_gate(&self, gate: crate::live_gate::LiveGate) {
+        self.gate.fetch_min(gate.rank(), Ordering::SeqCst);
     }
 
     pub fn gate(&self) -> crate::live_gate::LiveGate {
         crate::live_gate::LiveGate::from_rank(self.gate.load(Ordering::SeqCst))
     }
 
-    /// Latch the daemon-shared auth refusal: a rejected
-    /// credential is presented by no broker again until the
-    /// breaker clears on a successful probe.
+    /// Publish the credential generation the daemon presents
+    /// this cycle. A latch bound to an older generation
+    /// releases: the rotated credential was never rejected,
+    /// so its immediate probe stands.
+    pub fn set_credential_generation(&self, generation: &str) {
+        let mut auth = self.auth();
+        if auth
+            .latched
+            .as_ref()
+            .is_some_and(|latched| latched.as_deref().is_some_and(|bound| bound != generation))
+        {
+            auth.latched = None;
+        }
+        auth.generation = Some(generation.to_string());
+    }
+
+    /// The generation currently published, captured by a
+    /// broker operation before it presents the credential
+    /// so a rejection binds to what it presented.
+    pub fn credential_generation(&self) -> Option<String> {
+        self.auth().generation.clone()
+    }
+
+    /// Latch the daemon-shared auth refusal for the
+    /// currently published generation: a rejected credential
+    /// is presented by no broker again until the breaker
+    /// clears on a successful probe or the credential
+    /// rotates.
     pub fn trip_auth_latch(&self) {
-        self.auth_latched.store(true, Ordering::SeqCst);
+        let generation = self.credential_generation();
+        self.trip_auth_latch_for(generation.as_deref());
+    }
+
+    /// Latch the refusal bound to one credential generation
+    /// (`None`: unknown, fails closed against every
+    /// generation until cleared).
+    pub fn trip_auth_latch_for(&self, generation: Option<&str>) {
+        self.auth().latched = Some(generation.map(str::to_string));
     }
 
     pub fn clear_auth_latch(&self) {
-        self.auth_latched.store(false, Ordering::SeqCst);
+        self.auth().latched = None;
     }
 
+    /// Whether the latch refuses the currently published
+    /// generation: a latch bound to an older generation
+    /// never refuses the rotated credential.
     pub fn auth_latched(&self) -> bool {
-        self.auth_latched.load(Ordering::SeqCst)
+        let auth = self.auth();
+        match &auth.latched {
+            None => false,
+            Some(None) => true,
+            Some(Some(bound)) => auth
+                .generation
+                .as_deref()
+                .is_none_or(|generation| generation == bound),
+        }
+    }
+
+    /// The generation the latch is bound to: outer `None`
+    /// is unlatched, inner `None` is a rejection with no
+    /// recorded generation. The breaker sync reads this so
+    /// a rotation before the sync is not charged with the
+    /// old rejection.
+    pub fn latched_generation(&self) -> Option<Option<String>> {
+        self.auth().latched.clone()
     }
 }
 
@@ -948,23 +1032,10 @@ pub struct BrokerHandle {
 impl BrokerHandle {
     /// Stop serving and remove the socket file. Idempotent.
     /// An operation already executing runs to completion;
-    /// `stop_and_quiesce` waits for it.
+    /// the run-id `abandon` is the one quiescing interface.
     pub fn stop(&self) {
         self.serving.request_stop();
         remove_own_socket(&self.socket_path, self.socket_id);
-    }
-
-    /// Stop serving, remove the socket, and wait bounded for
-    /// an in-flight operation: true when no operation is
-    /// executing, so the caller may clear the run's record
-    /// without a mutation landing beside the clear.
-    pub fn stop_and_quiesce(&self, timeout: Duration) -> bool {
-        self.stop();
-        self.serving.quiesce(timeout)
-    }
-
-    pub fn in_flight(&self) -> usize {
-        self.serving.in_flight.load(Ordering::SeqCst)
     }
 }
 
@@ -1125,6 +1196,80 @@ pub(crate) fn serve_test_broker(dir: &Path, run_id: &str) -> (BrokerHandle, Path
     .unwrap();
     register(run_id, &handle);
     (handle, dir.join(BROKER_SOCKET_FILE), "token-1")
+}
+
+/// Serve and register a test broker whose operation blocks
+/// until released: the fixture for pins that a busy broker
+/// defers a clear instead of aborting the loop around it.
+/// Returns the handle, socket, token, and the started /
+/// release flags.
+#[cfg(test)]
+pub(crate) fn serve_slow_test_broker(
+    dir: &Path,
+    run_id: &str,
+) -> (
+    BrokerHandle,
+    PathBuf,
+    &'static str,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+) {
+    struct SlowOps {
+        started: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+    impl BrokerOps for SlowOps {
+        fn execute(
+            &mut self,
+            _scope: &BrokerScope,
+            op: &BrokerOp,
+        ) -> Result<serde_json::Value, String> {
+            self.started.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(serde_json::json!({"op": op.name()}))
+        }
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    let scope = BrokerScope {
+        run_id: run_id.to_string(),
+        package: "foo".to_string(),
+        arm: BrokerArm::Factory,
+        devel_project: Some("devel:languages:python".to_string()),
+        devel_package: Some("foo".to_string()),
+        branch_project: "home:me:branches:foo-2.0".to_string(),
+        branch_package: "foo".to_string(),
+        gitea_fork: None,
+        release_project: None,
+        instance_alias: "default".to_string(),
+        instance_alias_configured: false,
+        instance_is_default: true,
+        obs_url: "https://api.opensuse.org".to_string(),
+        mode: Some(crate::live_gate::LiveGate::Live),
+    };
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let handle = serve(
+        dir,
+        scope,
+        "token-1".to_string(),
+        Duration::from_secs(60),
+        Box::new(SlowOps {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        }),
+    )
+    .unwrap();
+    register(run_id, &handle);
+    (
+        handle,
+        dir.join(BROKER_SOCKET_FILE),
+        "token-1",
+        started,
+        release,
+    )
 }
 
 /// Bind and serve one run's broker in the workdir with an
@@ -2174,6 +2319,10 @@ impl BrokerOps for GeectlBrokerOps {
                     .to_string(),
             );
         }
+        // Capture the generation before presenting: a
+        // rotation landing during the operation must not
+        // inherit this operation's rejection.
+        let generation = self.state.credential_generation();
         let auth_failed = std::cell::Cell::new(false);
         let result = self.execute_inner(scope, op, &auth_failed);
         if auth_failed.get() {
@@ -2181,7 +2330,7 @@ impl BrokerOps for GeectlBrokerOps {
             // Process-global: every other running broker
             // refuses locally from here, and the daemon
             // breaker reads the same latch.
-            self.state.trip_auth_latch();
+            self.state.trip_auth_latch_for(generation.as_deref());
         }
         result
     }

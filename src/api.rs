@@ -887,7 +887,11 @@ pub(crate) struct ConfigCache {
     /// keeps the same ratchet.
     mode_boundary: SharedModeBoundary,
     /// The daemon-shared broker state the ratcheted gate
-    /// publishes to on every reload check.
+    /// tightens on every reload check: publication is
+    /// tighten-only, so an unchanged-config request never
+    /// erases a stricter gate the daemon cycle forced (a
+    /// held dry flip's kill switch beside a dry-run
+    /// boundary); cycle resets belong to the daemon.
     broker_state: Arc<crate::worker_broker::BrokerState>,
 }
 
@@ -916,6 +920,19 @@ impl ConfigCache {
         }
     }
 
+    /// Reset the reload cache after a scope apply replaced
+    /// the config file: the replaced file reloads, but the
+    /// shared mode boundary and the daemon-shared broker
+    /// state both survive — a fresh broker state would
+    /// publish later safe flips to an isolated instance no
+    /// broker reads.
+    pub(crate) fn reset_for_scope_apply(&mut self) {
+        *self = ConfigCache::with_boundary_and_state(
+            self.mode_boundary.clone(),
+            Arc::clone(&self.broker_state),
+        );
+    }
+
     /// The recorded config-load error, if the last load failed.
     pub(crate) fn config_error(&self) -> Option<&str> {
         self.config_error.as_deref()
@@ -933,7 +950,7 @@ impl ConfigCache {
             self.gate.note_unchanged();
             self.config_error = None;
             self.mode_boundary.enforce(config);
-            self.broker_state.set_gate(self.mode_boundary.gate());
+            self.broker_state.tighten_gate(self.mode_boundary.gate());
             return;
         }
         match load_config(path) {
@@ -942,7 +959,7 @@ impl ConfigCache {
                 // Publish the ratcheted gate: a safe flip
                 // observed here binds running brokers now,
                 // not at the daemon's next reload.
-                self.broker_state.set_gate(self.mode_boundary.gate());
+                self.broker_state.tighten_gate(self.mode_boundary.gate());
                 *config = reloaded;
                 self.gate.note_success(stamp);
                 self.config_error = None;
@@ -952,7 +969,7 @@ impl ConfigCache {
                 // the boundary the daemon may have ratcheted
                 // since it loaded.
                 self.mode_boundary.enforce(config);
-                self.broker_state.set_gate(self.mode_boundary.gate());
+                self.broker_state.tighten_gate(self.mode_boundary.gate());
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
                     audit_log_background(format!(
@@ -6692,10 +6709,10 @@ fn handle_connection(
             // while the request slot is armed; no second
             // success line here.
             if replaced {
-                // The cache resets so the replaced file reloads,
-                // but the shared mode boundary is the process
-                // ratchet and survives the reset.
-                *config_cache = ConfigCache::with_boundary(config_cache.mode_boundary.clone());
+                // The cache resets so the replaced file
+                // reloads; the shared boundary and broker
+                // state survive the reset.
+                config_cache.reset_for_scope_apply();
                 config_cache.reload_if_stale(&state.config_path, config);
             }
             Some(response)
@@ -17452,6 +17469,85 @@ mod tests {
         assert!(!config.review_request_changes_stage);
         assert!(!config.review_accept_stage);
         assert!(!config.review_follow_up_stage);
+    }
+
+    #[test]
+    fn api_reload_tightens_the_broker_gate_never_loosens_it() {
+        // A held dry flip forces the kill switch locally in
+        // the daemon cycle while the boundary still says
+        // dry-run: an unchanged-config API request must not
+        // erase the stricter cycle decision, and a boundary
+        // ratchet to kill still tightens through the API.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "dry_run: true\n").unwrap();
+        let startup = Config {
+            dry_run: true,
+            report_only: false,
+            kill_switch: false,
+            testing: false,
+            ..Config::default()
+        };
+        let boundary = SharedModeBoundary::new(&startup, None, None);
+        let state = Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::KillSwitch,
+        ));
+        let mut cache = ConfigCache::with_boundary_and_state(boundary.clone(), Arc::clone(&state));
+        let mut config = startup.clone();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::KillSwitch);
+        // Unchanged file, second request: still kill.
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::KillSwitch);
+        // The boundary ratchets to kill; a live broker gate
+        // tightens through the next API reload.
+        let mut daemon_reloaded = Config {
+            kill_switch: true,
+            ..startup.clone()
+        };
+        boundary.clamp_reload(&mut daemon_reloaded);
+        state.set_gate(crate::live_gate::LiveGate::Live);
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::KillSwitch);
+    }
+
+    #[test]
+    fn scope_apply_reset_preserves_the_shared_broker_state() {
+        // After a scope apply the cache resets, but later
+        // API reloads still publish to the daemon-shared
+        // broker state: a safe flip observed after the apply
+        // binds the brokers the daemon holds.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "dry_run: false\nreport_only: false\nkill_switch: false\ntesting: false\n",
+        )
+        .unwrap();
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            kill_switch: false,
+            testing: false,
+            ..Config::default()
+        };
+        let boundary = SharedModeBoundary::new(&live, None, None);
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut cache = ConfigCache::with_boundary_and_state(boundary.clone(), Arc::clone(&state));
+        let mut config = live.clone();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::Live);
+        cache.reset_for_scope_apply();
+        // The replaced file now says kill: the reload after
+        // the reset tightens the same shared state.
+        std::fs::write(&path, "kill_switch: true\n").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .unwrap();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert!(config.kill_switch);
+        assert_eq!(state.gate(), crate::live_gate::LiveGate::KillSwitch);
     }
 
     #[test]

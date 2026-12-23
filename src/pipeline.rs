@@ -1289,7 +1289,7 @@ fn collect_runs(
                 ),
                 handoff: None,
             };
-            route_and_clear_spawn(
+            cleared_any |= route_and_clear_spawn(
                 queue,
                 &router,
                 observer,
@@ -1301,7 +1301,6 @@ fn collect_runs(
                 worker.metrics(),
             )
             .map_err(|e| format!("cancel: {}: escalation failed: {e}", entry.package))?;
-            cleared_any = true;
             continue;
         }
         // Worker::collect resolves the filing plan on the forge. Keep the spawn and
@@ -1497,7 +1496,7 @@ fn collect_runs(
             crate::worker_log::stopped(&spawn.run_id);
         }
         if let Some(reason) = crash_reason {
-            route_crash_handoff(
+            cleared_any |= route_crash_handoff(
                 queue,
                 &router,
                 observer,
@@ -1508,7 +1507,6 @@ fn collect_runs(
                 dry_run,
                 worker.metrics(),
             )?;
-            cleared_any = true;
             continue;
         }
         // Completion path: the container finished (or `--rm`
@@ -1520,7 +1518,7 @@ fn collect_runs(
             Ok(completion) => match completion.validate_for(spawn, entry) {
                 Ok(()) => completion,
                 Err(e) => {
-                    route_crash_handoff(
+                    cleared_any |= route_crash_handoff(
                         queue,
                         &router,
                         observer,
@@ -1531,12 +1529,11 @@ fn collect_runs(
                         dry_run,
                         worker.metrics(),
                     )?;
-                    cleared_any = true;
                     continue;
                 }
             },
             Err(e) => {
-                route_crash_handoff(
+                cleared_any |= route_crash_handoff(
                     queue,
                     &router,
                     observer,
@@ -1547,7 +1544,6 @@ fn collect_runs(
                     dry_run,
                     worker.metrics(),
                 )?;
-                cleared_any = true;
                 continue;
             }
         };
@@ -1649,7 +1645,7 @@ fn escalate_revoked_finished_run(
     let completion = match MuseCompletion::read_from_opt(workdir) {
         Ok(completion) => completion,
         Err(e) => {
-            route_crash_handoff(
+            return route_crash_handoff(
                 queue,
                 router,
                 observer,
@@ -1659,8 +1655,7 @@ fn escalate_revoked_finished_run(
                 &format!("completion file unreadable: {e}"),
                 dry_run,
                 metrics,
-            )?;
-            return Ok(true);
+            );
         }
     };
     let Some(completion) = completion else {
@@ -1675,7 +1670,7 @@ fn escalate_revoked_finished_run(
         return Ok(false);
     };
     if let Err(e) = validate_collected_handover_completion(&completion, spawn, entry) {
-        route_crash_handoff(
+        return route_crash_handoff(
             queue,
             router,
             observer,
@@ -1685,8 +1680,7 @@ fn escalate_revoked_finished_run(
             &format!("completion file invalid: {e}"),
             dry_run,
             metrics,
-        )?;
-        return Ok(true);
+        );
     }
     eprintln!(
         "collect: {}: handover revoked but the run finished; the watcher never attested the pair, so the verdict cannot be filed — escalating for triage",
@@ -1870,7 +1864,7 @@ fn collect_handover_entry(
             return Ok(false);
         }
         Err(HandoverReadError::Other(e)) => {
-            route_crash_handoff(
+            return route_crash_handoff(
                 queue,
                 router,
                 observer,
@@ -1880,8 +1874,7 @@ fn collect_handover_entry(
                 &format!("handover file unreadable: {e}"),
                 dry_run,
                 worker.metrics(),
-            )?;
-            return Ok(true);
+            );
         }
     };
     // A run-id mismatch is permanent corruption (per-run UUID
@@ -1890,7 +1883,7 @@ fn collect_handover_entry(
     // it. Log both ids and crash with the stable unknown, so
     // the per-fingerprint respawn cap can trip.
     if handover.run_id != spawn.run_id {
-        route_crash_handoff(
+        return route_crash_handoff(
             queue,
             router,
             observer,
@@ -1903,13 +1896,12 @@ fn collect_handover_entry(
             ),
             dry_run,
             worker.metrics(),
-        )?;
-        return Ok(true);
+        );
     }
     // A failed handover is the watcher's terminal stop without a
     // completion file: the crash path, per the design.
     if handover.state == HANDOVER_STATE_FAILED {
-        route_crash_handoff(
+        return route_crash_handoff(
             queue,
             router,
             observer,
@@ -1919,8 +1911,7 @@ fn collect_handover_entry(
             "handover state is failed: the watcher reported a terminal stop without a completion file",
             dry_run,
             worker.metrics(),
-        )?;
-        return Ok(true);
+        );
     }
     // `collected` is the daemon's own mark: the outcome was
     // already routed, so it is never collected twice. The park
@@ -2031,7 +2022,7 @@ fn collect_handover_entry(
                 handover = fresh
             }
             Ok(fresh) if fresh.run_id != spawn.run_id => {
-                route_crash_handoff(
+                return route_crash_handoff(
                     queue,
                     router,
                     observer,
@@ -2044,11 +2035,10 @@ fn collect_handover_entry(
                     ),
                     dry_run,
                     worker.metrics(),
-                )?;
-                return Ok(true);
+                );
             }
             Ok(fresh) if fresh.state == HANDOVER_STATE_FAILED => {
-                route_crash_handoff(
+                return route_crash_handoff(
                     queue,
                     router,
                     observer,
@@ -2058,11 +2048,10 @@ fn collect_handover_entry(
                     "handover state is failed: the watcher reported a terminal stop without a completion file",
                     dry_run,
                     worker.metrics(),
-                )?;
-                return Ok(true);
+                );
             }
             Err(HandoverReadError::Other(e)) => {
-                route_crash_handoff(
+                return route_crash_handoff(
                     queue,
                     router,
                     observer,
@@ -2072,8 +2061,7 @@ fn collect_handover_entry(
                     &format!("handover file unreadable: {e}"),
                     dry_run,
                     worker.metrics(),
-                )?;
-                return Ok(true);
+                );
             }
             _ => {
                 return escalate_revoked_finished_run(
@@ -2102,7 +2090,7 @@ fn collect_handover_entry(
     let completion = match MuseCompletion::read_from_opt(workdir) {
         Ok(completion) => completion,
         Err(e) => {
-            route_crash_handoff(
+            return route_crash_handoff(
                 queue,
                 router,
                 observer,
@@ -2112,8 +2100,7 @@ fn collect_handover_entry(
                 &format!("completion file unreadable: {e}"),
                 dry_run,
                 worker.metrics(),
-            )?;
-            return Ok(true);
+            );
         }
     };
     let Some(completion) = completion else {
@@ -2122,7 +2109,7 @@ fn collect_handover_entry(
         // instead of parking a run the watcher already attested
         // as finished.
         if handover.state == HANDOVER_STATE_COMPLETED {
-            route_crash_handoff(
+            return route_crash_handoff(
                 queue,
                 router,
                 observer,
@@ -2132,8 +2119,7 @@ fn collect_handover_entry(
                 "handover state is completed but the completion file is missing",
                 dry_run,
                 worker.metrics(),
-            )?;
-            return Ok(true);
+            );
         }
         let stale = entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now));
         // An unparsable started_at cannot prove the run fresh:
@@ -2182,7 +2168,7 @@ fn collect_handover_entry(
             AgentBackend::External => "external",
             other => other.as_str(),
         };
-        route_crash_handoff(
+        return route_crash_handoff(
             queue,
             router,
             observer,
@@ -2192,15 +2178,14 @@ fn collect_handover_entry(
             &format!("{backend_name} worker still running: {why}"),
             dry_run,
             worker.metrics(),
-        )?;
-        return Ok(true);
+        );
     };
     // A present completion validates against the spawn and the
     // entry (shapes, timestamps, null tokens/model): a worker
     // that died without attesting takes the crash path, like the
     // opencode invalid completion.
     if let Err(e) = validate_collected_handover_completion(&completion, spawn, entry) {
-        route_crash_handoff(
+        return route_crash_handoff(
             queue,
             router,
             observer,
@@ -2210,8 +2195,7 @@ fn collect_handover_entry(
             &format!("completion file invalid: {e}"),
             dry_run,
             worker.metrics(),
-        )?;
-        return Ok(true);
+        );
     }
     // The verdict sidecar: a present but malformed sidecar fails
     // the read and the run takes the crash path — it escalates
@@ -2245,7 +2229,7 @@ fn collect_handover_entry(
                     worker.metrics(),
                 );
             }
-            route_crash_handoff(
+            return route_crash_handoff(
                 queue,
                 router,
                 observer,
@@ -2255,8 +2239,7 @@ fn collect_handover_entry(
                 &reason,
                 dry_run,
                 worker.metrics(),
-            )?;
-            return Ok(true);
+            );
         }
     };
     // The sidecar is only trusted once the watcher attested the
@@ -2885,7 +2868,7 @@ fn route_collected_outcome(
             rpmcrab_metrics: completion.and_then(|c| c.rpmcrab_metrics.clone()),
         });
     }
-    route_and_clear_spawn(
+    let routed = route_and_clear_spawn(
         queue,
         router,
         observer,
@@ -2909,6 +2892,17 @@ fn route_collected_outcome(
         }
         format!("collect: {}: routing failed: {e}", entry.package)
     })?;
+    if !routed {
+        // Broker-busy deferral: the spawn stands, so the
+        // staged journal/mark for this routing unwinds and
+        // the next cycle re-collects the entry whole.
+        if journal {
+            queue.pending_collection = None;
+        } else if staged_mark {
+            queue.pending_marks.truncate(marks_before);
+        }
+        return Ok(false);
+    }
     if journal {
         finish_pending_collection(queue, observer, dry_run, metrics)?;
         return Ok(true);
@@ -3023,7 +3017,7 @@ fn route_and_clear_spawn(
     report: &mut DispatchReport,
     dry_run: &DryRun,
     metrics: Option<&Metrics>,
-) -> Result<(), QueueError> {
+) -> Result<bool, QueueError> {
     if dry_run.live() {
         crate::obs_build::finish(queue, entry, crate::queue::now_unix());
     }
@@ -3041,7 +3035,21 @@ fn route_and_clear_spawn(
             }
             live
         });
-    let taken = queue.take_spawn_for_route(&entry.package, &entry.instance, dry_run)?;
+    let taken = match queue.take_spawn_for_route(&entry.package, &entry.instance, dry_run)? {
+        crate::queue::SpawnTake::Taken(spawn, revoked_at) => Some((*spawn, revoked_at)),
+        crate::queue::SpawnTake::Absent => None,
+        // A broker operation is still in flight past the
+        // quiesce bound: the spawn stands, routing defers
+        // to the next cycle, and the collect loop routes
+        // the remaining entries instead of aborting.
+        crate::queue::SpawnTake::BrokerBusy(run_id) => {
+            eprintln!(
+                "collect: {}: broker operation for run {run_id} still in flight; routing deferred, spawn stands",
+                entry.package
+            );
+            return Ok(false);
+        }
+    };
     // The baseline is the post-clear state: the clear itself
     // takes the spawn and the revocation timestamp, so a
     // pre-clear snapshot would read the clear as a mutation.
@@ -3085,7 +3093,7 @@ fn route_and_clear_spawn(
                     entry.package
                 );
             }
-            return result;
+            return result.map(|()| true);
         }
     }
     if let Some((spawn, _)) = taken {
@@ -3095,7 +3103,7 @@ fn route_and_clear_spawn(
         }
         queue.cleanup_spawn_target(&spawn, dry_run);
     }
-    result
+    result.map(|()| true)
 }
 
 /// The crash path: synthesise the `Stuck` handoff for a run that
@@ -3118,7 +3126,7 @@ fn route_crash_handoff(
     reason: &str,
     dry_run: &DryRun,
     metrics: Option<&Metrics>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     route_and_clear_spawn(
         queue,
         router,
@@ -3130,8 +3138,7 @@ fn route_crash_handoff(
         dry_run,
         metrics,
     )
-    .map_err(|e| format!("collect: {}: crash routing failed: {e}", entry.package))?;
-    Ok(())
+    .map_err(|e| format!("collect: {}: crash routing failed: {e}", entry.package))
 }
 
 fn crash_outcome(entry: &QueueEntry, workdir: &str, reason: &str) -> WorkerOutcome {
@@ -3975,6 +3982,33 @@ pub fn run_pipeline_once(
     )
 }
 
+/// The acting clone for review stages: a safe flip binds
+/// through report-only, and readiness, timers and execution
+/// all judge this one effective config.
+fn acting_config<'a>(config: &'a Config, flipped_safe: bool) -> std::borrow::Cow<'a, Config> {
+    if flipped_safe {
+        let mut flipped = config.clone();
+        flipped.report_only = true;
+        std::borrow::Cow::Owned(flipped)
+    } else {
+        std::borrow::Cow::Borrowed(config)
+    }
+}
+
+/// The drain clone for collect/dispatch/filing boundaries:
+/// a safe flip binds through the kill switch, so in-flight
+/// runs park into the hold and recorded filings drain-hold,
+/// never the stale live snapshot.
+fn drain_config<'a>(config: &'a Config, flipped_safe: bool) -> std::borrow::Cow<'a, Config> {
+    if flipped_safe {
+        let mut flipped = config.clone();
+        flipped.kill_switch = true;
+        std::borrow::Cow::Owned(flipped)
+    } else {
+        std::borrow::Cow::Borrowed(config)
+    }
+}
+
 /// `run_pipeline_once` sharing the daemon's broker state: a
 /// safe flip the API or daemon reload publishes mid-cycle
 /// binds the review acting stages, the dispatcher and the
@@ -4025,15 +4059,6 @@ pub fn run_pipeline_once_with_state(
             broker_state.gate(),
         )
     };
-    fn acting_config<'a>(config: &'a Config, flipped_safe: bool) -> std::borrow::Cow<'a, Config> {
-        if flipped_safe {
-            let mut flipped = config.clone();
-            flipped.report_only = true;
-            std::borrow::Cow::Owned(flipped)
-        } else {
-            std::borrow::Cow::Borrowed(config)
-        }
-    }
     // The Gitea client for the maintenance Gitea arm is built
     // here, before the maintained resolution and discovery: the
     // maintained scope reads `_maintainership.json` through it,
@@ -4700,12 +4725,18 @@ pub fn run_pipeline_once_with_state(
     // report folds into the dispatch report after dispatch,
     // below.
     let collect_report = if dry_run.live() {
+        // A safe flip between handover dispatch and collect
+        // binds collect too: the drain clone parks a running
+        // worker into the hold instead of reaching
+        // `kill_force` under the stale live snapshot, and a
+        // drain collect failure stays non-fatal below.
+        let collect_config = drain_config(config, flipped_safe(config));
         let collect_result = {
             let _collect_timer = metrics.timer(STAGE_COLLECT);
             collect_finished_runs(
                 &mut *queue,
                 &mut observer,
-                config,
+                collect_config.as_ref(),
                 dry_run,
                 testing.enabled(),
                 &collect_worker,
@@ -4716,8 +4747,12 @@ pub fn run_pipeline_once_with_state(
         let collect = match collect_result {
             Ok(collect) => collect,
             Err(e)
-                if crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled())
-                    .drains() =>
+                if crate::live_gate::LiveGate::resolve(
+                    collect_config.as_ref(),
+                    dry_run,
+                    testing.enabled(),
+                )
+                .drains() =>
             {
                 // A drain collect failure must not take the
                 // report-only feed / paused cycle down.
@@ -4849,16 +4884,21 @@ pub fn run_pipeline_once_with_state(
     // it acts, `dry_run` gates whether it writes, and
     // `report_only` stops it from posting at all. A failure is
     // logged loudly and the run continues.
-    if (config.report_only || flipped_safe(config)) && config.review_comment_stage {
+    // One effective config per stage: readiness, the timer
+    // and execution judge the same flipped snapshot, so a
+    // suppressed stage records no near-zero observation.
+    let stage_config = acting_config(config, flipped_safe(config));
+    if stage_config.report_only && stage_config.review_comment_stage {
         eprintln!("review queue: comment stage skipped: report_only suppresses reviewer writes");
     }
     // The timer exists only when the stage is ready: a suppressed
     // stage records nothing, not a near-zero observation.
-    let comment_timer = crate::review_queue::review_stage_ready(config, ReviewStage::Comment)
-        .unwrap_or(false)
-        .then(|| metrics.timer(STAGE_REVIEW_COMMENT));
+    let comment_timer =
+        crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::Comment)
+            .unwrap_or(false)
+            .then(|| metrics.timer(STAGE_REVIEW_COMMENT));
     match post_comments(
-        acting_config(config, flipped_safe(config)).as_ref(),
+        stage_config.as_ref(),
         &own_filings,
         geectl_http,
         &mut *queue,
@@ -4926,20 +4966,21 @@ pub fn run_pipeline_once_with_state(
     // in `request_changes` below instead of logging a skip it
     // never took. The comment stage needs no such gate: its
     // readiness can never Err (`earlier_on` is hardcoded true).
-    if (config.report_only || flipped_safe(config))
-        && config.review_request_changes_stage
-        && review_stage_ready(config, ReviewStage::RequestChanges).is_ok()
+    let stage_config = acting_config(config, flipped_safe(config));
+    if stage_config.report_only
+        && stage_config.review_request_changes_stage
+        && review_stage_ready(stage_config.as_ref(), ReviewStage::RequestChanges).is_ok()
     {
         eprintln!(
             "review queue: request-changes stage skipped: report_only suppresses reviewer writes"
         );
     }
     let request_changes_timer =
-        crate::review_queue::review_stage_ready(config, ReviewStage::RequestChanges)
+        crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::RequestChanges)
             .unwrap_or(false)
             .then(|| metrics.timer(STAGE_REVIEW_REQUEST_CHANGES));
     match request_changes(
-        acting_config(config, flipped_safe(config)).as_ref(),
+        stage_config.as_ref(),
         &own_filings,
         geectl_http,
         &mut *queue,
@@ -5006,9 +5047,10 @@ pub fn run_pipeline_once_with_state(
     // `report_only` check, so a misordered stage errors in
     // `act_accept_trivial` below instead of logging a skip it
     // never took.
-    if (config.report_only || flipped_safe(config))
-        && config.review_accept_stage
-        && review_stage_ready(config, ReviewStage::Accept).is_ok()
+    let stage_config = acting_config(config, flipped_safe(config));
+    if stage_config.report_only
+        && stage_config.review_accept_stage
+        && review_stage_ready(stage_config.as_ref(), ReviewStage::Accept).is_ok()
     {
         eprintln!("review queue: accept stage skipped: report_only suppresses reviewer writes");
     }
@@ -5028,18 +5070,18 @@ pub fn run_pipeline_once_with_state(
     let testing_gate =
         crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()).is_testing();
     let accept_suppressed_testing =
-        testing_gate && matches!(review_stage_ready(config, ReviewStage::Accept), Ok(true));
+        testing_gate && matches!(review_stage_ready(stage_config.as_ref(), ReviewStage::Accept), Ok(true));
     if accept_suppressed_testing {
         eprintln!("review queue: accept stage skipped: testing suppresses accept");
     }
     let trivial_timer = (!accept_suppressed_testing
-        && crate::review_queue::review_stage_ready(config, ReviewStage::Accept).unwrap_or(false))
+        && crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::Accept).unwrap_or(false))
     .then(|| metrics.timer(STAGE_REVIEW_TRIVIAL));
     match if accept_suppressed_testing {
         Ok(crate::review_queue::AcceptReport::default())
     } else {
         act_accept_trivial(
-            acting_config(config, flipped_safe(config)).as_ref(),
+            stage_config.as_ref(),
             &own_filings,
             geectl_http,
             &mut *queue,
@@ -5105,9 +5147,10 @@ pub fn run_pipeline_once_with_state(
     // ordering check runs before the `report_only` check, so a
     // misordered stage errors in `act_follow_up` below instead
     // of logging a skip it never took.
-    if (config.report_only || flipped_safe(config))
-        && config.review_follow_up_stage
-        && review_stage_ready(config, ReviewStage::FollowUp).is_ok()
+    let stage_config = acting_config(config, flipped_safe(config));
+    if stage_config.report_only
+        && stage_config.review_follow_up_stage
+        && review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp).is_ok()
     {
         eprintln!("review queue: follow-up stage skipped: report_only suppresses reviewer writes");
     }
@@ -5124,18 +5167,18 @@ pub fn run_pipeline_once_with_state(
     // testing. The read-only reconcile pass after it still
     // runs.
     let follow_up_suppressed_testing =
-        testing_gate && matches!(review_stage_ready(config, ReviewStage::FollowUp), Ok(true));
+        testing_gate && matches!(review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp), Ok(true));
     if follow_up_suppressed_testing {
         eprintln!("review queue: follow-up stage skipped: testing suppresses follow-up");
     }
     let followup_timer = (!follow_up_suppressed_testing
-        && crate::review_queue::review_stage_ready(config, ReviewStage::FollowUp).unwrap_or(false))
+        && crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp).unwrap_or(false))
     .then(|| metrics.timer(STAGE_REVIEW_FOLLOWUP));
     match if follow_up_suppressed_testing {
         Ok(crate::review_queue::FollowUpReport::default())
     } else {
         act_follow_up(
-            acting_config(config, flipped_safe(config)).as_ref(),
+            stage_config.as_ref(),
             &own_filings,
             geectl_http,
             &mut *queue,
@@ -5194,17 +5237,19 @@ pub fn run_pipeline_once_with_state(
     // waiting on a human, and a provably absent write requeues.
     // The pass only reads; it writes nothing to the forge. A
     // failure is logged loudly and the run continues.
-    if (config.report_only || flipped_safe(config))
-        && config.review_follow_up_stage
-        && review_stage_ready(config, ReviewStage::FollowUp).is_ok()
+    let stage_config = acting_config(config, flipped_safe(config));
+    if stage_config.report_only
+        && stage_config.review_follow_up_stage
+        && review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp).is_ok()
     {
         eprintln!("review queue: reconcile stage skipped: report_only suppresses reviewer writes");
     }
-    let reconcile_timer = crate::review_queue::review_stage_ready(config, ReviewStage::FollowUp)
-        .unwrap_or(false)
-        .then(|| metrics.timer(STAGE_RECONCILE));
+    let reconcile_timer =
+        crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp)
+            .unwrap_or(false)
+            .then(|| metrics.timer(STAGE_RECONCILE));
     match reconcile_parked(
-        acting_config(config, flipped_safe(config)).as_ref(),
+        stage_config.as_ref(),
         &own_filings,
         geectl_http,
         &mut *queue,
@@ -5289,9 +5334,7 @@ pub fn run_pipeline_once_with_state(
             "mode flipped safe mid-cycle ({}): dispatch and filing held this cycle",
             broker_state.gate().as_str()
         );
-        let mut flipped = config.clone();
-        flipped.kill_switch = true;
-        dispatch_config = flipped;
+        dispatch_config = drain_config(config, true).into_owned();
         &dispatch_config
     } else {
         if flipped_testing(config) {
@@ -5408,9 +5451,7 @@ pub fn run_pipeline_once_with_state(
             "mode flipped safe mid-cycle ({}): filing held this cycle",
             broker_state.gate().as_str()
         );
-        let mut flipped = config.clone();
-        flipped.kill_switch = true;
-        submitter_config = flipped;
+        submitter_config = drain_config(config, true).into_owned();
         &submitter_config
     } else {
         if flipped_testing(config) {
@@ -25106,6 +25147,110 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn collect_busy_broker_defers_one_entry_and_routes_the_next() {
+        // A broker operation still in flight past the
+        // quiesce bound defers its entry: the spawn stands
+        // and collect routes the second ready entry instead
+        // of aborting the cycle on a collect error. The busy
+        // entry is a failed handover run, so collect reaches
+        // route_and_clear_spawn / take_spawn_for_route (the
+        // container path parks on abandon before routing and
+        // would not pin the deferral).
+        let dir = test_dir("busy-broker");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let busy_run = "busy-collect-run-1";
+        let handover_dir = dir.join("handover");
+        std::fs::create_dir_all(&handover_dir).unwrap();
+        let handover_path = write_muse_handover(&handover_dir, busy_run);
+        let mut handover = read_muse_handover(&handover_path);
+        handover.state = HANDOVER_STATE_FAILED.to_string();
+        std::fs::write(
+            &handover_path,
+            serde_json::to_string_pretty(&handover).unwrap(),
+        )
+        .unwrap();
+        let mut foo = leap_entry();
+        foo.lock = Some(ItemLock::new("worker", now_unix()));
+        foo.spawn_record = Some(SpawnRecord::new_muse(
+            busy_run,
+            &handover_path.to_string_lossy(),
+            workdir.to_str().unwrap(),
+        ));
+        queue.add(foo, DedupChecks::none(), &dry).expect("add foo");
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        let bar_workdir = dir.join("run-2");
+        std::fs::create_dir_all(&bar_workdir).unwrap();
+        let mut bar = QueueEntry::new(
+            "bar",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        bar.lock = Some(ItemLock::new("worker", now_unix()));
+        bar.spawn_record = Some(SpawnRecord::new(
+            "busy-collect-run-2",
+            "c2",
+            "c2",
+            bar_workdir.to_str().unwrap(),
+        ));
+        queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+        queue.set_status("bar", "in_progress", &dry).unwrap();
+        // The broker socket path must fit SUN_LEN: a short
+        // tempdir, not the test dir under target/.
+        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let (handle, socket, token, started, release) =
+            crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
+        let caller = std::thread::spawn(move || {
+            crate::worker_broker::call_at(&socket, token, &crate::worker_broker::BrokerOp::Branch)
+        });
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            if caller.is_finished() {
+                panic!("slow broker caller finished early: {:?}", caller.join());
+            }
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "slow broker operation never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c2", ContainerState::Gone);
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .expect("busy broker must defer, not abort collect");
+        assert!(
+            queue.find("foo").unwrap().spawn_record.is_some(),
+            "busy entry spawn stands"
+        );
+        assert!(
+            queue.find("bar").unwrap().spawn_record.is_none(),
+            "second ready entry routed: {report:?}"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(caller.join().unwrap().is_ok());
+        assert!(crate::worker_broker::abandon(busy_run));
+        handle.stop();
+        let _ = workdir;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collect_parks_mixed_union_identity_instead_of_clearing_beside_it() {
         // Collect resolves exactly one identity — the handover
         // file or the recorded container — so a union carrying
@@ -25563,6 +25708,90 @@ pub(crate) mod tests {
                 );
             }
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn collect_safe_flip_between_handover_and_collect_parks_running_worker() {
+        // The cycle snapshot is live; the shared gate flips
+        // to kill/report/dry after handover dispatch, before
+        // collect. Collect judges the drain clone, so the
+        // running worker parks instead of reaching
+        // `kill_force` under the stale snapshot.
+        for gate in [
+            crate::live_gate::LiveGate::KillSwitch,
+            crate::live_gate::LiveGate::ReportOnly,
+            crate::live_gate::LiveGate::DryRun,
+        ] {
+            let (dir, mut queue, dry, _workdir) = crashed_setup("collect-flip");
+            let gateway = leap_gateway();
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+            let inspector = FakeInspector::new();
+            inspector.state("c1", ContainerState::Running);
+            let config = Config {
+                report_only: false,
+                kill_switch: false,
+                ..test_config()
+            };
+            let snapshot = crate::live_gate::LiveGate::resolve(&config, &dry, false);
+            let collect_config = drain_config(
+                &config,
+                crate::live_gate::LiveGate::flipped_safe(snapshot, gate),
+            );
+            assert!(collect_config.kill_switch, "{gate:?}");
+            assert!(
+                crate::live_gate::LiveGate::resolve(collect_config.as_ref(), &dry, false).drains(),
+                "{gate:?}: collect error handling judges the drain decision"
+            );
+            collect_finished_runs(
+                &mut queue,
+                &mut None,
+                collect_config.as_ref(),
+                &dry,
+                false,
+                &worker,
+                &inspector,
+                now_unix() + 3600,
+            )
+            .unwrap();
+            assert!(
+                inspector.killed.borrow().is_empty() && inspector.forced.borrow().is_empty(),
+                "{gate:?}: flipped collect killed a running worker"
+            );
+            assert!(
+                queue.find("foo").unwrap().spawn_record.is_some(),
+                "{gate:?}: spawn kept parked"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Review-stage readiness judges the acting clone: a
+        // flipped stage is not ready, so no timer records.
+        let config = Config {
+            report_only: false,
+            review_comment_stage: true,
+            review_request_changes_stage: true,
+            review_accept_stage: true,
+            review_follow_up_stage: true,
+            ..test_config()
+        };
+        for stage in [
+            ReviewStage::Comment,
+            ReviewStage::RequestChanges,
+            ReviewStage::Accept,
+            ReviewStage::FollowUp,
+        ] {
+            assert!(
+                crate::review_queue::review_stage_ready(&config, stage).unwrap(),
+                "{stage:?} ready live"
+            );
+            assert!(
+                !crate::review_queue::review_stage_ready(
+                    acting_config(&config, true).as_ref(),
+                    stage
+                )
+                .unwrap(),
+                "{stage:?} ready under the flip"
+            );
         }
     }
 
