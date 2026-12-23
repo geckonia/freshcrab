@@ -44,7 +44,8 @@ use crate::sources::ForgeKind;
 use crate::target::Target;
 use crate::url::{HttpsBaseError, raw_authority, validate_https_base};
 use crate::validate::{
-    is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
+    generated_plain_name, is_email_like, is_owner_repo, is_prebuilt_binary_artifact,
+    is_project_key, listing_metadata, no_whitespace, trimmed_nonempty,
 };
 use geectl::obs_name::valid_obs_name;
 use noyalib::compat::serde_yaml;
@@ -1635,9 +1636,9 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             // the flat section machine never allowed, so this
             // section has its own depth rules instead of the flat
             // duplicate and list state below: package keys at 2
-            // spaces, override fields at 4, track fields at 6. A
-            // list never opens here; the shared value check below
-            // still runs for the field values.
+            // spaces, override fields at 4, track fields and
+            // `source_binaries_allow:` items at 6. The shared
+            // value check below still runs for the field values.
             let trimmed_value = value.trim();
             let indent = line.len() - line.trim_start().len();
             match indent {
@@ -1719,7 +1720,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 }
                 _ => {
                     return Err(ConfigError(format!(
-                        "line {lineno}: unexpected indentation in package_overrides (package keys at 2 spaces, fields at 4, track fields at 6)"
+                        "line {lineno}: unexpected indentation in package_overrides (package keys at 2 spaces, fields at 4, track fields and source_binaries_allow items at 6)"
                     )));
                 }
             }
@@ -1783,10 +1784,12 @@ fn is_null_scalar(value: &str) -> bool {
 }
 
 /// Whether `key` takes a list or a section value: the top-level
-/// list keys and the four sections, plus `prices:` inside the
-/// `observer:` section (`in_section`).
-fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
-    if in_section {
+/// list keys and the four sections, plus the indented list keys
+/// `prices:` (inside `observer:`) and `source_binaries_allow:`
+/// (inside a `package_overrides:` entry); `indented` says the
+/// key line is indented, not which section it sits in.
+fn is_list_or_section_key(key: &str, indented: bool) -> bool {
+    if indented {
         key == "prices" || key == "source_binaries_allow"
     } else {
         matches!(
@@ -2738,7 +2741,11 @@ fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<String, Confi
 /// silently exempting nothing (or everything): a name is
 /// non-empty, carries no path separator, newline, control
 /// character, or glob metacharacter, and no duplicate name
-/// loads. An empty list names no file and fails too.
+/// loads. An empty list names no file and fails too. A dead
+/// entry fails load as well: listing metadata the scan never
+/// judges, the service-generated `_service:<service>:<file>`
+/// form (the leg matches the plain name), and any name that
+/// is not a prebuilt binary artifact the scan judges.
 fn require_source_binaries_allow(
     package: &str,
     value: Option<&serde_yaml::Value>,
@@ -2773,6 +2780,25 @@ fn require_source_binaries_allow(
         {
             return Err(ConfigError(format!(
                 "package_overrides {package} source_binaries_allow: {name:?} is not an exact file name (no paths, globs, or surrounding whitespace)"
+            )));
+        }
+        if name.starts_with("_service:") {
+            let hint = match generated_plain_name(name) {
+                Some(plain) => format!("list the plain file name {plain:?} instead"),
+                None => "list the plain file name instead".to_string(),
+            };
+            return Err(ConfigError(format!(
+                "package_overrides {package} source_binaries_allow: {name:?} is the service-generated form; {hint}"
+            )));
+        }
+        if listing_metadata(name).is_some() {
+            return Err(ConfigError(format!(
+                "package_overrides {package} source_binaries_allow: {name:?} is listing metadata the source-binaries scan never judges; remove it"
+            )));
+        }
+        if !is_prebuilt_binary_artifact(name) {
+            return Err(ConfigError(format!(
+                "package_overrides {package} source_binaries_allow: {name:?} is not a prebuilt binary artifact name the source-binaries scan judges; it would exempt nothing"
             )));
         }
         if names.contains(name) {
@@ -7288,6 +7314,34 @@ mod tests {
         ] {
             assert!(load_config_text(text).is_err(), "{text:?} must fail load");
         }
+        // Dead entries fail load too: listing metadata the scan
+        // never judges, the service-generated form (the leg
+        // matches the plain name), and names that are not
+        // prebuilt binary artifacts at all exempt nothing.
+        for name in [
+            "_link",
+            "_aggregate",
+            "_service",
+            "_service:download_files:firmware.bin",
+            "_service:download_files:_link",
+            "foo.spec",
+            "foo-2.0.tar.gz",
+            "firmware.hex",
+            "notes.txt",
+        ] {
+            let text =
+                format!("package_overrides:\n  foo:\n    source_binaries_allow:\n      - {name}\n");
+            assert!(load_config_text(&text).is_err(), "{name:?} must fail load");
+        }
+        // The generated form points at the plain name to list.
+        let err = load_config_text(
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - _service:download_files:firmware.bin\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.0.contains("plain file name") && err.0.contains("firmware.bin"),
+            "{err}"
+        );
     }
 
     #[test]

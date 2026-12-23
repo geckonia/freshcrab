@@ -1041,8 +1041,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   contents are not listing evidence), except exact file names
   in the package's `source_binaries_allow:` override; a `_link`
   reads UNKNOWN (linked files are not in the plain listing),
-  `_aggregate` metadata is excluded like the other listing
-  legs and blocks nothing by itself, and a proven pass records
+  while an artifact beside the link still fails; `_aggregate`
+  metadata is excluded by plain name like the other listing
+  legs (committed or service-generated) and blocks nothing by
+  itself, while an aggregate-only listing reads UNKNOWN with
+  its own no-source-tree reason; and a proven pass records
   the stamp's RPM-check sub-record with proven provenance.
   `changes-guard` and `changes-entry` are gone too:
   they demanded the branch `.changes` entry match the plan's
