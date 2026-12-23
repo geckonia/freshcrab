@@ -1408,16 +1408,31 @@ never logged.
   from — redirect targets included, since the proxy judges
   each connection on its own host: a `github.com` tarball
   redirects to `codeload.github.com` and a release asset to
-  `objects.githubusercontent.com`, so a working GitHub
-  allowlist names those beside `github.com` itself (the
-  shipped `config.yaml` example does) — and nothing else
-  is reachable. Resolution and connect are bounded in
-  total (a hung resolver or a slow address cannot hold a
-  connection slot past its bound, the run deadline, or an
-  abandon). A tool that ignores the proxy environment has
-  no route out and fails; it never bypasses the proxy. Egress carries no OBS credential, and
-  authenticated OBS operations exist only through the
-  broker. The provider key and the scoped broker token are
+  `objects.githubusercontent.com` or
+  `release-assets.githubusercontent.com`, so a working
+  GitHub allowlist names those beside `github.com` itself
+  (the shipped `config.yaml` example does: its
+  `*.githubusercontent.com` wildcard covers both asset
+  hosts, while an exact-host list needs both named) — and
+  nothing else is reachable. Resolution is bounded in
+  total and an abandon releases a resolver wait promptly,
+  so a hung resolver cannot hold a connection slot past
+  its bound, the run deadline, or an abandon; resolver
+  threads are capped process-wide (256, covering the
+  default 3 runs × 64 connection slots plus headroom),
+  and past the cap resolution fails closed for every run
+  until threads return. Connect attempts share one total
+  budget capped by the run deadline; an attempt already in
+  flight when an abandon or the deadline lands is bounded
+  by the budget remaining when it started, so its slot
+  frees at that attempt's end, and no CONNECT 200,
+  forwarded head, or leftover bytes are delivered after
+  the abandon or deadline. A tool that ignores the proxy
+  environment has no route out and fails; it never
+  bypasses the proxy. Egress carries no OBS credential,
+  and authenticated OBS operations exist only through
+  the broker. The provider key and the scoped broker
+  token are
   the remaining readable secrets in the container: they can
   be sent only to allowlisted hosts, so listing a host is a
   trust decision about that host — and, for CONNECT, about

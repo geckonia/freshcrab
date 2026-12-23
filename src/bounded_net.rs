@@ -14,6 +14,13 @@
 //! a permanently hung resolver plus a caller churning retries
 //! cannot grow threads without bound — past the cap,
 //! resolution fails closed immediately instead of spawning.
+//! The cap is process-wide, so that refusal is cross-run: a
+//! hung resolver churned by one run can deny resolution to
+//! every other run in the daemon until its threads return
+//! (never, if getaddrinfo never returns). That denial is
+//! the accepted trade-off for bounding the thread leak; the
+//! cap is sized so healthy slow DNS at default concurrency
+//! never reaches it.
 //!
 //! Connect attempts likewise share one total budget: each
 //! attempt gets only the time left until the caller's
@@ -25,11 +32,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The most resolver threads (including abandoned ones still
-/// inside getaddrinfo) this process carries at once. Well
-/// above the egress proxy's 64 connection slots for one run,
-/// so normal concurrency never sees it; it exists to bound
-/// the lingering-thread leak when a resolver hangs forever.
-const MAX_RESOLVER_THREADS: usize = 128;
+/// inside getaddrinfo) this process carries at once. Sized
+/// for the whole daemon, not one run: default concurrency
+/// is 3 runs and each run's egress proxy holds up to 64
+/// connection slots (192 slots total), so 256 covers every
+/// slot resolving at once plus headroom for abandoned
+/// threads still lingering while their replacements start.
+/// Healthy slow DNS at default concurrency therefore never
+/// sees the cap. Above default concurrency, or when a hung
+/// resolver is churned across runs, the cap can still fill:
+/// past it, resolution fails closed for every run in the
+/// process until threads return — the cross-run denial
+/// trade-off for bounding the lingering-thread leak when a
+/// resolver hangs forever.
+const MAX_RESOLVER_THREADS: usize = 256;
+
+// The cap must cover the default multi-run slot total
+// above; a smaller cap refuses healthy slow DNS at default
+// concurrency.
+const _: () = assert!(MAX_RESOLVER_THREADS >= 3 * 64);
 
 /// How often a bounded wait re-checks the stop flag.
 const POLL: Duration = Duration::from_millis(100);
@@ -47,10 +68,10 @@ impl Drop for ResolverThreadGuard {
     }
 }
 
-fn claim_resolver_thread() -> Option<ResolverThreadGuard> {
+fn claim_resolver_thread(cap: usize) -> Option<ResolverThreadGuard> {
     let mut current = RESOLVER_THREADS.load(Ordering::SeqCst);
     loop {
-        if current >= MAX_RESOLVER_THREADS {
+        if current >= cap {
             return None;
         }
         match RESOLVER_THREADS.compare_exchange_weak(
@@ -81,10 +102,27 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
+    resolve_bounded_with_cap(what, deadline, stop, MAX_RESOLVER_THREADS, resolve)
+}
+
+/// `resolve_bounded` with the thread cap named by the
+/// caller, so the cap refusal is pinnable in tests without
+/// filling the process-global counter.
+fn resolve_bounded_with_cap<T, F>(
+    what: &str,
+    deadline: Instant,
+    stop: &AtomicBool,
+    cap: usize,
+    resolve: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
     if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
         return Err(format!("resolving {what} exceeded its time bound"));
     }
-    let Some(guard) = claim_resolver_thread() else {
+    let Some(guard) = claim_resolver_thread(cap) else {
         return Err(format!(
             "resolving {what} refused: too many resolver threads are already outstanding"
         ));
@@ -127,7 +165,11 @@ where
 /// starts once the budget is spent. A single attempt already
 /// in flight is bounded by the timeout it was given (the
 /// time left when it started), so the whole loop returns by
-/// the deadline even if the stop flag lands mid-attempt.
+/// the deadline even if the stop flag lands mid-attempt —
+/// but such an attempt can still succeed after the stop
+/// lands, so a caller that must not deliver after a stop
+/// re-checks its stop/deadline after this returns `Ok`,
+/// before writing anything.
 pub fn connect_bounded<F>(
     addrs: &[SocketAddr],
     deadline: Instant,
@@ -264,6 +306,69 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "loop took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn resolver_thread_cap_refusal_fails_closed_without_spawning() {
+        // A zero cap is always full, whatever the
+        // process-global counter holds under parallel tests:
+        // resolution refuses immediately and the resolver
+        // never runs.
+        let stop = AtomicBool::new(false);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran);
+        let answer: Result<Vec<SocketAddr>, String> = resolve_bounded_with_cap(
+            "capped.example.com",
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+            0,
+            move || {
+                ran_flag.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        );
+        let err = answer.unwrap_err();
+        assert!(
+            err.contains("too many resolver threads"),
+            "cap refusal must name the cap: {err}"
+        );
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a refused resolution must not spawn the resolver"
+        );
+    }
+
+    #[test]
+    fn connect_stop_between_attempts_starts_no_further_attempt() {
+        // The stop flag lands while the first attempt is in
+        // flight and that attempt fails: no second attempt may
+        // start, however many addresses remain.
+        let addrs: Vec<SocketAddr> = (34..38)
+            .map(|last| format!("93.184.216.{last}:443").parse().unwrap())
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&stop);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let result = connect_bounded(
+            &addrs,
+            Instant::now() + Duration::from_secs(30),
+            &stop,
+            move |_, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                flip.store(true, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused",
+                ))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "stop between attempts must start no further attempt"
         );
     }
 }
