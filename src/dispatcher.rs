@@ -1835,12 +1835,10 @@ impl<'a> Dispatcher<'a> {
         // workers, not one cycle's batch: an entry parked
         // in_progress with a spawn record still holds its
         // weighted slots, so the batch is what remains of
-        // `concurrency` after the live parked workers. A pending
-        // entry's unfinished spawn is dispatch-guard residue,
-        // not a parked worker: the guard resolves and escalates
-        // it before any spawn, and counting it would starve
-        // the guard itself at the bound — the residue would
-        // hold the only slot forever, never evaluated.
+        // `concurrency` after every unresolved worker, pending
+        // dispatch-guard residue included: the guard evaluation
+        // is reserved separately below, never as fresh capacity
+        // a scan-ahead entry can spend.
         // A proven-finished park (cap-stopped awaiting
         // filing, settlement deferred) holds no slot: its
         // spawn is filing evidence, not a live worker, so it
@@ -1856,19 +1854,23 @@ impl<'a> Dispatcher<'a> {
         } else {
             1
         };
-        // Every unresolved worker holds a slot: an
-        // unfinished spawn and each distinct dispatch orphan
-        // are separate possible workers, on a non-pending
-        // entry (escalated, blocked, done) and on a pending
-        // one alike. Pending residue counts past one
-        // reserved guard slot: the dispatch guard must
-        // evaluate a residue entry to resolve it, so one
-        // residue worker stays uncounted and the batch keeps
-        // a floor of one while residue stands — counting
-        // every residue worker with no floor would starve
-        // the guard at the bound and deadlock the residue,
-        // while counting none lets fresh work spawn beside
-        // residue the scan never reaches.
+        // Every unresolved worker holds a slot against fresh
+        // capacity: an unfinished spawn and each distinct
+        // dispatch orphan are separate possible workers, on a
+        // non-pending entry (escalated, blocked, done) and on a
+        // pending one alike. Beside that, one pending residue
+        // entry reserves a guard-only evaluation: the guard
+        // resolves and escalates it without spawning, so the
+        // evaluation is not a dispatch slot and no fresh entry
+        // can spend it, however the scan orders them. The
+        // guard arm runs live on the real store only, so
+        // dry-run and shadow previews reserve none — there a
+        // residue entry is an ordinary preview candidate and
+        // the worker count alone bounds the plan. A Hotfix
+        // entry never reaches the guard arm, so it reserves
+        // none either. Cancelling/cancelled residue reserves
+        // the evaluation too: the arm there leaves it
+        // untouched for cancellation, recording the skip.
         let workers = |entry: &crate::queue::QueueEntry| -> u32 {
             u32::from(
                 entry
@@ -1877,31 +1879,27 @@ impl<'a> Dispatcher<'a> {
                     .is_some_and(|spawn| !spawn.finished),
             ) + entry.distinct_orphan_intents().len() as u32
         };
-        let mut live_parked = 0u32;
-        let mut pending_residue = 0u32;
-        for entry in queue.entries() {
-            if entry.status == "pending" {
-                pending_residue = pending_residue.saturating_add(workers(entry));
-            } else {
-                live_parked = live_parked.saturating_add(workers(entry));
-            }
-        }
-        live_parked = live_parked.saturating_add(pending_residue.saturating_sub(1));
-        let live_slots = live_parked.saturating_mul(slots_per_entry);
-        let batch_size = if live_parked == 0 {
+        let guard_live = self.dry_run.live() && !queue.is_shadow();
+        let is_guard_residue = |entry: &crate::queue::QueueEntry| {
+            guard_live
+                && entry.status == "pending"
+                && entry.kind != UpdateKind::Hotfix
+                && (entry.has_dispatch_intent() || entry.spawn_record.is_some())
+        };
+        let unresolved = queue
+            .entries()
+            .iter()
+            .fold(0u32, |total, entry| total.saturating_add(workers(entry)));
+        let guard_reserved = usize::from(queue.entries().iter().any(is_guard_residue));
+        let live_slots = unresolved.saturating_mul(slots_per_entry);
+        let batch_size = if unresolved == 0 {
             (self.config.concurrency / slots_per_entry).max(1) as usize
         } else {
-            let remaining =
-                (self.config.concurrency.saturating_sub(live_slots) / slots_per_entry) as usize;
-            if pending_residue > 0 {
-                remaining.max(1)
-            } else {
-                remaining
-            }
+            (self.config.concurrency.saturating_sub(live_slots) / slots_per_entry) as usize
         };
         // The batch refills: gated and waiting entries spend no
         // slot — only entries reaching the worker count toward
-        // `batch_size` (see the `report.dispatched` break at the
+        // `batch_size` (see the `report.dispatched` check at the
         // top of the loop below). A `take(batch_size)` upfront
         // would let one gated entry starve the rest of the batch,
         // and the reviewer-stage halving would compound it: a
@@ -1915,7 +1913,12 @@ impl<'a> Dispatcher<'a> {
         // live OBS read and a full-queue save via `record_outcome`
         // even though it spends no slot, and the loop stops at the
         // bound anyway.
-        let max_scanned = batch_size.saturating_mul(2);
+        // Fresh candidates refill at twice the fresh capacity;
+        // the guard candidate rides beside them, so fresh
+        // entries scanning ahead of the residue cannot fill
+        // the candidate list and shut it out.
+        let fresh_candidates = batch_size.saturating_mul(2);
+        let max_scanned = fresh_candidates.saturating_add(guard_reserved);
         // The scan rotates past the cursor, so a persistent
         // gated/waiting/lock-skipped prefix cannot starve the tail
         // forever: each run resumes where the last scan stopped.
@@ -1926,20 +1929,42 @@ impl<'a> Dispatcher<'a> {
         // the scan, so an ineligible prefix cannot starve the
         // tail or be re-read every cycle.
         let max_evaluated = max_scanned.saturating_mul(8);
+        // Classification before the scope read: a fresh entry
+        // past the refill bound and a residue entry past the
+        // one guard slot spend no scope evaluation, and the
+        // scan still reaches the residue behind them.
+        let fresh_taken = std::cell::Cell::new(0usize);
+        let guard_taken = std::cell::Cell::new(false);
         let (batch, last_evaluated) = queue.pending_matching_bounded(
             self.config,
             now,
-            batch_size,
+            batch_size.max(guard_reserved),
             max_evaluated,
             max_scanned,
             |entry| {
-                (!self.dry_run.live()
+                let guard = is_guard_residue(entry);
+                if guard {
+                    if guard_taken.get() {
+                        return false;
+                    }
+                } else if fresh_taken.get() >= fresh_candidates {
+                    return false;
+                }
+                let eligible = (!self.dry_run.live()
                     || observer.is_some()
                     || entry
                         .cancellation
                         .as_ref()
                         .is_none_or(|c| c.phase != crate::queue::CancelPhase::Retried))
-                    && self.in_scope(queue, entry)
+                    && self.in_scope(queue, entry);
+                if eligible {
+                    if guard {
+                        guard_taken.set(true);
+                    } else {
+                        fresh_taken.set(fresh_taken.get() + 1);
+                    }
+                }
+                eligible
             },
         );
         let batch: Vec<_> = batch.into_iter().cloned().collect();
@@ -1997,27 +2022,34 @@ impl<'a> Dispatcher<'a> {
         let mut outage_packages: std::collections::HashSet<String> =
             queue.llm_outage_packages().clone();
         let mut outage_active = queue.llm_backend_outage().is_some();
+        // A throttled or exhausted budget stops fresh dispatch
+        // for the rest of the batch; the guard evaluation
+        // below still runs, as it reserves no budget.
+        let mut budget_stopped = false;
         for entry in batch.iter() {
             if crate::error::auth_rejection_noted() {
                 break;
             }
-            if report.dispatched >= batch_size {
-                // Batch full: only entries that reached the worker
-                // count toward `batch_size`, so gated and waiting
-                // entries above never spent a slot — but each cost a
-                // live gate read and a full save, so the scan stops
-                // at twice the batch size (see the `take` above).
-                // The rest stay pending for the next run; no outcome
-                // is recorded for an entry that was never attempted.
-                break;
-            }
-            // Probe mode: while an LLM-backend outage is declared,
-            // only one item dispatches — the probe of the backend.
-            // Gated/waiting entries never reach the worker, so they
-            // never count as the probe (`dispatched` only counts
-            // entries that reached it).
-            if outage_active && report.dispatched > 0 {
-                break;
+            // The one guard candidate evaluates past a full
+            // fresh batch, a declared outage, and a stopped
+            // budget: it spawns nothing, so none of those bounds
+            // is its to spend. Fresh entries past a bound stay
+            // pending for the next run, unattempted and with no
+            // outcome recorded; the scan continues only to
+            // reach the guard candidate behind them.
+            let guard_entry = is_guard_residue(entry);
+            if !guard_entry
+                && (report.dispatched >= batch_size
+                    || budget_stopped
+                    // Probe mode: while an LLM-backend outage is
+                    // declared, only one item dispatches — the
+                    // probe of the backend. Gated/waiting
+                    // entries never reach the worker, so they
+                    // never count as the probe (`dispatched`
+                    // only counts entries that reached it).
+                    || (outage_active && report.dispatched > 0))
+            {
+                continue;
             }
             // This entry is evaluated from here on: the gate, the
             // build judge, and the worker all run or record an
@@ -2787,18 +2819,22 @@ impl<'a> Dispatcher<'a> {
             // run loudly: a degraded observer must not run
             // unbounded. No observer reserves nothing.
             let mut reservation: Option<Reservation> = None;
-            if let Some(obs) = observer.as_deref_mut() {
+            if let Some(obs) = observer.as_deref_mut()
+                && !guard_entry
+            {
                 match obs.check_action_unit() {
                     Ok(BudgetDecision::Proceed(res)) => reservation = Some(res),
                     Ok(BudgetDecision::Throttled { reason }) => {
                         eprintln!("budget throttled: {reason}; stopping dispatch");
                         queue.set_scan_cursor(prev_cursor.clone());
-                        break;
+                        budget_stopped = true;
+                        continue;
                     }
                     Ok(BudgetDecision::BudgetExhausted { reason }) => {
                         eprintln!("budget exhausted: {reason}; stopping dispatch");
                         queue.set_scan_cursor(prev_cursor.clone());
-                        break;
+                        budget_stopped = true;
+                        continue;
                     }
                     Err(e) => {
                         queue.set_scan_cursor(prev_cursor.clone());
@@ -6056,9 +6092,10 @@ pub(crate) mod tests {
     #[test]
     fn dispatch_live_parked_counts_every_worker_and_pending_residue() {
         // Multiple unresolved workers on one entry each hold a
-        // slot, and pending residue counts past the one guard
-        // slot reserved to evaluate it: concurrency 2 beside
-        // three residue workers parks at most the guard slot.
+        // slot against fresh capacity, and the guard evaluation
+        // beside them is not a dispatch slot: concurrency 2
+        // beside three residue workers parks nothing fresh and
+        // escalates the residue through the guard.
         let dir = observer_dir();
         let path = dir.path().join("queue.json");
         let live = DryRun::new(false);
@@ -6080,11 +6117,13 @@ pub(crate) mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert!(
-            report.parked <= 1,
+        assert_eq!(
+            report.parked, 0,
             "pending residue workers uncounted: parked {}",
             report.parked
         );
+        assert_eq!(report.escalated, 1, "residue never reached the guard");
+        assert_eq!(queue.find("held").unwrap().status, "escalated");
         // A non-pending entry's spawn plus two orphans is
         // three workers: at concurrency 2 nothing fresh parks.
         let dir = observer_dir();
@@ -6104,6 +6143,91 @@ pub(crate) mod tests {
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.parked, 0, "three workers on one entry counted once");
+    }
+
+    #[test]
+    fn dispatch_pending_residue_counts_against_fresh_capacity_in_scan_order() {
+        // The guard slot is not fresh capacity: concurrency 2
+        // beside one unfinished pending spawn leaves one fresh
+        // slot, however many fresh entries scan ahead of the
+        // residue, and the residue still reaches the guard.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        for pkg in ["a", "b"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(2, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 1, "residue slot spent on fresh work");
+        assert!(queue.find("a").unwrap().spawn_record.is_some());
+        assert!(queue.find("b").unwrap().spawn_record.is_none());
+        assert_eq!(report.escalated, 1, "residue never reached the guard");
+        assert_eq!(queue.find("held").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn dispatch_guard_evaluates_residue_when_no_fresh_slots_free() {
+        // A full batch still evaluates one residue entry
+        // guard-only: concurrency 1 beside one unfinished
+        // pending spawn dispatches nothing fresh, and the
+        // residue escalates instead of starving at the bound.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(entry("a", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 0, "fresh work dispatched at the bound");
+        assert!(queue.find("a").unwrap().spawn_record.is_none());
+        assert_eq!(report.escalated, 1, "residue starved at the bound");
+        assert_eq!(queue.find("held").unwrap().status, "escalated");
+        // Reviewer weight: concurrency 2 with a reviewer stage
+        // is one weighted slot, held by the residue worker.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(entry("a", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = Config {
+            review_comment_stage: true,
+            ..config(2, None)
+        };
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 0, "weighted residue slot spent fresh");
+        assert!(queue.find("a").unwrap().spawn_record.is_none());
+        assert_eq!(report.escalated, 1, "weighted residue starved");
+        assert_eq!(queue.find("held").unwrap().status, "escalated");
     }
 
     #[test]
