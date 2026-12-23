@@ -343,7 +343,16 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// project-only caller would read as a package maintainer. The
 /// package has a maintainer when a package-scoped entry names
 /// anyone with role `maintainer` — no package-scoped maintainer
-/// leaves the second eligibility leg open. Identity matches
+/// leaves the second eligibility leg open. The wiring strips
+/// proven-dead maintainer holders before this call (the
+/// ownership leg's liveness rule: a `confirmed` person, or a
+/// group with an active member; unread holders still count),
+/// so a named-but-gone maintainer does not block here what
+/// the ownership leg would refuse there. Scope still differs
+/// by question: this gate's package leg is package-scoped
+/// only, because project maintainership is its second leg;
+/// the ownership leg judges effective holders at both scopes.
+/// Identity matches
 /// person entries only: a group id equal to the caller's login
 /// never grants the first leg — groups carry no identity here,
 /// even before any wiring. Groups still count for the

@@ -12,7 +12,7 @@
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
 use crate::forward::ReviewerRole;
-use crate::gates::CheckOutcome;
+use crate::gates::{CheckOutcome, GroupLookup, PersonLookup};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{
     GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution,
@@ -21,7 +21,8 @@ use geectl::maintainership::Maintainership;
 use geectl::obs::{
     AddRepositoryOutcome, BuildResults, ChangeDevelPayload, DeletePayload, FiledRequest,
     HistoryEntry, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole,
-    Owner, PackageDeps, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec, SrFiling,
+    Owner, PackageDeps, Person, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec,
+    SrFiling,
     SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
@@ -89,6 +90,93 @@ pub struct ResolvedInstance {
 /// error and the auth-rejected hints, so the two paths can never
 /// drift on what the operator should check.
 pub const OBS_CREDENTIAL_SOURCES: &str = "geectl config file or GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY (or the GEECTL_OBS_USERNAME_<ALIAS>/GEECTL_OBS_SSH_KEY_<ALIAS> alias forms); OBS authentication is SSH-only, password and API-key credentials are refused";
+
+/// Read one person for holder liveness, through the caller's
+/// cache: `confirmed` is active, any other named state is
+/// inactive, a 404 is missing, any other failure is unread.
+/// An auth failure propagates. The one liveness rule the
+/// ownership leg and the forward gate share: a holder counts
+/// only when live, proven-dead holders never count, and an
+/// unread holder counts for nothing proven either way.
+pub(crate) fn person_liveness(
+    gateway: &dyn ObsGateway,
+    cache: &mut BTreeMap<String, PersonLookup>,
+    login: &str,
+) -> Result<PersonLookup, GeectlError> {
+    if let Some(lookup) = cache.get(login) {
+        return Ok(lookup.clone());
+    }
+    let lookup = match gateway.person(login) {
+        Ok(person) if person.state == "confirmed" => PersonLookup::Active,
+        Ok(person) if person.state.trim().is_empty() => PersonLookup::Unread {
+            reason: "person read carries no account state".to_string(),
+        },
+        Ok(person) => PersonLookup::Inactive {
+            state: person.state,
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => PersonLookup::Missing,
+        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+        Err(e) => PersonLookup::Unread {
+            reason: e.to_string(),
+        },
+    };
+    cache.insert(login.to_string(), lookup.clone());
+    Ok(lookup)
+}
+
+/// Read one group for holder liveness, through the caller's
+/// caches: a group is a live holder when at least one member
+/// is active; inactive or missing members beside an active
+/// one are ignored, and unread members beside no proven-active
+/// one leave the group unread. A 404 is missing, any other
+/// failure is unread, an auth failure propagates.
+pub(crate) fn group_liveness(
+    gateway: &dyn ObsGateway,
+    person_cache: &mut BTreeMap<String, PersonLookup>,
+    group_cache: &mut BTreeMap<String, GroupLookup>,
+    name: &str,
+) -> Result<GroupLookup, GeectlError> {
+    if let Some(lookup) = group_cache.get(name) {
+        return Ok(lookup.clone());
+    }
+    let lookup = match gateway.group_members(name) {
+        Ok(members) => {
+            let members: Vec<&String> = members.iter().filter(|m| !m.trim().is_empty()).collect();
+            if members.is_empty() {
+                GroupLookup::Members(0)
+            } else {
+                let mut unread: Option<String> = None;
+                let mut active = false;
+                for member in &members {
+                    match person_liveness(gateway, person_cache, member)? {
+                        PersonLookup::Active => {
+                            active = true;
+                            break;
+                        }
+                        PersonLookup::Unread { reason } => {
+                            unread.get_or_insert(reason);
+                        }
+                        PersonLookup::Inactive { .. } | PersonLookup::Missing => {}
+                    }
+                }
+                if active {
+                    GroupLookup::Members(members.len())
+                } else if let Some(reason) = unread {
+                    GroupLookup::Unread { reason }
+                } else {
+                    GroupLookup::NoActiveMembers
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => GroupLookup::Missing,
+        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+        Err(e) => GroupLookup::Unread {
+            reason: e.to_string(),
+        },
+    };
+    group_cache.insert(name.to_string(), lookup.clone());
+    Ok(lookup)
+}
 
 /// The refusal for a label with no OBS client: the instance is
 /// not scannable from the configured instances, so the work
@@ -454,6 +542,14 @@ pub trait ObsGateway {
     /// OBS group owners through this before any identity match:
     /// a group id itself never grants.
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError>;
+    /// One OBS person by login, with account state. Holder
+    /// liveness reads through this: a
+    /// missing login is `NotFound`, an inactive account carries
+    /// its state, and any other failed read is an error the
+    /// caller reads Unknown — never "exists". (The owner search
+    /// enriches persons itself but masks a 404 as no email, so
+    /// existence and state need this explicit read.)
+    fn person(&self, login: &str) -> Result<Person, GeectlError>;
     /// The reviewer role on a package, at its finest level: a
     /// reviewer person on the package meta is `Package`, a reviewer
     /// group at either level is `Group`, a reviewer person on the
@@ -1808,6 +1904,10 @@ impl ObsGateway for GeectlObsGateway<'_> {
 
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
         self.obs.group_members(group)
+    }
+
+    fn person(&self, login: &str) -> Result<Person, GeectlError> {
+        crate::error::guarded_geectl(|| self.obs.whois(login))
     }
 
     fn reviewer_role(&self, project: &str, package: &str) -> Result<ReviewerRole, GeectlError> {
