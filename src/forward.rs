@@ -56,6 +56,11 @@ pub enum ForwardVerdict {
     /// New to Factory, and the first revision was not created by
     /// an accepted request of yours: ask before submitting.
     NewInFactory,
+    /// New to Factory, and the devel pair's effective
+    /// bugowner/maintainer roles do not both carry a live
+    /// holder: the package would land unowned, so ask
+    /// instead of filing the introduction.
+    Ownership,
     /// Due: file the forward.
     Due,
     /// A FIXABLE review verdict holds the forward: the target
@@ -89,6 +94,7 @@ impl ForwardVerdict {
             ForwardVerdict::Gone => "GONE",
             ForwardVerdict::WrongDevel => "WRONG-DEVEL",
             ForwardVerdict::NewInFactory => "NEW-IN-FACTORY",
+            ForwardVerdict::Ownership => "OWNERSHIP",
             ForwardVerdict::Due => "DUE",
             ForwardVerdict::Hold => "HOLD",
             ForwardVerdict::Maintainers => "MAINTAINERS",
@@ -114,6 +120,7 @@ impl ForwardVerdict {
             "GONE" => ForwardVerdict::Gone,
             "WRONG-DEVEL" => ForwardVerdict::WrongDevel,
             "NEW-IN-FACTORY" => ForwardVerdict::NewInFactory,
+            "OWNERSHIP" => ForwardVerdict::Ownership,
             "DUE" => ForwardVerdict::Due,
             "HOLD" => ForwardVerdict::Hold,
             "MAINTAINERS" => ForwardVerdict::Maintainers,
@@ -452,6 +459,25 @@ pub fn gate_input_from_authority(
     }
 }
 
+/// The new-package ownership judgement for a forward that
+/// would introduce the package to Factory, as the wiring
+/// read it on the devel pair (the shared ownership judge:
+/// each effective bugowner/maintainer role needs a live
+/// holder). A package Factory already holds introduces
+/// nothing and reads `Pass` without a judgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardOwnership {
+    /// Both roles carry a live holder, or the package is
+    /// already in Factory and introduces nothing.
+    Pass,
+    /// A role has no live holder: proven unowned, with the
+    /// judge's reason naming the role and holders.
+    Refused(String),
+    /// A holder could not be read and no live holder proved
+    /// the role: unknown, never a pass, with the reason.
+    Unread(String),
+}
+
 /// The input to the forward decision, as the store knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardInput {
@@ -502,6 +528,11 @@ pub struct ForwardInput {
     pub maintainer_decision_needed: bool,
     /// The autoforward gate's verdict for the package.
     pub gate: AutoforwardVerdict,
+    /// The ownership judgement for introducing this package
+    /// to Factory. Judged only on the new-to-Factory path:
+    /// a refused ownership asks, an unread one is UNKNOWN,
+    /// and neither files.
+    pub ownership: ForwardOwnership,
     /// True when a FIXABLE review verdict holds this package's
     /// forward (the review record's `hold`, set by
     /// `record_verdict` while the target still equals the
@@ -635,6 +666,19 @@ pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
             },
             Some(false) => return ForwardVerdict::NewInFactory,
             None => return ForwardVerdict::Unknown,
+        }
+    }
+    // The ownership judgement, after the new-to-Factory
+    // guard: a package that would land unowned asks, and an
+    // unread holder fails closed to UNKNOWN — the
+    // introduction never files on either. It precedes the
+    // foreign-decline and fixed-decline folds, so a fixed
+    // decline cannot file an unowned package either.
+    if !input.in_factory {
+        match &input.ownership {
+            ForwardOwnership::Refused(_) => return ForwardVerdict::Ownership,
+            ForwardOwnership::Unread(_) => return ForwardVerdict::Unknown,
+            ForwardOwnership::Pass => {}
         }
     }
     // The fixed-decline fold, after the new-to-Factory guard: a
@@ -799,7 +843,8 @@ pub fn evaluate_forward(
         ForwardVerdict::ForeignDeclined
         | ForwardVerdict::Declined
         | ForwardVerdict::Maintainers
-        | ForwardVerdict::NewInFactory => ForwardFiling::Ask,
+        | ForwardVerdict::NewInFactory
+        | ForwardVerdict::Ownership => ForwardFiling::Ask,
         // Exhaustive, no wildcard: the next verdict gets an
         // explicit decision instead of silently filing nothing.
         ForwardVerdict::Forwarded
@@ -933,6 +978,19 @@ pub fn forward_reason(input: &ForwardInput) -> String {
             }
         }
     }
+    if !input.in_factory {
+        match &input.ownership {
+            ForwardOwnership::Refused(reason) => {
+                return format!("the package is new to Factory and would land unowned: {reason}");
+            }
+            ForwardOwnership::Unread(reason) => {
+                return format!(
+                    "the package is new to Factory and its ownership could not be read: {reason}"
+                );
+            }
+            ForwardOwnership::Pass => {}
+        }
+    }
     if input.foreign_declined_older() {
         return "an older forward by someone else was declined: ask, never supersede".to_string();
     }
@@ -984,6 +1042,7 @@ mod tests {
             submitted_not_landed: false,
             maintainer_decision_needed: false,
             gate: AutoforwardVerdict::Eligible,
+            ownership: ForwardOwnership::Pass,
             fixable_hold: false,
         }
     }
@@ -1964,6 +2023,49 @@ mod tests {
                 gate_reason(&input)
             );
         }
+    }
+
+    #[test]
+    fn ownership_refused_asks_and_unread_is_unknown() {
+        // A new-to-Factory package whose ownership is refused
+        // asks instead of filing, even with binding proof; an
+        // unread holder is UNKNOWN and files nothing. A
+        // package Factory already holds is not judged.
+        let proof = ForwardProof {
+            approver: Some("bob".to_string()),
+            review_id: None,
+            snapshot: Some("fp-1".to_string()),
+            head: Some("abc123".to_string()),
+        };
+        let mut input = forward_input();
+        input.in_factory = false;
+        input.factory_files_older = false;
+        input.first_revision_by_own_accepted = Some(true);
+        input.factory_ever_held = Some(false);
+        input.ownership = ForwardOwnership::Refused("no live bugowner".to_string());
+        let decision = evaluate_forward(&input, &proof, "fp-1", "abc123", "alice");
+        assert_eq!(decision.verdict, ForwardVerdict::Ownership);
+        assert_eq!(decision.filing, ForwardFiling::Ask);
+        assert!(
+            forward_reason(&input).contains("would land unowned"),
+            "{}",
+            forward_reason(&input)
+        );
+        input.ownership = ForwardOwnership::Unread("holder unread".to_string());
+        let decision = evaluate_forward(&input, &proof, "fp-1", "abc123", "alice");
+        assert_eq!(decision.verdict, ForwardVerdict::Unknown);
+        assert_eq!(decision.filing, ForwardFiling::Nothing);
+        // Already in Factory: ownership never decides.
+        input.in_factory = true;
+        input.factory_files_older = true;
+        input.ownership = ForwardOwnership::Refused("no live bugowner".to_string());
+        let decision = evaluate_forward(&input, &proof, "fp-1", "abc123", "alice");
+        assert_eq!(decision.verdict, ForwardVerdict::Due);
+        assert_eq!(
+            ForwardVerdict::parse("OWNERSHIP"),
+            Some(ForwardVerdict::Ownership)
+        );
+        assert_eq!(ForwardVerdict::Ownership.as_str(), "OWNERSHIP");
     }
 
     #[test]

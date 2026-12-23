@@ -2569,6 +2569,12 @@ pub struct FakeObsGateway {
     pub branch_subproject_packages_by_key: BTreeMap<String, Option<Vec<String>>>,
     pub owners: Result<Vec<Owner>, GeectlError>,
     pub group_members: Result<Vec<String>, GeectlError>,
+    /// How many times `group_members` was read (lookup-count
+    /// pins: a proven-missing group is queried once).
+    pub group_members_calls: std::cell::Cell<usize>,
+    /// How many times `person` was read (the acting login
+    /// needs no read).
+    pub person_calls: std::cell::Cell<usize>,
     /// Person reads by login for the ownership leg; a login
     /// missing from the map reads `NotFound`, like a person who
     /// does not exist.
@@ -2842,6 +2848,8 @@ impl FakeObsGateway {
             branch_subproject_packages_by_key: BTreeMap::new(),
             owners: Ok(Vec::new()),
             group_members: Ok(Vec::new()),
+            group_members_calls: std::cell::Cell::new(0),
+            person_calls: std::cell::Cell::new(0),
             persons: BTreeMap::new(),
             reviewer_role: Ok(ReviewerRole::None),
             package_scmsync: Ok(None),
@@ -3448,10 +3456,13 @@ impl ObsGateway for FakeObsGateway {
     }
 
     fn group_members(&self, _group: &str) -> Result<Vec<String>, GeectlError> {
+        self.group_members_calls
+            .set(self.group_members_calls.get() + 1);
         self.group_members.clone()
     }
 
     fn person(&self, login: &str) -> Result<geectl::obs::Person, GeectlError> {
+        self.person_calls.set(self.person_calls.get() + 1);
         self.persons.get(login).cloned().unwrap_or_else(|| {
             Err(GeectlError::new(
                 ErrorKind::NotFound,

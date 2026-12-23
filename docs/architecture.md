@@ -1440,10 +1440,19 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   each role's first live holder, package-scoped first. A
   role with no live holder and an unread holder reads
   UNKNOWN, never a pass, and a package Factory already
-  holds or a maintenance filing passes. The forward gate
-  shares the liveness rule for its package-maintainer leg:
-  proven-dead holders are stripped before its input is
-  built, unread holders still count.
+  holds or a maintenance filing passes. The worker gate
+  leg reaches the judge only when Factory's meta already
+  names the devel pair; a package absent from Factory
+  resolves no worker plan, so its introduction is judged
+  on the forward path, which knows the devel pair from
+  the review binding: a refused ownership reads the
+  OWNERSHIP forward verdict and asks a human instead of
+  filing, an unread holder reads UNKNOWN and files
+  nothing. The forward gate also shares the liveness
+  rule for its package-maintainer leg: proven-dead
+  holders are stripped before its input is built, unread
+  holders still count, and a proven-missing group is
+  dropped during expansion rather than re-queried.
   The EVR downgrade guard judges on every arm and every
   target kind, Factory included: the submitted epoch/version/
   release against the target's, an absent epoch reading as 0,

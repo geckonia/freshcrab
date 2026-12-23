@@ -1897,8 +1897,13 @@ pub enum PersonLookup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupLookup {
     /// The group exists with this many members, at least one
-    /// of them active.
+    /// of them active. The count is never zero: an empty
+    /// group is [`GroupLookup::Empty`], so `Members` always
+    /// proves a live holder.
     Members(usize),
+    /// The group exists and has no members: no live holder
+    /// behind it.
+    Empty,
     /// The group exists and has members, but every member read
     /// missing or inactive: no live holder behind the group.
     NoActiveMembers,
@@ -1978,7 +1983,7 @@ pub fn ownership_outcome(read: &OwnershipRead) -> CheckOutcome {
                         continue;
                     }
                     match lookup {
-                        GroupLookup::Members(0) => {
+                        GroupLookup::Empty => {
                             dead.push(format!("{role} group {name:?} has no members"));
                         }
                         GroupLookup::Members(_) => live = true,
@@ -5516,10 +5521,7 @@ mod tests {
                 ),
                 "locked-user",
             ),
-            (
-                group_holder("empty-team", GroupLookup::Members(0)),
-                "empty-team",
-            ),
+            (group_holder("empty-team", GroupLookup::Empty), "empty-team"),
             (group_holder("gone-team", GroupLookup::Missing), "gone-team"),
             (
                 group_holder("stale-team", GroupLookup::NoActiveMembers),

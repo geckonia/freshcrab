@@ -62,17 +62,16 @@ use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
 use crate::duplicated_binaries::{RepoListing, duplicated_binaries_outcome};
 use crate::gates::{
-    CheckOutcome, DaemonGateEvidence, GateCheck, GateRecord, GateVerdict, GroupLookup,
-    LegEvidence, OwnershipHolder, OwnershipRead, PersonLookup, PreviousAbi, SpecCleanerRunner,
-    build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file, is_text_file,
-    ownership_outcome, soname_abi_outcome, spec_cleaner_outcome, spec_notices_evidence,
-    validate_changelog_snapshots,
+    CheckOutcome, DaemonGateEvidence, GateCheck, GateRecord, GateVerdict, LegEvidence,
+    PreviousAbi, SpecCleanerRunner, build_gate_outcome, daemon_gate_outcomes, evaluate_gate,
+    is_changes_file, is_text_file, soname_abi_outcome, spec_cleaner_outcome,
+    spec_notices_evidence, validate_changelog_snapshots,
 };
 use crate::grader::{DaemonGrader, GraderRequest};
 pub use crate::live_executor::CompletionFile;
 use crate::live_executor::{VERDICT_FILE, WorkdirReadError, read_workdir_file};
 use crate::metrics::{Metrics, STAGE_DAEMON_GRADER, STAGE_SPAWN};
-use crate::obs_gateway::{ObsGateway, group_liveness, is_missing_gitea_arm, person_liveness};
+use crate::obs_gateway::{ObsGateway, is_missing_gitea_arm, ownership_outcome_for_owners};
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{
     HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
@@ -2378,8 +2377,8 @@ fn gate_target_project(
 /// judged on the devel pair's effective ownership — the
 /// package- and project-scoped owner entries' bugowner and
 /// maintainer holders, read package-scoped first and only
-/// until each role carries a live holder
-/// ([`ownership_outcome`] judges). A failed read is Unknown,
+/// until each role carries a live holder (the shared
+/// ownership judge decides). A failed read is Unknown,
 /// never a pass and never proven-empty; an auth failure
 /// propagates and aborts the run, like the build leg.
 fn ownership_gate_outcome(
@@ -2423,97 +2422,18 @@ fn ownership_gate_outcome(
             });
         }
     };
-    // Effective holders: package-scoped entries for this
-    // package plus project-scoped entries (the devel project
-    // and its ancestors, as the owner search walks them).
-    // Entries for another package name someone else's
-    // ownership. Package-scoped holders read first — the
-    // metadata the submitter controls — and each role stops
-    // reading at its first live holder, so a large ancestor
-    // list behind a live package holder costs no reads and
-    // cannot red the filing. Holders dedupe by (role, kind,
-    // name): a name holding a role at both levels reads once.
-    let mut ordered: Vec<(&str, bool, String)> = Vec::new();
-    let mut seen: std::collections::BTreeSet<(&str, bool, String)> =
-        std::collections::BTreeSet::new();
-    for package_scoped in [true, false] {
-        for owner in &owners {
-            let scoped = owner.package.as_deref() == Some(devel_package);
-            if owner.package.is_some() && !scoped {
-                continue;
-            }
-            if scoped != package_scoped {
-                continue;
-            }
-            for (is_group, roles) in [(false, &owner.persons), (true, &owner.groups)] {
-                for role in roles {
-                    if role.role != "bugowner" && role.role != "maintainer" {
-                        continue;
-                    }
-                    if role.name.trim().is_empty() {
-                        continue;
-                    }
-                    let key = (
-                        if role.role == "bugowner" {
-                            "bugowner"
-                        } else {
-                            "maintainer"
-                        },
-                        is_group,
-                        role.name.clone(),
-                    );
-                    if seen.insert(key.clone()) {
-                        ordered.push(key);
-                    }
-                }
-            }
-        }
-    }
-    let mut person_cache: std::collections::BTreeMap<String, PersonLookup> =
-        std::collections::BTreeMap::new();
-    let mut group_cache: std::collections::BTreeMap<String, GroupLookup> =
-        std::collections::BTreeMap::new();
-    let read_role = |wanted: &str,
-                     person_cache: &mut std::collections::BTreeMap<String, PersonLookup>,
-                     group_cache: &mut std::collections::BTreeMap<String, GroupLookup>|
-     -> Result<Vec<OwnershipHolder>, GeectlError> {
-        let mut holders = Vec::new();
-        for (role, is_group, name) in ordered.iter().filter(|(role, _, _)| *role == wanted) {
-            let _ = role;
-            let (holder, live) = if *is_group {
-                let lookup = group_liveness(gateway, person_cache, group_cache, name)?;
-                let live = matches!(lookup, GroupLookup::Members(n) if n > 0);
-                (
-                    OwnershipHolder::Group {
-                        name: name.clone(),
-                        lookup,
-                    },
-                    live,
-                )
-            } else {
-                let lookup = person_liveness(gateway, person_cache, name)?;
-                let live = lookup == PersonLookup::Active;
-                (
-                    OwnershipHolder::Person {
-                        login: name.clone(),
-                        lookup,
-                    },
-                    live,
-                )
-            };
-            holders.push(holder);
-            if live {
-                break;
-            }
-        }
-        Ok(holders)
-    };
-    let bugowners = read_role("bugowner", &mut person_cache, &mut group_cache)?;
-    let maintainers = read_role("maintainer", &mut person_cache, &mut group_cache)?;
-    Ok(ownership_outcome(&OwnershipRead {
-        bugowners,
-        maintainers,
-    }))
+    // The shared judge reads the effective holders
+    // package-scoped first, stopping at each role's first
+    // live holder. This leg reaches it only when Factory's
+    // meta already named the devel pair; a package absent
+    // from Factory never resolves a plan, so its
+    // introduction is judged on the forward path, which
+    // knows the devel pair independently (see
+    // `ownership_outcome_for_owners`).
+    let acting_login = gateway
+        .acting_login()
+        .filter(|login| !login.trim().is_empty());
+    ownership_outcome_for_owners(gateway, &owners, devel_package, acting_login.as_deref())
 }
 
 /// The specified-repository definition the candidate branch
@@ -4904,10 +4824,12 @@ impl<'a> Worker<'a> {
 
         let mut rows = Vec::new();
         let mut partial = false;
+        let mut reads_ok = 0usize;
         let mut read_failure: Option<String> = None;
         for name in names {
             match gateway.published_binary_sources(&target_project, "standard", name) {
                 Ok((found, complete)) => {
+                    reads_ok += 1;
                     rows.extend(found);
                     // A listing the read cannot prove complete
                     // is partial evidence: a proven duplicate
@@ -4928,7 +4850,12 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let listing = if partial {
+        // No search read at all (the first failed, or the
+        // candidate named no binary to search) is Unread,
+        // never a partial listing with no rows behind it.
+        let listing = if reads_ok == 0 {
+            RepoListing::Unread
+        } else if partial {
             RepoListing::Partial(rows)
         } else {
             RepoListing::Complete(rows)
@@ -8739,8 +8666,11 @@ mod tests {
                 .kind(),
             ErrorKind::AuthFailed
         );
-        // Person-read auth failure aborts.
+        // Person-read auth failure aborts. The acting login
+        // is someone else: the acting holder needs no read,
+        // authentication already proves that holder live.
         let mut gateway = new_package_gateway();
+        gateway.acting_login = Some("bob".to_string());
         gateway.owners = Ok(vec![ownership_owner(
             &[("alice", "bugowner"), ("alice", "maintainer")],
             &[],

@@ -70,16 +70,19 @@ use crate::dry_run::DryRun;
 use crate::error::store_error;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::{
-    DevelRelation, ForwardDecision, ForwardFiling, ForwardInput, ForwardInputs, ForwardProof,
-    ForwardState, ForwardVerdict, ReviewerRole, autoforward_gate, evaluate_forward,
-    gate_input_from_authority,
+    DevelRelation, ForwardDecision, ForwardFiling, ForwardInput, ForwardInputs, ForwardOwnership,
+    ForwardProof, ForwardState, ForwardVerdict, ReviewerRole, autoforward_gate, evaluate_forward,
+    forward_reason, gate_input_from_authority,
 };
 use crate::gates::{
-    GroupLookup, PersonLookup, PoolRoute, pool_gate_input, pool_route, record_pool_stamp_from_gate,
+    CheckOutcome, GroupLookup, PersonLookup, PoolRoute, pool_gate_input, pool_route,
+    record_pool_stamp_from_gate,
 };
 use crate::hygiene::is_branch_of;
 use crate::ident::split_repository;
-use crate::obs_gateway::{FilingError, ObsGateway, group_liveness, person_liveness};
+use crate::obs_gateway::{
+    FilingError, ObsGateway, group_liveness, ownership_outcome_for_owners, person_liveness,
+};
 use crate::queue::{
     DecisionRecord, EntryIndex, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue,
     QueueEntry, ReviewIndex, VerdictProof, graduation_releases, instance_key,
@@ -3827,7 +3830,7 @@ fn decide_forward_live(
     candidate: &ForwardCandidate,
     acting_login: &str,
     downgrade_overrides: &[DowngradeOverride],
-) -> Result<Option<(ForwardDecision, Request, String)>, GeectlError> {
+) -> Result<Option<(ForwardDecision, String, Request, String)>, GeectlError> {
     let Some(read) = build_forward_input(gateway, candidate, acting_login, downgrade_overrides)?
     else {
         return Ok(None);
@@ -3845,7 +3848,13 @@ fn decide_forward_live(
         &candidate.binding_head.clone().unwrap_or_default(),
         acting_login,
     );
-    Ok(Some((decision, read.original, read.factory_package)))
+    let reason = forward_reason(&read.input);
+    Ok(Some((
+        decision,
+        reason,
+        read.original,
+        read.factory_package,
+    )))
 }
 
 /// The pre-filing build judgement for one pending direct
@@ -4231,7 +4240,7 @@ fn stranded_or_landed(
         // Undecidable this cycle: the forward evaluation defers
         // it and re-evaluates next cycle; the direct filing is not
         // held on a state nobody can judge.
-        if let Some((decision, _, _)) =
+        if let Some((decision, _, _, _)) =
             decide_forward_live(gateway, &candidate, &acting_login, downgrade_overrides)?
             && decision.verdict == ForwardVerdict::Due
         {
@@ -5079,13 +5088,15 @@ fn evaluate_forward_for_record(
     // The live decision: the same fresh evaluation the direct
     // filings' stranded re-check judges, so both halves read the
     // same state in the same run.
-    let (decision, original, factory_package) = match decide_forward_live(
+    let (decision, forward_reason, original, factory_package) = match decide_forward_live(
         gateway,
         candidate,
         &acting_login,
         &config.downgrade_overrides,
     ) {
-        Ok(Some((decision, original, factory_package))) => (decision, original, factory_package),
+        Ok(Some((decision, forward_reason, original, factory_package))) => {
+            (decision, forward_reason, original, factory_package)
+        }
         Ok(None) => {
             // Undecidable is not a verdict: leave the recorded
             // verdict untouched and defer the candidate for an hour,
@@ -5405,7 +5416,17 @@ fn evaluate_forward_for_record(
                     ),
                     format!("Forward {} to Factory?", candidate.package),
                 ),
-                // evaluate_forward only asks for these four verdicts:
+                ForwardVerdict::Ownership => (
+                    format!(
+                        "forward OWNERSHIP for {}: the package is new to Factory and would land unowned: {}",
+                        candidate.package, forward_reason
+                    ),
+                    format!(
+                        "Forward {} to Factory unowned, or fix its bugowner/maintainer first?",
+                        candidate.package
+                    ),
+                ),
+                // evaluate_forward only asks for these five verdicts:
                 // anything else reaching Ask is a mapping bug — ask
                 // loudly instead of swallowing it.
                 other => (
@@ -5755,10 +5776,41 @@ fn forward_input_for_project(
         Ok(None) => DevelRelation::NoContradiction,
         Err(err) => return Err(err),
     };
+    // The new-package ownership judgement, on the raw owners
+    // before group expansion names members instead of the
+    // group: a forward that would introduce the package to
+    // Factory files only when the devel pair's effective
+    // bugowner and maintainer roles each carry a live holder
+    // (the shared ownership judge — the same rule the worker
+    // gate leg applies where a plan resolves). This path
+    // knows the devel pair from the review binding, so a
+    // package absent from Factory — no Factory meta, no
+    // worker plan — is judged here, where its introduction
+    // is filed. A package Factory already holds introduces
+    // nothing and is not judged; a gone devel package reads
+    // GONE before ownership.
+    let raw_owners = gateway.owners(devel_project, devel_package)?;
+    let ownership = if devel_exists && !in_factory {
+        match ownership_outcome_for_owners(
+            gateway,
+            &raw_owners,
+            devel_package,
+            Some(acting_login).filter(|login| !login.trim().is_empty()),
+        )? {
+            CheckOutcome::Pass => ForwardOwnership::Pass,
+            CheckOutcome::Fail { reason } => ForwardOwnership::Refused(reason),
+            CheckOutcome::Unknown { reason } => ForwardOwnership::Unread(reason),
+            // The judge only passes, fails, or reads unknown;
+            // anything else is unproven, never a pass.
+            other => ForwardOwnership::Unread(format!("ownership judge read {other:?}")),
+        }
+    } else {
+        ForwardOwnership::Pass
+    };
     // The owners, group-expanded: a group reviewer counts for every
     // member, never for the group id itself (the group-id==login
     // collision grants nothing).
-    let owners = expand_owners(gateway, gateway.owners(devel_project, devel_package)?)?;
+    let owners = expand_owners(gateway, raw_owners)?;
     // The OBS project maintainers: the project-level maintainer
     // persons of the devel project and its ancestors. The owner
     // search walks the ancestry, so an ancestor project's
@@ -5870,6 +5922,7 @@ fn forward_input_for_project(
             project_maintainers,
             git_package_maintainers,
             reviewer_role,
+            ownership,
         );
     }
     let reviewer_role = gateway.reviewer_role(devel_project, devel_package)?;
@@ -5891,6 +5944,7 @@ fn forward_input_for_project(
         project_maintainers,
         git_package_maintainers,
         reviewer_role,
+        ownership,
     )
 }
 
@@ -5958,9 +6012,9 @@ fn strip_proven_dead_package_maintainers(
     }
     for name in &groups {
         match group_liveness(gateway, &mut person_cache, &mut group_cache, name)? {
-            GroupLookup::Members(n) if n > 0 => return Ok(()),
+            GroupLookup::Members(_) => return Ok(()),
             GroupLookup::Unread { .. } => return Ok(()),
-            GroupLookup::Members(_) | GroupLookup::NoActiveMembers | GroupLookup::Missing => {}
+            GroupLookup::Empty | GroupLookup::NoActiveMembers | GroupLookup::Missing => {}
         }
     }
     // Every named package maintainer is proven dead (or none
@@ -5995,6 +6049,7 @@ fn build_forward_input_with_role(
     project_maintainers: Vec<String>,
     mut git_package_maintainers: Vec<String>,
     reviewer_role: ReviewerRole,
+    ownership: ForwardOwnership,
 ) -> Result<Option<ForwardInputs>, GeectlError> {
     strip_proven_dead_package_maintainers(
         gateway,
@@ -6194,6 +6249,7 @@ fn build_forward_input_with_role(
         submitted_not_landed,
         maintainer_decision_needed: open_foreign,
         gate,
+        ownership,
         fixable_hold,
     };
     Ok(Some(ForwardInputs {
@@ -6469,11 +6525,21 @@ fn search_requests(
 fn expand_owners(gateway: &dyn ObsGateway, owners: Vec<Owner>) -> Result<Vec<Owner>, GeectlError> {
     let mut expanded = Vec::new();
     for mut owner in owners {
+        // A proven-missing group is dropped, not kept: keeping
+        // it would make the liveness strip query it again and
+        // a transient second failure would classify a proven
+        // absence as an unread holder. Only a genuinely
+        // unread group stays, as a named holder.
+        let mut kept_groups = Vec::new();
         for group in owner.groups.clone() {
             let members = match gateway.group_members(&group.name) {
                 Ok(members) => members,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) if err.kind() == ErrorKind::AuthFailed => return Err(err),
-                Err(_) => continue,
+                Err(_) => {
+                    kept_groups.push(group);
+                    continue;
+                }
             };
             for member in members {
                 owner.persons.push(NamedRole {
@@ -6483,7 +6549,9 @@ fn expand_owners(gateway: &dyn ObsGateway, owners: Vec<Owner>) -> Result<Vec<Own
                     realname: None,
                 });
             }
+            kept_groups.push(group);
         }
+        owner.groups = kept_groups;
         expanded.push(owner);
     }
     Ok(expanded)
@@ -12715,6 +12783,7 @@ mod tests {
                 vec!["alice".to_string()],
                 Vec::new(),
                 ReviewerRole::None,
+                ForwardOwnership::Pass,
             )
             .expect("build forward input")
             .expect("decidable")
@@ -12782,6 +12851,7 @@ mod tests {
                 vec!["alice".to_string()],
                 Vec::new(),
                 ReviewerRole::None,
+                ForwardOwnership::Pass,
             )
             .expect("build forward input")
             .expect("decidable")
@@ -12802,6 +12872,54 @@ mod tests {
             }),
         );
         let gate = build(&gateway, vec![owner("bob")]);
+        assert!(gate.package_has_any_maintainer, "gate was: {gate:?}");
+        // An inactive maintainer is proven-dead like a missing
+        // one: stripped, the project leg opens.
+        let mut gateway = FakeObsGateway::new();
+        gateway.persons.insert(
+            "locked".to_string(),
+            Ok(geectl::obs::Person {
+                login: "locked".to_string(),
+                email: None,
+                realname: None,
+                state: "locked".to_string(),
+            }),
+        );
+        let gate = build(&gateway, vec![owner("locked")]);
+        assert!(!gate.package_has_any_maintainer, "gate was: {gate:?}");
+        assert!(gate.caller_project_maintainer, "gate was: {gate:?}");
+        // The acting login needs no person read: authentication
+        // proves the holder live, so even an auth-failing
+        // person read is never made.
+        let mut gateway = FakeObsGateway::new();
+        gateway.persons.insert(
+            "alice".to_string(),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+        );
+        let gate = build(&gateway, vec![owner("alice")]);
+        assert!(gate.package_has_any_maintainer, "gate was: {gate:?}");
+        assert!(gate.caller_package_maintainer, "gate was: {gate:?}");
+        assert_eq!(gateway.person_calls.get(), 0);
+        // A dead holder beside a live one: the live holder
+        // keeps has-any true.
+        let mut gateway = FakeObsGateway::new();
+        gateway.persons.insert(
+            "bob".to_string(),
+            Ok(geectl::obs::Person {
+                login: "bob".to_string(),
+                email: None,
+                realname: None,
+                state: "confirmed".to_string(),
+            }),
+        );
+        let mut both = owner("ghost");
+        both.persons.push(geectl::obs::NamedRole {
+            name: "bob".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        });
+        let gate = build(&gateway, vec![both]);
         assert!(gate.package_has_any_maintainer, "gate was: {gate:?}");
     }
 
@@ -12853,16 +12971,21 @@ mod tests {
                 vec!["alice".to_string()],
                 Vec::new(),
                 ReviewerRole::None,
+                ForwardOwnership::Pass,
             )
             .expect("build forward input")
             .expect("decidable")
             .gate
         };
-        // Sole maintainer group missing: no maintainer.
+        // Sole maintainer group missing: no maintainer, and
+        // the proven-missing group is dropped in expansion —
+        // the strip never queries it a second time, where a
+        // transient failure would read it as unread.
         let mut gateway = FakeObsGateway::new();
         gateway.group_members = Err(GeectlError::new(ErrorKind::NotFound, "no group"));
         let gate = build(&gateway, vec![owner(&[])]);
         assert!(!gate.package_has_any_maintainer, "gate was: {gate:?}");
+        assert_eq!(gateway.group_members_calls.get(), 1);
         // Missing group beside a live direct maintainer: counts.
         gateway.persons.insert(
             "bob".to_string(),
@@ -12917,6 +13040,7 @@ mod tests {
                 vec!["alice".to_string()],
                 git,
                 ReviewerRole::None,
+                ForwardOwnership::Pass,
             )
             .expect("build forward input")
             .expect("decidable")
@@ -21138,12 +21262,20 @@ mod tests {
             root_project: "devel:languages:python".to_string(),
             project: "devel:languages:python".to_string(),
             package: Some("foo".to_string()),
-            persons: vec![NamedRole {
-                name: "alice".to_string(),
-                role: "maintainer".to_string(),
-                email: None,
-                realname: None,
-            }],
+            persons: vec![
+                NamedRole {
+                    name: "alice".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                },
+                NamedRole {
+                    name: "alice".to_string(),
+                    role: "bugowner".to_string(),
+                    email: None,
+                    realname: None,
+                },
+            ],
             groups: Vec::new(),
         }]);
         gateway.show_request = Ok(parse_request(accepted_request_xml()).expect("parse request"));
@@ -21244,6 +21376,125 @@ mod tests {
         // set for the whole 24h cooldown.
         assert_eq!(record.forward_verdict.as_deref(), None);
         assert!(record.self_filed);
+    }
+
+    #[test]
+    fn forward_introduction_judges_ownership_when_factory_absent() {
+        // The introduction path through plan resolution: the
+        // package is absent from Factory (no Factory meta, so
+        // no devel mapping and no worker plan could resolve)
+        // and the candidate knows its devel pair from the
+        // review binding. Live bugowner+maintainer files the
+        // introduction; a missing or dead bugowner asks with
+        // OWNERSHIP and files nothing; an unread bugowner is
+        // UNKNOWN and files nothing.
+        let dry = live();
+        let candidate = {
+            let mut candidate = refusal_candidate();
+            candidate.approver = Some("bob".to_string());
+            candidate.snapshot = Some("test".to_string());
+            candidate.head = Some("1".to_string());
+            candidate
+        };
+        let gateway_with = |persons: Vec<(&str, &str)>| {
+            let mut gateway = forward_filing_gateway();
+            // Absent from Factory: no meta mapping, no package.
+            gateway.devel_project = Ok(None);
+            gateway.source_files_err_by_key.insert(
+                ("openSUSE:Factory".to_string(), "foo".to_string()),
+                GeectlError::new(ErrorKind::NotFound, "no such package"),
+            );
+            gateway.package_log = Ok(vec![geectl::obs::HistoryEntry {
+                rev: 1,
+                vrev: 1,
+                srcmd5: Some("abc".to_string()),
+                version: Some("2.0".to_string()),
+                time: Some(1_700_000_000),
+                user: Some("alice".to_string()),
+                comment: Some("Update".to_string()),
+                request_id: Some("1001".to_string()),
+            }]);
+            gateway.owners = Ok(vec![Owner {
+                root_project: "devel:languages:python".to_string(),
+                project: "devel:languages:python".to_string(),
+                package: Some("foo".to_string()),
+                persons: persons
+                    .into_iter()
+                    .map(|(name, role)| NamedRole {
+                        name: name.to_string(),
+                        role: role.to_string(),
+                        email: None,
+                        realname: None,
+                    })
+                    .collect(),
+                groups: Vec::new(),
+            }]);
+            gateway
+        };
+        let evaluate = |gateway: &FakeObsGateway| {
+            let mut queue = test_queue();
+            queue.reviews_mut().push(forward_record());
+            let outcome = evaluate_forward_for_record(
+                &mut queue,
+                gateway,
+                &config(Some(10)),
+                &candidate,
+                &dry,
+            )
+            .expect("evaluate forward");
+            let record = queue
+                .reviews()
+                .iter()
+                .find(|record| record.reference == "obs:1001")
+                .expect("record")
+                .clone();
+            (outcome, record)
+        };
+        // Live holders: the introduction files.
+        let gateway = gateway_with(vec![("alice", "maintainer"), ("alice", "bugowner")]);
+        let (outcome, _record) = evaluate(&gateway);
+        assert!(
+            matches!(&outcome, ForwardOutcome::Filed(id) if id == "1400001"),
+            "live holders file the introduction"
+        );
+        assert_eq!(gateway.file_forward_payloads.borrow().len(), 1);
+        // Missing bugowner: OWNERSHIP ask, nothing filed.
+        let gateway = gateway_with(vec![("alice", "maintainer")]);
+        let (outcome, record) = evaluate(&gateway);
+        let ForwardOutcome::Asked(reason) = outcome else {
+            panic!("a missing bugowner asks");
+        };
+        assert!(reason.contains("OWNERSHIP"), "{reason}");
+        assert!(reason.contains("bugowner"), "{reason}");
+        assert!(gateway.file_forward_payloads.borrow().is_empty());
+        assert_eq!(record.forward_verdict.as_deref(), Some("OWNERSHIP"));
+        assert!(
+            record
+                .escalation_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("bugowner")),
+            "escalation names the missing holder: {:?}",
+            record.escalation_reason
+        );
+        // Dead bugowner beside a live maintainer: same ask.
+        let gateway = gateway_with(vec![("alice", "maintainer"), ("ghost", "bugowner")]);
+        let (outcome, record) = evaluate(&gateway);
+        assert!(
+            matches!(&outcome, ForwardOutcome::Asked(reason) if reason.contains("ghost")),
+            "a dead bugowner asks naming the holder"
+        );
+        assert!(gateway.file_forward_payloads.borrow().is_empty());
+        assert_eq!(record.forward_verdict.as_deref(), Some("OWNERSHIP"));
+        // Unread bugowner: UNKNOWN, nothing filed, no ask.
+        let mut gateway = gateway_with(vec![("alice", "maintainer"), ("bob", "bugowner")]);
+        gateway.persons.insert(
+            "bob".to_string(),
+            Err(GeectlError::new(ErrorKind::ServerError, "boom")),
+        );
+        let (outcome, record) = evaluate(&gateway);
+        assert!(matches!(outcome, ForwardOutcome::Done));
+        assert!(gateway.file_forward_payloads.borrow().is_empty());
+        assert_eq!(record.forward_verdict.as_deref(), Some("UNKNOWN"));
     }
 
     #[test]
