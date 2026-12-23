@@ -542,6 +542,13 @@ pub enum PollOutcome {
     /// the poll stops the cycle loudly instead of polling on with
     /// the other forges. Its items wait until the token is fixed.
     AuthRejected { reason: String },
+    /// Not polled: an auth rejection was already noted when this
+    /// forge's turn came, so its credential was never presented.
+    /// Named like every other outcome — an unpolled forge must
+    /// not vanish from the report, and a poll that starts with a
+    /// noted rejection must not read as a zero-forge complete
+    /// poll.
+    SkippedAuthRejected { reason: String },
 }
 
 /// The result of one poll cycle: the items found on every forge
@@ -761,12 +768,24 @@ impl<'a> SourceRegistry<'a> {
     ) -> PollReport {
         let mut items = Vec::new();
         let mut outcomes = Vec::new();
-        for source in &self.sources {
+        for (index, source) in self.sources.iter().enumerate() {
             // An auth rejection stops the poll: the remaining
             // sources share the credential set (the daemon trips
             // one breaker for all of them), so presenting to
-            // each in turn only repeats the rejection.
+            // each in turn only repeats the rejection. Every
+            // unpolled source still gets a named outcome.
             if crate::error::auth_rejection_noted() {
+                for unpolled in &self.sources[index..] {
+                    let description = unpolled.describe();
+                    outcomes.push(ForgePoll {
+                        forge: description.kind,
+                        instance: description.instance,
+                        outcome: PollOutcome::SkippedAuthRejected {
+                            reason: "not polled: credentials already rejected this cycle"
+                                .to_string(),
+                        },
+                    });
+                }
                 break;
             }
             let description = source.describe();
@@ -1317,11 +1336,32 @@ mod tests {
             0,
             "second source presented after auth rejection"
         );
-        assert_eq!(report.outcomes.len(), 1);
+        // The unpolled second source is named, not dropped.
+        assert_eq!(report.outcomes.len(), 2);
         assert!(matches!(
             report.outcomes[0].outcome,
             PollOutcome::AuthRejected { .. }
         ));
+        assert!(matches!(
+            report.outcomes[1].outcome,
+            PollOutcome::SkippedAuthRejected { .. }
+        ));
+        assert!(crate::error::take_auth_rejection().is_some());
+        // A rejection noted before the poll starts names every
+        // source as unpolled: the report never reads as a
+        // zero-forge complete poll, and no credential is
+        // presented.
+        crate::error::note_auth_rejection("rejected earlier".to_string());
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(first.get(), 1);
+        assert_eq!(second.get(), 0);
+        assert_eq!(report.outcomes.len(), 2);
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .all(|outcome| matches!(outcome.outcome, PollOutcome::SkippedAuthRejected { .. }))
+        );
         assert!(crate::error::take_auth_rejection().is_some());
     }
 

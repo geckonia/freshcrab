@@ -1925,7 +1925,7 @@ fn fold_poll_outcomes(outcomes: &[ForgePoll]) -> OutcomeCounts {
             // `poll_and_ingest_with_tokens` before folding, so no
             // summary ever counts one. The arm exists because the
             // match is exhaustive.
-            PollOutcome::AuthRejected { .. } => {}
+            PollOutcome::AuthRejected { .. } | PollOutcome::SkippedAuthRejected { .. } => {}
         }
     }
     counts
@@ -2178,6 +2178,11 @@ fn poll_and_ingest_with_tokens(
         .filter_map(|outcome| match &outcome.outcome {
             PollOutcome::AuthRejected { reason } => Some(format!(
                 "{} on {} rejected the credentials ({reason})",
+                outcome.forge.as_str(),
+                outcome.instance
+            )),
+            PollOutcome::SkippedAuthRejected { reason } => Some(format!(
+                "{} on {} was not polled ({reason})",
                 outcome.forge.as_str(),
                 outcome.instance
             )),
