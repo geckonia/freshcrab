@@ -5230,10 +5230,13 @@ fn build_forward_input_with_role(
     // forward is MINE-DECLINED, unless the newest one's revision
     // no longer carries the current tree — the package changed
     // since the decline, so the decision folds the fixed decline
-    // into DUE. A declined foreign one is FOREIGN-DECLINED either
-    // way (both ask). A truncated page leaves the state
-    // undecidable: the caller defers the candidate instead of
-    // stamping UNKNOWN.
+    // into DUE. A declined foreign one asks either way: DECLINED
+    // when the newest one's revision carries the current tree,
+    // FOREIGN-DECLINED when it is older. Own and foreign facts
+    // travel separately: collapsing them into one state dropped
+    // the foreign decline when the own decline read fixed. A
+    // truncated page leaves the state undecidable: the caller
+    // defers the candidate instead of stamping UNKNOWN.
     let (declined, declined_truncated) = search_requests(
         gateway,
         devel_project,
@@ -5260,12 +5263,21 @@ fn build_forward_input_with_role(
     // promise, so the newest is picked by request number, not by
     // position — an older own decline listed first must not
     // shadow a newer one.
-    let declined_own_source_rev = newest_declined_own_source_rev(
+    let declined_own_source_rev = newest_declined_source_rev(
         &declined,
         devel_project,
         devel_package,
         factory_package,
         acting_login,
+        true,
+    );
+    let declined_foreign_source_rev = newest_declined_source_rev(
+        &declined,
+        devel_project,
+        devel_package,
+        factory_package,
+        acting_login,
+        false,
     );
     // The accepted forwards: one accepted forward to Factory means
     // the package was already forwarded. A truncated page leaves
@@ -5311,6 +5323,25 @@ fn build_forward_input_with_role(
     } else {
         false
     };
+    // The foreign decline's current-ness, judged like the own
+    // decline's fixed-ness: the newest foreign decline's pinned
+    // revision carrying the current tree is DECLINED, an older
+    // or unpinned one is FOREIGN-DECLINED. A failed carries read
+    // is an error, never older: guessing older would still ask,
+    // but with the wrong verdict and reason.
+    let declined_foreign_current =
+        if declined_foreign && !accepted_forward && !open_own && devel_exists {
+            match declined_foreign_source_rev.as_deref() {
+                Some(rev) => gateway.source_revision_carries_current(
+                    devel_project,
+                    devel_package,
+                    Some(rev),
+                )?,
+                None => false,
+            }
+        } else {
+            false
+        };
     let forward = if accepted_forward {
         ForwardState::Forwarded
     } else if open_own {
@@ -5319,8 +5350,6 @@ fn build_forward_input_with_role(
         ForwardState::DeclinedOwn {
             fixed: declined_fixed,
         }
-    } else if declined_foreign {
-        ForwardState::DeclinedForeign
     } else {
         ForwardState::None
     };
@@ -5344,6 +5373,8 @@ fn build_forward_input_with_role(
         )?,
         factory_ever_held,
         forward,
+        declined_foreign: declined_foreign && !declined_foreign_current,
+        declined_foreign_current,
         devel_declined,
         submitted_not_landed,
         maintainer_decision_needed: open_foreign,
@@ -5391,27 +5422,30 @@ fn forward_submit_source_rev(
     })
 }
 
-/// The newest own declined forward's pinned source revision, if
-/// any: the search returns the server's order, which carries no
-/// newest-first promise, so the newest is picked by request
-/// number — request numbers grow with creation, so the highest
-/// number is the newest decline. An older own decline listed
-/// first must not shadow a newer one. The newest is picked among
-/// the requests that forward this Factory package: a newer
-/// decline for another package — or for the other alias sharing
-/// this devel source — never supplies this package's pin.
-fn newest_declined_own_source_rev(
+/// The newest declined forward's pinned source revision, if
+/// any, on one side of the history (`own` selects the acting
+/// login's declines, otherwise everyone else's): the search
+/// returns the server's order, which carries no newest-first
+/// promise, so the newest is picked by request number — request
+/// numbers grow with creation, so the highest number is the
+/// newest decline. An older decline listed first must not
+/// shadow a newer one. The newest is picked among the requests
+/// that forward this Factory package: a newer decline for
+/// another package — or for the other alias sharing this devel
+/// source — never supplies this package's pin.
+fn newest_declined_source_rev(
     declined: &[Request],
     devel_project: &str,
     devel_package: &str,
     factory_package: &str,
     acting_login: &str,
+    own: bool,
 ) -> Option<String> {
     declined
         .iter()
         .filter(|request| {
             is_forward_to_factory(request, devel_project, devel_package, factory_package)
-                && request.creator == acting_login
+                && (request.creator == acting_login) == own
         })
         .max_by_key(|request| request.id)
         .and_then(|request| {
@@ -10716,7 +10750,74 @@ mod tests {
     }
 
     #[test]
-    fn newest_declined_own_source_rev_ignores_other_package_declines() {
+    fn forward_builder_keeps_a_foreign_decline_beside_a_fixed_own_one() {
+        // Combined history through the builder: the own decline
+        // reads fixed (its revision no longer carries) and an
+        // older foreign decline exists beside it. The decision
+        // asks FOREIGN-DECLINED instead of filing the fixed
+        // fold over the foreign decline. A sole foreign decline
+        // whose revision still carries reads DECLINED.
+        let own = parse_request(declined_request_xml()).expect("parse own declined");
+        let foreign = parse_request(
+            &declined_request_xml()
+                .replace("id=\"1002\"", "id=\"1001\"")
+                .replace("creator=\"alice\"", "creator=\"mallory\"")
+                .replace("rev=\"abc123\"", "rev=\"old999\""),
+        )
+        .expect("parse foreign declined");
+        let build = |declined: Vec<Request>, carries: bool| {
+            let mut gateway = FakeObsGateway::new();
+            gateway.search_requests = Ok(declined);
+            gateway.source_revision_carries_current = Ok(carries);
+            build_forward_input_with_role(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                "foo",
+                "alice",
+                false,
+                false,
+                false,
+                true,
+                true,
+                true,
+                DevelRelation::FactoryDevel,
+                false,
+                Vec::new(),
+                vec!["alice".to_string()],
+                Vec::new(),
+                ReviewerRole::None,
+            )
+            .expect("build forward input")
+            .expect("decidable")
+            .forward
+        };
+        let input = build(vec![own.clone(), foreign.clone()], false);
+        assert_eq!(
+            input.forward,
+            ForwardState::DeclinedOwn { fixed: true },
+            "input was: {input:?}"
+        );
+        assert!(input.declined_foreign, "input was: {input:?}");
+        assert!(!input.declined_foreign_current, "input was: {input:?}");
+        let decision = evaluate_forward(&input, &ForwardProof::default(), "", "", "alice");
+        assert_eq!(decision.verdict, ForwardVerdict::ForeignDeclined);
+        assert_eq!(decision.filing, ForwardFiling::Ask);
+        // Sole foreign decline carrying the current revision.
+        let input = build(vec![foreign], true);
+        assert!(input.declined_foreign_current, "input was: {input:?}");
+        assert!(!input.declined_foreign, "input was: {input:?}");
+        let decision = evaluate_forward(&input, &ForwardProof::default(), "", "", "alice");
+        assert_eq!(decision.verdict, ForwardVerdict::Declined);
+        assert_eq!(decision.filing, ForwardFiling::Ask);
+        // Sole fixed own decline still files.
+        let input = build(vec![own], false);
+        let decision = evaluate_forward(&input, &ForwardProof::default(), "", "", "alice");
+        assert_eq!(decision.verdict, ForwardVerdict::Due);
+    }
+
+    #[test]
+    fn newest_declined_source_rev_ignores_other_package_declines() {
         // A newer decline for another package must not shadow
         // the candidate package's own decline: the newest is
         // picked among the requests that forward this package.
@@ -10730,12 +10831,13 @@ mod tests {
             parse_request(&declined_request_xml().replace("package=\"foo\"", "package=\"bar\""))
                 .expect("parse request");
         assert_eq!(
-            newest_declined_own_source_rev(
+            newest_declined_source_rev(
                 &[older, newer_other],
                 "devel:languages:python",
                 "foo",
                 "foo",
-                "alice"
+                "alice",
+                true,
             )
             .as_deref(),
             Some("old999")
@@ -10743,7 +10845,7 @@ mod tests {
     }
 
     #[test]
-    fn newest_declined_own_source_rev_picks_the_highest_request_number() {
+    fn newest_declined_source_rev_picks_the_highest_request_number() {
         // The search returns the server's order, which carries no
         // newest-first promise: an older own decline listed first
         // must not shadow a newer one — the newest is picked by
@@ -10756,12 +10858,13 @@ mod tests {
         .expect("parse request");
         let newer = parse_request(declined_request_xml()).expect("parse request");
         assert_eq!(
-            newest_declined_own_source_rev(
+            newest_declined_source_rev(
                 &[older, newer],
                 "devel:languages:python",
                 "foo",
                 "foo",
-                "alice"
+                "alice",
+                true,
             )
             .as_deref(),
             Some("abc123")
@@ -10818,22 +10921,24 @@ mod tests {
             Some("revbar")
         );
         assert_eq!(
-            newest_declined_own_source_rev(
+            newest_declined_source_rev(
                 std::slice::from_ref(&declined_other),
                 "devel:languages:python",
                 "bar",
                 "foo",
-                "alice"
+                "alice",
+                true,
             ),
             None
         );
         assert_eq!(
-            newest_declined_own_source_rev(
+            newest_declined_source_rev(
                 std::slice::from_ref(&declined_other),
                 "devel:languages:python",
                 "bar",
                 "bar",
-                "alice"
+                "alice",
+                true,
             )
             .as_deref(),
             Some("revbar")

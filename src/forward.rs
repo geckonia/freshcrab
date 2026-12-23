@@ -471,6 +471,20 @@ pub struct ForwardInput {
     pub factory_ever_held: Option<bool>,
     /// The existing forward state for the package.
     pub forward: ForwardState,
+    /// True when an older forward by someone else was declined,
+    /// beside whatever `forward` carries: the history can hold
+    /// both an own decline and a foreign one, and collapsing
+    /// them into one state dropped the foreign decline when
+    /// the own decline read fixed. The sole-foreign spelling
+    /// is `ForwardState::DeclinedForeign`; the decision reads
+    /// either.
+    pub declined_foreign: bool,
+    /// True when a forward by someone else was declined and it
+    /// carries the current revision, beside whatever `forward`
+    /// carries. The sole-foreign spelling is
+    /// `ForwardState::DeclinedForeignCurrent`; the decision
+    /// reads either.
+    pub declined_foreign_current: bool,
     /// True when the devel project declined the request.
     pub devel_declined: bool,
     /// True when the request was submitted but has not landed.
@@ -519,8 +533,10 @@ pub struct ForwardInputs {
 /// its first revision came from an accepted request of yours and
 /// Factory never held it — otherwise NEW-IN-FACTORY ("ask before
 /// submitting"), or UNKNOWN when the first-revision or ever-held
-/// check could not be read), then the fixed-decline fold (a fixed
-/// decline files only when the package is otherwise DUE), then DUE:
+/// check could not be read), then an older foreign decline
+/// (FOREIGN-DECLINED, beside a fixed own decline too), then the
+/// fixed-decline fold (a fixed decline files only when the
+/// package is otherwise DUE), then DUE:
 /// with an ELIGIBLE gate, a Factory package with older files is DUE
 /// on the gate alone, unless a FIXABLE hold applies: a held
 /// package never files (HOLD), whatever else decided.
@@ -528,6 +544,21 @@ pub struct ForwardInputs {
 /// only once the package is otherwise DUE — a BLOCKED gate yields
 /// MAINTAINERS first, and a new-to-Factory package whose first
 /// revision was not yours is NEW-IN-FACTORY, not FOREIGN-DECLINED.
+impl ForwardInput {
+    /// An older foreign declined forward exists, in either
+    /// spelling (the sole-state variant or the beside-own fact).
+    fn foreign_declined_older(&self) -> bool {
+        self.declined_foreign || matches!(self.forward, ForwardState::DeclinedForeign)
+    }
+
+    /// A foreign declined forward carrying the current
+    /// revision exists, in either spelling.
+    fn foreign_declined_current(&self) -> bool {
+        self.declined_foreign_current
+            || matches!(self.forward, ForwardState::DeclinedForeignCurrent)
+    }
+}
+
 pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
     if input.submitted_not_landed {
         return ForwardVerdict::NotLanded;
@@ -556,10 +587,15 @@ pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
     if input.in_factory && !input.factory_files_older {
         return ForwardVerdict::InFactory;
     }
-    match input.forward {
-        ForwardState::DeclinedForeignCurrent => return ForwardVerdict::Declined,
-        ForwardState::DeclinedOwn { fixed: false } => return ForwardVerdict::MineDeclined,
-        _ => {}
+    // A foreign decline carrying the current revision asks
+    // before an unfixed own decline reads MINE-DECLINED: the
+    // human must see the foreign decline of the current tree,
+    // not a silent nothing.
+    if input.foreign_declined_current() {
+        return ForwardVerdict::Declined;
+    }
+    if matches!(input.forward, ForwardState::DeclinedOwn { fixed: false }) {
+        return ForwardVerdict::MineDeclined;
     }
     if input.maintainer_decision_needed {
         return ForwardVerdict::Maintainers;
@@ -598,17 +634,19 @@ pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
     // after `yours_new()` succeeds. A FIXABLE hold blocks the
     // fold too: the hold is checked here as well as before the
     // final DUE, because this fold returns DUE directly.
+    // An older foreign declined forward: ask, never supersede —
+    // only after the gate is ELIGIBLE and the package is otherwise
+    // DUE. It precedes the fixed-decline fold: a fixed own
+    // decline beside a foreign decline asks instead of filing
+    // over it.
+    if input.foreign_declined_older() {
+        return ForwardVerdict::ForeignDeclined;
+    }
     if matches!(input.forward, ForwardState::DeclinedOwn { fixed: true }) {
         if input.fixable_hold {
             return ForwardVerdict::Hold;
         }
         return ForwardVerdict::Due;
-    }
-    // An older foreign declined forward: ask, never supersede —
-    // only after the gate is ELIGIBLE and the package is otherwise
-    // DUE.
-    if matches!(input.forward, ForwardState::DeclinedForeign) {
-        return ForwardVerdict::ForeignDeclined;
     }
     // A FIXABLE verdict holds the forward: the target still equals
     // the reviewed source (or always, for a PR hold). The hold is
@@ -839,15 +877,12 @@ pub fn forward_reason(input: &ForwardInput) -> String {
     if input.in_factory && !input.factory_files_older {
         return "Factory already holds the package with current files".to_string();
     }
-    match input.forward {
-        ForwardState::DeclinedForeignCurrent => {
-            return "a forward by someone else was declined and it carries the current revision: ask, never supersede"
-                .to_string();
-        }
-        ForwardState::DeclinedOwn { fixed: false } => {
-            return "your forward was declined and the decline is not fixed".to_string();
-        }
-        _ => {}
+    if input.foreign_declined_current() {
+        return "a forward by someone else was declined and it carries the current revision: ask, never supersede"
+            .to_string();
+    }
+    if matches!(input.forward, ForwardState::DeclinedOwn { fixed: false }) {
+        return "your forward was declined and the decline is not fixed".to_string();
     }
     if input.maintainer_decision_needed {
         return "a maintainer decision is needed".to_string();
@@ -889,14 +924,14 @@ pub fn forward_reason(input: &ForwardInput) -> String {
             }
         }
     }
+    if input.foreign_declined_older() {
+        return "an older forward by someone else was declined: ask, never supersede".to_string();
+    }
     if matches!(input.forward, ForwardState::DeclinedOwn { fixed: true }) {
         if input.fixable_hold {
             return "a FIXABLE review verdict holds the forward".to_string();
         }
         return "your forward was declined and the decline is fixed: file the forward".to_string();
-    }
-    if matches!(input.forward, ForwardState::DeclinedForeign) {
-        return "an older forward by someone else was declined: ask, never supersede".to_string();
     }
     if input.fixable_hold {
         return "a FIXABLE review verdict holds the forward".to_string();
@@ -934,6 +969,8 @@ mod tests {
             first_revision_by_own_accepted: Some(true),
             factory_ever_held: Some(false),
             forward: ForwardState::None,
+            declined_foreign: false,
+            declined_foreign_current: false,
             devel_declined: false,
             submitted_not_landed: false,
             maintainer_decision_needed: false,
@@ -1249,6 +1286,39 @@ mod tests {
         ] {
             assert!(!verdict.is_declined_to_us());
         }
+    }
+
+    #[test]
+    fn foreign_decline_beside_a_fixed_own_decline_asks() {
+        // Combined history: your decline is fixed, but an older
+        // foreign decline also exists. The fixed fold must not
+        // file over it — ask, never supersede.
+        let mut input = forward_input();
+        input.forward = ForwardState::DeclinedOwn { fixed: true };
+        input.declined_foreign = true;
+        assert_eq!(decide_forward(&input), ForwardVerdict::ForeignDeclined);
+        assert!(
+            forward_reason(&input).contains("someone else was declined"),
+            "reason was: {}",
+            forward_reason(&input)
+        );
+        // A foreign decline carrying the current revision beside
+        // the fixed own decline is DECLINED, before the gate.
+        input.declined_foreign = false;
+        input.declined_foreign_current = true;
+        input.gate = AutoforwardVerdict::Blocked;
+        assert_eq!(decide_forward(&input), ForwardVerdict::Declined);
+        // Beside an unfixed own decline, the current foreign
+        // decline still asks instead of reading MINE-DECLINED.
+        input.forward = ForwardState::DeclinedOwn { fixed: false };
+        assert_eq!(decide_forward(&input), ForwardVerdict::Declined);
+        // An older foreign decline beside an unfixed own decline
+        // stays MINE-DECLINED: nothing files meanwhile, and the
+        // foreign decline asks once the own decline is fixed.
+        input.declined_foreign_current = false;
+        input.declined_foreign = true;
+        input.gate = AutoforwardVerdict::Eligible;
+        assert_eq!(decide_forward(&input), ForwardVerdict::MineDeclined);
     }
 
     #[test]
