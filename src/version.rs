@@ -1775,7 +1775,8 @@ impl std::fmt::Display for SpecEvr {
             SpecRelease::Concrete(release) | SpecRelease::Malformed(release) => {
                 write!(f, "-{release}")
             }
-            SpecRelease::Absent | SpecRelease::Ambiguous => write!(f, "-?"),
+            SpecRelease::Absent => Ok(()),
+            SpecRelease::Ambiguous => write!(f, "-?"),
         }
     }
 }

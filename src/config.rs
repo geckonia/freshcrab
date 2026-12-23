@@ -211,14 +211,21 @@ pub struct PriorityOverride {
 /// exactly: package, target project, and both EVRs as the
 /// guard spells them (`[epoch:]version[-release]`), so it
 /// authorizes that one downgrade and no other — a different
-/// filed or target EVR refuses again. `decided_by` and
-/// `reason` are the audit record, named in every verdict the
-/// override lets through. Config is operator-written, so
-/// recording the decision there is the authenticated act;
-/// a submitter cannot grant themselves an override through
-/// spec or changes text. Remove the entry once the downgrade
-/// has landed: a stale entry that no longer names a downgrade
-/// fails config load instead of sitting armed.
+/// filed or target EVR refuses again. Each leg binds the
+/// package name that leg files under (gate/changelog: the
+/// plan package; review/filing: the SR target package;
+/// forward: the Factory package) against that leg's target
+/// project, so a renamed package records one entry per leg
+/// name/target pair it crosses. `decided_by` and `reason`
+/// are the audit record: logged at the gate, filing, and
+/// forward, and recorded as a skip in review grading. Config
+/// is operator-written, so recording the decision there is
+/// the authenticated act; a submitter cannot grant
+/// themselves an override through spec or changes text.
+/// Remove the entry once the downgrade has landed: an entry
+/// naming no downgrade fails config load, and a landed
+/// entry left in place would re-authorize the same EVR pair
+/// if it ever recurs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DowngradeOverride {
     pub package: String,
@@ -2874,35 +2881,57 @@ fn validate_downgrade_overrides(
 /// away. `None` for anything else — the entry then fails
 /// config load.
 fn parse_override_evr(spelling: &str) -> Option<crate::version::SpecEvr> {
+    // Epoch only when the prefix is digits: a malformed
+    // release may carry ':' itself (`%(echo:1)`). Version
+    // carries no '-', so the first '-' splits the release,
+    // which may carry '-' too (`%(echo-1)`).
     let (epoch, rest) = match spelling.split_once(':') {
-        Some((epoch, rest)) => (Some(epoch), rest),
-        None => (None, spelling),
+        Some((epoch, rest)) if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) => {
+            (Some(epoch), rest)
+        }
+        _ => (None, spelling),
     };
-    let (version, release) = match rest.rsplit_once('-') {
+    let (version, release) = match rest.split_once('-') {
         Some((version, release)) => (version, Some(release)),
         None => (rest, None),
     };
+    if release == Some("?") {
+        // The guard prints an ambiguous release as `version-?`
+        // and an absent one as plain `version`: distinct
+        // spellings, distinct entries.
+        let mut evr = parse_override_evr(&match epoch {
+            Some(epoch) => format!("{epoch}:{version}"),
+            None => version.to_string(),
+        })?;
+        evr.release = crate::version::SpecRelease::Ambiguous;
+        return Some(evr);
+    }
     let mut spec = String::from("Name: override\n");
     if let Some(epoch) = epoch {
         spec.push_str(&format!("Epoch: {epoch}\n"));
     }
     spec.push_str(&format!("Version: {version}\n"));
-    if let Some(release) = release.filter(|release| *release != "?") {
+    if let Some(release) = release {
         spec.push_str(&format!("Release: {release}\n"));
     }
     let evr = crate::version::parse_spec_evr(&spec).ok()?;
     if matches!(evr.release, crate::version::SpecRelease::Ambiguous) {
         return None;
     }
-    // The round trip must reproduce the canonical spelling:
-    // a version the reader rewrites is not a spelling the
-    // guard will ever print, so the entry could never match
-    // and must not load.
-    let canonical = spelling.strip_prefix("0:").unwrap_or(spelling);
-    let canonical = if canonical.contains('-') {
-        canonical.to_string()
-    } else {
-        format!("{canonical}-?")
+    // The round trip must reproduce the canonical spelling
+    // (leading-zero epoch dropped): a version the reader
+    // rewrites is not a spelling the guard will ever print,
+    // so the entry could never match and must not load.
+    let canonical = match epoch {
+        Some(epoch) => {
+            let epoch = epoch.trim_start_matches('0');
+            if epoch.is_empty() {
+                rest.to_string()
+            } else {
+                format!("{epoch}:{rest}")
+            }
+        }
+        None => spelling.to_string(),
     };
     (evr.to_string() == canonical).then_some(evr)
 }
@@ -6538,10 +6567,17 @@ mod tests {
             "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0 over 2.0-0 by tom -- absent release\n  - bar@openSUSE:Factory 1.0-%(echo1) over 2.0-0 by tom -- malformed release\n  - baz@openSUSE:Factory 0:1.0-0 over 2.0-0 by tom -- zero epoch\n  - qux@openSUSE:Factory 1:1.0-0 over 2.0-0 by tom -- epoch bump, version back\n",
         )
         .unwrap();
-        assert_eq!(cfg.downgrade_overrides[0].filed_evr, "1.0-?");
+        assert_eq!(cfg.downgrade_overrides[0].filed_evr, "1.0");
         assert_eq!(cfg.downgrade_overrides[1].filed_evr, "1.0-%(echo1)");
         assert_eq!(cfg.downgrade_overrides[2].filed_evr, "1.0-0");
         assert_eq!(cfg.downgrade_overrides[3].filed_evr, "1:1.0-0");
+        let cfg = load_config_text(
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-%(echo-1) over 2.0-0 by tom -- dash macro\n  - bar@openSUSE:Factory 01:1.0-0 over 2:9.9-0 by tom -- leading zero epoch\n  - baz@openSUSE:Factory 1.0-? over 2.0-0 by tom -- ambiguous release\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.downgrade_overrides[0].filed_evr, "1.0-%(echo-1)");
+        assert_eq!(cfg.downgrade_overrides[1].filed_evr, "1:1.0-0");
+        assert_eq!(cfg.downgrade_overrides[2].filed_evr, "1.0-?");
         // No audit record, no override: reason and decider are
         // required, and an entry naming no downgrade, a
         // malformed EVR, or the same downgrade twice fails

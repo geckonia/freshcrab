@@ -5624,7 +5624,7 @@ fn forward_input_for_project(
         Err(err) => return Err(err),
     };
     let link_exception = devel_files.contains_key("_link");
-    let (in_factory, _) = match gateway.source_files(FACTORY_PROJECT, package) {
+    let (in_factory, factory_files) = match gateway.source_files(FACTORY_PROJECT, package) {
         Ok(files) => (true, files),
         Err(err) if err.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
         Err(err) => return Err(err),
@@ -5679,6 +5679,59 @@ fn forward_input_for_project(
         }
     } else {
         false
+    };
+    // Every spec judges, not only the stem: a second spec
+    // downgrading devel-vs-Factory refuses the forward the
+    // main spec's verdict would have filed, and an
+    // unjudgeable second comparison defers.
+    let spec_count = |files: &BTreeMap<String, String>| {
+        files
+            .keys()
+            .filter(|name| crate::gates::is_spec_file(name))
+            .count()
+    };
+    let factory_files_older = if factory_files_older
+        && (spec_count(&devel_files) > 1 || spec_count(&factory_files) > 1)
+    {
+        let read_specs = |project: &str,
+                          package: &str,
+                          files: &BTreeMap<String, String>|
+         -> Result<Vec<(String, String)>, GeectlError> {
+            let mut pairs = Vec::new();
+            for name in files.keys().filter(|name| crate::gates::is_spec_file(name)) {
+                pairs.push((
+                    name.clone(),
+                    gateway.source_file(project, package, name, None)?,
+                ));
+            }
+            Ok(pairs)
+        };
+        let devel_specs = read_specs(devel_project, devel_package, &devel_files)?;
+        let factory_specs = read_specs(FACTORY_PROJECT, package, &factory_files)?;
+        let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
+            &devel_specs,
+            Some(&factory_specs),
+            Some(package),
+            Some(FACTORY_PROJECT),
+            downgrade_overrides,
+        );
+        if !judgement.unknowns.is_empty() {
+            return Err(unreadable_spec_evr(devel_project, devel_package));
+        }
+        if judgement.downgrades.is_empty() {
+            for allowed in &judgement.allowed {
+                eprintln!("forward: {allowed}");
+            }
+            true
+        } else {
+            eprintln!(
+                "forward: {package} not forwarded: {}",
+                judgement.downgrades.join("; ")
+            );
+            false
+        }
+    } else {
+        factory_files_older
     };
     // The devel relation: the lookup says which project and
     // package are Factory's devel pair for the package. The full
