@@ -3844,7 +3844,7 @@ impl<'a> Worker<'a> {
     /// OBS build-state read — except the two named attested legs
     /// (adversarial audit, rpmcrab spec notices), which read the
     /// executor's claim. A check with no daemon evidence reads
-    /// Unknown, never Pass.
+    /// Unknown or a note, never Pass.
     fn record_gate_for_completed(
         &self,
         queue: &mut Queue,

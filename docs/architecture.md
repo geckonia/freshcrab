@@ -1067,6 +1067,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   leaves its check UNKNOWN and the run NOT-PROVEN. The
   `download_files` leg proves only generated output that names
   a spec source — unmatched generated output reads UNKNOWN.
+  `parse-surface` records a note with unknown provenance: the
+  parse evidence the stamp carries is the `rpmspec` build-cell
+  leg and the pinned spec-cleaner over every spec in the
+  snapshot, and the note claims no parse of every spec in the
+  listing beyond those legs.
   The `build-cycle` leg judges the target project's
   solver-resolved build dependency graph in one deliberate
   cell (`standard`/`x86_64`); other repositories and
