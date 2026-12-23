@@ -51,6 +51,9 @@ mod tests {
     fn lowercase_hex_shapes_are_exact() {
         assert!(is_gate_tree_key(&"a".repeat(64)));
         assert!(is_stamp_key(&"0123456789abcdef".repeat(4)));
+        assert!(!is_stamp_key(&"A".repeat(64)));
+        assert!(!is_stamp_key(&"a".repeat(63)));
+        assert!(!is_stamp_key(&"g".repeat(64)));
         assert!(!is_gate_tree_key(&"A".repeat(64)));
         assert!(!is_gate_tree_key(&"a".repeat(63)));
         assert!(!is_gate_tree_key(&"g".repeat(64)));

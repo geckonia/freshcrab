@@ -188,4 +188,31 @@ mod tests {
         assert!(LiveGate::Live.may_file() && !LiveGate::Live.holds_filing());
         assert!(LiveGate::KillSwitch.drains() && LiveGate::ReportOnly.drains());
     }
+
+    #[test]
+    fn mode_strings_round_trip_and_holds_filing() {
+        // Every mode spelling parses back to its own gate: a
+        // deleted deserialize arm would fail closed to the kill
+        // switch instead of reading the stamped mode.
+        for (gate, text) in [
+            (LiveGate::KillSwitch, "kill-switch"),
+            (LiveGate::DryRun, "dry-run"),
+            (LiveGate::ReportOnly, "report-only"),
+            (LiveGate::Testing, "testing"),
+            (LiveGate::Live, "live"),
+        ] {
+            assert_eq!(gate.as_str(), text);
+            // The serialized stamp spelling is the same text.
+            assert_eq!(serde_json::to_string(&gate).unwrap(), format!("\"{text}\""));
+            let parsed: LiveGate = serde_json::from_str(&format!("\"{text}\"")).unwrap();
+            assert_eq!(parsed, gate);
+        }
+        // The drain and testing modes hold a filing; dry-run
+        // plans and live files, neither holds.
+        assert!(LiveGate::KillSwitch.holds_filing());
+        assert!(LiveGate::ReportOnly.holds_filing());
+        assert!(LiveGate::Testing.holds_filing());
+        assert!(!LiveGate::DryRun.holds_filing());
+        assert!(!LiveGate::Live.holds_filing());
+    }
 }
