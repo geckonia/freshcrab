@@ -31,9 +31,14 @@
 //! (never red), `source_validator`, `download_files`, `rpmspec`,
 //! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags` — plus two
-//! daemon-side checks, `branch-attestation` and
-//! `adversarial-audit`. Sixteen red-able checks in all.
+//! `spec-header`, `spec-comments`, `patch-tags` — plus three
+//! daemon-side checks, `branch-attestation`,
+//! `adversarial-audit` and `duplicated-binaries` (the
+//! candidate's binaries judged against the target repository's
+//! published listing: another source producing the same binary
+//! name for a colliding arch reddens the run; an unread or
+//! partial listing reads Unknown, never Pass). Seventeen
+//! red-able checks in all.
 //! Four checks are absent from the inventory, and the inventory
 //! is pinned to the merged skill state: `changes-patches` is
 //! not a gate check — the patch-mention rule is rule V4
@@ -157,6 +162,10 @@ pub enum GateCheck {
     SpecComments,
     /// The patch tags are sound.
     PatchTags,
+    /// No other source in the target repository produces a
+    /// binary name the candidate produces for a colliding arch
+    /// (see `crate::duplicated_binaries`).
+    DuplicatedBinaries,
     /// The parse surface (always rc 0, never red).
     ParseSurface,
     /// The changes range (a note, never red).
@@ -183,12 +192,13 @@ impl GateCheck {
             GateCheck::SpecHeader => "spec-header",
             GateCheck::SpecComments => "spec-comments",
             GateCheck::PatchTags => "patch-tags",
+            GateCheck::DuplicatedBinaries => "duplicated-binaries",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
     }
 
-    /// True when the check can turn a run RED: the 16 checks. The
+    /// True when the check can turn a run RED: the 17 checks. The
     /// other two never redden a run — `parse-surface` always
     /// passes, `changes-range` is a note only.
     pub fn is_red_able(&self) -> bool {
@@ -219,6 +229,7 @@ impl GateCheck {
             GateCheck::SpecHeader,
             GateCheck::SpecComments,
             GateCheck::PatchTags,
+            GateCheck::DuplicatedBinaries,
         ]
     }
 }
@@ -373,7 +384,7 @@ impl GateRun {
             .filter(|result| result.check.is_red_able())
             .collect();
         // Exact-once coverage: a missing check duplicated over by
-        // another still counts to sixteen and proves nothing.
+        // another still counts to seventeen and proves nothing.
         let covered = GateCheck::all()
             .iter()
             .filter(|check| check.is_red_able())
@@ -871,6 +882,12 @@ pub struct DaemonGateEvidence<'a> {
     /// siblings. Empty for the single-package filings the
     /// payload builders construct.
     pub sibling_packages: &'a [String],
+    /// The daemon-computed duplicated-binaries outcome
+    /// (`crate::duplicated_binaries::duplicated_binaries_outcome`
+    /// over the candidate binaries and the target repository
+    /// listing the worker read, or Unknown when either read
+    /// failed).
+    pub duplicated_binaries: CheckOutcome,
 }
 
 /// The plain name a service-generated listing entry carries in
@@ -1483,6 +1500,10 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::SpecHeader, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
         GateOutcome::proven(GateCheck::PatchTags, spec_cleaner),
+        GateOutcome::proven(
+            GateCheck::DuplicatedBinaries,
+            guard_siblings(evidence.duplicated_binaries),
+        ),
     ]
 }
 
@@ -1794,6 +1815,7 @@ mod tests {
             build,
             spec_cleaner,
             sibling_packages: &[],
+            duplicated_binaries: CheckOutcome::Pass,
         }
     }
 
@@ -1988,6 +2010,7 @@ mod tests {
                     | GateCheck::SpecCleaner
                     | GateCheck::ChangelogValidate
                     | GateCheck::BranchAttestation
+                    | GateCheck::DuplicatedBinaries
             ) {
                 match &result.outcome {
                     CheckOutcome::Unknown { reason } => assert!(
@@ -2730,7 +2753,7 @@ mod tests {
         );
         let stamp = entry.gate_stamp.as_ref().unwrap();
         assert_eq!(stamp.provenance, EvidenceProvenance::Attested);
-        assert_eq!(stamp.checks.len(), 16);
+        assert_eq!(stamp.checks.len(), 17);
         assert!(
             stamp
                 .checks
@@ -3052,10 +3075,11 @@ mod tests {
     }
 
     #[test]
-    fn check_list_is_the_skills_sixteen_plus_two() {
+    fn check_list_is_the_skills_seventeen_plus_two() {
         let all = GateCheck::all();
-        assert_eq!(all.len(), 18);
-        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 16);
+        assert_eq!(all.len(), 19);
+        assert_eq!(all.iter().filter(|c| c.is_red_able()).count(), 17);
+        assert!(GateCheck::DuplicatedBinaries.is_red_able());
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right

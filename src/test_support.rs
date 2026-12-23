@@ -2277,6 +2277,15 @@ pub const TEST_SOURCE_SRCMD5: &str = "0123456789abcdef0123456789abcdef";
 /// The head commit the fake gateway reports by default.
 pub const TEST_GITEA_HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
+/// One recorded `candidate_binaries` call: (project, package,
+/// context, specified repository).
+pub type CandidateBinariesCall = (
+    String,
+    String,
+    crate::scope::ValidationContext,
+    Option<String>,
+);
+
 /// A fake gateway for tests: canned results per operation, returned
 /// on every call. The filed-submit result carries the request id and
 /// the superseded ids (`FiledRequest` is not `Clone`, so the fake
@@ -2313,6 +2322,23 @@ pub struct FakeObsGateway {
     /// (project, package) pairs `build_results` was called
     /// for, in call order.
     pub build_results_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// The canned candidate-binaries answer for the
+    /// duplicated-binaries leg. Default: one complete binary, so
+    /// with the default empty published listing the leg passes;
+    /// a test that judges a duplicate or an incomplete set pins
+    /// both fields.
+    pub candidate_binaries: Result<crate::duplicated_binaries::CandidateBinaries, GeectlError>,
+    /// The canned published-binary rows, returned for every
+    /// searched name. Default: none — no duplicate.
+    pub published_binary_rows:
+        Result<(Vec<crate::duplicated_binaries::PublishedBinaryRow>, bool), GeectlError>,
+    /// (project, repository, binary) triples
+    /// `published_binary_sources` was called with, in call
+    /// order.
+    pub published_binary_calls: std::cell::RefCell<Vec<(String, String, String)>>,
+    /// (project, package, context, specified repository) tuples
+    /// `candidate_binaries` was called with, in call order.
+    pub candidate_binaries_calls: std::cell::RefCell<Vec<CandidateBinariesCall>>,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
     /// route reads and mutates this map, so a test pins the
@@ -2555,6 +2581,16 @@ impl FakeObsGateway {
             devel_project_staged: std::cell::RefCell::new(std::collections::VecDeque::new()),
             build_results_by_key: BTreeMap::new(),
             build_results_calls: Default::default(),
+            candidate_binaries: Ok(crate::duplicated_binaries::CandidateBinaries {
+                binaries: vec![crate::duplicated_binaries::CandidateBinary {
+                    name: "candidate".to_string(),
+                    arch: "x86_64".to_string(),
+                }],
+                complete: true,
+            }),
+            published_binary_rows: Ok((Vec::new(), true)),
+            published_binary_calls: Default::default(),
+            candidate_binaries_calls: Default::default(),
             repositories_by_project: Default::default(),
             add_repository_calls: Default::default(),
             devel_version: Ok(None),
@@ -2937,6 +2973,34 @@ impl ObsGateway for FakeObsGateway {
                 }],
             }),
         }
+    }
+    fn candidate_binaries(
+        &self,
+        project: &str,
+        package: &str,
+        context: crate::scope::ValidationContext,
+        specified_repository: Option<&str>,
+    ) -> Result<crate::duplicated_binaries::CandidateBinaries, GeectlError> {
+        self.candidate_binaries_calls.borrow_mut().push((
+            project.to_string(),
+            package.to_string(),
+            context,
+            specified_repository.map(str::to_string),
+        ));
+        self.candidate_binaries.clone()
+    }
+    fn published_binary_sources(
+        &self,
+        project: &str,
+        repository: &str,
+        binary: &str,
+    ) -> Result<(Vec<crate::duplicated_binaries::PublishedBinaryRow>, bool), GeectlError> {
+        self.published_binary_calls.borrow_mut().push((
+            project.to_string(),
+            repository.to_string(),
+            binary.to_string(),
+        ));
+        self.published_binary_rows.clone()
     }
     fn list_repositories(
         &self,

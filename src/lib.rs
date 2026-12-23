@@ -32,6 +32,7 @@ pub(crate) mod digest;
 pub mod discovery;
 pub mod dispatcher;
 pub mod dry_run;
+pub(crate) mod duplicated_binaries;
 pub(crate) mod error;
 pub mod factory;
 pub mod feed;

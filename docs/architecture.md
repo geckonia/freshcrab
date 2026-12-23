@@ -1030,7 +1030,8 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   skill-scripts, source_validator, download_files, rpmspec, prep,
   spec-cleaner, changelog-validate, branch-attestation,
   adversarial-audit, build-summary,
-  spec-notices, spec-header, spec-comments, patch-tags.
+  spec-notices, spec-header, spec-comments, patch-tags,
+  duplicated-binaries.
   The list is the skill's `gate.sh` at the merged
   skill state: `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
@@ -1066,6 +1067,16 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   arm classifies by the Leap release project against the pool
   base snapshot, and no target kind reads UNKNOWN in the
   source leg, never a proven Pass over an unjudged downgrade.
+  The `duplicated-binaries` leg judges the candidate build's
+  binaries against the target project's `standard` repository
+  published listing, one published-binary search per candidate
+  name: another source producing the same binary name for a
+  colliding arch (either side `noarch` collides) reddens the
+  run naming the other source; an unread or partial listing, an
+  incomplete candidate set, or an unattributed colliding row
+  reads UNKNOWN, never Pass. There is no allowlist: a proven
+  duplicate surfaces for a human decision instead of filing
+  silently.
   The spec-cleaner exec runs only the pinned image symlink
   (off-image, with the symlink absent, the leg reads UNKNOWN,
   never an unpinned tool resolved through PATH) with a

@@ -58,6 +58,7 @@
 use crate::cve::changelog_names_cve;
 use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
+use crate::duplicated_binaries::{RepoListing, duplicated_binaries_outcome};
 use crate::gates::{
     CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, SpecCleanerRunner,
     build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file, is_text_file,
@@ -3658,6 +3659,106 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// The duplicated-binaries leg's target project and
+    /// judged-cell discipline for one plan: a maintenance
+    /// incident judges the maintenance release project (the
+    /// Update project on the OBS arm) in its specified
+    /// repository — never the release project an update
+    /// shadows, whose duplicates the update does not carry —
+    /// and a Factory submission judges the target project in
+    /// the devel subset.
+    fn duplicated_binaries_target(
+        plan: &UpdatePlan,
+        maintenance: bool,
+    ) -> (String, ValidationContext, Option<String>) {
+        if maintenance {
+            let release = maintenance_release_project(&plan.target);
+            (
+                release.clone().unwrap_or_else(|| plan.target.obs_project()),
+                ValidationContext::Maintenance,
+                release.map(|release| specified_repository(&release)),
+            )
+        } else {
+            (plan.target.obs_project(), ValidationContext::Devel, None)
+        }
+    }
+
+    /// The duplicated-binaries outcome for one completed plan:
+    /// the candidate binaries the branch build produced, judged
+    /// against the published rows for those names in the target
+    /// project's `standard` repository. One published-binary
+    /// search per distinct candidate name — the whole-repository
+    /// file listing carries no source attribution, so the
+    /// per-name search is the typed route that names the other
+    /// source. A failed search after some names read is a
+    /// partial listing (a duplicate already proven still
+    /// fails; otherwise Unknown); an auth failure propagates.
+    fn duplicated_binaries_leg(
+        gateway: &dyn ObsGateway,
+        plan: &UpdatePlan,
+        candidate_project: &str,
+        build_package: &str,
+        maintenance_target: Option<&MaintenanceTarget>,
+    ) -> Result<CheckOutcome, GeectlError> {
+        let (target_project, context, specified) =
+            Worker::duplicated_binaries_target(plan, maintenance_target.is_some());
+        let candidate = match gateway.candidate_binaries(
+            candidate_project,
+            build_package,
+            context,
+            specified.as_deref(),
+        ) {
+            Ok(candidate) => candidate,
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(_) => {
+                return Ok(duplicated_binaries_outcome(
+                    std::slice::from_ref(&plan.package),
+                    None,
+                    &RepoListing::Unread,
+                ));
+            }
+        };
+        // Only the target-repository source name is own there:
+        // a renamed devel package's name in the target
+        // repository is a different source, and treating it as
+        // own would mask exactly the duplicate this leg judges.
+        let own_sources: Vec<String> = vec![plan.package.clone()];
+        let names: std::collections::BTreeSet<&str> = candidate
+            .binaries
+            .iter()
+            .map(|binary| binary.name.as_str())
+            .collect();
+
+        let mut rows = Vec::new();
+        let mut partial = false;
+        for name in names {
+            match gateway.published_binary_sources(&target_project, "standard", name) {
+                Ok((found, complete)) => {
+                    rows.extend(found);
+                    // A listing the read cannot prove complete
+                    // is partial evidence: a proven duplicate
+                    // still fails, absence proves nothing.
+                    partial |= !complete;
+                }
+                Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                Err(_) => {
+                    partial = true;
+                    break;
+                }
+            }
+        }
+        let listing = if partial {
+            RepoListing::Partial(rows)
+        } else {
+            RepoListing::Complete(rows)
+        };
+        Ok(duplicated_binaries_outcome(
+            &own_sources,
+            Some(&candidate),
+            &listing,
+        ))
+    }
+
     /// Record the gate run for a completed plan and return the
     /// stamped tree: the pre-submit gates as a verdict over
     /// the evidence the worker has, bound to the branch tree the
@@ -3975,6 +4076,41 @@ impl<'a> Worker<'a> {
             }
             _ => Vec::new(),
         };
+        // The duplicated-binaries leg: the candidate's binaries
+        // from the branch build judged against the target
+        // repository's published listing. An auth failure
+        // propagates like the build leg's; any other failed read
+        // is Unknown, never Pass.
+        let duplicated_binaries = match plan.branch_project.as_deref() {
+            Some(candidate_project) => {
+                let build_package = match maintenance_target {
+                    Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
+                    _ => branch_package,
+                };
+                match Worker::duplicated_binaries_leg(
+                    gateway,
+                    plan,
+                    candidate_project,
+                    build_package,
+                    maintenance_target,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    Err(e) => CheckOutcome::Unknown {
+                        reason: format!(
+                            "duplicated-binaries read failed for {}: {e}",
+                            plan.package
+                        ),
+                    },
+                }
+            }
+            None => CheckOutcome::Unknown {
+                reason: format!(
+                    "no candidate project names candidate binaries for {}",
+                    plan.package
+                ),
+            },
+        };
         let outcomes = daemon_gate_outcomes(
             DaemonGateEvidence {
                 listing: &files,
@@ -3985,6 +4121,7 @@ impl<'a> Worker<'a> {
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
                 sibling_packages: &sibling_packages,
+                duplicated_binaries,
             },
             steps.adversarial_audit,
             steps.rpmcrab,
@@ -9496,6 +9633,19 @@ mod tests {
             "gitea build read key: {:?}",
             gateway.build_results_calls.borrow()
         );
+        // The duplicated-binaries leg ran through the production
+        // call site with the maintenance discipline: candidate
+        // enumeration in the specified repository, never devel.
+        assert!(
+            gateway.candidate_binaries_calls.borrow().contains(&(
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                ValidationContext::Maintenance,
+                Some("openSUSE_Leap_16.0".to_string()),
+            )),
+            "candidate calls: {:?}",
+            gateway.candidate_binaries_calls.borrow()
+        );
     }
 
     #[test]
@@ -12979,6 +13129,183 @@ mod tests {
             cve_regression_test: None,
             dispatch_run_id: None,
         }
+    }
+
+    #[test]
+    fn duplicated_binaries_leg_judges_candidate_against_published_rows() {
+        use crate::duplicated_binaries::{CandidateBinaries, CandidateBinary, PublishedBinaryRow};
+        use crate::test_support::FakeObsGateway;
+        let plan = factory_plan();
+        let mut gateway = FakeObsGateway::new();
+        gateway.candidate_binaries = Ok(CandidateBinaries {
+            binaries: vec![CandidateBinary {
+                name: "libfoo1".to_string(),
+                arch: "x86_64".to_string(),
+            }],
+            complete: true,
+        });
+        // Own previous build: Pass.
+        gateway.published_binary_rows = Ok((
+            vec![PublishedBinaryRow {
+                name: "libfoo1".to_string(),
+                arch: "x86_64".to_string(),
+                source: Some("foo".to_string()),
+            }],
+            true,
+        ));
+        let outcome =
+            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
+                .unwrap();
+        assert_eq!(outcome, CheckOutcome::Pass);
+        assert_eq!(
+            gateway.published_binary_calls.borrow().as_slice(),
+            [(
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "libfoo1".to_string()
+            )]
+        );
+        // Another source produces the same binary: Fail, named.
+        gateway.published_binary_rows = Ok((
+            vec![PublishedBinaryRow {
+                name: "libfoo1".to_string(),
+                arch: "x86_64".to_string(),
+                source: Some("bar".to_string()),
+            }],
+            true,
+        ));
+        let outcome =
+            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
+                .unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        // A failed published search is a partial listing: Unknown.
+        gateway.published_binary_rows = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "search unavailable".to_string(),
+        ));
+        let outcome =
+            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
+                .unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        // An unproven-complete listing is partial: own row only
+        // still reads Unknown, never Pass.
+        gateway.published_binary_rows = Ok((
+            vec![PublishedBinaryRow {
+                name: "libfoo1".to_string(),
+                arch: "x86_64".to_string(),
+                source: Some("foo".to_string()),
+            }],
+            false,
+        ));
+        let outcome =
+            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
+                .unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        // A renamed devel name in the target repository is a
+        // foreign source, not own: the duplicate is proven.
+        let mut renamed = factory_plan();
+        renamed.devel_package = Some("foo-renamed".to_string());
+        gateway.published_binary_rows = Ok((
+            vec![PublishedBinaryRow {
+                name: "libfoo1".to_string(),
+                arch: "x86_64".to_string(),
+                source: Some("foo-renamed".to_string()),
+            }],
+            true,
+        ));
+        let outcome =
+            Worker::duplicated_binaries_leg(&gateway, &renamed, "home:scarabeus_iv", "foo", None)
+                .unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        // Auth failure on the published search propagates.
+        gateway.published_binary_rows = Err(GeectlError::new(
+            ErrorKind::AuthFailed,
+            "auth rejected".to_string(),
+        ));
+        let err =
+            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        // Maintenance wiring: a Leap 15.6 incident judges the
+        // Update project in its specified repository; a Factory
+        // submission judges Factory in the devel subset.
+        let mut leap = factory_plan();
+        leap.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        assert_eq!(
+            Worker::duplicated_binaries_target(&leap, true),
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                ValidationContext::Maintenance,
+                Some("openSUSE_Leap_15.6_Update".to_string())
+            )
+        );
+        assert_eq!(
+            Worker::duplicated_binaries_target(&plan, false),
+            (
+                "openSUSE:Factory".to_string(),
+                ValidationContext::Devel,
+                None
+            )
+        );
+        // Candidate enumeration receives the judged discipline
+        // and the candidate project/package unswapped.
+        assert!(gateway.candidate_binaries_calls.borrow().iter().all(
+            |(project, package, context, specified)| {
+                project == "home:scarabeus_iv"
+                    && package == "foo"
+                    && *context == ValidationContext::Devel
+                    && specified.is_none()
+            }
+        ));
+        // The leg itself with a maintenance target judges the
+        // Update project in the specified repository.
+        let mut gateway = FakeObsGateway::new();
+        gateway.candidate_binaries = Ok(CandidateBinaries {
+            binaries: vec![CandidateBinary {
+                name: "libfoo1".to_string(),
+                arch: "x86_64".to_string(),
+            }],
+            complete: true,
+        });
+        let target = MaintenanceTarget::Gitea {
+            owner: "pool".to_string(),
+            repo: "foo".to_string(),
+            options: geectl::gitea::PrCreateOptions::new("head", "base", "title").unwrap(),
+        };
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &leap,
+            "home:scarabeus_iv",
+            "foo",
+            Some(&target),
+        )
+        .unwrap();
+        assert_eq!(outcome, CheckOutcome::Pass);
+        assert_eq!(
+            *gateway.candidate_binaries_calls.borrow(),
+            vec![(
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                ValidationContext::Maintenance,
+                Some("openSUSE_Leap_15.6_Update".to_string())
+            )]
+        );
+        assert_eq!(
+            *gateway.published_binary_calls.borrow(),
+            vec![(
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "standard".to_string(),
+                "libfoo1".to_string()
+            )]
+        );
     }
 
     #[test]
