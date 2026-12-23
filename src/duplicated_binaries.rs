@@ -18,7 +18,12 @@
 //! control characters; a source arch on a candidate binary)
 //! is unattributed evidence where it touches a candidate
 //! name, never a non-matching or foreign spelling that
-//! proves green. A duplicate proven on partial evidence
+//! proves green. An own-source spelling collapsing to
+//! nothing, or no own source at all, is unread own
+//! evidence the same way: a single colliding row is
+//! unattributed, never a proven duplicate, and only two
+//! distinct colliding sources prove one whatever the own
+//! source is. A duplicate proven on partial evidence
 //! still fails — partial
 //! evidence can prove red, it just cannot prove green.
 //!
@@ -32,7 +37,7 @@
 
 use crate::gates::CheckOutcome;
 use crate::notify::strip_newlines;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One binary the candidate build produced, by name and arch.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -295,7 +300,19 @@ pub fn duplicated_binaries_outcome(
         .map(|s| normalized_name(source_base(s)))
         .filter(|s| !s.is_empty())
         .collect();
+    // An own-source spelling collapsing to nothing, or an
+    // empty own-source list, is unread own evidence: it
+    // could name any one colliding source, so a single
+    // colliding well-formed row is unattributed, never a
+    // proven duplicate. Two distinct colliding sources
+    // prove a duplicate whatever it names, collected per
+    // binary below.
+    let own_unread = own_sources.is_empty()
+        || own_sources
+            .iter()
+            .any(|s| !well_formed_source(s) && normalized_name(source_base(s)).is_empty());
     let mut duplicates: BTreeSet<String> = BTreeSet::new();
+    let mut unread_colliding: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut unattributed = false;
     for binary in &candidate.binaries {
         for row in rows {
@@ -338,6 +355,13 @@ pub fn duplicated_binaries_outcome(
                 {
                     unattributed = true;
                 }
+                Some(source) if well_formed_source(source) && own_unread => {
+                    unread_colliding
+                        .entry((binary.name.clone(), binary.arch.clone()))
+                        .or_default()
+                        .insert(source_base(source).to_string());
+                    unattributed = true;
+                }
                 Some(source) if well_formed_source(source) => {
                     duplicates.insert(format!(
                         "{} ({}) also produced by {}",
@@ -348,6 +372,20 @@ pub fn duplicated_binaries_outcome(
                 }
                 Some(_) | None => unattributed = true,
             }
+        }
+    }
+    for ((name, arch), sources) in &unread_colliding {
+        if sources.len() >= 2 {
+            duplicates.insert(format!(
+                "{} ({}) also produced by multiple sources ({})",
+                strip_newlines(name),
+                strip_newlines(arch),
+                sources
+                    .iter()
+                    .map(|source| strip_newlines(source))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
     }
     if !duplicates.is_empty() {
@@ -729,6 +767,74 @@ mod tests {
                 "{own_source:?}: {outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn empty_or_malformed_empty_own_source_never_proves_duplicate() {
+        // An own-source spelling collapsing to nothing, or
+        // no own source at all, is unread own evidence: a
+        // single colliding well-formed row is unattributed
+        // Unknown, never a proven duplicate naming the
+        // candidate's own source as the other producer.
+        let cand = candidate(&[("foo", "x86_64")], true);
+        for own_sources in [
+            vec!["".to_string()],
+            vec![" ".to_string()],
+            vec!["///".to_string()],
+            vec![":foo".to_string()],
+            vec![],
+        ] {
+            for source in ["foo", "bar"] {
+                let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some(source))]);
+                let outcome = duplicated_binaries_outcome(&own_sources, Some(&cand), &listing);
+                assert!(
+                    matches!(outcome, CheckOutcome::Unknown { .. }),
+                    "{own_sources:?} {source}: {outcome:?}"
+                );
+            }
+            // Two distinct colliding sources prove a
+            // duplicate whatever the unread own source is:
+            // at most one of them can be own.
+            let listing = RepoListing::Complete(vec![
+                row("foo", "x86_64", Some("foo")),
+                row("foo", "x86_64", Some("bar")),
+            ]);
+            let outcome = duplicated_binaries_outcome(&own_sources, Some(&cand), &listing);
+            assert!(
+                matches!(outcome, CheckOutcome::Fail { .. }),
+                "{own_sources:?}: {outcome:?}"
+            );
+            // No colliding row proves green on a complete
+            // listing whatever the own evidence is.
+            let listing = RepoListing::Complete(vec![row("bar", "x86_64", Some("bar"))]);
+            assert_eq!(
+                duplicated_binaries_outcome(&own_sources, Some(&cand), &listing),
+                CheckOutcome::Pass,
+                "{own_sources:?}"
+            );
+        }
+        // A well-formed own source beside an empty spelling:
+        // the own row passes, one other source is
+        // unattributed, two other sources prove a duplicate.
+        let own_sources = vec!["foo".to_string(), "".to_string()];
+        let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some("foo"))]);
+        assert_eq!(
+            duplicated_binaries_outcome(&own_sources, Some(&cand), &listing),
+            CheckOutcome::Pass
+        );
+        let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some("bar"))]);
+        assert!(matches!(
+            duplicated_binaries_outcome(&own_sources, Some(&cand), &listing),
+            CheckOutcome::Unknown { .. }
+        ));
+        let listing = RepoListing::Complete(vec![
+            row("foo", "x86_64", Some("bar")),
+            row("foo", "x86_64", Some("baz")),
+        ]);
+        assert!(matches!(
+            duplicated_binaries_outcome(&own_sources, Some(&cand), &listing),
+            CheckOutcome::Fail { .. }
+        ));
     }
 
     #[test]
