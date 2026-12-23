@@ -22,9 +22,11 @@
 //! A package with no judged cells — none in scope, or only
 //! skipped cells (disabled-off or broken/excluded-repository
 //! cells and excluded/disabled/locked statuses, which this
-//! devel judge skips alone; a skipped duplicate beside a
-//! retained cell of the same identity conflicts Unknown
-//! under the shared duplicate discipline) — reads NoAnswer:
+//! devel judge skips alone; on the candidate side a skipped
+//! duplicate beside a retained cell of the same identity
+//! conflicts Unknown under the shared duplicate discipline,
+//! while on the previous side it vanishes so it never
+//! erases a proven baseline) — reads NoAnswer:
 //! nothing judged builds it there, so there is nothing to
 //! wait on. The
 //! maintenance judge skips no repository state: a
@@ -152,6 +154,28 @@ struct JudgeCell<'a> {
     skipped: bool,
 }
 
+/// Which side of a parity comparison a matrix is read for.
+/// The skipped-duplicate conflict is candidate-side
+/// discipline: a candidate green must not earn credit
+/// beside a skipped duplicate of the same identity. The
+/// previous side is a baseline, not credit: a skipped
+/// duplicate there vanishes, so it never erases a proven
+/// previous green (the vanished-arch guard and the
+/// regression read stand) or a proven previous broken
+/// (parity stands). Retained conflicting duplicates read
+/// Unknown on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JudgeCellsSide {
+    Candidate,
+    Previous,
+}
+
+/// The package's in-scope candidate cells in one matrix
+/// ([`judge_cells_for`] with [`JudgeCellsSide::Candidate`]).
+fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>> {
+    judge_cells_for(JudgeCellsSide::Candidate, matrix, package)
+}
+
 /// The package's in-scope cells in one matrix, multibuild
 /// flavors included as their own cells. A disabled repo/arch
 /// is off and a broken or excluded repository cell is OBS-side
@@ -159,13 +183,16 @@ struct JudgeCell<'a> {
 /// both, as it skips an excluded/disabled/locked package
 /// status ([`cell_carries_no_evidence`]), under the shared
 /// duplicate discipline ([`dedupe_duplicate_cells`], the same
-/// one the review classify reads): a skipped cell alone
-/// vanishes, so a matrix whose only cells are off or skipped
-/// has no judged cells and reads NoAnswer, and a skipped
-/// duplicate beside a retained cell of the same identity is
-/// contradictory evidence (succeeded + excluded for one
-/// repo/arch) that conflicts Unknown, never settled on the
-/// surviving half. A dirty cell
+/// one the review classify reads) on the candidate side: a
+/// skipped cell alone vanishes, so a matrix whose only cells
+/// are off or skipped has no judged cells and reads
+/// NoAnswer, and a skipped duplicate beside a retained cell
+/// of the same identity is contradictory evidence — a
+/// succeeded cell beside an excluded one for one repo/arch —
+/// that conflicts Unknown, never settled on the surviving
+/// half. On the previous
+/// side ([`JudgeCellsSide::Previous`]) a skipped cell
+/// vanishes beside retained evidence too. A dirty cell
 /// carries the previous build's statuses, so its code is
 /// never settled evidence: a dirty green or broken code reads
 /// Building/Unknown, not a verdict for either version. The
@@ -179,7 +206,11 @@ struct JudgeCell<'a> {
 /// vanish into NoAnswer. Duplicate cells collapse by identity
 /// ([`dedupe_judge_cells`]): conflicting duplicates read
 /// Unknown.
-fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>> {
+fn judge_cells_for<'a>(
+    side: JudgeCellsSide,
+    matrix: &'a BuildMatrix,
+    package: &str,
+) -> Vec<JudgeCell<'a>> {
     let scope = Scope::default();
     let mut cells = Vec::new();
     for cell in &matrix.results.results {
@@ -216,6 +247,12 @@ fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>>
             });
         }
     }
+    if side == JudgeCellsSide::Previous {
+        // Baseline side: skipped cells vanish outright, so
+        // a skipped duplicate never conflicts a proven
+        // previous green or broken into Unknown.
+        cells.retain(|cell| !cell.skipped);
+    }
     dedupe_judge_cells(cells)
 }
 
@@ -231,10 +268,11 @@ fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>>
 /// the same cell, or a skipped duplicate beside a retained
 /// cell — read as one canonical Unknown cell (unknown code
 /// and state, not dirty, settled repository) in either
-/// order. The previous-version side and the maintenance
-/// judge already read conflicting duplicates as unknown; the
-/// candidate side and the review classify share this rule so
-/// parity, the settled-state read and the review signal
+/// order. Retained conflicting duplicates read Unknown on
+/// the previous-version side too (its skipped duplicates
+/// vanish before the dedupe, [`judge_cells_for`]); the
+/// candidate side and the review classify share this rule
+/// so parity, the settled-state read and the review signal
 /// cannot drift. A third duplicate never flips the cell
 /// back.
 fn dedupe_judge_cells(cells: Vec<JudgeCell<'_>>) -> Vec<JudgeCell<'_>> {
@@ -379,7 +417,9 @@ pub fn judge_build(
 /// cell (absent, excluded, disabled, locked) is a regression
 /// too — the survivors never Green over a vanished arch; only
 /// an excluded flavor in a settled, non-dirty repository cell
-/// is subset vocabulary — and broken with
+/// is subset vocabulary; a skipped duplicate beside a proven
+/// previous cell vanishes on the previous side, so it never
+/// disarms that guard — and broken with
 /// no settled previous evidence is undetermined. Regression and undetermined both settle Failed
 /// with an hourly recheck: determination is required before
 /// filing, never a silent pass and never an unbounded wait.
@@ -405,7 +445,7 @@ pub fn judge_build_parity(
     // duplicate cells are unknown evidence, never a coin flip.
     let mut previous_states: HashMap<(String, String, String), CellBuildState> = HashMap::new();
     if let Some(previous_results) = previous_results {
-        for cell in judge_cells(previous_results, package) {
+        for cell in judge_cells_for(JudgeCellsSide::Previous, previous_results, package) {
             let key = cell_key(cell.project, cell.repository, cell.arch, cell.flavor);
             match previous_states.get(&key) {
                 Some(existing) if *existing != cell.state => {
@@ -2034,6 +2074,198 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn previous_skipped_duplicate_does_not_defeat_vanished_guard() {
+        // The skipped-duplicate conflict is candidate-side
+        // discipline: a candidate green must not earn credit
+        // beside a skipped duplicate. On the previous side
+        // the skipped duplicate vanishes, so a proven
+        // previous green still arms the vanished-arch guard
+        // and the regression read, and a proven previous
+        // broken still proves parity — a skipped duplicate
+        // never erases the baseline it duplicates.
+        for (repository_code, package_code) in [
+            ("published", "excluded"),
+            ("published", "disabled"),
+            ("published", "locked"),
+            ("broken", "succeeded"),
+            ("excluded", "succeeded"),
+            ("disabled", "succeeded"),
+        ] {
+            let green = cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            );
+            let duplicate = cell(
+                "devel:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                repository_code,
+                false,
+                vec![status("foo", package_code)],
+            );
+            let other_arch = cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            );
+            // Candidate loses x86_64: vanished regression,
+            // never Green on the surviving arch.
+            let candidate = results(vec![other_arch.clone()]);
+            for cells in [
+                vec![green.clone(), duplicate.clone(), other_arch.clone()],
+                vec![duplicate.clone(), green.clone(), other_arch.clone()],
+            ] {
+                let previous = results(cells);
+                let (verdict, reason) =
+                    judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+                assert_eq!(
+                    verdict,
+                    BuildWaitVerdict::Failed,
+                    "{repository_code}/{package_code} previous duplicate: {reason}"
+                );
+                assert!(reason.contains("vanished"), "{reason}");
+            }
+            // Candidate breaks x86_64: regression against the
+            // proven previous green, not undetermined.
+            let candidate = results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "failed")],
+                ),
+                other_arch.clone(),
+            ]);
+            let previous = results(vec![green, duplicate, other_arch]);
+            let (verdict, reason) =
+                judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+            assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+            assert!(
+                reason.contains("previous version built there"),
+                "{repository_code}/{package_code}: {reason}"
+            );
+        }
+        // Previous broken beside a skipped duplicate is
+        // still proven parity for a broken candidate.
+        let candidate = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "excluded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
+        // A skipped previous cell alone creates no baseline:
+        // a broken candidate against it is undetermined.
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "excluded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(reason.contains("undetermined"), "{reason}");
+        // Flavor identity alike: a proven previous flavor
+        // green beside a skipped flavor duplicate still
+        // arms the vanished guard when the candidate flavor
+        // is absent.
+        let candidate = results(vec![cell(
+            "devel:foo",
+            "openSUSE_Factory",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![
+                    status("foo", "succeeded"),
+                    status("foo:flavor", "succeeded"),
+                ],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo:flavor", "excluded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(reason.contains("vanished"), "{reason}");
     }
 
     #[test]

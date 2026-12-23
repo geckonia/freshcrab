@@ -561,7 +561,13 @@ pub trait ObsGateway {
     /// — is an error, so the leg reads Unknown, never
     /// Pass. Source RPMs (`.src.rpm`, `.nosrc.rpm`) are
     /// never part of the surface: only installed binary
-    /// RPMs carry ABI.
+    /// RPMs carry ABI, and a requested candidate cell whose
+    /// listing is present but carries zero installed
+    /// binaries (empty, or source RPMs only) counts absent
+    /// from that cell, partial evidence like a `NotFound`
+    /// listing. On the previous side such a cell is a
+    /// present package with no binaries to judge against,
+    /// never a new package.
     fn binary_abi(
         &self,
         project: &str,
@@ -1888,6 +1894,16 @@ fn binary_listing<T>(listing: Result<T, GeectlError>) -> Result<Option<T>, Geect
     }
 }
 
+/// How the per-cell listings of one `binary_abi` read
+/// landed: confirmed-absent cells, present-but-empty cells
+/// (zero installed binaries), and cells read in total.
+#[derive(Debug, Clone, Copy)]
+struct BinaryAbiCellCounts {
+    absent: usize,
+    empty: usize,
+    read: usize,
+}
+
 /// The surface one `binary_abi` read proves from its
 /// per-cell listings: absent from every read cell is
 /// `None` (a new package on the previous side, no surface
@@ -1897,24 +1913,36 @@ fn binary_listing<T>(listing: Result<T, GeectlError>) -> Result<Option<T>, Geect
 /// absent arches, and the judge compares the arches both
 /// sides carry) but partial evidence, an error, on the
 /// candidate side, where every requested cell was judged
-/// settled-succeeded and must list its binaries.
+/// settled-succeeded and must list its binaries. A cell
+/// whose listing is present but carries zero installed
+/// binaries (an empty listing, or source
+/// RPMs only) counts absent on the candidate side, the
+/// same partial evidence as a `NotFound` listing; on the
+/// previous side it is a present package with no binaries
+/// to judge against — the empty surface, never `None`'s
+/// new-package Pass.
 fn binary_abi_surface(
     project: &str,
     package: &str,
     repository: &str,
     requested: bool,
-    absent_cells: usize,
-    read_cells: usize,
+    counts: BinaryAbiCellCounts,
     surface: Vec<BinaryAbi>,
 ) -> Result<Option<Vec<BinaryAbi>>, GeectlError> {
-    if absent_cells == read_cells {
+    let absent_cells = if requested {
+        counts.absent + counts.empty
+    } else {
+        counts.absent
+    };
+    if absent_cells == counts.read {
         return Ok(None);
     }
     if requested && absent_cells > 0 {
         return Err(GeectlError::new(
             ErrorKind::InternalError,
             format!(
-                "package {package} is absent from {absent_cells} of {read_cells} requested architecture cells in {project}/{repository}: partial evidence"
+                "package {package} is absent from {absent_cells} of {} requested architecture cells in {project}/{repository}: partial evidence",
+                counts.read
             ),
         ));
     }
@@ -2282,6 +2310,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
             let read_arches = binary_abi_arches(project, repository, &repo.arch, arches)?;
             let mut surface = Vec::new();
             let mut absent_cells = 0usize;
+            let mut empty_cells = 0usize;
             for arch in &read_arches {
                 // Confirmed absence from this cell is
                 // counted and distinguished below from
@@ -2296,10 +2325,18 @@ impl ObsGateway for GeectlObsGateway<'_> {
                     absent_cells += 1;
                     continue;
                 };
-                for binary in binaries
+                let installed: Vec<_> = binaries
                     .iter()
                     .filter(|binary| is_installed_binary_rpm(&binary.name))
-                {
+                    .collect();
+                if installed.is_empty() {
+                    // Present listing, zero installed
+                    // binaries (empty, or source RPMs
+                    // only): counted apart from confirmed
+                    // absence, judged in `binary_abi_surface`.
+                    empty_cells += 1;
+                }
+                for binary in installed {
                     let info = self.obs.fileinfo(
                         project,
                         package,
@@ -2339,8 +2376,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 package,
                 repository,
                 requested,
-                absent_cells,
-                read_arches.len(),
+                BinaryAbiCellCounts {
+                    absent: absent_cells,
+                    empty: empty_cells,
+                    read: read_arches.len(),
+                },
                 surface,
             )
         })
@@ -3130,8 +3170,11 @@ mod tests {
                 "foo",
                 "standard",
                 false,
-                1,
-                2,
+                super::BinaryAbiCellCounts {
+                    absent: 1,
+                    empty: 0,
+                    read: 2,
+                },
                 surface.clone(),
             )
             .unwrap(),
@@ -3146,8 +3189,11 @@ mod tests {
                 "foo",
                 "openSUSE_Factory",
                 true,
-                1,
-                2,
+                super::BinaryAbiCellCounts {
+                    absent: 1,
+                    empty: 0,
+                    read: 2,
+                },
                 surface.clone(),
             )
             .is_err()
@@ -3161,8 +3207,11 @@ mod tests {
                     "foo",
                     "standard",
                     requested,
-                    2,
-                    2,
+                    super::BinaryAbiCellCounts {
+                        absent: 2,
+                        empty: 0,
+                        read: 2,
+                    },
                     Vec::new(),
                 )
                 .unwrap(),
@@ -3174,14 +3223,132 @@ mod tests {
                     "foo",
                     "standard",
                     requested,
-                    0,
-                    2,
+                    super::BinaryAbiCellCounts {
+                        absent: 0,
+                        empty: 0,
+                        read: 2,
+                    },
                     surface.clone(),
                 )
                 .unwrap(),
                 Some(surface.clone())
             );
         }
+    }
+
+    #[test]
+    fn binary_abi_surface_zero_installed_requested_cell_is_partial() {
+        let surface = vec![crate::gates::BinaryAbi {
+            name: "libfoo1".to_string(),
+            sonames: vec!["libfoo.so.1()(64bit)".to_string()],
+            obsoletes: Vec::new(),
+            evr: Some("1.0-1".to_string()),
+            arch: "x86_64".to_string(),
+        }];
+        // Candidate side: a requested settled cell whose
+        // listing is present but carries zero installed
+        // binaries (empty, or source RPMs only) counts
+        // absent — partial evidence beside a present arch,
+        // no surface when every requested cell is empty.
+        assert!(
+            super::binary_abi_surface(
+                "home:alice:branches:foo-2.0",
+                "foo",
+                "openSUSE_Factory",
+                true,
+                super::BinaryAbiCellCounts {
+                    absent: 0,
+                    empty: 1,
+                    read: 2,
+                },
+                surface.clone(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            super::binary_abi_surface(
+                "home:alice:branches:foo-2.0",
+                "foo",
+                "openSUSE_Factory",
+                true,
+                super::BinaryAbiCellCounts {
+                    absent: 0,
+                    empty: 2,
+                    read: 2,
+                },
+                Vec::new(),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            super::binary_abi_surface(
+                "home:alice:branches:foo-2.0",
+                "foo",
+                "openSUSE_Factory",
+                true,
+                super::BinaryAbiCellCounts {
+                    absent: 1,
+                    empty: 1,
+                    read: 2,
+                },
+                Vec::new(),
+            )
+            .unwrap(),
+            None
+        );
+        // Previous side: a present-but-empty cell is a
+        // package with no binaries to judge against, never
+        // a new package — alone, beside an absent arch, and
+        // beside a present arch's surface.
+        assert_eq!(
+            super::binary_abi_surface(
+                "openSUSE:Factory",
+                "foo",
+                "standard",
+                false,
+                super::BinaryAbiCellCounts {
+                    absent: 0,
+                    empty: 2,
+                    read: 2,
+                },
+                Vec::new(),
+            )
+            .unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            super::binary_abi_surface(
+                "openSUSE:Factory",
+                "foo",
+                "standard",
+                false,
+                super::BinaryAbiCellCounts {
+                    absent: 1,
+                    empty: 1,
+                    read: 2,
+                },
+                Vec::new(),
+            )
+            .unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            super::binary_abi_surface(
+                "openSUSE:Factory",
+                "foo",
+                "standard",
+                false,
+                super::BinaryAbiCellCounts {
+                    absent: 0,
+                    empty: 1,
+                    read: 2,
+                },
+                surface.clone(),
+            )
+            .unwrap(),
+            Some(surface)
+        );
     }
 
     #[test]

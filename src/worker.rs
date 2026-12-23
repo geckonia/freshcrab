@@ -2123,14 +2123,22 @@ fn soname_previous_projects(target: &Target, maintenance: bool) -> Vec<String> {
 /// candidate project or matrix, a flavor package, no
 /// judgeable surface, or an unread candidate surface reads
 /// Unknown, never Pass, and the previous side is not read
-/// at all when no candidate surface can be judged.
+/// at all when no candidate surface can be judged. A
+/// candidate surface carrying installed binaries for only
+/// some settled arches — a requested cell whose listing is
+/// present but empty or source-RPM-only counts absent in
+/// the gateway read, and a surface missing a settled arch
+/// here is partial the same way — reads Unknown for the
+/// missing arch, never Pass on the common arches alone; a
+/// proven Fail on a present arch still dominates.
 /// `removal_allow` is the judged package's
 /// `soname_removal_allow:` exact names: it exempts only a
 /// proven removal of a named soname in the judge, never
 /// Unknown evidence here. The
-/// previous surface is the union over `previous_projects`:
-/// absent from every one is a new package, any unread one
-/// is Unread. An auth failure on any read propagates: it
+/// previous surface is the union over `previous_projects`,
+/// every one read: absent from every one is a new package,
+/// any unread one is Unread. An auth failure on any read
+/// propagates, a later project's included: it
 /// aborts the run, it does not escalate one package. A
 /// proven Fail in any credited repository dominates
 /// Unknown in another.
@@ -2247,6 +2255,25 @@ fn soname_abi_leg(
                         "candidate binaries in {candidate_project}/{repository} carry no settled surface to judge"
                     )));
                 } else {
+                    // Every settled arch must carry installed
+                    // binaries in the surface: a settled arch
+                    // with none is partial evidence, Unknown
+                    // for that arch, never Pass on the arches
+                    // present. The present surface still
+                    // judges, so a proven Fail dominates.
+                    let surface_arches: BTreeSet<&str> =
+                        surface.iter().map(|binary| binary.arch.as_str()).collect();
+                    let missing: Vec<&str> = settled_arches
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|arch| !surface_arches.contains(arch))
+                        .collect();
+                    if !missing.is_empty() {
+                        outcomes.push(unknown(format!(
+                            "candidate binaries in {candidate_project}/{repository} carry no installed binaries for settled arch(es) {}: partial surface",
+                            missing.join(", ")
+                        )));
+                    }
                     judgeable.push(surface);
                 }
             }
@@ -2288,9 +2315,12 @@ fn soname_abi_leg(
                 }
                 Ok(None) => {}
                 Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                // Read every shipped project even after an
+                // unread one: an auth failure in a later
+                // project still propagates, never hides
+                // behind the first unread read.
                 Err(_) => {
                     unread = true;
-                    break;
                 }
             }
         }
@@ -10688,6 +10718,196 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::AuthFailed
+        );
+    }
+
+    #[test]
+    fn soname_leg_partial_settled_arch_surface_reads_unknown() {
+        // Settled-succeeded on both judged arches, but the
+        // candidate surface carries installed binaries on
+        // only one: the missing arch's soname drop is
+        // unjudged, so the leg reads Unknown, never Pass on
+        // the common arch alone — in either arch direction,
+        // and in maintenance over every arch of the
+        // specified repository.
+        for present in ["x86_64", "aarch64"] {
+            let mut gateway = FakeObsGateway::new();
+            let matrix = settled_matrix(&[
+                ("openSUSE_Factory", "x86_64"),
+                ("openSUSE_Factory", "aarch64"),
+            ]);
+            pin_abi(
+                &mut gateway,
+                LEG_BRANCH,
+                "openSUSE_Factory",
+                Some(vec![abi_binary(
+                    "libfoo1",
+                    &["libfoo.so.1()(64bit)"],
+                    present,
+                )]),
+            );
+            pin_abi(
+                &mut gateway,
+                "openSUSE:Factory",
+                "standard",
+                Some(vec![
+                    abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                    abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+                ]),
+            );
+            let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "only {present} surface present: {outcome:?}"
+            );
+        }
+        // A proven drop on the present arch still fails:
+        // partial evidence dead-legs Pass, it does not mask
+        // a proven Fail.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[
+            ("openSUSE_Factory", "x86_64"),
+            ("openSUSE_Factory", "aarch64"),
+        ]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary("libfoo1", &[], "x86_64")]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+            ]),
+        );
+        assert!(matches!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+            CheckOutcome::Fail { .. }
+        ));
+        // Maintenance: settled on x86_64 and ppc64le of the
+        // specified repository, surface on x86_64 only.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[
+            ("openSUSE_Leap_15.6_Update", "x86_64"),
+            ("openSUSE_Leap_15.6_Update", "ppc64le"),
+        ]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Leap:15.6",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "ppc64le"),
+            ]),
+        );
+        let outcome = leg(
+            &gateway,
+            &matrix,
+            true,
+            Some("openSUSE_Leap_15.6_Update"),
+            &["openSUSE:Leap:15.6"],
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "maintenance partial surface: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn soname_leg_flavor_package_reads_unknown_and_reads_nothing() {
+        // A flavor build package carries no judged main
+        // surface: Unknown before any read, never Pass.
+        let gateway = FakeObsGateway::new();
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[("openSUSE_Factory", "x86_64")]),
+        );
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let outcome = soname_abi_leg(
+            &gateway,
+            Some(&matrix),
+            "foo:flavor",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        match outcome {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("flavor package foo:flavor"), "{reason}");
+            }
+            other => panic!("expected Unknown for flavor package, got {other:?}"),
+        }
+        assert!(gateway.binary_abi_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn soname_leg_previous_auth_after_unread_propagates() {
+        // The previous union reads every shipped project: a
+        // non-auth unread first project does not hide an
+        // auth failure in a later one.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[("openSUSE_Leap_15.6_Update", "x86_64")]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Leap_15.6_Update",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Err(GeectlError::new(ErrorKind::InternalError, "read failed")),
+        );
+        gateway.binary_abi_by_key.insert(
+            (
+                "openSUSE:Leap:15.6".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+        );
+        assert_eq!(
+            leg(
+                &gateway,
+                &matrix,
+                true,
+                Some("openSUSE_Leap_15.6_Update"),
+                &["openSUSE:Leap:15.6:Update", "openSUSE:Leap:15.6"],
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::AuthFailed
+        );
+        assert_eq!(
+            gateway.binary_abi_calls.borrow().len(),
+            3,
+            "candidate plus both previous projects read: {:?}",
+            gateway.binary_abi_calls.borrow()
         );
     }
 

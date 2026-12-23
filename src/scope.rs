@@ -57,9 +57,11 @@
 //!   state (`repository_carries_no_evidence`), and a `disabled`
 //!   repository is off: the devel and review judges skip both
 //!   under the one duplicate discipline
-//!   ([`dedupe_duplicate_cells`]) — a skipped cell alone
-//!   vanishes, a skipped duplicate beside a retained cell of
-//!   the same identity conflicts Unknown — while the
+//!   ([`dedupe_duplicate_cells`]) on the candidate side — a
+//!   skipped cell alone vanishes, a skipped duplicate beside
+//!   a retained cell of the same identity conflicts Unknown;
+//!   on the previous side a skipped duplicate vanishes, so
+//!   it never erases a proven baseline — while the
 //!   maintenance 1:1 judge skips neither: the cell is
 //!   unsettled evidence and the comparison defers Pending
 //!   until it settles. The hygiene sweep skips
@@ -513,11 +515,13 @@ pub fn is_off(code: &str) -> bool {
 /// `excluded` one is OBS-side state, not the package's build.
 /// The devel bounded-wait judge and the review classify skip
 /// such cells under the shared duplicate discipline
-/// ([`cell_carries_no_evidence`], [`dedupe_duplicate_cells`]):
-/// alone they vanish — neither green credit nor a failure,
-/// and a devel matrix whose only cells are skipped (or
-/// disabled-off) reads NoAnswer — beside a retained cell of
-/// the same identity they conflict Unknown. The hygiene
+/// ([`cell_carries_no_evidence`], [`dedupe_duplicate_cells`])
+/// on the candidate side: alone they vanish — neither green
+/// credit nor a failure, and a devel matrix whose only cells
+/// are skipped (or disabled-off) reads NoAnswer — beside a
+/// retained cell of the same identity they conflict
+/// Unknown; on the previous side they vanish beside
+/// retained evidence too. The hygiene
 /// sweep skips them for its long-broken listing, where a
 /// healthy cell in the same repository still judges alone
 /// and a repository with only such cells stays unproven.
@@ -540,10 +544,12 @@ pub fn repository_carries_no_evidence(code: &str) -> bool {
 /// `excluded`/`disabled`/`locked` package status in any
 /// repository. The one skip vocabulary the bounded-wait
 /// judge and the review classify share, fed to the one
-/// duplicate discipline ([`dedupe_duplicate_cells`]): a
-/// skipped cell alone vanishes, a skipped duplicate beside
-/// a retained cell of the same identity is contradictory
-/// evidence and conflicts Unknown. The maintenance 1:1
+/// duplicate discipline ([`dedupe_duplicate_cells`]) on the
+/// candidate side: a skipped cell alone vanishes, a skipped
+/// duplicate beside a retained cell of the same identity is
+/// contradictory evidence and conflicts Unknown; on the
+/// previous side a skipped duplicate vanishes. The
+/// maintenance 1:1
 /// judge never skips a cell, and the hygiene sweep reads
 /// its own vocabulary for its listing purpose; neither
 /// calls this.
@@ -571,10 +577,12 @@ pub enum DuplicateRelation {
     Conflict,
 }
 
-/// Collapse duplicate cells by identity under the one
-/// discipline the devel bounded-wait judge and the review
-/// classify share, so the same matrix cannot read settled
-/// in one and Unknown in the other:
+/// Collapse duplicate candidate cells by identity under
+/// the one discipline the devel bounded-wait judge and the
+/// review classify share, so the same candidate matrix
+/// cannot read settled in one and Unknown in the other
+/// (previous-side skipped duplicates vanish before any
+/// dedupe, in both judges):
 ///
 /// * a skipped cell ([`cell_carries_no_evidence`], named by
 ///   `skipped`) alone vanishes;
