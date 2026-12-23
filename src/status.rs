@@ -251,6 +251,11 @@ pub(crate) struct StatusData {
     /// selects live: the defaults never silently switch the view
     /// to the preview.
     pub(crate) shadow: bool,
+    /// True when a valid `FRESHCRAB_DRY_RUN` value selected
+    /// the namespace: the config value never decided the fork,
+    /// so an unreadable config cannot have selected the wrong
+    /// one and does not fail the in-flight gate closed.
+    pub(crate) env_selected_namespace: bool,
 }
 
 impl StatusData {
@@ -293,6 +298,9 @@ impl StatusData {
         } else {
             config.dry_run
         };
+        let env_selected_namespace = env
+            .as_deref()
+            .is_some_and(|value| crate::dry_run::parse_env_bool(value).is_some());
         let (shadow, mode_warning) = match crate::dry_run::resolve(None, env, config_dry_run) {
             Ok(resolved) => (resolved.enabled(), None),
             Err(e) => (config_dry_run, Some(e)),
@@ -338,6 +346,7 @@ impl StatusData {
             config_path: config_path.to_string(),
             queue_missing,
             shadow,
+            env_selected_namespace,
         }
     }
 
@@ -396,15 +405,23 @@ impl StatusData {
     }
 
     /// The degradation reasons that affect which namespace was
-    /// read: an unreadable config (the namespace fell back to
-    /// live, so the answer may read the wrong fork) and an
+    /// read: an unreadable config the namespace fell back from
+    /// (to live, so the answer may read the wrong fork) and an
     /// invalid dry-run mode selection (the namespace fell back
-    /// to the config value). A budget-ledger failure names no
-    /// namespace and is not one: it must not block a restart.
+    /// to the config value). An unreadable config beside a
+    /// valid `FRESHCRAB_DRY_RUN` is not one: the env value
+    /// selected the namespace over the config, so idle is
+    /// provable from the fork that was read. A budget-ledger
+    /// failure names no namespace and is not one either: it
+    /// must not block a restart.
     pub(crate) fn namespace_reasons(&self) -> Vec<DegradedReason> {
         self.degraded_reasons()
             .into_iter()
-            .filter(|reason| matches!(reason.source.as_str(), "config" | "mode"))
+            .filter(|reason| match reason.source.as_str() {
+                "config" => !self.env_selected_namespace,
+                "mode" => true,
+                _ => false,
+            })
             .collect()
     }
 
@@ -7626,6 +7643,43 @@ mod tests {
             .map(|reason| reason.source.clone())
             .collect();
         assert_eq!(sources, ["mode"]);
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn namespace_reasons_env_selection_survives_unreadable_config() {
+        // A valid FRESHCRAB_DRY_RUN selects the namespace over
+        // the config, so an unreadable config cannot have
+        // selected the wrong fork: idle is provable and the
+        // config degradation must not fail the gate closed.
+        // Without a valid env value the unreadable config
+        // selects live by fallback and still blocks.
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
+        std::fs::write(&config_path, "dry_run: [not-a-bool\n").unwrap();
+        for (env, shadow) in [
+            ("false", false),
+            ("true", true),
+            ("0", false),
+            ("yes", true),
+        ] {
+            let data = StatusData::load_with_env(&queue_path, &config_path, Some(env.to_string()));
+            assert!(data.config_error.is_some(), "env {env}");
+            assert_eq!(data.shadow, shadow, "env {env}");
+            assert!(
+                data.namespace_reasons().is_empty(),
+                "env {env}: {:?}",
+                data.namespace_reasons()
+            );
+        }
+        for env in [None, Some("maybe".to_string()), Some(String::new())] {
+            let data = StatusData::load_with_env(&queue_path, &config_path, env.clone());
+            assert!(
+                !data.namespace_reasons().is_empty(),
+                "env {env:?} must still block"
+            );
+        }
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }
