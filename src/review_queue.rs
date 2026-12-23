@@ -290,8 +290,8 @@ use crate::queue::{
     unreadable_wait,
 };
 use crate::scope::{
-    CellBuildState, CellParity, canonical_repository, cell_key, cell_parity, flavor_suffix,
-    repository_in_scope,
+    CellBuildState, CellParity, DuplicateRelation, canonical_repository, cell_carries_no_evidence,
+    cell_key, cell_parity, dedupe_duplicate_cells, flavor_suffix, repository_in_scope,
 };
 use crate::sources::{BatchedSummaries, ForgeKind, RowDedup, RowVerdict, summary_is_open_on_arm};
 use crate::target::Target;
@@ -9762,11 +9762,14 @@ fn build_cells_for(
 /// the settled allowlist earns no credit either. A
 /// candidate cell with an unknown outcome — an unknown or
 /// unrecognized package code, main or flavor — blocks
-/// all_green and reads unknown; excluded, disabled and
-/// locked package cells are the no-evidence vocabulary and
-/// do not block. A broken or excluded repository cell is
-/// OBS-side state, not this package's build: it carries no
-/// evidence either way, mirroring the bounded-wait judge.
+/// all_green and reads unknown. Skipped cells
+/// (excluded/disabled/locked package codes and
+/// off/broken/excluded repository cells) carry no evidence
+/// alone and do not block, but a skipped duplicate beside a
+/// retained cell of the same identity is contradictory
+/// evidence and conflicts unknown, under the shared
+/// duplicate discipline the bounded-wait judge reads
+/// ([`dedupe_candidate_cells`]).
 #[cfg(test)]
 fn classify_build(cells: &[BuildCell]) -> String {
     classify_build_parity(cells, &[])
@@ -9802,76 +9805,61 @@ fn classify_build_parity(cells: &[BuildCell], previous: &[BuildCell]) -> String 
     classify_build_cells(cells, Some(previous))
 }
 
-/// Collapse duplicate candidate cells by cell identity:
-/// identical duplicates are one cell, conflicting duplicates
-/// read as one unknown cell — a green duplicate must not earn
-/// arm credit beside a broken or unknown one. The
-/// previous-version side already reads conflicting duplicates
-/// as unknown; the candidate side shares the rule in both
-/// parity and raw modes. No-evidence vocabulary cells
-/// (excluded/disabled/locked) carry no evidence and never
-/// conflict with an evidence cell for the same identity —
-/// the evidence cell stands, mirroring the bounded-wait
-/// judge skipping them — and building-code duplicates agree
-/// with each other, canonicalized to the `building` code as
-/// in the bounded-wait dedupe. The conflict cell is
-/// canonical (unknown code, not dirty, published repository)
-/// in either order. Cells in a
-/// repository carrying no evidence are skipped before the
-/// dedupe, as the classify loop skips them: they are not
-/// evidence either way and cannot conflict with a settled
-/// cell. A third duplicate never flips the cell back.
+/// Collapse duplicate candidate cells by cell identity
+/// under the shared duplicate discipline
+/// ([`dedupe_duplicate_cells`], the same one the
+/// bounded-wait judge reads): identical duplicates are one
+/// cell, building-code duplicates agree with each other and
+/// canonicalize to the `building` code, and conflicting
+/// duplicates read as one canonical unknown cell (unknown
+/// code, not dirty, published repository) in either order —
+/// a green duplicate must not earn arm credit beside a
+/// broken or unknown one. A skipped cell
+/// ([`cell_carries_no_evidence`]: excluded/disabled/locked
+/// package code, or an off/broken/excluded repository cell)
+/// alone vanishes, and a skipped duplicate beside a
+/// retained cell of the same identity conflicts Unknown the
+/// same way, so classify never reads all_green where the
+/// parity judge defers Pending on the same matrix. The
+/// previous-version side already reads conflicting
+/// duplicates as unknown; the candidate side shares the
+/// rule in both parity and raw modes. A third duplicate
+/// never flips the cell back.
 fn dedupe_candidate_cells(cells: &[BuildCell]) -> Vec<BuildCell> {
-    fn equivalent(a: &BuildCell, b: &BuildCell) -> bool {
-        if cell_state(a) != cell_state(b) || a.dirty != b.dirty {
-            return false;
-        }
-        let settled =
-            |cell: &BuildCell| crate::scope::repository_is_settled_evidence(&cell.repository_code);
-        if settled(a) != settled(b) {
-            return false;
-        }
-        let building =
-            |cell: &BuildCell| matches!(build_code_kind(&cell.code), BuildCodeKind::Building);
-        a.code == b.code || (building(a) && building(b))
-    }
-    let mut deduped: Vec<BuildCell> = Vec::new();
-    let mut index: std::collections::HashMap<(String, String, String), usize> =
-        std::collections::HashMap::new();
-    for cell in cells {
-        if crate::scope::repository_carries_no_evidence(&cell.repository_code) {
-            continue;
-        }
-        let key = cell_key(&cell.project, &cell.repository, &cell.arch, &cell.flavor);
-        match index.get(&key) {
-            None => {
-                index.insert(key, deduped.len());
-                deduped.push(cell.clone());
+    dedupe_duplicate_cells(
+        cells.to_vec(),
+        |cell| cell_key(&cell.project, &cell.repository, &cell.arch, &cell.flavor),
+        |cell| cell_carries_no_evidence(&cell.repository_code, &cell.code),
+        |existing, cell| {
+            let settled = |cell: &BuildCell| {
+                crate::scope::repository_is_settled_evidence(&cell.repository_code)
+            };
+            let building =
+                |cell: &BuildCell| matches!(build_code_kind(&cell.code), BuildCodeKind::Building);
+            if cell_state(existing) != cell_state(cell)
+                || existing.dirty != cell.dirty
+                || settled(existing) != settled(cell)
+            {
+                DuplicateRelation::Conflict
+            } else if existing.code == cell.code {
+                DuplicateRelation::Equivalent
+            } else if building(existing) && building(cell) {
+                DuplicateRelation::BuildingSynonyms
+            } else {
+                DuplicateRelation::Conflict
             }
-            Some(&at) => {
-                let no_evidence = |cell: &BuildCell| {
-                    matches!(cell.code.as_str(), "excluded" | "disabled" | "locked")
-                };
-                if no_evidence(cell) {
-                    // No evidence: the standing cell decides.
-                } else if no_evidence(&deduped[at]) {
-                    deduped[at] = cell.clone();
-                } else if equivalent(&deduped[at], cell) {
-                    if deduped[at].code != cell.code {
-                        // Building synonyms: the canonical
-                        // building code, as in the bounded-wait
-                        // dedupe.
-                        deduped[at].code = "building".to_string();
-                    }
-                } else {
-                    deduped[at].code = "unknown".to_string();
-                    deduped[at].dirty = false;
-                    deduped[at].repository_code = "published".to_string();
-                }
-            }
-        }
-    }
-    deduped
+        },
+        |cell| {
+            // Building synonyms: the canonical building code,
+            // as in the bounded-wait dedupe.
+            cell.code = "building".to_string();
+        },
+        |cell| {
+            cell.code = "unknown".to_string();
+            cell.dirty = false;
+            cell.repository_code = "published".to_string();
+        },
+    )
 }
 
 fn classify_build_cells(cells: &[BuildCell], previous: Option<&[BuildCell]>) -> String {
@@ -9956,12 +9944,11 @@ fn classify_build_cells(cells: &[BuildCell], previous: Option<&[BuildCell]>) -> 
                 // An unknown candidate outcome blocks all_green:
                 // unknown or unrecognized evidence, main or
                 // flavor, is unsettled, never silently dropped.
-                // Excluded, disabled and locked package cells
-                // are the no-evidence vocabulary: they earn no
-                // credit and do not block.
-                if !matches!(cell.code.as_str(), "excluded" | "disabled" | "locked") {
-                    any_unknown = true;
-                }
+                // Skipped cells never reach this loop alone —
+                // the dedupe drops them — and a skipped
+                // duplicate beside retained evidence arrives
+                // here as the canonical unknown conflict cell.
+                any_unknown = true;
             }
         }
     }
@@ -35059,19 +35046,98 @@ mod tests {
         let mut candidate = green.to_vec();
         candidate.push(cell("openSUSE_Tumbleweed", "x86_64", "succeeded"));
         assert_eq!(classify_build_parity(&candidate, &green), "all_green");
-        // No-evidence vocabulary duplicates agree with each
-        // other and do not block.
+        // A skipped duplicate beside settled evidence of the
+        // same identity is contradictory evidence, exactly as
+        // in the bounded-wait judge: excluded, disabled and
+        // locked package codes, under any spelling of the arm,
+        // in either order, read unknown in parity and raw
+        // modes — the green cell never stands alone.
+        for code in ["excluded", "disabled", "locked"] {
+            for duplicate in [
+                cell("openSUSE_Tumbleweed", "x86_64", code),
+                cell("openSUSE_Factory", "x86_64", code),
+            ] {
+                let mut candidate = green.to_vec();
+                candidate.push(duplicate.clone());
+                assert_eq!(
+                    classify_build_parity(&candidate, &green),
+                    "unknown",
+                    "{code} duplicate after green"
+                );
+                assert_eq!(
+                    classify_build_raw(&candidate),
+                    "unknown",
+                    "raw {code} duplicate after green"
+                );
+                let mut candidate = vec![duplicate];
+                candidate.extend(green.iter().cloned());
+                assert_eq!(
+                    classify_build_parity(&candidate, &green),
+                    "unknown",
+                    "{code} duplicate before green"
+                );
+                assert_eq!(
+                    classify_build_raw(&candidate),
+                    "unknown",
+                    "raw {code} duplicate before green"
+                );
+            }
+        }
+        // The same conflict through the repository code: an
+        // off, broken or excluded repository cell naming the
+        // settled cell's identity, in either order.
+        for repository_code in ["broken", "excluded", "disabled"] {
+            let mut duplicate = cell("openSUSE_Factory", "x86_64", "succeeded");
+            duplicate.repository_code = repository_code.to_string();
+            let mut candidate = green.to_vec();
+            candidate.push(duplicate.clone());
+            assert_eq!(
+                classify_build_parity(&candidate, &green),
+                "unknown",
+                "{repository_code} repository duplicate after green"
+            );
+            assert_eq!(
+                classify_build_raw(&candidate),
+                "unknown",
+                "raw {repository_code} repository duplicate after green"
+            );
+            let mut candidate = vec![duplicate];
+            candidate.extend(green.iter().cloned());
+            assert_eq!(
+                classify_build_parity(&candidate, &green),
+                "unknown",
+                "{repository_code} repository duplicate before green"
+            );
+            assert_eq!(
+                classify_build_raw(&candidate),
+                "unknown",
+                "raw {repository_code} repository duplicate before green"
+            );
+        }
+        // A skipped flavor duplicate conflicts with the same
+        // flavor's settled cell the same way; a skipped flavor
+        // alone beside green mains still vanishes.
+        let mut flavor_green = green[0].clone();
+        flavor_green.flavor = ":flavor".to_string();
+        let mut flavor_excluded = flavor_green.clone();
+        flavor_excluded.code = "excluded".to_string();
         let mut candidate = green.to_vec();
-        candidate.push(cell("openSUSE_Tumbleweed", "x86_64", "excluded"));
-        // Excluded beside green is no evidence beside evidence:
-        // the green cell stands, as in the bounded-wait judge.
+        candidate.push(flavor_green);
+        candidate.push(flavor_excluded.clone());
+        assert_eq!(classify_build_parity(&candidate, &green), "unknown");
+        assert_eq!(classify_build_raw(&candidate), "unknown");
+        let mut candidate = green.to_vec();
+        candidate.push(flavor_excluded);
         assert_eq!(classify_build_parity(&candidate, &green), "all_green");
+        assert_eq!(classify_build_raw(&candidate), "all_green");
+        // Skipped cells alone vanish: no credit and no block
+        // beyond the missing arm credit.
         let candidate = [
             cell("openSUSE_Tumbleweed", "x86_64", "excluded"),
             cell("openSUSE_Tumbleweed", "x86_64", "disabled"),
         ];
         assert_eq!(classify_build_raw(&candidate), "unknown");
-        assert_eq!(dedupe_candidate_cells(&candidate).len(), 1);
+        assert!(dedupe_candidate_cells(&candidate).is_empty());
     }
 
     #[test]
@@ -35094,18 +35160,51 @@ mod tests {
             assert_eq!(deduped.len(), 1, "{codes:?}");
             assert_eq!(deduped[0].code, "building", "{codes:?}");
         }
-        // No-evidence duplicates never reach equivalence: the
-        // standing cell decides, and an evidence cell replaces
-        // a standing no-evidence cell, in either order.
-        for (codes, want) in [
-            (["excluded", "disabled"], "excluded"),
-            (["disabled", "excluded"], "disabled"),
-            (["excluded", "succeeded"], "succeeded"),
-            (["succeeded", "locked"], "succeeded"),
+        // Skipped duplicates alone vanish, in either order.
+        for codes in [["excluded", "disabled"], ["disabled", "excluded"]] {
+            let deduped = dedupe_candidate_cells(&[cell(codes[0], false), cell(codes[1], false)]);
+            assert!(deduped.is_empty(), "{codes:?}");
+        }
+        // A skipped duplicate beside an evidence cell is the
+        // canonical conflict cell, in either order, beside a
+        // settled failure as beside a green cell.
+        for codes in [
+            ["excluded", "succeeded"],
+            ["succeeded", "locked"],
+            ["locked", "failed"],
+            ["failed", "disabled"],
         ] {
             let deduped = dedupe_candidate_cells(&[cell(codes[0], false), cell(codes[1], false)]);
             assert_eq!(deduped.len(), 1, "{codes:?}");
-            assert_eq!(deduped[0].code, want, "{codes:?}");
+            assert_eq!(deduped[0].code, "unknown", "{codes:?}");
+            assert!(!deduped[0].dirty, "{codes:?}");
+            assert_eq!(deduped[0].repository_code, "published", "{codes:?}");
+        }
+        // A third duplicate never flips a conflict back: the
+        // canonical unknown cell stands beside a later green
+        // or skipped duplicate of the same identity.
+        for cells in [
+            [
+                cell("succeeded", false),
+                cell("failed", false),
+                cell("succeeded", false),
+            ],
+            [
+                cell("excluded", false),
+                cell("succeeded", false),
+                cell("succeeded", false),
+            ],
+            [
+                cell("succeeded", false),
+                cell("excluded", false),
+                cell("disabled", false),
+            ],
+        ] {
+            let deduped = dedupe_candidate_cells(&cells);
+            assert_eq!(deduped.len(), 1, "{cells:?}");
+            assert_eq!(deduped[0].code, "unknown", "{cells:?}");
+            assert!(!deduped[0].dirty, "{cells:?}");
+            assert_eq!(deduped[0].repository_code, "published", "{cells:?}");
         }
         // A conflict canonicalizes dirty/repository in either
         // order, including beside a genuine unknown cell.

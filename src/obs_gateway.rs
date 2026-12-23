@@ -12,7 +12,7 @@
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
 use crate::forward::ReviewerRole;
-use crate::gates::{CheckOutcome, GroupLookup, PersonLookup};
+use crate::gates::{BinaryAbi, CheckOutcome, GroupLookup, PersonLookup, judged_soname};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{
     GiteaClient, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution,
@@ -26,7 +26,7 @@ use geectl::obs::{
     SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Forge reads carry no freshcrab-side retry layer: geectl's
 // HTTP client is the one retry layer (idempotent methods,
@@ -531,6 +531,42 @@ pub trait ObsGateway {
         submitted: &str,
         dropped_per_project: &[Vec<String>],
     ) -> Result<CheckOutcome, GeectlError>;
+    /// The ABI surface of one package's built binaries in one
+    /// project and repository (geectl `list_binaries` +
+    /// `fileinfo` per cell): binary names, soname provides,
+    /// Obsoletes entries, EVRs. `arches` names exactly the
+    /// cells to read — the candidate side passes its settled
+    /// judged cells, so a locked, excluded or out-of-scope
+    /// arch cell is never listed and its retained stale
+    /// binaries never enter the surface; `None` reads every
+    /// architecture the repository builds (the shipped
+    /// previous side, which has no candidate matrix). A
+    /// named arch the repository does not build is missing
+    /// evidence, an error. The soname-abi gate leg judges
+    /// candidate against previous from this. Confirmed
+    /// absence is distinguished from unread evidence: on
+    /// the previous side (`arches` unnamed) a package
+    /// absent from some declared repository architectures
+    /// simply is not carried on those arches — the surface
+    /// is the binaries the present arches carry, judged
+    /// over the arches both sides share — and absent from
+    /// every read cell of an existing project it is a new
+    /// package (`None`). On the candidate side every named
+    /// cell was judged settled-succeeded, so absence from
+    /// any named cell is partial evidence, an error. Every
+    /// other missing-evidence shape — a listing read that
+    /// fails for any reason but confirmed absence included
+    /// — is an error, so the leg reads Unknown, never
+    /// Pass. Source RPMs (`.src.rpm`, `.nosrc.rpm`) are
+    /// never part of the surface: only installed binary
+    /// RPMs carry ABI.
+    fn binary_abi(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arches: Option<&BTreeSet<String>>,
+    ) -> Result<Option<Vec<BinaryAbi>>, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -1678,6 +1714,97 @@ fn surface_filing_warnings<E>(
     lines
 }
 
+/// Whether a listed RPM is an installed binary whose
+/// metadata belongs on the ABI surface. Source RPMs —
+/// `.src.rpm` and `.nosrc.rpm` alike — carry source
+/// metadata, never an installed ABI, and a non-RPM listing
+/// entry is no binary at all.
+fn is_installed_binary_rpm(name: &str) -> bool {
+    name.ends_with(".rpm") && !name.ends_with(".src.rpm") && !name.ends_with(".nosrc.rpm")
+}
+
+/// One architecture cell's binary listing, with confirmed
+/// absence distinguished from unread evidence: a
+/// `NotFound` listing is the package absent from that
+/// cell (`None`); any other failed read stays an error,
+/// so unread evidence never reads as absence.
+fn binary_listing<T>(listing: Result<T, GeectlError>) -> Result<Option<T>, GeectlError> {
+    match listing {
+        Ok(binaries) => Ok(Some(binaries)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The surface one `binary_abi` read proves from its
+/// per-cell listings: absent from every read cell is
+/// `None` (a new package on the previous side, no surface
+/// on the candidate side); absent from some cells is the
+/// present cells' surface on the previous side
+/// (`requested` false — the package is not carried on the
+/// absent arches, and the judge compares the arches both
+/// sides carry) but partial evidence, an error, on the
+/// candidate side, where every requested cell was judged
+/// settled-succeeded and must list its binaries.
+fn binary_abi_surface(
+    project: &str,
+    package: &str,
+    repository: &str,
+    requested: bool,
+    absent_cells: usize,
+    read_cells: usize,
+    surface: Vec<BinaryAbi>,
+) -> Result<Option<Vec<BinaryAbi>>, GeectlError> {
+    if absent_cells == read_cells {
+        return Ok(None);
+    }
+    if requested && absent_cells > 0 {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!(
+                "package {package} is absent from {absent_cells} of {read_cells} requested architecture cells in {project}/{repository}: partial evidence"
+            ),
+        ));
+    }
+    Ok(Some(surface))
+}
+
+/// The architecture cells one `binary_abi` read lists: the
+/// caller's named cells in repository-definition order, or
+/// every architecture the repository builds when unnamed.
+/// A named arch the repository does not build is missing
+/// evidence, never silently dropped — the settled cell the
+/// caller judged has no listing to read.
+fn binary_abi_arches(
+    project: &str,
+    repository: &str,
+    repo_arch: &[String],
+    requested: Option<&BTreeSet<String>>,
+) -> Result<Vec<String>, GeectlError> {
+    let Some(requested) = requested else {
+        return Ok(repo_arch.to_vec());
+    };
+    if requested.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!("no architecture cells named to read in {project}/{repository}"),
+        ));
+    }
+    for arch in requested {
+        if !repo_arch.contains(arch) {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!("repository {repository} in {project} builds no {arch} cell to read"),
+            ));
+        }
+    }
+    Ok(repo_arch
+        .iter()
+        .filter(|arch| requested.contains(*arch))
+        .cloned()
+        .collect())
+}
+
 impl ObsGateway for GeectlObsGateway<'_> {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
         // A view answers for the instance it was resolved for:
@@ -1854,6 +1981,101 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 own,
                 package,
                 devel.map(|(project, package)| (project.to_string(), package.to_string())),
+            )
+        })
+    }
+
+    fn binary_abi(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arches: Option<&BTreeSet<String>>,
+    ) -> Result<Option<Vec<BinaryAbi>>, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            let repositories = self.obs.list_repositories(project)?;
+            // The judged repository is the caller's credited
+            // cell, verified to exist: a missing repository is
+            // missing evidence, never a guessed first entry.
+            let repo = repositories
+                .iter()
+                .find(|repo| repo.name == repository)
+                .ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("project {project} carries no repository {repository}"),
+                    )
+                })?;
+            if repo.arch.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("repository {repository} in {project} builds for no architecture"),
+                ));
+            }
+            let requested = arches.is_some();
+            let read_arches = binary_abi_arches(project, repository, &repo.arch, arches)?;
+            let mut surface = Vec::new();
+            let mut absent_cells = 0usize;
+            for arch in &read_arches {
+                // Confirmed absence from this cell is
+                // counted and distinguished below from
+                // unread evidence, which stays an error.
+                let Some(binaries) = binary_listing(self.obs.list_binaries(
+                    project,
+                    Some(package),
+                    repository,
+                    arch,
+                ))?
+                else {
+                    absent_cells += 1;
+                    continue;
+                };
+                for binary in binaries
+                    .iter()
+                    .filter(|binary| is_installed_binary_rpm(&binary.name))
+                {
+                    let info = self.obs.fileinfo(
+                        project,
+                        package,
+                        repository,
+                        arch,
+                        &binary.name,
+                        false,
+                    )?;
+                    let Some(name) = info.name else {
+                        return Err(GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!("fileinfo for {} carries no package name", binary.name),
+                        ));
+                    };
+                    let evr = match (&info.version, &info.release) {
+                        (Some(version), Some(release)) => Some(match info.epoch {
+                            Some(epoch) if epoch > 0 => format!("{epoch}:{version}-{release}"),
+                            _ => format!("{version}-{release}"),
+                        }),
+                        _ => None,
+                    };
+                    surface.push(BinaryAbi {
+                        name,
+                        sonames: info
+                            .provides
+                            .iter()
+                            .filter_map(|provide| judged_soname(provide))
+                            .collect(),
+                        obsoletes: info.obsoletes.clone(),
+                        evr,
+                        arch: arch.clone(),
+                    });
+                }
+            }
+            binary_abi_surface(
+                project,
+                package,
+                repository,
+                requested,
+                absent_cells,
+                read_arches.len(),
+                surface,
             )
         })
     }
@@ -2395,6 +2617,209 @@ pub use crate::test_support::FakeObsGateway;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn judged_soname_strict_grammar() {
+        for provide in [
+            "libfoo.so.1",
+            "libfoo.so.1()(64bit)",
+            "libfoo.so.1()(32bit)",
+            "libfoo.so.1(V1)(64bit)",
+            "libfoo.so.1(GLIBC_2.2.5)(64bit)",
+            "libfoo.so.1.2.3()(64bit)",
+            "libfoo.so()(64bit)",
+            "libfoo.so()(32bit)",
+            "libstdc++.so.6()(64bit)",
+            "libpython3.11.so.1.0()(64bit)",
+            "libfoo.so.1()(64bit) = 2.0-1",
+        ] {
+            assert_eq!(
+                crate::gates::judged_soname(provide).as_deref(),
+                Some(provide.split_whitespace().next().unwrap()),
+                "{provide:?} is a soname"
+            );
+        }
+        for provide in [
+            "/usr/lib64/libfoo.so.1",
+            "foo.so.txt",
+            "/usr/lib64/foo/plugins/bar.so",
+            "libfoo.so",
+            "libfoo.so()",
+            "libfoo.so(V1)(64bit)",
+            "libfoo.so.1()",
+            "libfoo.so.1(64bit)(V1)",
+            "libfoo.so.1()(64bit)extra",
+            "libfoo.so.1()(128bit)",
+            ".so.1",
+            "libfoo.so.txt.1",
+            "libfoo.so.1a",
+            "foo = 1.0",
+            "libfoo.so.1()(64bit)(32bit)",
+        ] {
+            assert_eq!(
+                crate::gates::judged_soname(provide),
+                None,
+                "{provide:?} is no soname"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_abi_arches_reads_exactly_the_named_cells() {
+        let repo_arch = vec![
+            "x86_64".to_string(),
+            "aarch64".to_string(),
+            "ppc64le".to_string(),
+        ];
+        // Unnamed: every repository arch (previous side).
+        assert_eq!(
+            super::binary_abi_arches("home:alice", "openSUSE_Factory", &repo_arch, None).unwrap(),
+            repo_arch
+        );
+        // Named settled cells only, repository order: the
+        // locked/excluded/out-of-scope cells are never
+        // listed, so their stale binaries cannot enter.
+        let settled: std::collections::BTreeSet<String> =
+            ["aarch64".to_string()].into_iter().collect();
+        assert_eq!(
+            super::binary_abi_arches("home:alice", "openSUSE_Factory", &repo_arch, Some(&settled))
+                .unwrap(),
+            vec!["aarch64".to_string()]
+        );
+        // A named arch the repository does not build, and
+        // an empty named set, are missing evidence.
+        let foreign: std::collections::BTreeSet<String> =
+            ["s390x".to_string()].into_iter().collect();
+        assert!(
+            super::binary_abi_arches("home:alice", "openSUSE_Factory", &repo_arch, Some(&foreign))
+                .is_err()
+        );
+        let empty = std::collections::BTreeSet::new();
+        assert!(
+            super::binary_abi_arches("home:alice", "openSUSE_Factory", &repo_arch, Some(&empty))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn installed_binary_rpm_excludes_source_rpms() {
+        for name in [
+            "libfoo1-1.0-1.x86_64.rpm",
+            "foo-1.0-1.noarch.rpm",
+            "libfoo1-32bit-1.0-1.x86_64.rpm",
+        ] {
+            assert!(super::is_installed_binary_rpm(name), "{name}");
+        }
+        // Both source-RPM spellings stay off the ABI
+        // surface, as does any non-RPM listing entry.
+        for name in [
+            "foo-1.0-1.src.rpm",
+            "foo-1.0-1.nosrc.rpm",
+            "foo.spec",
+            "foo-1.0.tar.gz",
+            "rpmlint.log",
+        ] {
+            assert!(!super::is_installed_binary_rpm(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn binary_listing_distinguishes_absence_from_unread() {
+        // Confirmed absence is `None`; an actual read
+        // error stays an error, never absence.
+        assert_eq!(
+            super::binary_listing::<Vec<String>>(Ok(vec!["a".to_string()])).unwrap(),
+            Some(vec!["a".to_string()])
+        );
+        assert_eq!(
+            super::binary_listing::<Vec<String>>(Err(geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::NotFound,
+                "no such package",
+            )))
+            .unwrap(),
+            None
+        );
+        let unread = super::binary_listing::<Vec<String>>(Err(geectl::error::GeectlError::new(
+            geectl::error::ErrorKind::InternalError,
+            "read failed",
+        )));
+        assert_eq!(
+            unread.unwrap_err().kind(),
+            geectl::error::ErrorKind::InternalError
+        );
+    }
+
+    #[test]
+    fn binary_abi_surface_mixed_previous_listing_judges_present_arches() {
+        let surface = vec![crate::gates::BinaryAbi {
+            name: "libfoo1".to_string(),
+            sonames: vec!["libfoo.so.1()(64bit)".to_string()],
+            obsoletes: Vec::new(),
+            evr: Some("1.0-1".to_string()),
+            arch: "x86_64".to_string(),
+        }];
+        // Previous side: binaries on one declared arch,
+        // confirmed absence on another — the present
+        // surface is judged over the common arches, never
+        // Unread for the absent arch alone.
+        assert_eq!(
+            super::binary_abi_surface(
+                "openSUSE:Factory",
+                "foo",
+                "standard",
+                false,
+                1,
+                2,
+                surface.clone(),
+            )
+            .unwrap(),
+            Some(surface.clone())
+        );
+        // Candidate side: every requested cell was judged
+        // settled-succeeded, so a mixed listing is partial
+        // evidence and stays an error.
+        assert!(
+            super::binary_abi_surface(
+                "home:alice:branches:foo-2.0",
+                "foo",
+                "openSUSE_Factory",
+                true,
+                1,
+                2,
+                surface.clone(),
+            )
+            .is_err()
+        );
+        // Absent from every read cell is `None` on both
+        // sides; present everywhere is the surface.
+        for requested in [false, true] {
+            assert_eq!(
+                super::binary_abi_surface(
+                    "openSUSE:Factory",
+                    "foo",
+                    "standard",
+                    requested,
+                    2,
+                    2,
+                    Vec::new(),
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                super::binary_abi_surface(
+                    "openSUSE:Factory",
+                    "foo",
+                    "standard",
+                    requested,
+                    0,
+                    2,
+                    surface.clone(),
+                )
+                .unwrap(),
+                Some(surface.clone())
+            );
+        }
+    }
 
     #[test]
     fn devel_gitea_bearer_injection_lets_the_index_read_resolve() {

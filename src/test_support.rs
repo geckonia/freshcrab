@@ -2414,6 +2414,13 @@ pub const TEST_GITEA_HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567"
 /// fields they need; unset operations return the empty default
 /// (no devel project, no devel version, no open SR, no maintained
 /// instances, nothing filed).
+/// Canned binary ABI surfaces by (project, package,
+/// repository): the credited repository is part of the
+/// evidence identity, so a test pins each repository's
+/// surface separately.
+pub type BinaryAbiByKey =
+    BTreeMap<(String, String, String), Result<Option<Vec<crate::gates::BinaryAbi>>, GeectlError>>;
+
 pub struct FakeObsGateway {
     pub devel_project: Result<Option<(String, String)>, GeectlError>,
     /// Devel project by Factory package, checked before
@@ -2461,6 +2468,25 @@ pub struct FakeObsGateway {
     /// `dropped_name_rdeps` was called with, in call order
     /// (test pin: no dropped name, no query).
     pub rdeps_calls: std::cell::RefCell<Vec<RdepsCall>>,
+    /// Binary ABI surfaces by (project, package, repository)
+    /// for the soname-abi gate leg. Default: one binary
+    /// carrying no sonames per requested arch (x86_64 when
+    /// the read names no arches, the previous side), so an
+    /// unpinned filing passes the leg on whatever arches
+    /// its credited repositories settled; a test judging a
+    /// soname break — or absent/unread evidence — pins the
+    /// candidate and previous surfaces here, and a pinned
+    /// surface always wins over the default.
+    pub binary_abi_by_key: BinaryAbiByKey,
+    /// (project, package, repository) triples `binary_abi`
+    /// was called for, in call order: pins which repositories
+    /// and previous projects the leg actually read.
+    pub binary_abi_calls: std::cell::RefCell<Vec<(String, String, String)>>,
+    /// The arch restriction of each `binary_abi` call, in
+    /// call order: `Some` settled cells on the candidate
+    /// side, `None` every repository arch on the previous
+    /// side.
+    pub binary_abi_arch_calls: std::cell::RefCell<Vec<Option<Vec<String>>>>,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
     /// route reads and mutates this map, so a test pins the
@@ -2732,6 +2758,9 @@ impl FakeObsGateway {
             build_dependencies_by_key: BTreeMap::new(),
             rdeps_by_key: BTreeMap::new(),
             rdeps_calls: Default::default(),
+            binary_abi_by_key: BTreeMap::new(),
+            binary_abi_calls: Default::default(),
+            binary_abi_arch_calls: Default::default(),
             repositories_by_project: Default::default(),
             add_repository_calls: Default::default(),
             devel_version: Ok(None),
@@ -3149,6 +3178,41 @@ impl ObsGateway for FakeObsGateway {
                 // subpackage list as unread, never as a pass.
                 subpackages: vec![package.unwrap_or("fake-graph-root").to_string()],
             }]),
+    fn binary_abi(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arches: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Option<Vec<crate::gates::BinaryAbi>>, GeectlError> {
+        self.binary_abi_calls.borrow_mut().push((
+            project.to_string(),
+            package.to_string(),
+            repository.to_string(),
+        ));
+        self.binary_abi_arch_calls
+            .borrow_mut()
+            .push(arches.map(|arches| arches.iter().cloned().collect()));
+        match self.binary_abi_by_key.get(&(
+            project.to_string(),
+            package.to_string(),
+            repository.to_string(),
+        )) {
+            Some(canned) => canned.clone(),
+            None => Ok(Some(
+                arches
+                    .map(|arches| arches.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_else(|| vec!["x86_64".to_string()])
+                    .into_iter()
+                    .map(|arch| crate::gates::BinaryAbi {
+                        name: package.to_string(),
+                        sonames: Vec::new(),
+                        obsoletes: Vec::new(),
+                        evr: Some("1.0-1".to_string()),
+                        arch,
+                    })
+                    .collect(),
+            )),
         }
     }
     fn dropped_name_rdeps(

@@ -83,6 +83,12 @@ fn override_reasons(rule: &crate::config::PackageOverride) -> ScopeOverrideReaso
                 rule.source_binaries_allow.join(", ")
             ));
         }
+        if !rule.soname_removal_allow.is_empty() {
+            reasons.push(format!(
+                "Soname removals allowed: {}",
+                rule.soname_removal_allow.join(", ")
+            ));
+        }
     }
     ScopeOverrideReasonDto {
         package: rule.package.clone(),
