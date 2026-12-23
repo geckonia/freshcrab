@@ -63,6 +63,87 @@ const DUMP_FILE: &str = "repology-dump.sql.zst";
 const DUMP_PART_FILE: &str = "repology-dump.sql.zst.part";
 const DUMP_META_FILE: &str = "repology-dump.json";
 
+/// The operator line for a dump download starting: the dump is
+/// ~2.6 GB, so a silent download reads as a hung cycle. Named
+/// once per download (the flock serializes cold lookups), with
+/// the served size and resume offset when known. On a resume
+/// the remaining segment is named against the total, so the
+/// line never claims the whole dump is still to arrive.
+fn download_log_line(url: &str, offset: u64, total: Option<u64>) -> String {
+    match (total, offset) {
+        (Some(total), 0) => {
+            format!("repology dump fallback: downloading {total} bytes from {url}")
+        }
+        (Some(total), offset) => format!(
+            "repology dump fallback: downloading {} of {total} bytes from {url} (resuming at {offset})",
+            total.saturating_sub(offset)
+        ),
+        (None, 0) => {
+            format!("repology dump fallback: downloading the daily dump from {url}")
+        }
+        (None, offset) => format!(
+            "repology dump fallback: downloading the daily dump from {url} (resuming at {offset})"
+        ),
+    }
+}
+
+/// The operator line for a finished download: the copied
+/// segment against its own elapsed, so the cycle's minutes
+/// split between the network and the scan in the log. On a
+/// resume the offset and final total are named separately —
+/// the resumed prefix did not arrive in those seconds. No
+/// scanning claim: the scan may be answered from cache, and
+/// a meta-write failure after this line starts no scan at
+/// all; `candidates` names the scan when it actually starts.
+fn downloaded_log_line(offset: u64, copied: u64, secs: u64) -> String {
+    if offset == 0 {
+        format!("repology dump fallback: downloaded {copied} bytes in {secs}s")
+    } else {
+        format!(
+            "repology dump fallback: downloaded {copied} bytes in {secs}s (resumed at {offset}, {} bytes total)",
+            offset + copied
+        )
+    }
+}
+
+/// The operator line for a scan starting, emitted by
+/// `candidates` on every path that actually scans — a fresh
+/// download, a cached file after a restart, and a read-through
+/// live dump alike — so the decompression minutes are never
+/// silent. The size is captured before the scan; when it is
+/// unknown it is omitted, never printed as 0.
+fn scanning_log_line(size: Option<u64>) -> String {
+    match size {
+        Some(size) => format!("repology dump fallback: scanning {size} bytes"),
+        None => "repology dump fallback: scanning the daily dump".to_string(),
+    }
+}
+
+/// The operator line for a finished scan: compressed size
+/// (captured before the scan, so a replacement published
+/// meanwhile cannot relabel it; omitted when unknown),
+/// project count, and elapsed.
+fn scan_log_line(size: Option<u64>, projects: usize, secs: u64) -> String {
+    match size {
+        Some(size) => {
+            format!("repology dump fallback: scanned {size} bytes, {projects} projects in {secs}s")
+        }
+        None => {
+            format!(
+                "repology dump fallback: scanned the daily dump, {projects} projects in {secs}s"
+            )
+        }
+    }
+}
+
+/// The operator line for a contended dump lock: another
+/// lookup holds it, possibly for a whole ~2.6 GB download,
+/// so the wait is named before blocking instead of reading
+/// as a hung cycle. Emitted only when the lock is actually
+/// contended (`lock_dump` try-locks first).
+const DUMP_LOCK_WAIT_LOG_LINE: &str =
+    "repology dump fallback: waiting for the dump lock held by another lookup";
+
 /// Lock file beside the dump: an exclusive flock on it serializes
 /// the shared download across threads and processes.
 const DUMP_LOCK_FILE: &str = "repology-dump.lock";
@@ -768,6 +849,18 @@ fn lock_dump(dir: &Path) -> Result<std::fs::File, HttpError> {
     // created `0600`.
     let lock_file = crate::atomic::open_lock_file(&dir.join(DUMP_LOCK_FILE))
         .map_err(|e| HttpError::Other(format!("repology dump lock failed: {e}")))?;
+    // Try first so a contended wait is named before blocking;
+    // any other try-lock error falls through to the blocking
+    // lock, which surfaces a real failure itself — a platform
+    // whose contention error is not `WouldBlock` still waits
+    // correctly, just without the line.
+    match lock_file.try_lock_exclusive() {
+        Ok(()) => return Ok(lock_file),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            eprintln!("{DUMP_LOCK_WAIT_LOG_LINE}");
+        }
+        Err(_) => {}
+    }
     lock_file
         .lock_exclusive()
         .map_err(|e| HttpError::Other(format!("repology dump lock failed: {e}")))?;
@@ -1042,6 +1135,16 @@ impl<'a> RepologyDump<'a> {
                 return Err(error.clone());
             }
         }
+        // Every path that actually scans names it here —
+        // downloaded, cached, or read through — while the
+        // cache and remembered-failure answers above return
+        // without claiming a scan. The size comes from the
+        // identity captured before the scan, so the finished
+        // line names the file scanned even when a replacement
+        // is published meanwhile.
+        let scan_size = scanned.map(|identity| identity.len);
+        eprintln!("{}", scanning_log_line(scan_size));
+        let scan_started = std::time::Instant::now();
         let map = match scan_file(&path) {
             Ok(map) => Arc::new(map),
             Err(error) => {
@@ -1091,6 +1194,10 @@ impl<'a> RepologyDump<'a> {
                 return Err(error);
             }
         };
+        eprintln!(
+            "{}",
+            scan_log_line(scan_size, map.len(), scan_started.elapsed().as_secs())
+        );
         let mut cache = lock_cache(&self.cache);
         if let Some((cached_date, cached_map)) = cache.map.as_ref()
             && *cached_date == date
@@ -1308,6 +1415,8 @@ impl<'a> RepologyDump<'a> {
         // Record the served identity with the partial file, so a
         // later resume can tell whether the dump rolled over.
         write_part_meta(&part_meta_path, identity.as_ref())?;
+        eprintln!("{}", download_log_line(&url, offset, total));
+        let download_started = std::time::Instant::now();
         let copied = {
             let mut file = if offset == 0 {
                 std::fs::File::create(&part_path)
@@ -1363,6 +1472,10 @@ impl<'a> RepologyDump<'a> {
         }
         std::fs::rename(&part_path, file_path)
             .map_err(|e| HttpError::Other(format!("repology dump rename failed: {e}")))?;
+        eprintln!(
+            "{}",
+            downloaded_log_line(offset, copied, download_started.elapsed().as_secs())
+        );
         let _ = remove_part_meta(&part_meta_path);
         // The stamp follows the dump, not only the clock: a
         // body still carrying the previous generation's
@@ -1424,6 +1537,69 @@ mod tests {
 
     fn compress(text: &str) -> Vec<u8> {
         zstd::stream::encode_all(text.as_bytes(), 3).unwrap()
+    }
+
+    #[test]
+    fn dump_progress_log_lines_name_size_and_resume() {
+        // The dump is ~2.6 GB: a silent download reads as a
+        // hung cycle. The operator lines name the size, the
+        // resume offset, and the scan, so a first cycle's
+        // minutes are attributable from the log alone.
+        assert_eq!(
+            download_log_line("https://dumps.example/dump.sql.zst", 0, Some(2600)),
+            "repology dump fallback: downloading 2600 bytes from https://dumps.example/dump.sql.zst"
+        );
+        assert_eq!(
+            download_log_line("https://dumps.example/dump.sql.zst", 100, Some(2600)),
+            "repology dump fallback: downloading 2500 of 2600 bytes from https://dumps.example/dump.sql.zst (resuming at 100)"
+        );
+        assert_eq!(
+            download_log_line("https://dumps.example/dump.sql.zst", 0, None),
+            "repology dump fallback: downloading the daily dump from https://dumps.example/dump.sql.zst"
+        );
+        // A ranged answer without Content-Range carries no
+        // total: the resume offset is still named.
+        assert_eq!(
+            download_log_line("https://dumps.example/dump.sql.zst", 100, None),
+            "repology dump fallback: downloading the daily dump from https://dumps.example/dump.sql.zst (resuming at 100)"
+        );
+        // No scanning claim here: the scan may be answered
+        // from cache or never start (a meta-write failure);
+        // `candidates` names the scan when it actually starts.
+        assert_eq!(
+            downloaded_log_line(0, 2600, 12),
+            "repology dump fallback: downloaded 2600 bytes in 12s"
+        );
+        // A resume logs the copied segment against its own
+        // elapsed, with the final total named separately:
+        // the resumed prefix did not arrive in those seconds.
+        assert_eq!(
+            downloaded_log_line(2500, 100, 5),
+            "repology dump fallback: downloaded 100 bytes in 5s (resumed at 2500, 2600 bytes total)"
+        );
+        // Scan start is named on every path that scans,
+        // cached file included; an unknown size is omitted,
+        // never printed as 0.
+        assert_eq!(
+            scanning_log_line(Some(2600)),
+            "repology dump fallback: scanning 2600 bytes"
+        );
+        assert_eq!(
+            scanning_log_line(None),
+            "repology dump fallback: scanning the daily dump"
+        );
+        assert_eq!(
+            scan_log_line(Some(2600), 12345, 34),
+            "repology dump fallback: scanned 2600 bytes, 12345 projects in 34s"
+        );
+        assert_eq!(
+            scan_log_line(None, 12345, 34),
+            "repology dump fallback: scanned the daily dump, 12345 projects in 34s"
+        );
+        assert_eq!(
+            DUMP_LOCK_WAIT_LOG_LINE,
+            "repology dump fallback: waiting for the dump lock held by another lookup"
+        );
     }
 
     #[test]
@@ -2169,6 +2345,31 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn dump_lock_waits_for_the_holder_then_acquires() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let holder = lock_dump(dir.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter_dir = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let acquired = lock_dump(&waiter_dir).is_ok();
+            let _ = tx.send(acquired);
+        });
+        // Still blocked behind the holder: no acquisition, and
+        // no error either — the wait is the behaviour.
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "contended lock_dump must wait, not acquire or fail"
+        );
+        drop(holder);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("waiter acquires after the holder releases")
+        );
+        waiter.join().unwrap();
     }
 
     #[test]
