@@ -1344,40 +1344,7 @@ fn file_pending_filing(
             return FileOutcome::Fatal { reason };
         }
         Err(err) => {
-            if is_auth_error(&err) {
-                // The forge follows the filing: the Gitea arm's
-                // tree re-read ran against Gitea, so its auth
-                // outcome names the Gitea token, not OBS.
-                let forge = if filing.kind.as_str() == "maintenance-gitea" {
-                    "Gitea"
-                } else {
-                    "OBS"
-                };
-                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-                return FileOutcome::AuthFailed {
-                    forge,
-                    unresolved: false,
-                };
-            }
-            if err.kind() == ErrorKind::NotFound {
-                // The branch is gone (deleted branch project or
-                // fork branch): the filing is stale, not retryable
-                // — the worker rebuilds it next cycle instead of
-                // deferring it hourly forever.
-                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-                return FileOutcome::Stale(format!("the branch tree is gone: {err}"));
-            }
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
-            return FileOutcome::Retryable {
-                reason: format!(
-                    "cannot re-read the branch tree for {}: {err}",
-                    entry.package
-                ),
-                validator_refusal_rule: None,
-                reached_post: false,
-                unresolved: false,
-            };
+            return tree_reread_failure(queue, entry, filing, err, lock_fresh, dry_run);
         }
     }
     // The stranded/landed re-check: the dispatch gate judged these
@@ -1464,6 +1431,23 @@ fn file_pending_filing(
                 reached_post: false,
                 unresolved: false,
             };
+        }
+    }
+    // The pin bracket: parity judged the candidate build live,
+    // and the source may have moved while those reads ran —
+    // parity evidence for a newer tree must not file the older
+    // pinned tree. Re-judge the checked pin against the live
+    // source before any POST: a moved pin drops the filing
+    // stale like the stamp check's pin leg, a failed re-read
+    // defers it pre-POST.
+    match checked_pin_live_files(gateway, entry, filing) {
+        Ok(Ok(_files)) => {}
+        Ok(Err(reason)) => {
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            return FileOutcome::Stale(reason);
+        }
+        Err(err) => {
+            return tree_reread_failure(queue, entry, filing, err, lock_fresh, dry_run);
         }
     }
     // The dispatch: each `file_*` validates first, then records
@@ -1649,6 +1633,101 @@ fn pin_shape_refusal(entry: &QueueEntry, filing: &PendingFiling) -> Option<Strin
     None
 }
 
+/// The live tree files behind a filing's checked pin, judged
+/// against the source as it stands now: `Ok(Ok(files))` when
+/// every pin still names the live tree (the first source
+/// package's files on the OBS arms, the fork branch's on the
+/// Gitea arm), `Ok(Err(reason))` when a pin is missing or the
+/// source moved past it, and `Err` when a live read fails.
+/// Shared by the stamp check and the post-parity pin bracket,
+/// so the pin leg cannot drift between the two reads that
+/// bracket the parity evidence.
+fn checked_pin_live_files(
+    gateway: &dyn ObsGateway,
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+) -> Result<Result<BTreeMap<String, String>, String>, GeectlError> {
+    // The Gitea arm's tree is the fork's fix branch, read
+    // through the gateway like the worker read it when it
+    // stamped the run; its source project names the candidate
+    // build project, not the gated tree.
+    match filing.kind.as_str() {
+        "maintenance-gitea" => {
+            let Some((login, branch)) = filing
+                .gitea_head
+                .as_deref()
+                .and_then(|head| head.split_once(':'))
+            else {
+                return Ok(Err(unproved_reason()));
+            };
+            // The fork owner is the login in the head label; the
+            // `gitea_owner` field names the pool repo's owner and
+            // is not the fork.
+            let Some(repo) = filing.gitea_repo.as_deref() else {
+                return Ok(Err(unproved_reason()));
+            };
+            let Some(pin) = filing.gitea_head_sha.as_deref() else {
+                return Ok(Err(format!(
+                    "the filing for {} carries no checked head pin: dropping it to be rebuilt pinned",
+                    entry.package
+                )));
+            };
+            let branch_tree = gateway.gitea_branch_tree(login, repo, branch)?;
+            if !branch_tree.head_sha.eq_ignore_ascii_case(pin) {
+                return Ok(Err(format!(
+                    "the fork branch for {} moved past the checked head {pin} (now {}): dropping the filing to be rebuilt on the current tree",
+                    entry.package, branch_tree.head_sha
+                )));
+            }
+            Ok(Ok(branch_tree.files))
+        }
+        _ => {
+            // Every source package's pin is judged, not only the
+            // first: a multi-package incident files every named
+            // package, so an unchecked second package is an
+            // unchecked tree in the filing.
+            let mut first_files: Option<BTreeMap<String, String>> = None;
+            for source_package in &filing.source_packages {
+                let Some(pin) = filing.source_revs.get(source_package) else {
+                    return Ok(Err(format!(
+                        "the filing for {} carries no checked revision pin for {source_package}: dropping it to be rebuilt pinned",
+                        entry.package
+                    )));
+                };
+                let source_tree = gateway.source_tree(&filing.source_project, source_package)?;
+                match &source_tree.srcmd5 {
+                    Some(current) if current.eq_ignore_ascii_case(pin) => {}
+                    Some(current) => {
+                        return Ok(Err(format!(
+                            "the source {}/{source_package} moved past the checked revision {pin} (now {current}): dropping the filing to be rebuilt on the current tree",
+                            filing.source_project
+                        )));
+                    }
+                    None => {
+                        return Ok(Err(format!(
+                            "the source {}/{source_package} listing carries no expanded srcmd5 to prove the checked revision {pin}: dropping the filing",
+                            filing.source_project
+                        )));
+                    }
+                }
+                if first_files.is_none() {
+                    first_files = Some(source_tree.files);
+                }
+            }
+            Ok(match first_files {
+                Some(files) => Ok(files),
+                None => Err(unproved_reason()),
+            })
+        }
+    }
+}
+
+/// The stale-stamp reason: the filing drops as Stale with the
+/// long-standing wording.
+fn unproved_reason() -> String {
+    "the gate stamp no longer proves its tree".to_string()
+}
+
 /// The exact-tree check for a pending filing: the stored legs
 /// (`QueueEntry::stored_stamp_proves_tree`) plus the branch tree
 /// as it stands now still hashing to the filing's tree, the
@@ -1730,78 +1809,9 @@ fn stamp_proves_tree(
     if filing.source_packages.is_empty() {
         return Ok(unproved());
     }
-    // The Gitea arm's tree is the fork's fix branch, read
-    // through the gateway like the worker read it when it
-    // stamped the run; its source project names the candidate
-    // build project, not the gated tree.
-    let mut files = match filing.kind.as_str() {
-        "maintenance-gitea" => {
-            let Some((login, branch)) = filing
-                .gitea_head
-                .as_deref()
-                .and_then(|head| head.split_once(':'))
-            else {
-                return Ok(unproved());
-            };
-            // The fork owner is the login in the head label; the
-            // `gitea_owner` field names the pool repo's owner and
-            // is not the fork.
-            let Some(repo) = filing.gitea_repo.as_deref() else {
-                return Ok(unproved());
-            };
-            let Some(pin) = filing.gitea_head_sha.as_deref() else {
-                return Ok(StampProof::Unproved(format!(
-                    "the filing for {} carries no checked head pin: dropping it to be rebuilt pinned",
-                    entry.package
-                )));
-            };
-            let branch_tree = gateway.gitea_branch_tree(login, repo, branch)?;
-            if !branch_tree.head_sha.eq_ignore_ascii_case(pin) {
-                return Ok(StampProof::Unproved(format!(
-                    "the fork branch for {} moved past the checked head {pin} (now {}): dropping the filing to be rebuilt on the current tree",
-                    entry.package, branch_tree.head_sha
-                )));
-            }
-            branch_tree.files
-        }
-        _ => {
-            // Every source package's pin is judged, not only the
-            // first: a multi-package incident files every named
-            // package, so an unchecked second package is an
-            // unchecked tree in the filing.
-            let mut first_files: Option<BTreeMap<String, String>> = None;
-            for source_package in &filing.source_packages {
-                let Some(pin) = filing.source_revs.get(source_package) else {
-                    return Ok(StampProof::Unproved(format!(
-                        "the filing for {} carries no checked revision pin for {source_package}: dropping it to be rebuilt pinned",
-                        entry.package
-                    )));
-                };
-                let source_tree = gateway.source_tree(&filing.source_project, source_package)?;
-                match &source_tree.srcmd5 {
-                    Some(current) if current.eq_ignore_ascii_case(pin) => {}
-                    Some(current) => {
-                        return Ok(StampProof::Unproved(format!(
-                            "the source {}/{source_package} moved past the checked revision {pin} (now {current}): dropping the filing to be rebuilt on the current tree",
-                            filing.source_project
-                        )));
-                    }
-                    None => {
-                        return Ok(StampProof::Unproved(format!(
-                            "the source {}/{source_package} listing carries no expanded srcmd5 to prove the checked revision {pin}: dropping the filing",
-                            filing.source_project
-                        )));
-                    }
-                }
-                if first_files.is_none() {
-                    first_files = Some(source_tree.files);
-                }
-            }
-            match first_files {
-                Some(files) => files,
-                None => return Ok(unproved()),
-            }
-        }
+    let mut files = match checked_pin_live_files(gateway, entry, filing)? {
+        Ok(files) => files,
+        Err(reason) => return Ok(StampProof::Unproved(reason)),
     };
     files.retain(|name, _| name != "_link" && !name.starts_with("_service:"));
     if QueueEntry::gate_tree_key(&files) != filing.tree {
@@ -1864,7 +1874,7 @@ fn stamp_proves_tree(
 /// The stale-stamp proof: the filing drops as Stale with the
 /// long-standing reason.
 fn unproved() -> StampProof {
-    StampProof::Unproved("the gate stamp no longer proves its tree".to_string())
+    StampProof::Unproved(unproved_reason())
 }
 
 /// The verdict's findings, graded, as one `file:line (grade)`
@@ -3134,6 +3144,53 @@ fn post_failure_ambiguous(err: &FilingError) -> bool {
         | ErrorKind::MaintainedProductWrite
         | ErrorKind::ScmsyncFedTarget
         | ErrorKind::DevelProjectWrite => false,
+    }
+}
+
+/// The outcome of a failed branch-tree re-read, shared by the
+/// stamp check and the post-parity pin bracket so both
+/// revision checks handle the same failure the same way: an
+/// auth failure names the forge the filing's tree was read
+/// from (the Gitea arm's re-read ran against Gitea, so its
+/// auth outcome names the Gitea token, not OBS); a missing
+/// tree is stale, not retryable — the branch is gone
+/// (deleted branch project or fork branch) and the worker
+/// rebuilds it next cycle instead of deferring it hourly
+/// forever; anything else defers pre-POST with the attempt
+/// the lock take spent restored. Every arm releases the
+/// filing lock first.
+fn tree_reread_failure(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+    err: GeectlError,
+    lock_fresh: bool,
+    dry_run: &DryRun,
+) -> FileOutcome {
+    let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+    if is_auth_error(&err) {
+        let forge = if filing.kind.as_str() == "maintenance-gitea" {
+            "Gitea"
+        } else {
+            "OBS"
+        };
+        return FileOutcome::AuthFailed {
+            forge,
+            unresolved: false,
+        };
+    }
+    if err.kind() == ErrorKind::NotFound {
+        return FileOutcome::Stale(format!("the branch tree is gone: {err}"));
+    }
+    restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
+    FileOutcome::Retryable {
+        reason: format!(
+            "cannot re-read the branch tree for {}: {err}",
+            entry.package
+        ),
+        validator_refusal_rule: None,
+        reached_post: false,
+        unresolved: false,
     }
 }
 
@@ -7397,6 +7454,55 @@ mod tests {
             report.outcomes[0].reason
         );
         assert!(queue.find("foo").unwrap().pending_filing.is_some());
+    }
+
+    #[test]
+    fn pin_moving_after_parity_drops_the_filing_before_post() {
+        // The bracket: the stamp check reads the pin current,
+        // parity passes, and the source moves before the POST.
+        // The filing drops stale and nothing posts — parity
+        // evidence for the newer tree must not file the older
+        // pinned tree.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let gateway = parity_gateway(
+            parity_matrix(
+                "home:alice:branches:devel:languages:python",
+                vec![
+                    ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                ],
+            ),
+            parity_matrix(
+                "devel:languages:python",
+                vec![
+                    ("openSUSE_Factory", "x86_64", "succeeded"),
+                    ("16.0", "x86_64", "succeeded"),
+                ],
+            ),
+        );
+        gateway.source_srcmd5_sequence.borrow_mut().extend([
+            Some(crate::test_support::TEST_SOURCE_SRCMD5.to_string()),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+        ]);
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("moved past the checked revision"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(
+            gateway.file_submit_payloads.borrow().is_empty(),
+            "no POST on a moved pin"
+        );
     }
 
     #[test]

@@ -2427,6 +2427,12 @@ pub struct FakeObsGateway {
     /// past the pin set a different value (or `None` for a
     /// listing that carries no srcmd5).
     pub source_srcmd5: Option<String>,
+    /// Srcmd5 answers `source_tree` pops in call order before
+    /// falling back to `source_srcmd5`: tests that need the
+    /// source to move between two reads of one filing (the
+    /// stamp check and the post-parity pin bracket) pin the
+    /// sequence here.
+    pub source_srcmd5_sequence: std::cell::RefCell<std::collections::VecDeque<Option<String>>>,
     /// The expanded srcmd5 `source_tree_at_rev` reports per
     /// (project, package, rev); absent keys fall back to
     /// `source_srcmd5`.
@@ -2592,6 +2598,7 @@ impl FakeObsGateway {
             source_files_err_by_key: BTreeMap::new(),
             source_files_by_rev: BTreeMap::new(),
             source_srcmd5: Some(TEST_SOURCE_SRCMD5.to_string()),
+            source_srcmd5_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
             source_srcmd5_by_rev: BTreeMap::new(),
             source_expansion_floats: false,
             gitea_head_sha: TEST_GITEA_HEAD_SHA.to_string(),
@@ -3166,9 +3173,14 @@ impl ObsGateway for FakeObsGateway {
         project: &str,
         package: &str,
     ) -> Result<crate::obs_gateway::SourceTree, GeectlError> {
+        let srcmd5 = self
+            .source_srcmd5_sequence
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| self.source_srcmd5.clone());
         Ok(crate::obs_gateway::SourceTree {
             files: self.source_files(project, package)?,
-            srcmd5: self.source_srcmd5.clone(),
+            srcmd5,
             expansion_floats: self.source_expansion_floats,
         })
     }
