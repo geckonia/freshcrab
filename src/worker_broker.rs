@@ -892,8 +892,28 @@ fn handle_connection(
     started: Instant,
     deadline: Duration,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    // The listener is nonblocking so the serve loop can poll
+    // the stop flag and the deadline, and on macOS an accepted
+    // socket inherits that mode: a request read issued before
+    // the client's first bytes arrive then fails with
+    // WouldBlock instead of waiting, and a response write can
+    // fail the same way under backpressure. Restore blocking
+    // mode on the accepted socket and bound both directions
+    // with socket timeouts, so the read waits for the request
+    // and a stalled peer cannot hold the broker thread past
+    // the timeout. A socket that cannot be configured this
+    // way is dropped without executing anything: an unbounded
+    // or would-block read must never run an operation.
+    if stream.set_nonblocking(false).is_err()
+        || stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_secs(30)))
+            .is_err()
+    {
+        return;
+    }
     let response = match read_request(&stream) {
         Ok(request) => {
             if !token_matches(token, &request.token) {
@@ -2594,6 +2614,55 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         handle.stop();
+    }
+
+    #[test]
+    fn broker_waits_for_a_request_on_a_nonblocking_accepted_socket() {
+        // The listener is nonblocking so the serve loop can poll
+        // the stop flag and the deadline. On macOS an accepted
+        // socket inherits that mode, so a request read issued
+        // before the client's first bytes arrive fails with
+        // WouldBlock (EAGAIN) instead of waiting out the read
+        // timeout. Simulate the inherited mode directly: a
+        // nonblocking server end whose peer writes only after a
+        // delay. The broker must wait for the request, execute
+        // it, and answer -- never refuse it as unreadable.
+        let (server, client) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut writer = client.try_clone().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut ops = FakeOps {
+            seen: Arc::clone(&seen),
+        };
+        let stop = AtomicBool::new(false);
+        let scope = scope();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let request = BrokerRequest {
+                    token: "token-1".to_string(),
+                    op: BrokerOp::Branch,
+                };
+                let _ = writeln!(writer, "{}", serde_json::to_string(&request).unwrap());
+            });
+            handle_connection(
+                server,
+                &scope,
+                "token-1",
+                &mut ops,
+                &stop,
+                Instant::now(),
+                Duration::from_secs(30),
+            );
+        });
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        let response: BrokerResponse = serde_json::from_str(&line).unwrap();
+        assert!(response.ok, "broker refused a delayed request: {line}");
+        assert_eq!(seen.lock().unwrap().as_slice(), ["branch"]);
     }
 
     #[test]
