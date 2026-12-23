@@ -6654,9 +6654,12 @@ impl EntryIndex {
 
 /// One pending entry's dispatch-scan decision. `Skipped` is a
 /// rejection on in-memory classification alone, before any
-/// scope read: it spends no evaluation bound and does not
-/// advance the scan cursor, so a classification-rejected
-/// prefix cannot starve an eligible entry behind it.
+/// scope read: it spends no evaluation bound, so a
+/// classification-rejected prefix cannot shut an eligible
+/// entry behind it out of the scan, but it is unevaluated,
+/// so it closes the contiguous Routine prefix the scan
+/// cursor may advance over (see
+/// `Queue::pending_matching_bounded`).
 /// `Ineligible` paid the scope evaluation and counts toward
 /// the bound like `Eligible`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6675,6 +6678,31 @@ pub(crate) struct PendingScanBounds {
     pub urgent_cap: usize,
     pub max_evaluated: usize,
     pub max_eligible: usize,
+}
+
+/// One eligible entry from a pending scan.
+/// `behind_routine_gap` marks a Routine-phase entry the
+/// scan reached only past an unevaluated Routine entry (a
+/// classification skip or a bound-walked entry): evaluating
+/// it must not advance the scan cursor over that gap,
+/// however the batch orders it. Urgent-phase entries never
+/// advance the Routine cursor and never carry the mark.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingScanEntry<'q> {
+    pub entry: &'q QueueEntry,
+    pub behind_routine_gap: bool,
+}
+
+/// One pending scan: the eligible entries in scan order and
+/// the end of the contiguous evaluated Routine prefix
+/// (`None` when no Routine entry evaluated before the
+/// first gap, or none evaluated at all). The prefix end is
+/// the furthest the scan cursor may advance on this scan;
+/// a `None` prefix end leaves the standing cursor where it
+/// is, before the gap.
+pub(crate) struct PendingScanResult<'q> {
+    pub batch: Vec<PendingScanEntry<'q>>,
+    pub last_routine: Option<String>,
 }
 
 /// Whether an entry scans in the Routine phase: its effective
@@ -10797,7 +10825,10 @@ impl Queue {
                 }
             },
         )
-        .0
+        .batch
+        .into_iter()
+        .map(|scanned| scanned.entry)
+        .collect()
     }
 
     /// `pending_matching` with a bound on eligibility
@@ -10807,11 +10838,11 @@ impl Queue {
     /// (urgent head, rotated Routine tail, urgent tail) and
     /// stops at `max_evaluated` evaluations or `max_eligible`
     /// eligible entries. Returns the eligible entries in scan
-    /// order and the last Routine package evaluated, so the
-    /// caller can advance the scan cursor past an ineligible
-    /// prefix instead of re-evaluating it every cycle. A
-    /// `PendingScan::Skipped` decision is not an evaluation:
-    /// it spends no bound and sets no cursor, so entries the
+    /// order and the end of the contiguous evaluated Routine
+    /// prefix, so the caller can advance the scan cursor
+    /// past an ineligible prefix instead of re-evaluating it
+    /// every cycle. A `PendingScan::Skipped` decision is not
+    /// an evaluation: it spends no bound, so entries the
     /// caller rejects on classification alone never shut an
     /// eligible entry behind them out of the scan.
     ///
@@ -10829,17 +10860,18 @@ impl Queue {
     /// evaluated at all: the scan walks them in memory only
     /// to reach the beside candidate.
     ///
-    /// The returned cursor advances only over the contiguous
-    /// processed Routine prefix: an entry the scan walked
-    /// past unevaluated (a bound spent ahead of it) closes
-    /// the prefix, and a beside evaluation behind that gap
-    /// never moves the cursor over it. The empty-batch
-    /// caller saves the cursor, so a cursor on a rejected
-    /// guard past the bound would keep the gap at the tail
-    /// of every rotation; on the prefix end, repeated scans
-    /// walk the gap instead. Classification-skipped entries
-    /// are processed in memory at no bound cost, so they do
-    /// not close the prefix.
+    /// The returned prefix end advances only over the
+    /// contiguous evaluated Routine prefix: a Routine entry
+    /// the scan left unevaluated — classification-skipped,
+    /// or walked past with a bound spent ahead of it —
+    /// closes the prefix, and every eligible Routine entry
+    /// behind that gap carries `behind_routine_gap`, beside
+    /// candidate included, so the caller's per-entry cursor
+    /// advance cannot jump the gap either. The empty-batch
+    /// caller saves the prefix end, so a cursor on a
+    /// rejected guard past the bound would keep the gap at
+    /// the tail of every rotation; on the prefix end,
+    /// repeated scans walk the gap instead.
     pub(crate) fn pending_matching_bounded(
         &self,
         config: &crate::config::Config,
@@ -10847,7 +10879,7 @@ impl Queue {
         bounds: PendingScanBounds,
         beside: impl Fn(&QueueEntry) -> bool,
         eligible: impl Fn(&QueueEntry) -> PendingScan,
-    ) -> (Vec<&QueueEntry>, Option<String>) {
+    ) -> PendingScanResult<'_> {
         let PendingScanBounds {
             urgent_cap,
             max_evaluated,
@@ -10877,22 +10909,23 @@ impl Queue {
             None => routine,
         };
         let mut evaluated = 0usize;
-        // A Routine entry walked past unevaluated closes the
-        // contiguous processed prefix the cursor may advance
-        // over (see the doc above).
+        // A Routine entry left unevaluated — skipped on
+        // classification or walked past a spent bound —
+        // closes the contiguous evaluated prefix the cursor
+        // may advance over (see the doc above).
         let mut routine_gap = false;
         // Eligible entries inside the bounds; the beside
         // candidate is not one of them and spends no bound.
         let mut eligible_total = 0usize;
         let mut last_routine: Option<String> = None;
-        let mut urgent_head: Vec<&QueueEntry> = Vec::new();
+        let mut urgent_head: Vec<PendingScanEntry> = Vec::new();
         let mut urgent_tail: Vec<&QueueEntry> = Vec::new();
-        let mut routine_eligible: Vec<&QueueEntry> = Vec::new();
-        let mut tail_eligible: Vec<&QueueEntry> = Vec::new();
+        let mut routine_eligible: Vec<PendingScanEntry> = Vec::new();
+        let mut tail_eligible: Vec<PendingScanEntry> = Vec::new();
         // The one eligible beside entry and its scan phase
         // (0 urgent head, 1 Routine, 2 urgent tail), kept out
         // of the phase buckets so it spends no cap.
-        let mut beside_eligible: Option<(usize, &QueueEntry)> = None;
+        let mut beside_eligible: Option<(usize, PendingScanEntry)> = None;
         let mut beside_done = false;
         // One scan step: evaluate inside the bounds when
         // `normal`, else evaluate a beside entry beside the
@@ -10913,7 +10946,10 @@ impl Queue {
                             if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
                             }
-                            $bucket.push(entry);
+                            $bucket.push(PendingScanEntry {
+                                entry,
+                                behind_routine_gap: $phase == 1 && routine_gap,
+                            });
                         }
                         PendingScan::Ineligible => {
                             evaluated += 1;
@@ -10921,7 +10957,11 @@ impl Queue {
                                 last_routine = Some(entry.package.clone());
                             }
                         }
-                        PendingScan::Skipped => {}
+                        PendingScan::Skipped => {
+                            if $phase == 1 {
+                                routine_gap = true;
+                            }
+                        }
                     }
                     true
                 } else if !beside_done && beside(entry) {
@@ -10931,14 +10971,24 @@ impl Queue {
                             if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
                             }
-                            beside_eligible = Some(($phase, entry));
+                            beside_eligible = Some((
+                                $phase,
+                                PendingScanEntry {
+                                    entry,
+                                    behind_routine_gap: $phase == 1 && routine_gap,
+                                },
+                            ));
                         }
                         PendingScan::Ineligible => {
                             if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
                             }
                         }
-                        PendingScan::Skipped => {}
+                        PendingScan::Skipped => {
+                            if $phase == 1 {
+                                routine_gap = true;
+                            }
+                        }
                     }
                     true
                 } else {
@@ -10971,18 +11021,21 @@ impl Queue {
             scan!(2, entry, normal, tail_eligible);
         }
         let mut result = urgent_head;
-        if let Some((0, entry)) = beside_eligible {
-            result.push(entry);
+        if let Some((0, scanned)) = beside_eligible {
+            result.push(scanned);
         }
         result.extend(routine_eligible);
-        if let Some((1, entry)) = beside_eligible {
-            result.push(entry);
+        if let Some((1, scanned)) = beside_eligible {
+            result.push(scanned);
         }
         result.extend(tail_eligible);
-        if let Some((2, entry)) = beside_eligible {
-            result.push(entry);
+        if let Some((2, scanned)) = beside_eligible {
+            result.push(scanned);
         }
-        (result, last_routine)
+        PendingScanResult {
+            batch: result,
+            last_routine,
+        }
     }
 
     /// The dispatch scan cursor: the package the last scan stopped
@@ -41332,7 +41385,10 @@ third"
         }
         let config = crate::config::Config::default();
         let calls = std::cell::Cell::new(0usize);
-        let (batch, last) = q.pending_matching_bounded(
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41356,7 +41412,7 @@ third"
         // Advancing the cursor past the evaluated prefix lets
         // the next scan reach the eligible tail.
         q.set_scan_cursor(last);
-        let (batch, _) = q.pending_matching_bounded(
+        let PendingScanResult { batch, .. } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41375,7 +41431,7 @@ third"
         );
         assert!(batch.is_empty());
         q.set_scan_cursor(Some("ddd".to_string()));
-        let (batch, _) = q.pending_matching_bounded(
+        let PendingScanResult { batch, .. } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41393,13 +41449,18 @@ third"
             },
         );
         assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].package, "eee");
+        assert_eq!(batch[0].entry.package, "eee");
         // Classification-skipped entries spend no evaluation:
         // a skipped prefix longer than the bound still reaches
-        // the eligible tail, and the cursor names only the
-        // evaluated entry.
+        // the eligible tail, but the skipped entries are
+        // unevaluated, so they close the prefix: no prefix
+        // end saves, and the tail entry carries the gap mark
+        // so evaluating it cannot jump the cursor over them.
         q.set_scan_cursor(None);
-        let (batch, last) = q.pending_matching_bounded(
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41417,8 +41478,9 @@ third"
             },
         );
         assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].package, "eee");
-        assert_eq!(last.as_deref(), Some("eee"));
+        assert_eq!(batch[0].entry.package, "eee");
+        assert!(batch[0].behind_routine_gap);
+        assert_eq!(last.as_deref(), None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -41432,8 +41494,12 @@ third"
         // spend the reservation, and non-beside entries past
         // a bound are never evaluated.
         let config = crate::config::Config::default();
-        let names =
-            |batch: &[&QueueEntry]| batch.iter().map(|e| e.package.clone()).collect::<Vec<_>>();
+        let names = |batch: &[PendingScanEntry]| {
+            batch
+                .iter()
+                .map(|scanned| scanned.entry.package.clone())
+                .collect::<Vec<_>>()
+        };
 
         // Scope-rejected urgent prefix spends the evaluated
         // bound; the Routine beside entry behind it still
@@ -41446,7 +41512,10 @@ third"
         add_entry(&mut q, "held", UpdateKind::Routine);
         add_entry(&mut q, "r2", UpdateKind::Routine);
         let calls = std::cell::RefCell::new(Vec::new());
-        let (batch, last) = q.pending_matching_bounded(
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41467,7 +41536,10 @@ third"
         assert_eq!(names(&batch), vec!["held"]);
         assert_eq!(*calls.borrow(), vec!["s1", "s2", "held"]);
         // r1 was walked past unevaluated ahead of the beside
-        // entry, so the cursor does not advance over it.
+        // entry, so the cursor does not advance over it: no
+        // prefix end, and the beside entry carries the gap
+        // mark.
+        assert!(batch[0].behind_routine_gap);
         assert_eq!(last.as_deref(), None);
         drop(q);
         let _ = fs::remove_file(&path);
@@ -41482,7 +41554,10 @@ third"
             add_entry(&mut q, name, UpdateKind::Routine);
         }
         let calls = std::cell::RefCell::new(Vec::new());
-        let (batch, last) = q.pending_matching_bounded(
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41502,19 +41577,28 @@ third"
         );
         assert_eq!(names(&batch), vec!["held2"]);
         assert_eq!(*calls.borrow(), vec!["a", "b", "held1", "held2"]);
+        // Every entry ahead of held2 evaluated, so held2 is
+        // the prefix end and carries no gap mark.
+        assert!(!batch[0].behind_routine_gap);
         assert_eq!(last.as_deref(), Some("held2"));
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
 
         // A classification-skipped beside entry likewise
-        // leaves the reservation for the next beside entry.
+        // leaves the reservation for the next beside entry,
+        // but it is unevaluated: it closes the prefix at b
+        // and the resolving beside entry carries the gap
+        // mark.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         for name in ["a", "b", "held1", "held2"] {
             add_entry(&mut q, name, UpdateKind::Routine);
         }
-        let (batch, last) = q.pending_matching_bounded(
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41530,7 +41614,8 @@ third"
             },
         );
         assert_eq!(names(&batch), vec!["held2"]);
-        assert_eq!(last.as_deref(), Some("held2"));
+        assert!(batch[0].behind_routine_gap);
+        assert_eq!(last.as_deref(), Some("b"));
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -41546,7 +41631,7 @@ third"
         add_entry(&mut q, "r1", UpdateKind::Routine);
         add_entry(&mut q, "r2", UpdateKind::Routine);
         let calls = std::cell::RefCell::new(Vec::new());
-        let (batch, _) = q.pending_matching_bounded(
+        let PendingScanResult { batch, .. } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41562,6 +41647,7 @@ third"
         );
         assert_eq!(names(&batch), vec!["s1", "held", "r1"]);
         assert_eq!(*calls.borrow(), vec!["s1", "held", "r1"]);
+        assert!(batch.iter().all(|scanned| !scanned.behind_routine_gap));
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -41575,7 +41661,10 @@ third"
             add_entry(&mut q, name, UpdateKind::Routine);
         }
         let calls = std::cell::RefCell::new(Vec::new());
-        let (batch, _) = q.pending_matching_bounded(
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41591,6 +41680,12 @@ third"
         );
         assert_eq!(names(&batch), vec!["r1", "r2", "held"]);
         assert_eq!(*calls.borrow(), vec!["r1", "r2", "held"]);
+        // The gap (r3, walked past the filled eligible bound)
+        // sits behind the whole batch: no entry carries the
+        // mark, and the prefix end is held, so the next scan
+        // resumes at r3.
+        assert!(batch.iter().all(|scanned| !scanned.behind_routine_gap));
+        assert_eq!(last.as_deref(), Some("held"));
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -41605,7 +41700,10 @@ third"
             add_entry(&mut q, name, UpdateKind::Routine);
         }
         let calls = std::cell::RefCell::new(Vec::new());
-        let (batch, _) = q.pending_matching_bounded(
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = q.pending_matching_bounded(
             &config,
             0,
             PendingScanBounds {
@@ -41621,6 +41719,10 @@ third"
         );
         assert_eq!(names(&batch), vec!["held1"]);
         assert_eq!(*calls.borrow(), vec!["held1"]);
+        // held2 walked past behind held1 closes the prefix
+        // there; held1 itself carries no gap mark.
+        assert!(!batch[0].behind_routine_gap);
+        assert_eq!(last.as_deref(), Some("held1"));
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -41647,7 +41749,7 @@ third"
             q: &'q Queue,
             config: &crate::config::Config,
             calls: &std::cell::RefCell<Vec<String>>,
-        ) -> (Vec<&'q QueueEntry>, Option<String>) {
+        ) -> PendingScanResult<'q> {
             q.pending_matching_bounded(
                 config,
                 0,
@@ -41666,7 +41768,10 @@ third"
         // First scan: a, b evaluate inside the bound, c is
         // the unevaluated gap, the rejected guard evaluates
         // beside the bound. The cursor names b, not held.
-        let (batch, last) = scan(&q, &config, &calls);
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = scan(&q, &config, &calls);
         assert!(batch.is_empty());
         assert_eq!(*calls.borrow(), vec!["a", "b", "held"]);
         assert_eq!(
@@ -41678,13 +41783,19 @@ third"
         // scan resumes at the gap and evaluates it.
         q.set_scan_cursor(last);
         calls.borrow_mut().clear();
-        let (batch, last) = scan(&q, &config, &calls);
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = scan(&q, &config, &calls);
         assert!(batch.is_empty());
         assert_eq!(*calls.borrow(), vec!["c", "held"]);
         assert_eq!(last.as_deref(), Some("held"));
         q.set_scan_cursor(last);
         calls.borrow_mut().clear();
-        let (batch, last) = scan(&q, &config, &calls);
+        let PendingScanResult {
+            batch,
+            last_routine: last,
+        } = scan(&q, &config, &calls);
         assert!(batch.is_empty());
         assert_eq!(*calls.borrow(), vec!["a", "b", "held"]);
         assert_eq!(last.as_deref(), Some("b"));
