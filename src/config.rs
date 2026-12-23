@@ -4172,6 +4172,44 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
             entries.push(entry);
         }
     }
+    // Two hosts of one forge spelling to one host-suffix
+    // credential key are a collision: `ghe.example.com` and
+    // `ghe-example.com` both read `GITHUB_TOKEN_GHE_EXAMPLE_COM`,
+    // so one host's token would be presented to the other.
+    // Reject at load, like the `github_repos_<HOST>` key
+    // collision. The default host reads the plain variable and
+    // cannot collide with a suffixed one.
+    for (kind, base, default_host) in [
+        (
+            ForgeKind::GitHub,
+            crate::sources::github::TOKEN_ENV,
+            crate::sources::github::DEFAULT_HOST,
+        ),
+        (
+            ForgeKind::GitLab,
+            crate::sources::gitlab::TOKEN_ENV,
+            crate::sources::gitlab::DEFAULT_HOST,
+        ),
+    ] {
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        for entry in &entries {
+            if entry.kind() != Some(kind) {
+                continue;
+            }
+            let host = kind.normalize_host(&entry.instance);
+            if host == default_host {
+                continue;
+            }
+            let var = crate::sources::token_var_for_host(base, default_host, &host);
+            if let Some(first) = seen.insert(var.clone(), host.clone())
+                && first != host
+            {
+                return Err(ConfigError(format!(
+                    "hosts {first:?} and {host:?} spell the same credential variable {var:?}"
+                )));
+            }
+        }
+    }
     Ok(entries)
 }
 
@@ -6179,6 +6217,30 @@ mod tests {
         assert_eq!(
             cfg.github_repos_for_host("ghe.example.com"),
             vec!["mobile/foo".to_string()]
+        );
+    }
+
+    #[test]
+    fn host_suffix_credential_collision_rejected_at_load() {
+        // `ghe.example.com` and `ghe-example.com` spell one
+        // credential variable: one host's token would be
+        // presented to the other, so the config fails at load.
+        // The GitLab pair is the same rule.
+        for text in [
+            "forges:\n  - github:ghe.example.com\n  - github:ghe-example.com\n",
+            "forges:\n  - gitlab:gl.example.com\n  - gitlab:gl-example.com\n",
+        ] {
+            let err = load_config_text(text).unwrap_err();
+            assert!(
+                err.to_string().contains("credential variable"),
+                "{text}: {err}"
+            );
+        }
+        // The same host spelled twice is one host, not a
+        // collision.
+        assert!(
+            load_config_text("forges:\n  - github:GHE.EXAMPLE.COM\n  - github:ghe.example.com\n")
+                .is_ok()
         );
     }
 
