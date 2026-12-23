@@ -5,7 +5,7 @@
 //! integer, boolean) and top-level `key:` followed by `  - item` string
 //! lists, plus the `observer:`, `planner:`, and `agent:` sections and the
 //! `package_overrides:` section (one nested map per package, with a `track:`
-//! map inside it). The file is
+//! map and a `source_binaries_allow:` list inside it). The file is
 //! parsed with noyalib; a lexical pre-pass (`check_subset_syntax`)
 //! rejects the YAML the subset never allowed (inline flow syntax,
 //! `0x`/`0o`/`0b` integers, leading-zero integers, YAML 1.1 booleans,
@@ -261,6 +261,11 @@ pub struct PackageOverride {
     /// Skip the package: the reason it never yields an entry. The
     /// reason rides the feed note, so the skip is never silent.
     pub skip: Option<String>,
+    /// Exact source file names the daemon `source-binaries` gate
+    /// leg allows for this package (a legitimately shipped
+    /// firmware/blob file): exact names only, no globs. Empty
+    /// when the field is absent.
+    pub source_binaries_allow: Vec<String>,
 }
 
 /// The upstream stream a package tracks (the `track:` map of a
@@ -1628,6 +1633,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
     let mut seen_track_fields: HashMap<String, usize> = HashMap::new();
     let mut in_package = false;
     let mut in_track = false;
+    let mut in_allow_list = false;
     for (lineno, raw_line) in text.lines().enumerate() {
         let lineno = lineno + 1;
         if raw_line.contains('\t') {
@@ -1670,11 +1676,20 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             in_package_overrides = false;
             in_package = false;
             in_track = false;
+            in_allow_list = false;
         }
         // A list item belongs to the most recent `key:` with no
         // value, at the top level or inside a section.
         if let Some(item) = trimmed.strip_prefix("- ") {
             if in_package_overrides {
+                // The one list in the section: the exact file
+                // names under a `source_binaries_allow:` field,
+                // items at 6 spaces like `track:` fields.
+                let indent = line.len() - line.trim_start().len();
+                if in_allow_list && indent == 6 {
+                    check_subset_scalar(item, lineno)?;
+                    continue;
+                }
                 return Err(ConfigError(format!(
                     "line {lineno}: list items are not allowed in package_overrides"
                 )));
@@ -1789,6 +1804,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                     seen_track_fields.clear();
                     in_package = true;
                     in_track = false;
+                    in_allow_list = false;
                     list_open = false;
                     list_key = None;
                 }
@@ -1806,24 +1822,32 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                             shown = shown_config_key(key)
                         )));
                     }
-                    // Only `track:` opens a nested map; every
+                    // `track:` opens a nested map and
+                    // `source_binaries_allow:` a list; every
                     // other field takes its value on the line.
                     if trimmed_value.is_empty() {
-                        if key != "track" {
+                        if key != "track" && key != "source_binaries_allow" {
                             return Err(ConfigError(format!(
                                 "line {lineno}: package_overrides field {shown:?} needs a value",
                                 shown = shown_config_key(key)
                             )));
                         }
                         seen_track_fields.clear();
-                        in_track = true;
+                        in_track = key == "track";
+                        in_allow_list = key == "source_binaries_allow";
                     } else {
                         in_track = false;
+                        in_allow_list = false;
                     }
                     list_open = false;
                     list_key = None;
                 }
                 6 => {
+                    if in_allow_list {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: source_binaries_allow items must be list items"
+                        )));
+                    }
                     if !in_track {
                         return Err(ConfigError(format!(
                             "line {lineno}: package_overrides track field {shown:?} without a track: above it",
@@ -1875,6 +1899,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             in_package_overrides = false;
             in_package = false;
             in_track = false;
+            in_allow_list = false;
             if value.is_empty() {
                 if key == "observer" || key == "planner" || key == "agent" {
                     section_open = true;
@@ -1885,6 +1910,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                     seen_packages.clear();
                     seen_override_fields.clear();
                     seen_track_fields.clear();
+                    in_allow_list = false;
                 } else {
                     list_open = true;
                     list_key = Some(key);
@@ -1923,7 +1949,7 @@ fn is_null_scalar(value: &str) -> bool {
 /// `observer:` section (`in_section`).
 fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
     if in_section {
-        key == "prices"
+        key == "prices" || key == "source_binaries_allow"
     } else {
         matches!(
             key,
@@ -2685,7 +2711,13 @@ fn validate_priority_overrides(
 }
 
 /// The known keys of one `package_overrides:` entry.
-const OVERRIDE_KEYS: &[&str] = &["track", "pin", "lockstep_with", "skip"];
+const OVERRIDE_KEYS: &[&str] = &[
+    "track",
+    "pin",
+    "lockstep_with",
+    "skip",
+    "source_binaries_allow",
+];
 
 /// The known keys of a `track:` map. `subdirectory` is known
 /// but unsupported — `parse_track` rejects it outright, so a
@@ -2810,9 +2842,16 @@ fn validate_package_overrides(
                 )));
             }
         };
-        if track.is_none() && pin.is_none() && lockstep_with.is_none() && skip.is_none() {
+        let source_binaries_allow =
+            require_source_binaries_allow(&package, override_map.get("source_binaries_allow"))?;
+        if track.is_none()
+            && pin.is_none()
+            && lockstep_with.is_none()
+            && skip.is_none()
+            && source_binaries_allow.is_empty()
+        {
             return Err(ConfigError(format!(
-                "package_overrides {shown_package}: the override names no field (pin, track, lockstep_with, or skip)"
+                "package_overrides {shown_package}: the override names no field (pin, track, lockstep_with, skip, or source_binaries_allow)"
             )));
         }
         overrides.push(PackageOverride {
@@ -2821,6 +2860,7 @@ fn validate_package_overrides(
             pin,
             lockstep_with,
             skip,
+            source_binaries_allow,
         });
     }
     // Membership prepared once: the checks below ask per
@@ -2909,6 +2949,60 @@ fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<String, Confi
         )));
     }
     Ok(pin.to_string())
+}
+
+/// The `source_binaries_allow:` value: the exact source file
+/// names the daemon `source-binaries` gate leg allows for this
+/// package. Exact names only — no globs, no paths — so the
+/// exemption stays auditable and a typo fails load instead of
+/// silently exempting nothing (or everything): a name is
+/// non-empty, carries no path separator, newline, control
+/// character, or glob metacharacter, and no duplicate name
+/// loads. An empty list names no file and fails too.
+fn require_source_binaries_allow(
+    package: &str,
+    value: Option<&serde_yaml::Value>,
+) -> Result<Vec<String>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let serde_yaml::Value::Sequence(items) = value else {
+        return Err(ConfigError(format!(
+            "package_overrides {package} source_binaries_allow: expected a list of exact file names"
+        )));
+    };
+    if items.is_empty() {
+        return Err(ConfigError(format!(
+            "package_overrides {package} source_binaries_allow: the list must name at least one file"
+        )));
+    }
+    let mut names: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let serde_yaml::Value::String(name) = item else {
+            return Err(ConfigError(format!(
+                "package_overrides {package} source_binaries_allow: expected a string file name"
+            )));
+        };
+        if name.trim() != name
+            || name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.chars().any(|ch| {
+                ch == '/' || ch == '\\' || ch.is_control() || matches!(ch, '*' | '?' | '[' | ']')
+            })
+        {
+            return Err(ConfigError(format!(
+                "package_overrides {package} source_binaries_allow: {name:?} is not an exact file name (no paths, globs, or surrounding whitespace)"
+            )));
+        }
+        if names.contains(name) {
+            return Err(ConfigError(format!(
+                "package_overrides {package} source_binaries_allow: duplicate file name {name:?}"
+            )));
+        }
+        names.push(name.clone());
+    }
+    Ok(names)
 }
 
 /// Validate one `track:` map (see `Track`): unknown sub-keys
@@ -8039,6 +8133,7 @@ mod tests {
                     pin: Some("4.7.1".to_string()),
                     lockstep_with: None,
                     skip: None,
+                    source_binaries_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "bar".to_string(),
@@ -8046,6 +8141,7 @@ mod tests {
                     pin: None,
                     lockstep_with: Some("foo".to_string()),
                     skip: None,
+                    source_binaries_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "ffmpeg-4".to_string(),
@@ -8053,6 +8149,7 @@ mod tests {
                     pin: Some("4.7".to_string()),
                     lockstep_with: None,
                     skip: None,
+                    source_binaries_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "rust".to_string(),
@@ -8066,6 +8163,7 @@ mod tests {
                     pin: None,
                     lockstep_with: None,
                     skip: None,
+                    source_binaries_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "requests".to_string(),
@@ -8079,6 +8177,7 @@ mod tests {
                     pin: None,
                     lockstep_with: None,
                     skip: None,
+                    source_binaries_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "qux".to_string(),
@@ -8092,6 +8191,7 @@ mod tests {
                     pin: None,
                     lockstep_with: None,
                     skip: None,
+                    source_binaries_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "skipped".to_string(),
@@ -8099,6 +8199,7 @@ mod tests {
                     pin: None,
                     lockstep_with: None,
                     skip: Some("deliberately pinned upstream".to_string()),
+                    source_binaries_allow: Vec::new(),
                 },
                 PackageOverride {
                     package: "both".to_string(),
@@ -8106,6 +8207,7 @@ mod tests {
                     pin: Some("1.0".to_string()),
                     lockstep_with: None,
                     skip: Some("skip wins over the pin".to_string()),
+                    source_binaries_allow: Vec::new(),
                 },
             ]
         );
@@ -8176,7 +8278,7 @@ mod tests {
         let end = rest.find("\n```").expect("runbook example block end");
         let cfg = load_config_text(rest[..end].trim_start_matches('\n')).unwrap();
         assert_eq!(cfg.concurrency, 4);
-        assert_eq!(cfg.package_overrides.len(), 6);
+        assert_eq!(cfg.package_overrides.len(), 7);
     }
 
     #[test]
@@ -8236,6 +8338,65 @@ mod tests {
         );
         // A near-miss top-level key is still the allowlist's job.
         assert!(load_config_text("package_override:\n  foo:\n    pin: 1.0\n").is_err());
+    }
+
+    #[test]
+    fn source_binaries_allow_parses_and_rejects() {
+        // The allowlist alone is a valid override, combines with
+        // other fields in either order, and the section keeps
+        // parsing after the list (next package, top-level key).
+        let cfg = load_config_text(
+            "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    source_binaries_allow:\n      - firmware.bin\n      - blob.fw\n    pin: 1.0\n  bar:\n    pin: 2.0\n    source_binaries_allow:\n      - only.mo\nconcurrency: 4\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.package_override("foo").unwrap().source_binaries_allow,
+            vec!["firmware.bin".to_string(), "blob.fw".to_string()]
+        );
+        assert_eq!(
+            cfg.package_override("bar").unwrap().source_binaries_allow,
+            vec!["only.mo".to_string()]
+        );
+        assert_eq!(cfg.concurrency, 4);
+        // The list composes with a `track:` map in either
+        // order, and comments/blank lines inside it load.
+        for text in [
+            "package_overrides:\n  foo:\n    track:\n      registry: pypi\n    source_binaries_allow:\n      - firmware.bin\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      # shipped blob\n      - firmware.bin\n\n    track:\n      registry: pypi\n",
+        ] {
+            let cfg = load_config_text(text).unwrap();
+            let entry = cfg.package_override("foo").unwrap();
+            assert_eq!(
+                entry.source_binaries_allow,
+                vec!["firmware.bin".to_string()]
+            );
+            assert!(entry.track.is_some());
+        }
+        // A colon in an exact file name is a name, not a mapping.
+        assert!(
+            load_config_text(
+                "package_overrides:\n  foo:\n    source_binaries_allow:\n      - firmware:blob.bin\n"
+            )
+            .is_ok()
+        );
+        // Empty list, scalar value, duplicates, paths, globs,
+        // empty/blank names, and non-string items all fail load.
+        for text in [
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n    pin: 1.0\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow: firmware.bin\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow: null\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - firmware.bin\n      - firmware.bin\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - sub/firmware.bin\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - \"sub\\\\firmware.bin\"\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - \"firmware\\n.bin\"\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - \"*.bin\"\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - \"\"\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - 123\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      firmware.bin: 1\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n    - firmware.bin\n",
+        ] {
+            assert!(load_config_text(text).is_err(), "{text:?} must fail load");
+        }
     }
 
     #[test]

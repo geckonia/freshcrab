@@ -1190,9 +1190,13 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   — and `source-binaries` is daemon-computed over the exact
   branch listing: a committed or service-generated prebuilt
   binary artifact name in the listing reddens the run (archive
-  contents are not listing evidence), a link/aggregate reads
-  UNKNOWN, and a proven pass records the stamp's RPM-check
-  sub-record with proven provenance. `changes-guard` and `changes-entry` are gone too:
+  contents are not listing evidence), except exact file names
+  in the package's `source_binaries_allow:` override; a `_link`
+  reads UNKNOWN (linked files are not in the plain listing),
+  `_aggregate` metadata is excluded like the other listing
+  legs and blocks nothing by itself, and a proven pass records
+  the stamp's RPM-check sub-record with proven provenance.
+  `changes-guard` and `changes-entry` are gone too:
   they demanded the branch `.changes` entry match the plan's
   generated template entry, but the executor generates the real
   entry from upstream (`geectl changelog generate`, TODO filled
