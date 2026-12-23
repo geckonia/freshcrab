@@ -234,9 +234,13 @@ impl AuthBreaker {
     /// auth failure latches the shared state from its thread,
     /// and the daemon stages must stop presenting the same
     /// credential instead of waiting for a noted rejection
-    /// at cycle end. A tripped breaker stands as-is — its
-    /// probe cycle is the one presentation that can clear
-    /// both, and `clear` releases the latch with it.
+    /// at cycle end. A breaker tripped on the current
+    /// fingerprint stands as-is — its probe cycle is the one
+    /// presentation that can clear both, and `clear`
+    /// releases the latch with it — but a trip left from a
+    /// rotated-away credential never swallows the current
+    /// rejection: `blocks` reads the stored fingerprint, so
+    /// the stale trip is replaced.
     pub fn sync_broker_auth_latch(
         &mut self,
         state: &crate::worker_broker::BrokerState,
@@ -248,15 +252,18 @@ impl AuthBreaker {
         // and this sync releases it instead of charging the
         // new credential with the old refusal, so the
         // immediate probe `blocks` permits still runs. An
-        // unrecorded generation fails closed.
-        match state.latched_generation() {
-            Some(Some(bound)) if bound != fingerprint => {
-                state.clear_auth_latch();
+        // unrecorded generation fails closed. The compare
+        // and the clear happen under one guard in the broker
+        // state, so a current-generation rejection landing
+        // during the sync is preserved, not erased.
+        use crate::worker_broker::AuthLatchSync;
+        match state.sync_auth_latch(fingerprint) {
+            AuthLatchSync::StaleReleased => {
                 eprintln!(
                     "broker auth latch bound to a rotated credential: released, probe stands"
                 );
             }
-            Some(_) if !self.is_tripped() => {
+            AuthLatchSync::CurrentRejected if self.tripped_fingerprint() != Some(fingerprint) => {
                 self.trip(
                     now,
                     fingerprint,
@@ -266,7 +273,7 @@ impl AuthBreaker {
                     "broker auth latch tripped: auth circuit breaker tripped, forge work stopped"
                 );
             }
-            _ => {}
+            AuthLatchSync::Unlatched | AuthLatchSync::CurrentRejected => {}
         }
     }
 
@@ -9976,6 +9983,70 @@ mod tests {
         state.set_credential_generation(FP);
         assert!(!state.auth_latched());
         assert!(breaker.blocks(1000, FP).is_none());
+    }
+
+    #[test]
+    fn broker_auth_latch_current_rejection_replaces_stale_trip() {
+        // The breaker tripped on A, the credential rotated to
+        // B, and B was rejected before the sync: the stale A
+        // trip must not swallow B's rejection — `blocks` for B
+        // reads the stored fingerprint, so an A trip left
+        // standing would present the refused B again.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        state.set_credential_generation(FP);
+        breaker.trip(1000, FP, "obs rejected".to_string());
+        state.set_credential_generation(FP_OTHER);
+        state.trip_auth_latch();
+        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER);
+        assert_eq!(breaker.tripped_fingerprint(), Some(FP_OTHER));
+        assert!(
+            breaker.blocks(2000, FP_OTHER).is_some(),
+            "current-generation rejection ignored behind a stale trip"
+        );
+    }
+
+    #[test]
+    fn broker_auth_latch_late_stale_rejection_keeps_current_latch() {
+        // A late rejection bound to the rotated-away
+        // generation arrives after the current generation's
+        // rejection latched: it must not erase the current
+        // refusal, or the sync releases the stale latch and
+        // the refused credential is presented again.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        state.set_credential_generation(FP_OTHER);
+        state.trip_auth_latch_for(Some(FP_OTHER));
+        state.trip_auth_latch_for(Some(FP));
+        assert!(state.auth_latched(), "current latch erased by a stale one");
+        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER);
+        assert!(
+            breaker.blocks(2000, FP_OTHER).is_some(),
+            "current-generation rejection erased by a late stale rejection"
+        );
+    }
+
+    #[test]
+    fn broker_auth_latch_sync_does_not_refresh_unchanged_trip() {
+        // Re-syncing the same rejection must not re-arm the
+        // probe interval: the trip stands from its first
+        // sync, so the probe still opens one interval after
+        // it, not one interval after the latest sync.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        state.set_credential_generation(FP);
+        state.trip_auth_latch();
+        breaker.sync_broker_auth_latch(&state, 1000, FP);
+        breaker.sync_broker_auth_latch(&state, 1000 + AUTH_BREAKER_PROBE_SECONDS - 1, FP);
+        assert!(
+            breaker
+                .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, FP)
+                .is_none(),
+            "unchanged trip refreshed by a later sync"
+        );
     }
 
     #[test]
