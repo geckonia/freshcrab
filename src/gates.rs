@@ -94,6 +94,7 @@
 //! tree and base, the route has no proof and reads NotReady — the
 //! gate stamp alone never authorizes a filing.
 
+use crate::downgrade_guard::judge_evr_downgrade;
 use crate::dry_run::DryRun;
 use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
@@ -107,8 +108,7 @@ use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::validators::{
     ChangelogInputs, ChangelogValidator, CopyrightHolderValidator, EffectivePackage, Severity,
-    SourceFilesValidator, SourceValidator, TargetKind, ValidationCtx, VersionDowngradeValidator,
-    target_kind_for,
+    SourceFilesValidator, SourceValidator, ValidationCtx, target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -845,12 +845,14 @@ pub struct DaemonGateEvidence<'a> {
     /// source leg reads Unknown, never a proven Pass over
     /// them.
     pub target: Option<&'a PackageSnapshot>,
-    /// The filing target's project, for the version-downgrade
-    /// rule's target kind: the changelog target's project, or
-    /// the Leap release project on the Gitea arm (whose pool
-    /// base snapshot is the downgrade base). `None` leaves the
-    /// downgrade rule unjudged, so the source leg reads Unknown
-    /// rather than stamping a proven Pass over it.
+    /// The filing target's project, naming the target the
+    /// EVR downgrade guard judges against: the changelog
+    /// target's project, or the Leap release project on the
+    /// Gitea arm (whose pool base snapshot is the downgrade
+    /// base). The guard judges every target kind, Factory
+    /// included. `None` names no target, so the source leg
+    /// reads Unknown rather than stamping a proven Pass over
+    /// an unnamed comparison.
     pub target_project: Option<&'a str>,
     /// The daemon-run changelog validation outcome.
     pub changelog: CheckOutcome,
@@ -974,18 +976,22 @@ fn listing_package(
 }
 
 /// The `source_validator` outcome, computed by the daemon through
-/// geectl's typed validators — copyright holder, source files,
-/// version downgrade — over the exact listing and snapshot. An
-/// error finding is Fail; warnings alone pass (the registry's own
-/// severity contract: a warning is reported, an error refuses).
-/// The changelog validator is the separate `changelog-validate`
-/// leg and the source-URL download comparison does not run here:
-/// the daemon holds no downloader or committed-bytes input for it,
-/// so that rule stays unjudged rather than attested. A missing
-/// snapshot is Unknown, never Pass; so is a comparison that
-/// never ran — no target kind, no base snapshot read, or a
-/// downgrade skip the validator reports (the Tumbleweed
-/// contract skip aside).
+/// geectl's typed validators — copyright holder, source files —
+/// plus freshcrab's EVR downgrade guard, over the exact listing
+/// and snapshot. The guard judges the submitted EVR against the
+/// target EVR on every target kind, Factory included: the
+/// registry's version-only downgrade validator never runs on a
+/// Tumbleweed target and reads no epoch or release, so it is not
+/// the downgrade leg here. An error finding or a downgrade is
+/// Fail; warnings alone pass (the registry's own severity
+/// contract: a warning is reported, an error refuses). The
+/// changelog validator is the separate `changelog-validate` leg
+/// and the source-URL download comparison does not run here: the
+/// daemon holds no downloader or committed-bytes input for it, so
+/// that rule stays unjudged rather than attested. A missing
+/// snapshot is Unknown, never Pass; so is a comparison that never
+/// ran or could not be judged — no target named, no base snapshot
+/// read, or a malformed/missing deciding EVR input.
 fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let Some(local) = evidence.local else {
         return CheckOutcome::Unknown {
@@ -1018,34 +1024,44 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let findings: Vec<_> = [
         &CopyrightHolderValidator as &dyn SourceValidator,
         &SourceFilesValidator,
-        &VersionDowngradeValidator,
     ]
     .iter()
     .flat_map(|validator| validator.validate(&new_files, base_files.as_ref(), ctx))
     .collect();
-    let errors: Vec<_> = findings
+    // The EVR downgrade guard over the snapshot spec bytes,
+    // on every target kind. No base snapshot is its recorded
+    // first-submission skip, which the no-base Unknown below
+    // still refuses to stamp proven (the copyright comparison
+    // never ran either).
+    let local_pairs = snapshot_pairs(local);
+    let target_pairs = evidence.target.map(snapshot_pairs);
+    let downgrade = judge_evr_downgrade(&local_pairs, target_pairs.as_deref());
+    let mut pairs: Vec<(String, String)> = findings
         .iter()
         .filter(|finding| finding.severity == Severity::Error)
+        .map(|finding| (finding.rule.to_string(), finding.message.clone()))
         .collect();
-    if !errors.is_empty() {
+    pairs.extend(
+        downgrade
+            .downgrades
+            .iter()
+            .map(|message| ("version-downgrade".to_string(), message.clone())),
+    );
+    if !pairs.is_empty() {
         // A proven red on the bytes read stays Fail whatever
         // comparison could not run beside it.
-        let pairs: Vec<(String, String)> = errors
-            .iter()
-            .map(|finding| (finding.rule.to_string(), finding.message.clone()))
-            .collect();
         return CheckOutcome::Fail {
             reason: fail_reason(&pairs, &[]),
         };
     }
     // No error finding is a proven Pass only when every
-    // comparison actually ran. The copyright and downgrade
-    // validators skip quietly with no base, and the downgrade
-    // validator reports its skips: an unjudged comparison
-    // reads Unknown, never Pass — on every arm.
+    // comparison actually ran and could be judged. The
+    // copyright validator skips quietly with no base, and an
+    // unjudgeable EVR comparison is named by the guard: both
+    // read Unknown, never Pass — on every arm.
     if target_kind.is_none() {
         return CheckOutcome::Unknown {
-            reason: "no filing target kind names the version-downgrade rule".to_string(),
+            reason: "no filing target names the version-downgrade rule".to_string(),
         };
     }
     if evidence.target.is_none() {
@@ -1053,18 +1069,10 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             reason: "no base snapshot was read, so the version-downgrade and copyright comparisons did not run".to_string(),
         };
     }
-    if target_kind == Some(TargetKind::Release) {
-        // The Tumbleweed skip is geectl's contract (downgrades
-        // allowed there; the Factory arm's changelog target is
-        // the devel project, a Release kind, and judges). Any
-        // other downgrade skip — base without a spec, no
-        // shared spec — is an unjudged comparison.
-        let skipped = VersionDowngradeValidator.skipped(&new_files, base_files.as_ref(), ctx);
-        if !skipped.is_empty() {
-            return CheckOutcome::Unknown {
-                reason: skipped.join("; "),
-            };
-        }
+    if !downgrade.unknowns.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: downgrade.unknowns.join("; "),
+        };
     }
     CheckOutcome::Pass
 }
@@ -2422,10 +2430,13 @@ mod tests {
 
     #[test]
     fn source_validator_downgrade_without_target_kind_is_unknown() {
-        // No target kind: the downgrade rule cannot judge, so a
-        // proven Pass would overclaim. Local 2.0 against a base
-        // 3.0 with a Leap kind is the Fail shape; without a kind
-        // it reads Unknown, never Pass.
+        // Local 2.0 against a base 3.0 is a proven downgrade on
+        // the bytes read: Fail with a Leap kind named, and Fail
+        // without one — the guard judges every kind, and a
+        // proven red is never softened to Unknown by an unnamed
+        // target. With no downgrade proven and no target named,
+        // the leg reads Unknown, never a proven Pass over an
+        // unnamed comparison.
         let (listing, local) = clean_listing_and_snapshot();
         let target = PackageSnapshot {
             files: BTreeMap::from([
@@ -2455,10 +2466,92 @@ mod tests {
         assert!(
             matches!(
                 source_validator_outcome(&evidence),
+                CheckOutcome::Fail { .. }
+            ),
+            "a proven downgrade fails even with no target named"
+        );
+        evidence.target = Some(&local);
+        assert!(
+            matches!(
+                source_validator_outcome(&evidence),
                 CheckOutcome::Unknown { .. }
             ),
-            "no kind leaves the downgrade unjudged: Unknown, never Pass"
+            "no downgrade proven and no target named: Unknown, never Pass"
         );
+    }
+
+    #[test]
+    fn source_validator_evr_downgrade_fails_on_factory_epoch_and_release() {
+        // The submitted EVR against the target EVR, on every
+        // target kind: a Factory version downgrade, an epoch
+        // drop under a newer version, and a release drop under
+        // the same version are all downgrades. A malformed
+        // release is unjudged: Unknown, never Pass.
+        let listing = BTreeMap::from([
+            ("foo.spec".to_string(), "a".repeat(32)),
+            ("foo.changes".to_string(), "b".repeat(32)),
+            ("foo.tar.gz".to_string(), "c".repeat(32)),
+        ]);
+        let spec = |epoch: &str, version: &str, release: &str| {
+            format!(
+                "Name:           foo\n{epoch}Version:        {version}\nRelease:        {release}\nSummary:        Foo\nLicense:        MIT\nSource0:        foo.tar.gz\n\n%description\nFoo.\n"
+            )
+        };
+        let snapshot = |text: String| PackageSnapshot {
+            files: BTreeMap::from([
+                ("foo.spec".to_string(), text),
+                ("foo.changes".to_string(), "entry".to_string()),
+            ]),
+        };
+        for (project, new, base, want_fail) in [
+            (
+                "openSUSE:Factory",
+                spec("", "1.0", "0"),
+                spec("", "2.0", "0"),
+                true,
+            ),
+            (
+                "openSUSE:Leap:16.0",
+                spec("", "2.0", "0"),
+                spec("Epoch:          1\n", "1.0", "0"),
+                true,
+            ),
+            (
+                "devel:languages:python",
+                spec("", "2.0", "1"),
+                spec("", "2.0", "2"),
+                true,
+            ),
+            (
+                "openSUSE:Factory",
+                spec("", "2.0", "<CI_CNT>.<B_CNT>"),
+                spec("", "2.0", "0"),
+                false,
+            ),
+        ] {
+            let local = snapshot(new);
+            let target = snapshot(base);
+            let mut evidence = daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            );
+            evidence.target = Some(&target);
+            evidence.target_project = Some(project);
+            let outcome = source_validator_outcome(&evidence);
+            if want_fail {
+                assert!(
+                    matches!(outcome, CheckOutcome::Fail { .. }),
+                    "{project}: EVR downgrade fails: {outcome:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, CheckOutcome::Unknown { .. }),
+                    "{project}: malformed EVR is Unknown: {outcome:?}"
+                );
+            }
+        }
     }
 
     #[test]

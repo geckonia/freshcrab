@@ -1062,10 +1062,18 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   leaves its check UNKNOWN and the run NOT-PROVEN. The
   `download_files` leg proves only generated output that names
   a spec source — unmatched generated output reads UNKNOWN.
-  The version-downgrade rule judges on every arm: the Gitea
-  arm classifies by the Leap release project against the pool
-  base snapshot, and no target kind reads UNKNOWN in the
+  The EVR downgrade guard judges on every arm and every
+  target kind, Factory included: the submitted epoch/version/
+  release against the target's, an absent epoch reading as 0,
+  a malformed epoch or version reading UNKNOWN, and the
+  release deciding only an epoch+version tie (there a one-sided
+  missing or malformed release reads UNKNOWN, never a pass; the
+  same absence or build-counter spelling on both sides ties). The
+  Gitea arm names the Leap release project against the pool
+  base snapshot, and no target named reads UNKNOWN in the
   source leg, never a proven Pass over an unjudged downgrade.
+  An intentional downgrade has no silent path: it fails the
+  leg for an explicit human decision.
   The spec-cleaner exec runs only the pinned image symlink
   (off-image, with the symlink absent, the leg reads UNKNOWN,
   never an unpinned tool resolved through PATH) with a
