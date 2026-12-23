@@ -520,6 +520,21 @@ pub struct ForwardInputs {
     pub forward: ForwardInput,
 }
 
+impl ForwardInput {
+    /// An older foreign declined forward exists, in either
+    /// spelling (the sole-state variant or the beside-own fact).
+    fn foreign_declined_older(&self) -> bool {
+        self.declined_foreign || matches!(self.forward, ForwardState::DeclinedForeign)
+    }
+
+    /// A foreign declined forward carrying the current
+    /// revision exists, in either spelling.
+    fn foreign_declined_current(&self) -> bool {
+        self.declined_foreign_current
+            || matches!(self.forward, ForwardState::DeclinedForeignCurrent)
+    }
+}
+
 /// Decide the forward verdict for one package. Pure: the same
 /// input always gives the same verdict.
 ///
@@ -544,21 +559,6 @@ pub struct ForwardInputs {
 /// only once the package is otherwise DUE — a BLOCKED gate yields
 /// MAINTAINERS first, and a new-to-Factory package whose first
 /// revision was not yours is NEW-IN-FACTORY, not FOREIGN-DECLINED.
-impl ForwardInput {
-    /// An older foreign declined forward exists, in either
-    /// spelling (the sole-state variant or the beside-own fact).
-    fn foreign_declined_older(&self) -> bool {
-        self.declined_foreign || matches!(self.forward, ForwardState::DeclinedForeign)
-    }
-
-    /// A foreign declined forward carrying the current
-    /// revision exists, in either spelling.
-    fn foreign_declined_current(&self) -> bool {
-        self.declined_foreign_current
-            || matches!(self.forward, ForwardState::DeclinedForeignCurrent)
-    }
-}
-
 pub fn decide_forward(input: &ForwardInput) -> ForwardVerdict {
     if input.submitted_not_landed {
         return ForwardVerdict::NotLanded;
