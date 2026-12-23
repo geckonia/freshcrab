@@ -1681,7 +1681,10 @@ fn frozen_spec_tag(
 /// never ties — the same raw spelling can expand to a
 /// different release in each spec. A missing, empty,
 /// malformed, or ambiguous release on one side only makes
-/// the comparison unjudgeable, never a pass. When epoch or
+/// the comparison unjudgeable, never a pass — except the
+/// build-counter placeholder against a concrete release,
+/// which ties: it is OBS-assigned at build time, not a
+/// release value. When epoch or
 /// version already decides, the release cannot change the
 /// verdict and its shape is irrelevant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1690,6 +1693,11 @@ pub struct SpecEvr {
     pub version: String,
     pub release: SpecRelease,
 }
+
+/// The OBS build-counter release placeholder: the literal
+/// spelling OBS replaces with its change/build counters when
+/// it builds the package. It carries no release ordering.
+pub const BUILD_COUNTER_RELEASE: &str = "<CI_CNT>.<B_CNT>";
 
 /// The `Release:` of one spec, as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1734,6 +1742,21 @@ impl SpecEvr {
             // proves nothing there.
             (SpecRelease::Malformed(release), SpecRelease::Malformed(other_release))
                 if release == other_release && !release.contains('%') =>
+            {
+                Some(Ordering::Equal)
+            }
+            // The build-counter placeholder against a concrete
+            // release ties: `<CI_CNT>.<B_CNT>` is not a release
+            // value, it is the spelling OBS replaces with its
+            // own counters at build time, so on an
+            // epoch+version tie it proves no downgrade against
+            // a concrete release on the other side (the normal
+            // same-version resubmission where only one side
+            // carries the placeholder). Any other malformed
+            // spelling stays unjudgeable.
+            (SpecRelease::Malformed(release), SpecRelease::Concrete(_))
+            | (SpecRelease::Concrete(_), SpecRelease::Malformed(release))
+                if release == BUILD_COUNTER_RELEASE =>
             {
                 Some(Ordering::Equal)
             }
@@ -2578,6 +2601,18 @@ mod tests {
         let new = parse_spec_evr("Name: foo\nVersion: 2.0\nRelease: <CI_CNT>.<B_CNT>\n").unwrap();
         let base = parse_spec_evr("Name: foo\nVersion: 2.0\nRelease: <CI_CNT>.<B_CNT>\n").unwrap();
         assert_eq!(new.compare(&base), Some(Ordering::Equal));
+        // The placeholder against a concrete release ties in
+        // both directions: it is OBS-assigned at build time,
+        // not a release value to order against.
+        let concrete = parse_spec_evr("Name: foo\nVersion: 2.0\nRelease: 0\n").unwrap();
+        assert_eq!(new.compare(&concrete), Some(Ordering::Equal));
+        assert_eq!(concrete.compare(&new), Some(Ordering::Equal));
+        // Against an absent or ambiguous release it does not
+        // tie: the other side's release is unread, not
+        // concrete, so the comparison stays unjudgeable.
+        let absent = parse_spec_evr("Name: foo\nVersion: 2.0\n").unwrap();
+        assert_eq!(new.compare(&absent), None);
+        assert_eq!(absent.compare(&new), None);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! (URLs, bodies) — geectl's behaviour is tested in geectl, and
 //! freshcrab tests only its own logic.
 
+use crate::config::DowngradeOverride;
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
 use crate::forward::ReviewerRole;
@@ -920,6 +921,14 @@ pub struct GeectlObsGateway<'a> {
     /// URL was ever pinned; a resolution from such a gateway
     /// reports an empty URL rather than one it did not verify.
     obs_url: Option<String>,
+    /// The operator's recorded intentional-downgrade
+    /// decisions: a filing whose exact package, target, and
+    /// EVR pair one names files through the registry forced
+    /// (see `downgrade_force`), so the filing-time
+    /// version-only validator does not refuse what the gate
+    /// already allowed on the recorded decision. Empty
+    /// forces nothing.
+    downgrade_overrides: Vec<DowngradeOverride>,
 }
 
 impl<'a> GeectlObsGateway<'a> {
@@ -933,6 +942,7 @@ impl<'a> GeectlObsGateway<'a> {
             default_alias_configured: false,
             resolved: None,
             obs_url: None,
+            downgrade_overrides: Vec::new(),
         }
     }
 
@@ -993,6 +1003,7 @@ impl<'a> GeectlObsGateway<'a> {
             default_alias_configured,
             resolved: None,
             obs_url: None,
+            downgrade_overrides: Vec::new(),
         }
     }
 
@@ -1003,6 +1014,96 @@ impl<'a> GeectlObsGateway<'a> {
     pub fn with_gitea(mut self, gitea: &'a GiteaClient<'a>) -> Self {
         self.gitea = Some(gitea);
         self
+    }
+
+    /// Attach the recorded downgrade decisions to this
+    /// gateway and every per-instance view, so a filing
+    /// through any view judges the same entries.
+    pub fn with_downgrade_overrides(mut self, overrides: &[DowngradeOverride]) -> Self {
+        self.downgrade_overrides = overrides.to_vec();
+        for view in self.by_instance.values_mut() {
+            view.downgrade_overrides = overrides.to_vec();
+        }
+        self
+    }
+
+    /// Whether this filing is the exact downgrade (or
+    /// epoch-bump version-lower sibling) a recorded entry
+    /// authorizes: package, target project, and both EVRs
+    /// read live from the source (at its pinned revision)
+    /// and target specs, judged by the shared guard. Only
+    /// then does the filing run the geectl registry forced:
+    /// geectl has no per-rule allow, and its version-only
+    /// downgrade validator plus changelog older-version rule
+    /// would otherwise refuse at filing what the gate allowed
+    /// on the recorded decision. Forcing downgrades every
+    /// registry error to a surfaced warning for this one
+    /// filing; the other validators already judged the
+    /// stamped, revision-pinned tree at the gate. Any read
+    /// failure forces nothing — the registry then refuses
+    /// as it always has, fail-closed.
+    fn downgrade_force(&self, payload: &SrPayload) -> bool {
+        if self.downgrade_overrides.is_empty() {
+            return false;
+        }
+        let read_specs = |project: &str, package: &str, rev: Option<RevisionSpec>| {
+            let listing = self.source_files(project, package).ok()?;
+            let mut pairs = Vec::new();
+            for name in listing
+                .keys()
+                .filter(|name| crate::gates::is_spec_file(name))
+            {
+                let text = self.source_file(project, package, name, rev.clone()).ok()?;
+                pairs.push((name.clone(), text));
+            }
+            Some(pairs)
+        };
+        let source_rev = payload
+            .source_rev()
+            .and_then(|rev| RevisionSpec::parse(rev).ok());
+        let Some(source) = read_specs(
+            payload.source_project(),
+            payload.source_package(),
+            source_rev,
+        ) else {
+            return false;
+        };
+        let Some(target) = read_specs(payload.target_project(), payload.target_package(), None)
+        else {
+            return false;
+        };
+        let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
+            &source,
+            Some(&target),
+            Some(payload.target_package()),
+            Some(payload.target_project()),
+            &self.downgrade_overrides,
+        );
+        let version_lower = crate::downgrade_guard::authorized_version_lower(
+            &source,
+            Some(&target),
+            Some(payload.target_package()),
+            Some(payload.target_project()),
+            &self.downgrade_overrides,
+        );
+        let authorized = !judgement.allowed.is_empty() || !version_lower.is_empty();
+        if authorized && judgement.downgrades.is_empty() && judgement.unknowns.is_empty() {
+            eprintln!(
+                "filing {} to {} on a recorded downgrade decision: {}",
+                payload.target_package(),
+                payload.target_project(),
+                judgement
+                    .allowed
+                    .iter()
+                    .chain(version_lower.iter())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            true
+        } else {
+            false
+        }
     }
 
     /// Pin the OBS API URL the gateway's own client was built
@@ -2320,7 +2421,8 @@ impl ObsGateway for GeectlObsGateway<'_> {
             let filing = SrFiling::new(
                 self.obs.as_obs(),
                 &geectl_dry,
-                geectl::validators::ValidatorRegistry::new(),
+                geectl::validators::ValidatorRegistry::new()
+                    .with_force(self.downgrade_force(payload)),
             );
             let result = filing.file(payload);
             // The filing went through (live, or planned in dry-run):
@@ -2352,7 +2454,8 @@ impl ObsGateway for GeectlObsGateway<'_> {
             let filing = SrFiling::new(
                 self.obs.as_obs(),
                 &geectl_dry,
-                geectl::validators::ValidatorRegistry::new(),
+                geectl::validators::ValidatorRegistry::new()
+                    .with_force(self.downgrade_force(payload)),
             );
             let result = filing.file_forward(payload);
             // The forward files through the same registry as the

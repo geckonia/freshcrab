@@ -601,8 +601,15 @@ target kind, Factory included (the registry validator judges
 `Version:` only and never runs on Tumbleweed). A downgrade, or a
 malformed/missing deciding EVR input, is a `version-downgrade`
 error finding; a first submission records the skip. An
-intentional downgrade surfaces for an explicit human decision,
-never a silent clean.
+intentional downgrade is refused unless the operator recorded
+the decision as a `downgrade_overrides:` config entry naming
+exactly the package, target project, and EVR pair
+(`package@target filed-evr over target-evr by who -- reason`);
+then grading is clean with the decision recorded as a skip
+naming who decided and why, never a silent clean. The
+build-counter placeholder (`<CI_CNT>.<B_CNT>`) against a
+concrete release on an epoch+version tie ties equal: it is
+OBS-assigned at build time, not a release value.
 
 Signal paths on the snapshot:
 

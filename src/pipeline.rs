@@ -3940,7 +3940,8 @@ fn collect_only(
         }),
         alias,
         None,
-    );
+    )
+    .with_downgrade_overrides(&config.downgrade_overrides);
     let grader = daemon_grader_for(config);
     let worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry)
         .with_metrics(metrics)
@@ -3950,7 +3951,8 @@ fn collect_only(
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry, testing).live_run(),
         )
-        .with_package_overrides(&config.package_overrides);
+        .with_package_overrides(&config.package_overrides)
+        .with_downgrade_overrides(&config.downgrade_overrides);
     queue.reset_sr_reservations();
     let _timer = metrics.timer(STAGE_COLLECT);
     let report = collect_runs(
@@ -4255,8 +4257,9 @@ pub fn run_pipeline_once_with_state(
         .and_then(|scan| filing_obs_client_from_scan(geectl_http, scan, &filing_url));
     let filing_obs = filing_client.as_ref().unwrap_or(obs);
     let gateway = if delta_obs.is_empty() {
-        let mut gateway =
-            crate::obs_gateway::GeectlObsGateway::new(filing_obs).with_obs_url(filing_url.clone());
+        let mut gateway = crate::obs_gateway::GeectlObsGateway::new(filing_obs)
+            .with_obs_url(filing_url.clone())
+            .with_downgrade_overrides(&config.downgrade_overrides);
         if let Some(gitea) = gitea_client.as_ref() {
             gateway = gateway.with_gitea(gitea);
         }
@@ -4276,6 +4279,7 @@ pub fn run_pipeline_once_with_state(
             gitea_client.as_ref(),
         )
         .with_obs_url(filing_url.clone())
+        .with_downgrade_overrides(&config.downgrade_overrides)
     };
     let grader = daemon_grader_for(config);
     let collect_worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run)
@@ -4286,7 +4290,8 @@ pub fn run_pipeline_once_with_state(
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).live_run(),
         )
-        .with_package_overrides(&config.package_overrides);
+        .with_package_overrides(&config.package_overrides)
+        .with_downgrade_overrides(&config.downgrade_overrides);
     queue.retry_scope.clear();
     // The sweep is the caller's, never inferred from the
     // observer: both paths carry a budget observer now, and a
@@ -5533,7 +5538,8 @@ pub fn run_pipeline_once_with_state(
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).live_run(),
         )
-        .with_package_overrides(&config.package_overrides);
+        .with_package_overrides(&config.package_overrides)
+        .with_downgrade_overrides(&config.downgrade_overrides);
     // The dispatch gate reads the
     // store's review records plus live OBS reads. The reviewer
     // record is this run's fresh one when discovery produced

@@ -589,6 +589,21 @@ package_overrides:
     soname_removal_allow:
       - libfoo.so.1()(64bit)
 
+# Intentional-downgrade decisions: the EVR downgrade guard refuses
+# every downgrade (gate, review grading, devel-to-Factory forward)
+# unless an entry here names exactly the OBS package, target
+# project, and EVR pair, with who decided and why. Each leg judges
+# against its own target -- the gate against the devel project,
+# review grading against the SR target, the forward against
+# openSUSE:Factory -- so one entry per leg target the downgrade
+# crosses. The epoch-bump sibling (newer epoch, older version)
+# records the same way. Quote the entry when the reason carries
+# '#', ': ' or brackets. Remove entries once the downgrade has
+# landed; a stale entry naming no downgrade fails config load.
+# downgrade_overrides:
+#   - foo@devel:foo 1.0-0 over 2.0-0 by tom -- bad upstream release
+#   - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad upstream release
+
 concurrency: 4
 # 0 means unlimited.
 daily_sr_cap: 20

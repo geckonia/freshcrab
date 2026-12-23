@@ -121,6 +121,7 @@ const KNOWN_KEYS: &[&str] = &[
     "cleanup_usage_bytes_threshold",
     "priority_overrides",
     "package_overrides",
+    "downgrade_overrides",
     "ui_bind",
     "ui_port",
     "api_bind",
@@ -198,6 +199,34 @@ impl Priority {
 pub struct PriorityOverride {
     pub handle: String,
     pub priority: Priority,
+}
+
+/// One intentional-downgrade override (the
+/// `downgrade_overrides:` list in config.yaml): the recorded
+/// human decision that filing `filed_evr` of `package` over
+/// `target_evr` in `target_project` is intentional — a bad
+/// upstream release reverted, a coordinated epoch removal.
+/// The EVR downgrade guard refuses every downgrade with no
+/// silent path; this entry is the explicit path. It binds
+/// exactly: package, target project, and both EVRs as the
+/// guard spells them (`[epoch:]version[-release]`), so it
+/// authorizes that one downgrade and no other — a different
+/// filed or target EVR refuses again. `decided_by` and
+/// `reason` are the audit record, named in every verdict the
+/// override lets through. Config is operator-written, so
+/// recording the decision there is the authenticated act;
+/// a submitter cannot grant themselves an override through
+/// spec or changes text. Remove the entry once the downgrade
+/// has landed: a stale entry that no longer names a downgrade
+/// fails config load instead of sitting armed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DowngradeOverride {
+    pub package: String,
+    pub target_project: String,
+    pub filed_evr: String,
+    pub target_evr: String,
+    pub decided_by: String,
+    pub reason: String,
 }
 
 /// The priority overrides prepared for per-row questions: each
@@ -888,6 +917,12 @@ pub struct Config {
     /// package is overridden. Applied by the watcher sweep, not
     /// by the scope predicates — see `PackageOverride`.
     pub package_overrides: Vec<PackageOverride>,
+    /// The intentional-downgrade overrides (the
+    /// `downgrade_overrides:` list): one entry per recorded
+    /// human decision, in file order. Empty (the default)
+    /// means no downgrade is authorized. See
+    /// `DowngradeOverride`.
+    pub downgrade_overrides: Vec<DowngradeOverride>,
     /// Deprecated legacy dashboard bind address. Accepted so
     /// an existing daemon config still loads, then ignored:
     /// the dashboard is the separate `freshcrab-ui` process,
@@ -987,6 +1022,7 @@ impl Default for Config {
             cleanup_usage_bytes_threshold: 0,
             priority_overrides: Vec::new(),
             package_overrides: Vec::new(),
+            downgrade_overrides: Vec::new(),
             ui_bind: DEFAULT_UI_BIND.to_string(),
             ui_port: DEFAULT_UI_PORT,
             deprecated_ui_keys: Vec::new(),
@@ -1985,6 +2021,7 @@ fn is_list_or_section_key(key: &str, indented: bool) -> bool {
                 | "redmine_assignees"
                 | "github_repos"
                 | "priority_overrides"
+                | "downgrade_overrides"
                 | "package_overrides"
                 | "observer"
                 | "planner"
@@ -2579,6 +2616,10 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         )? as u64,
         priority_overrides: validate_priority_overrides(require_list(map, "priority_overrides")?)?,
         package_overrides,
+        downgrade_overrides: validate_downgrade_overrides(require_list(
+            map,
+            "downgrade_overrides",
+        )?)?,
         ui_bind: validate_ui_bind(require_string(map, "ui_bind")?)?,
         ui_port: require_int(map, "ui_port", 1, 65535)? as u16,
         deprecated_ui_keys,
@@ -2729,6 +2770,138 @@ fn validate_priority_overrides(
         }
     }
     Ok(entries)
+}
+
+/// Validate the `downgrade_overrides` value at config load:
+/// every entry is
+/// `package@target-project filed-evr over target-evr by who -- reason`
+/// (see `DowngradeOverride`). Every field is required and the
+/// reason must be non-empty: an override without its audit
+/// record is a config error, never a silent allow. Both EVRs
+/// must spell a judgeable EVR and the filed one must actually
+/// be older than the target — an entry naming no downgrade is
+/// stale or typo'd and fails load instead of sitting armed
+/// or silently never applying. A duplicate entry (same
+/// package, target, and EVR pair) fails the same way.
+fn validate_downgrade_overrides(
+    overrides: Vec<String>,
+) -> Result<Vec<DowngradeOverride>, ConfigError> {
+    let mut entries: Vec<DowngradeOverride> = Vec::new();
+    for entry in &overrides {
+        let invalid = |why: &str| {
+            ConfigError(format!(
+                "invalid downgrade_overrides entry {entry:?}: {why}; expected 'package@target-project filed-evr over target-evr by who -- reason'"
+            ))
+        };
+        let (head, reason) = entry
+            .split_once(" -- ")
+            .ok_or_else(|| invalid("the reason after ' -- ' is required"))?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(invalid("the reason must be non-empty"));
+        }
+        let fields: Vec<&str> = head.split_whitespace().collect();
+        let [binding, filed_evr, over, target_evr, by, decided_by] = fields.as_slice() else {
+            return Err(invalid("expected exactly six fields before ' -- '"));
+        };
+        if *over != "over" || *by != "by" {
+            return Err(invalid("expected 'filed-evr over target-evr by who'"));
+        }
+        let (package, target_project) = binding
+            .rsplit_once('@')
+            .ok_or_else(|| invalid("expected 'package@target-project'"))?;
+        if !valid_obs_name(package) {
+            return Err(invalid("the package must be a valid OBS package name"));
+        }
+        if target_project.is_empty() || !target_project.split(':').all(valid_obs_name) {
+            return Err(invalid("the target project is not a project name"));
+        }
+        if decided_by.is_empty()
+            || !decided_by
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        {
+            return Err(invalid("the decider must be a plain handle"));
+        }
+        let filed = parse_override_evr(filed_evr)
+            .ok_or_else(|| invalid("the filed EVR must spell [epoch:]version[-release]"))?;
+        let target = parse_override_evr(target_evr)
+            .ok_or_else(|| invalid("the target EVR must spell [epoch:]version[-release]"))?;
+        // A downgrade, or the epoch-bump sibling: EVR newer by
+        // epoch while the version goes backwards, which the
+        // version-only registry and changelog rules refuse the
+        // same way. Either is a recorded decision; anything
+        // else names no refusal and fails load.
+        let version_lower = crate::version::compare_versions(&filed.version, &target.version)
+            == std::cmp::Ordering::Less;
+        if filed.compare(&target) != Some(std::cmp::Ordering::Less) && !version_lower {
+            return Err(invalid(
+                "the filed EVR is not older than the target EVR, so the entry names no downgrade",
+            ));
+        }
+        let override_entry = DowngradeOverride {
+            package: package.to_string(),
+            target_project: target_project.to_string(),
+            filed_evr: filed.to_string(),
+            target_evr: target.to_string(),
+            decided_by: decided_by.to_string(),
+            reason: reason.to_string(),
+        };
+        if entries.iter().any(|other: &DowngradeOverride| {
+            other.package == override_entry.package
+                && other.target_project == override_entry.target_project
+                && other.filed_evr == override_entry.filed_evr
+                && other.target_evr == override_entry.target_evr
+        }) {
+            return Err(invalid("duplicate entry for the same downgrade"));
+        }
+        entries.push(override_entry);
+    }
+    Ok(entries)
+}
+
+/// One EVR spelling from a `downgrade_overrides` entry, read
+/// through the guard's own EVR reader so the stored spelling
+/// is the guard's spelling: `[epoch:]version[-release]`. The
+/// release may be concrete, the build-counter placeholder,
+/// any malformed spelling verbatim (it decides nothing when
+/// epoch or version already decides), or absent — spelled
+/// `version` or `version-?`, both stored as the guard prints
+/// an absent release. A leading `0:` epoch canonicalizes
+/// away. `None` for anything else — the entry then fails
+/// config load.
+fn parse_override_evr(spelling: &str) -> Option<crate::version::SpecEvr> {
+    let (epoch, rest) = match spelling.split_once(':') {
+        Some((epoch, rest)) => (Some(epoch), rest),
+        None => (None, spelling),
+    };
+    let (version, release) = match rest.rsplit_once('-') {
+        Some((version, release)) => (version, Some(release)),
+        None => (rest, None),
+    };
+    let mut spec = String::from("Name: override\n");
+    if let Some(epoch) = epoch {
+        spec.push_str(&format!("Epoch: {epoch}\n"));
+    }
+    spec.push_str(&format!("Version: {version}\n"));
+    if let Some(release) = release.filter(|release| *release != "?") {
+        spec.push_str(&format!("Release: {release}\n"));
+    }
+    let evr = crate::version::parse_spec_evr(&spec).ok()?;
+    if matches!(evr.release, crate::version::SpecRelease::Ambiguous) {
+        return None;
+    }
+    // The round trip must reproduce the canonical spelling:
+    // a version the reader rewrites is not a spelling the
+    // guard will ever print, so the entry could never match
+    // and must not load.
+    let canonical = spelling.strip_prefix("0:").unwrap_or(spelling);
+    let canonical = if canonical.contains('-') {
+        canonical.to_string()
+    } else {
+        format!("{canonical}-?")
+    };
+    (evr.to_string() == canonical).then_some(evr)
 }
 
 /// The known keys of one `package_overrides:` entry.
@@ -6311,6 +6484,58 @@ mod tests {
         assert!(cfg.review_accept_stage);
         assert!(cfg.review_follow_up_stage);
         assert!(load_config_text("review_comment_stage: yes\n").is_err());
+    }
+
+    #[test]
+    fn downgrade_overrides_parse_and_validate() {
+        let cfg = load_config_text(
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad upstream release\n  - bar@devel:languages:python 1:1.0-<CI_CNT>.<B_CNT> over 2:9.9-0 by ondrej -- coordinated epoch removal\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.downgrade_overrides.len(), 2);
+        assert_eq!(cfg.downgrade_overrides[0].package, "foo");
+        assert_eq!(
+            cfg.downgrade_overrides[0].target_project,
+            "openSUSE:Factory"
+        );
+        assert_eq!(cfg.downgrade_overrides[0].filed_evr, "1.0-0");
+        assert_eq!(cfg.downgrade_overrides[0].target_evr, "2.0-0");
+        assert_eq!(cfg.downgrade_overrides[0].decided_by, "tom");
+        assert_eq!(cfg.downgrade_overrides[0].reason, "bad upstream release");
+        assert_eq!(
+            cfg.downgrade_overrides[1].filed_evr,
+            "1:1.0-<CI_CNT>.<B_CNT>"
+        );
+        // Absent/malformed releases and a zero epoch spell
+        // the guard's own printing; the epoch-bump sibling
+        // (newer epoch, older version) records too.
+        let cfg = load_config_text(
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0 over 2.0-0 by tom -- absent release\n  - bar@openSUSE:Factory 1.0-%(echo1) over 2.0-0 by tom -- malformed release\n  - baz@openSUSE:Factory 0:1.0-0 over 2.0-0 by tom -- zero epoch\n  - qux@openSUSE:Factory 1:1.0-0 over 2.0-0 by tom -- epoch bump, version back\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.downgrade_overrides[0].filed_evr, "1.0-?");
+        assert_eq!(cfg.downgrade_overrides[1].filed_evr, "1.0-%(echo1)");
+        assert_eq!(cfg.downgrade_overrides[2].filed_evr, "1.0-0");
+        assert_eq!(cfg.downgrade_overrides[3].filed_evr, "1:1.0-0");
+        // No audit record, no override: reason and decider are
+        // required, and an entry naming no downgrade, a
+        // malformed EVR, or the same downgrade twice fails
+        // load instead of sitting armed or never applying.
+        for bad in [
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom\n",
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 -- bad release\n",
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 2.0-0 over 1.0-0 by tom -- not a downgrade\n",
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 2.0-0 over 2.0-0 by tom -- equal\n",
+            "downgrade_overrides:\n  - foo@openSUSE:Factory x/y over 2.0-0 by tom -- malformed\n",
+            "downgrade_overrides:\n  - foo 1.0-0 over 2.0-0 by tom -- no target\n",
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- one\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- duplicate\n",
+            "downgrade_overrides: null\n",
+            "downgrade_overrides: ~\n",
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by !!! -- bad decider\n",
+            "downgrade_overrides:\n  - foo@.. 1.0-0 over 2.0-0 by tom -- bad target\n",
+        ] {
+            assert!(load_config_text(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

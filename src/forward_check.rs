@@ -100,6 +100,19 @@ pub fn check_forward(
     package: &str,
     instance: &str,
 ) -> ForwardCheckReport {
+    check_forward_with_overrides(gateway, package, instance, &[])
+}
+
+/// [`check_forward`] with the operator's recorded
+/// intentional-downgrade decisions: a devel EVR older than
+/// Factory one of them names exactly reads as the forward
+/// the decision authorized, not as no forward.
+pub fn check_forward_with_overrides(
+    gateway: &dyn ObsGateway,
+    package: &str,
+    instance: &str,
+    downgrade_overrides: &[crate::config::DowngradeOverride],
+) -> ForwardCheckReport {
     // The fail-closed answer, with the project filled in once it
     // is known: the gate is UNREADABLE, the forward UNKNOWN.
     let unreadable = |project: Option<String>, reason: String| ForwardCheckReport {
@@ -145,6 +158,7 @@ pub fn check_forward(
         &devel_package,
         package,
         &acting_login,
+        downgrade_overrides,
     ) {
         Ok(Some(inputs)) => inputs,
         Ok(None) => {
