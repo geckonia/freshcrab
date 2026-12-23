@@ -1184,10 +1184,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   adversarial-audit, build-summary,
   spec-notices, spec-header, spec-comments, patch-tags,
   build-cycle, rdeps, source-binaries, ownership, soname-abi,
-  duplicated-binaries.
+  duplicated-binaries, installcheck.
   The list is the skill's `gate.sh` at the merged
   skill state plus the daemon-side legs
-  (`branch-attestation`, `adversarial-audit` and
+  (`branch-attestation`, `adversarial-audit`, `ownership`,
+  `duplicated-binaries`, `installcheck` and
   `soname-abi`: candidate binaries from every credited
   repository — the specified repository for maintenance,
   every Factory-arm repository in the candidate matrix
@@ -1496,8 +1497,23 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   `changelog-validate` also
   verifies the validated snapshot bytes against the stamped
   listing hashes, so a branch that moved between the reads reads
-  UNKNOWN instead of stamping a tree it never validated. The
-  Leap 16.0 arm validates against the pool base branch it files
+  UNKNOWN instead of stamping a tree it never validated.
+  The `installcheck` leg judges the candidate against the
+  merged target repository over judged cells only
+  (`src/installcheck.rs`): a candidate requirement nothing
+  in the merged repo provides, a surviving package's
+  requirement the candidate replacement drops, and a
+  candidate file clashing with a co-installable survivor
+  all fail; pre-existing target breakage does not. A
+  renamed candidate that obsoletes its old name is judged
+  against the merged set without the replaced binary (no
+  singlespec-rename false block), obsoletes never satisfy
+  requirements, and a ghost file still owns its path (no
+  ghost-symlink miss). Empty, partial or unparsable
+  merged-repo evidence reads UNKNOWN, never Pass; until a
+  merged-repo metadata read exists the leg reads UNKNOWN
+  and the run stays NOT-PROVEN.
+  The Leap 16.0 arm validates against the pool base branch it files
   against, so its target-dependent rules are judged instead of
   skipped. A check that ends UNKNOWN (host
   limits) is "not proven on this host", never green.

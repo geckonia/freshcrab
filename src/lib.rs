@@ -52,6 +52,7 @@ pub mod handover;
 pub mod http;
 pub mod hygiene;
 pub(crate) mod ident;
+pub(crate) mod installcheck;
 pub(crate) mod live_executor;
 pub mod live_gate;
 pub mod metrics;
