@@ -1757,6 +1757,19 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                     "line {lineno}: list item without a preceding key"
                 )));
             }
+            // A downgrade override is an audit record: an
+            // unquoted ` #` in its reason is a YAML comment
+            // and would silently shorten the record at load.
+            // Refuse it and name the fix — quote the whole
+            // entry. A quoted entry may carry `#` freely.
+            if list_key == Some("downgrade_overrides")
+                && !item.trim_start().starts_with(['"', '\''])
+                && raw_line.contains(" #")
+            {
+                return Err(ConfigError(format!(
+                    "line {lineno}: unquoted downgrade_overrides entry carries ' #', which YAML reads as a comment and would truncate the audit reason; quote the whole entry"
+                )));
+            }
             check_subset_scalar(item, lineno)?;
             // A `key:value` shape inside a list item is not a mapping
             // in YAML either — it loads as the plain scalar, so for
@@ -2875,9 +2888,12 @@ fn validate_downgrade_overrides(
 /// is the guard's spelling: `[epoch:]version[-release]`. The
 /// release may be concrete, the build-counter placeholder,
 /// any malformed spelling verbatim (it decides nothing when
-/// epoch or version already decides), or absent — spelled
-/// `version` or `version-?`, both stored as the guard prints
-/// an absent release. A leading `0:` epoch canonicalizes
+/// epoch or version already decides), ambiguous — spelled
+/// `version-?` — or absent, spelled plain `version`. A
+/// literal all-`?` release carries one extra `?` in the
+/// entry (`version-??` is a literal `Release: ?`), so the
+/// ambiguous and literal spellings never collide. A leading
+/// `0:` epoch canonicalizes
 /// away. `None` for anything else — the entry then fails
 /// config load.
 fn parse_override_evr(spelling: &str) -> Option<crate::version::SpecEvr> {
@@ -2895,15 +2911,23 @@ fn parse_override_evr(spelling: &str) -> Option<crate::version::SpecEvr> {
         Some((version, release)) => (version, Some(release)),
         None => (rest, None),
     };
-    if release == Some("?") {
+    if let Some(release) = release
+        && !release.is_empty()
+        && release.chars().all(|c| c == '?')
+    {
         // The guard prints an ambiguous release as `version-?`
         // and an absent one as plain `version`: distinct
-        // spellings, distinct entries.
+        // spellings, distinct entries. Two or more `?` is the
+        // escaped literal all-`?` release, one `?` shorter.
         let mut evr = parse_override_evr(&match epoch {
             Some(epoch) => format!("{epoch}:{version}"),
             None => version.to_string(),
         })?;
-        evr.release = crate::version::SpecRelease::Ambiguous;
+        evr.release = if release.len() == 1 {
+            crate::version::SpecRelease::Ambiguous
+        } else {
+            crate::version::SpecRelease::Malformed("?".repeat(release.len() - 1))
+        };
         return Some(evr);
     }
     let mut spec = String::from("Name: override\n");
@@ -6578,6 +6602,33 @@ mod tests {
         assert_eq!(cfg.downgrade_overrides[0].filed_evr, "1.0-%(echo-1)");
         assert_eq!(cfg.downgrade_overrides[1].filed_evr, "1:1.0-0");
         assert_eq!(cfg.downgrade_overrides[2].filed_evr, "1.0-?");
+        // A literal all-`?` release escapes with one extra
+        // `?`: `1.0-??` records a literal `Release: ?` and
+        // `1.0-???` a literal `Release: ??`, never the
+        // ambiguous spelling above.
+        let cfg = load_config_text(
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-?? over 2.0-0 by tom -- literal qmark\n  - bar@openSUSE:Factory 1.0-??? over 2.0-0 by tom -- literal two qmarks\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.downgrade_overrides[0].filed_evr, "1.0-??");
+        assert_eq!(cfg.downgrade_overrides[1].filed_evr, "1.0-???");
+        // An unquoted ` #` in the reason fails load instead
+        // of truncating the audit record; quoted, the full
+        // reason loads. A glued `#` is not a comment.
+        assert!(load_config_text(
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad #1234 release\n",
+        )
+        .is_err());
+        let cfg = load_config_text(
+            "downgrade_overrides:\n  - \"foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad #1234 release\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.downgrade_overrides[0].reason, "bad #1234 release");
+        let cfg = load_config_text(
+            "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad#1234 release\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.downgrade_overrides[0].reason, "bad#1234 release");
         // No audit record, no override: reason and decider are
         // required, and an entry naming no downgrade, a
         // malformed EVR, or the same downgrade twice fails

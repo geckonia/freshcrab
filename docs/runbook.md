@@ -600,8 +600,11 @@ package_overrides:
 # crosses (a renamed devel package needs both names). The
 # epoch-bump sibling (newer epoch, older version) records the
 # same way. Quote the entry when the reason carries '#', ': ' or
-# brackets: unquoted, ' #' starts a YAML comment and truncates
-# the reason. Remove entries once the downgrade has landed; an
+# brackets: unquoted, ' #' starts a YAML comment, and config
+# load refuses it rather than silently truncating the audit
+# reason. A literal all-'?' release carries one extra '?' in
+# the entry (1.0-?? records a literal Release: ?; 1.0-? is the
+# ambiguous release). Remove entries once the downgrade has landed; an
 # entry naming no downgrade fails config load, and a landed
 # entry left in place re-authorizes the same EVR pair if it
 # recurs.

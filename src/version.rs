@@ -1772,9 +1772,19 @@ impl std::fmt::Display for SpecEvr {
         }
         write!(f, "{}", self.version)?;
         match &self.release {
-            SpecRelease::Concrete(release) | SpecRelease::Malformed(release) => {
-                write!(f, "-{release}")
+            SpecRelease::Concrete(release) => write!(f, "-{release}"),
+            // A literal all-`?` release escapes with one
+            // extra `?`: `version-?` is the ambiguous
+            // spelling, so Malformed("?") prints `version-??`
+            // and Malformed("??") prints `version-???` — the
+            // spellings stay injective and an override entry
+            // recorded for one never authorizes the other.
+            SpecRelease::Malformed(release)
+                if !release.is_empty() && release.chars().all(|c| c == '?') =>
+            {
+                write!(f, "-{release}?")
             }
+            SpecRelease::Malformed(release) => write!(f, "-{release}"),
             SpecRelease::Absent => Ok(()),
             SpecRelease::Ambiguous => write!(f, "-?"),
         }
@@ -1882,6 +1892,24 @@ pub fn parse_rfc3339_to_epoch(value: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec_evr_spelling_escapes_literal_qmark_release() {
+        // `1.0-?` is the ambiguous spelling; a literal
+        // all-`?` release prints with one extra `?`, so the
+        // spellings never collide.
+        let evr = |release: &str| {
+            parse_spec_evr(&format!("Name: foo\nVersion: 1.0\nRelease: {release}\n"))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(evr("?"), "1.0-??");
+        assert_eq!(evr("??"), "1.0-???");
+        let ambiguous = parse_spec_evr("Name: foo\nVersion: 1.0\nRelease: 1\nRelease: 2\n")
+            .unwrap()
+            .to_string();
+        assert_eq!(ambiguous, "1.0-?");
+    }
 
     #[test]
     fn strip_ascii_case_prefix_matches_head_only() {

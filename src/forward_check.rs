@@ -284,6 +284,10 @@ mod tests {
             request_id: Some("1001".to_string()),
         }]);
         gateway.show_request = Ok(parse_request(accepted_request_xml()).expect("parse request"));
+        gateway.source_files = Ok(std::collections::BTreeMap::from([(
+            "foo.spec".to_string(),
+            "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+        )]));
         gateway
     }
 
@@ -353,7 +357,10 @@ mod tests {
     #[test]
     fn caller_without_maintainership_reads_not_yours() {
         let mut gateway = due_gateway();
-        gateway.owners = Ok(vec![owner(Some(PACKAGE), vec![("bob", "maintainer")])]);
+        gateway.owners = Ok(vec![owner(
+            Some(PACKAGE),
+            vec![("bob", "maintainer"), ("alice", "bugowner")],
+        )]);
         let report = check_forward(&gateway, PACKAGE, "default");
         assert_eq!(report.gate, AutoforwardVerdict::NotYours);
         assert_eq!(report.forward, ForwardVerdict::Maintainers);
@@ -576,6 +583,13 @@ mod tests {
             ),
             "Name: bar\nVersion: 2.0\n".to_string(),
         );
+        gateway.source_files_by_key.insert(
+            (PROJECT.to_string(), "bar".to_string()),
+            std::collections::BTreeMap::from([(
+                "bar.spec".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            )]),
+        );
         let report = check_forward(&gateway, PACKAGE, "default");
         assert_eq!(report.gate, AutoforwardVerdict::Eligible);
         assert_eq!(report.forward, ForwardVerdict::Due);
@@ -638,7 +652,10 @@ mod tests {
     /// any other.
     fn scmsync_decides_gateway(scmsync_url: &str) -> FakeObsGateway {
         let mut gateway = due_gateway();
-        gateway.owners = Ok(vec![owner(Some(PACKAGE), vec![("bob", "maintainer")])]);
+        gateway.owners = Ok(vec![owner(
+            Some(PACKAGE),
+            vec![("bob", "maintainer"), ("alice", "bugowner")],
+        )]);
         gateway.package_scmsync = Ok(Some(scmsync_url.to_string()));
         gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
             "https://src.opensuse.org:443".to_string(),
