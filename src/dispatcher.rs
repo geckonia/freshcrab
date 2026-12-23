@@ -106,7 +106,8 @@ use crate::obs_gateway::ObsGateway;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
     DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, PendingScan,
-    PreparedEntryScope, Queue, QueueEntry, QueueError, SpawnRecord, UpdateKind, now_iso, now_unix,
+    PendingScanBounds, PreparedEntryScope, Queue, QueueEntry, QueueError, SpawnRecord, UpdateKind,
+    now_iso, now_unix,
 };
 use crate::sources::ForgeKind;
 use crate::sources::registry::{DownMatch, DownSet};
@@ -1927,25 +1928,32 @@ impl<'a> Dispatcher<'a> {
         // unbounded reads per cycle. The cursor advances past
         // the evaluated Routine prefix when the budget stops
         // the scan, so an ineligible prefix cannot starve the
-        // tail or be re-read every cycle.
+        // tail or be re-read every cycle. The one guard
+        // candidate evaluates beside the evaluated bound, the
+        // urgent cap, and the eligible bound: a scope-rejected
+        // prefix spends the evaluated bound on its own scope
+        // reads, and the beside evaluation keeps the guard
+        // residue behind it reachable — at batch 0 and with
+        // fresh capacity alike, in the urgent head, the
+        // Routine tail, and the urgent tail.
         let max_evaluated = max_scanned.saturating_mul(8);
         // Classification before the scope read: a fresh entry
         // past the refill bound, a residue entry past the one
         // guard slot, and a retried entry deferred for want
         // of an observer are rejected in memory, so they are
         // scan-skipped — no scope evaluation and no share of
-        // the evaluated bound. An urgent prefix of
-        // classification-rejected fresh entries therefore
-        // cannot spend the bound and starve the guard residue
-        // behind it at batch 0.
+        // the evaluated bound.
         let fresh_taken = std::cell::Cell::new(0usize);
         let guard_taken = std::cell::Cell::new(false);
         let (batch, last_evaluated) = queue.pending_matching_bounded(
             self.config,
             now,
-            batch_size.max(guard_reserved),
-            max_evaluated,
-            max_scanned,
+            PendingScanBounds {
+                urgent_cap: batch_size.max(guard_reserved),
+                max_evaluated,
+                max_eligible: max_scanned,
+            },
+            |entry| is_guard_residue(entry),
             |entry| {
                 let guard = is_guard_residue(entry);
                 if guard {
@@ -6271,6 +6279,102 @@ pub(crate) mod tests {
         }
         assert_eq!(report.escalated, 1, "residue starved behind urgent prefix");
         assert_eq!(queue.find("held").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn dispatch_guard_reaches_residue_behind_scope_rejected_urgent_prefix() {
+        // Concurrency 2 beside the residue worker: batch 1,
+        // fresh candidates 2, max_evaluated 24. The 24
+        // excluded Security entries ahead of the Routine
+        // residue each pay a scope evaluation, so they spend
+        // the whole evaluated bound; the one guard candidate
+        // evaluates beside that bound and escalates instead
+        // of starving behind the scope-rejected prefix.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut cfg = config(2, None);
+        for i in 1..=24 {
+            let pkg = format!("s{i}");
+            cfg.exclusions.push(pkg.clone());
+            queue
+                .add(
+                    entry(&pkg, UpdateKind::Security),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 0, "excluded work dispatched");
+        assert_eq!(
+            report.escalated, 1,
+            "residue starved behind excluded prefix"
+        );
+        assert_eq!(queue.find("held").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn dispatch_guard_beside_bounds_covers_starvation_shapes() {
+        // The beside guard evaluation covers every scan
+        // shape that spends a bound ahead of the residue: a
+        // scope-rejected Routine prefix, a Security residue
+        // behind a scope-rejected urgent prefix, and a
+        // scope-rejected residue ahead of the residue that
+        // resolves.
+        let live = DryRun::new(false);
+        let gate = allow_gate();
+        // (prefix kind, residue kind, concurrency, excluded
+        // residue ahead of the resolving residue)
+        for (prefix, residue, concurrency, excluded_ahead) in [
+            (UpdateKind::Routine, UpdateKind::Routine, 2, false),
+            (UpdateKind::Security, UpdateKind::Security, 2, false),
+            (UpdateKind::Security, UpdateKind::Routine, 3, true),
+        ] {
+            let dir = observer_dir();
+            let path = dir.path().join("queue.json");
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            let mut cfg = config(concurrency, None);
+            for i in 1..=24 {
+                let pkg = format!("x{i}");
+                cfg.exclusions.push(pkg.clone());
+                queue
+                    .add(entry(&pkg, prefix), DedupChecks::none(), &live)
+                    .unwrap();
+            }
+            if excluded_ahead {
+                cfg.exclusions.push("held1".into());
+                let mut held1 = entry("held1", UpdateKind::Routine);
+                held1.spawn_record = Some(SpawnRecord::new("run-1", "c1", "c1", "/srv/work/run-1"));
+                queue.add(held1, DedupChecks::none(), &live).unwrap();
+            }
+            let mut held = entry("held", residue);
+            held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+            queue.add(held, DedupChecks::none(), &live).unwrap();
+            queue.save(&live).unwrap();
+            drop(queue);
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+            let report = dispatcher.dispatch(&mut queue, None).unwrap();
+            assert_eq!(report.parked, 0, "excluded work dispatched");
+            assert_eq!(
+                report.escalated, 1,
+                "residue starved: {prefix:?}/{residue:?}"
+            );
+            assert_eq!(queue.find("held").unwrap().status, "escalated");
+            if excluded_ahead {
+                assert_eq!(queue.find("held1").unwrap().status, "pending");
+            }
+        }
     }
 
     #[test]

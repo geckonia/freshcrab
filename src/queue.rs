@@ -6664,6 +6664,17 @@ pub(crate) enum PendingScan {
     Skipped,
 }
 
+/// Bounds for one pending scan: urgent entries evaluated in
+/// the head, total eligibility evaluations, and eligible
+/// entries taken. The beside candidate rides outside all
+/// three (see `Queue::pending_matching_bounded`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingScanBounds {
+    pub urgent_cap: usize,
+    pub max_evaluated: usize,
+    pub max_eligible: usize,
+}
+
 impl Queue {
     pub(crate) fn report_progress(&self) {
         if let Some(report) = &self.on_progress {
@@ -10757,13 +10768,23 @@ impl Queue {
         urgent_cap: usize,
         eligible: impl Fn(&QueueEntry) -> bool,
     ) -> Vec<&QueueEntry> {
-        self.pending_matching_bounded(config, now, urgent_cap, usize::MAX, usize::MAX, |entry| {
-            if eligible(entry) {
-                PendingScan::Eligible
-            } else {
-                PendingScan::Ineligible
-            }
-        })
+        self.pending_matching_bounded(
+            config,
+            now,
+            PendingScanBounds {
+                urgent_cap,
+                max_evaluated: usize::MAX,
+                max_eligible: usize::MAX,
+            },
+            |_| false,
+            |entry| {
+                if eligible(entry) {
+                    PendingScan::Eligible
+                } else {
+                    PendingScan::Ineligible
+                }
+            },
+        )
         .0
     }
 
@@ -10781,15 +10802,33 @@ impl Queue {
     /// it spends no bound and sets no cursor, so entries the
     /// caller rejects on classification alone never shut an
     /// eligible entry behind them out of the scan.
+    ///
+    /// A `beside` entry is the caller's one reserved
+    /// candidate class (the dispatch guard residue): beside
+    /// entries keep evaluating past every bound — evaluated,
+    /// urgent cap, and eligible — until one of them is
+    /// eligible, and that one rides beside the bounds instead
+    /// of spending them. A scope-rejected prefix therefore
+    /// cannot spend the evaluated bound and starve the
+    /// reserved candidate behind it, in any scan phase, and
+    /// a scope-rejected or classification-skipped beside
+    /// entry does not spend the reservation for the next
+    /// beside entry. Non-beside entries past a bound are not
+    /// evaluated at all: the scan walks them in memory only
+    /// to reach the beside candidate.
     pub(crate) fn pending_matching_bounded(
         &self,
         config: &crate::config::Config,
         now: u64,
-        urgent_cap: usize,
-        max_evaluated: usize,
-        max_eligible: usize,
+        bounds: PendingScanBounds,
+        beside: impl Fn(&QueueEntry) -> bool,
         eligible: impl Fn(&QueueEntry) -> PendingScan,
     ) -> (Vec<&QueueEntry>, Option<String>) {
+        let PendingScanBounds {
+            urgent_cap,
+            max_evaluated,
+            max_eligible,
+        } = bounds;
         // A zero cap would invert urgency: every urgent entry
         // would trail Routine (see the split below). The
         // dispatcher passes a zero batch when live parked workers
@@ -10819,73 +10858,104 @@ impl Queue {
             None => routine,
         };
         let mut evaluated = 0usize;
+        // Eligible entries inside the bounds; the beside
+        // candidate is not one of them and spends no bound.
+        let mut eligible_total = 0usize;
         let mut last_routine: Option<String> = None;
         let mut urgent_head: Vec<&QueueEntry> = Vec::new();
         let mut urgent_tail: Vec<&QueueEntry> = Vec::new();
         let mut routine_eligible: Vec<&QueueEntry> = Vec::new();
-        let mut urgent_iter = urgent.into_iter();
-        // Urgent head first: evaluate until the cap fills.
-        for entry in urgent_iter.by_ref() {
-            if evaluated >= max_evaluated
-                || urgent_head.len() >= urgent_cap
-                || urgent_head.len() >= max_eligible
-            {
-                // Put the unevaluated urgent entry back at the
-                // head of the tail scan below.
-                urgent_tail.push(entry);
-                break;
-            }
-            match eligible(entry) {
-                PendingScan::Eligible => {
-                    evaluated += 1;
-                    urgent_head.push(entry);
+        let mut tail_eligible: Vec<&QueueEntry> = Vec::new();
+        // The one eligible beside entry and its scan phase
+        // (0 urgent head, 1 Routine, 2 urgent tail), kept out
+        // of the phase buckets so it spends no cap.
+        let mut beside_eligible: Option<(usize, &QueueEntry)> = None;
+        let mut beside_done = false;
+        // One scan step: evaluate inside the bounds when
+        // `normal`, else evaluate a beside entry beside the
+        // bounds until one is eligible. Returns false only
+        // for an urgent entry the head did not consume, which
+        // trails the Routine tail.
+        macro_rules! scan {
+            ($phase:literal, $entry:expr, $normal:expr, $bucket:ident) => {{
+                let entry = $entry;
+                if $normal {
+                    match eligible(entry) {
+                        PendingScan::Eligible => {
+                            evaluated += 1;
+                            eligible_total += 1;
+                            if beside(entry) {
+                                beside_done = true;
+                            }
+                            if $phase == 1 {
+                                last_routine = Some(entry.package.clone());
+                            }
+                            $bucket.push(entry);
+                        }
+                        PendingScan::Ineligible => {
+                            evaluated += 1;
+                            if $phase == 1 {
+                                last_routine = Some(entry.package.clone());
+                            }
+                        }
+                        PendingScan::Skipped => {}
+                    }
+                    true
+                } else if !beside_done && beside(entry) {
+                    match eligible(entry) {
+                        PendingScan::Eligible => {
+                            beside_done = true;
+                            if $phase == 1 {
+                                last_routine = Some(entry.package.clone());
+                            }
+                            beside_eligible = Some(($phase, entry));
+                        }
+                        PendingScan::Ineligible => {
+                            if $phase == 1 {
+                                last_routine = Some(entry.package.clone());
+                            }
+                        }
+                        PendingScan::Skipped => {}
+                    }
+                    true
+                } else {
+                    false
                 }
-                PendingScan::Ineligible => evaluated += 1,
-                PendingScan::Skipped => {}
+            }};
+        }
+        // Urgent head first: evaluate inside the urgent cap;
+        // the rest trails the Routine tail, except a beside
+        // entry, which evaluates here beside the cap.
+        for entry in urgent {
+            let normal = evaluated < max_evaluated
+                && urgent_head.len() < urgent_cap
+                && eligible_total < max_eligible;
+            if !scan!(0, entry, normal, urgent_head) {
+                urgent_tail.push(entry);
             }
         }
         // Rotated Routine tail next.
         for entry in rotated {
-            if evaluated >= max_evaluated
-                || urgent_head.len() + routine_eligible.len() >= max_eligible
-            {
-                break;
-            }
-            match eligible(entry) {
-                PendingScan::Eligible => {
-                    evaluated += 1;
-                    last_routine = Some(entry.package.clone());
-                    routine_eligible.push(entry);
-                }
-                PendingScan::Ineligible => {
-                    evaluated += 1;
-                    last_routine = Some(entry.package.clone());
-                }
-                PendingScan::Skipped => {}
-            }
+            let normal = evaluated < max_evaluated && eligible_total < max_eligible;
+            scan!(1, entry, normal, routine_eligible);
         }
         // Remaining urgent entries trail the Routine tail.
-        let tail_candidates: Vec<&QueueEntry> =
-            urgent_tail.into_iter().chain(urgent_iter).collect();
-        let mut tail_eligible: Vec<&QueueEntry> = Vec::new();
-        for entry in tail_candidates {
-            if evaluated >= max_evaluated
-                || urgent_head.len() + routine_eligible.len() + tail_eligible.len() >= max_eligible
-            {
-                break;
-            }
-            match eligible(entry) {
-                PendingScan::Eligible => {
-                    evaluated += 1;
-                    tail_eligible.push(entry);
-                }
-                PendingScan::Ineligible => evaluated += 1,
-                PendingScan::Skipped => {}
-            }
+        for entry in urgent_tail {
+            let normal = evaluated < max_evaluated && eligible_total < max_eligible;
+            scan!(2, entry, normal, tail_eligible);
         }
         let mut result = urgent_head;
+        if let Some((0, entry)) = beside_eligible {
+            result.push(entry);
+        }
         result.extend(routine_eligible);
+        if let Some((1, entry)) = beside_eligible {
+            result.push(entry);
+        }
         result.extend(tail_eligible);
+        if let Some((2, entry)) = beside_eligible {
+            result.push(entry);
+        }
         (result, last_routine)
     }
 
@@ -41193,36 +41263,66 @@ third"
         }
         let config = crate::config::Config::default();
         let calls = std::cell::Cell::new(0usize);
-        let (batch, last) = q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| {
-            calls.set(calls.get() + 1);
-            if entry.package == "eee" {
-                PendingScan::Eligible
-            } else {
-                PendingScan::Ineligible
-            }
-        });
+        let (batch, last) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 2,
+                max_eligible: 2,
+            },
+            |_| false,
+            |entry| {
+                calls.set(calls.get() + 1);
+                if entry.package == "eee" {
+                    PendingScan::Eligible
+                } else {
+                    PendingScan::Ineligible
+                }
+            },
+        );
         assert!(batch.is_empty());
         assert_eq!(calls.get(), 2);
         assert_eq!(last.as_deref(), Some("bbb"));
         // Advancing the cursor past the evaluated prefix lets
         // the next scan reach the eligible tail.
         q.set_scan_cursor(last);
-        let (batch, _) = q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| {
-            if entry.package == "eee" {
-                PendingScan::Eligible
-            } else {
-                PendingScan::Ineligible
-            }
-        });
+        let (batch, _) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 2,
+                max_eligible: 2,
+            },
+            |_| false,
+            |entry| {
+                if entry.package == "eee" {
+                    PendingScan::Eligible
+                } else {
+                    PendingScan::Ineligible
+                }
+            },
+        );
         assert!(batch.is_empty());
         q.set_scan_cursor(Some("ddd".to_string()));
-        let (batch, _) = q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| {
-            if entry.package == "eee" {
-                PendingScan::Eligible
-            } else {
-                PendingScan::Ineligible
-            }
-        });
+        let (batch, _) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 2,
+                max_eligible: 2,
+            },
+            |_| false,
+            |entry| {
+                if entry.package == "eee" {
+                    PendingScan::Eligible
+                } else {
+                    PendingScan::Ineligible
+                }
+            },
+        );
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].package, "eee");
         // Classification-skipped entries spend no evaluation:
@@ -41230,16 +41330,227 @@ third"
         // the eligible tail, and the cursor names only the
         // evaluated entry.
         q.set_scan_cursor(None);
-        let (batch, last) = q.pending_matching_bounded(&config, 0, 1, 1, 1, |entry| {
-            if entry.package == "eee" {
-                PendingScan::Eligible
-            } else {
-                PendingScan::Skipped
-            }
-        });
+        let (batch, last) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 1,
+                max_eligible: 1,
+            },
+            |_| false,
+            |entry| {
+                if entry.package == "eee" {
+                    PendingScan::Eligible
+                } else {
+                    PendingScan::Skipped
+                }
+            },
+        );
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].package, "eee");
         assert_eq!(last.as_deref(), Some("eee"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_matching_bounded_evaluates_beside_candidate_past_bounds() {
+        // The beside candidate (dispatch guard residue)
+        // evaluates past the evaluated bound, the urgent cap,
+        // and the eligible bound, in every scan phase; a
+        // scope-rejected or skipped beside entry does not
+        // spend the reservation, and non-beside entries past
+        // a bound are never evaluated.
+        let config = crate::config::Config::default();
+        let names =
+            |batch: &[&QueueEntry]| batch.iter().map(|e| e.package.clone()).collect::<Vec<_>>();
+
+        // Scope-rejected urgent prefix spends the evaluated
+        // bound; the Routine beside entry behind it still
+        // evaluates, and the fresh entry behind that does not.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "s1", UpdateKind::Security);
+        add_entry(&mut q, "s2", UpdateKind::Security);
+        add_entry(&mut q, "r1", UpdateKind::Routine);
+        add_entry(&mut q, "held", UpdateKind::Routine);
+        add_entry(&mut q, "r2", UpdateKind::Routine);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (batch, last) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 2,
+                max_eligible: 2,
+            },
+            |entry| entry.package == "held",
+            |entry| {
+                calls.borrow_mut().push(entry.package.clone());
+                if entry.package == "held" || entry.package == "r2" {
+                    PendingScan::Eligible
+                } else {
+                    PendingScan::Ineligible
+                }
+            },
+        );
+        assert_eq!(names(&batch), vec!["held"]);
+        assert_eq!(*calls.borrow(), vec!["s1", "s2", "held"]);
+        assert_eq!(last.as_deref(), Some("held"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        // Scope-rejected Routine prefix spends the bound; a
+        // scope-rejected beside entry does not spend the
+        // reservation for the beside entry behind it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for name in ["a", "b", "held1", "held2", "c"] {
+            add_entry(&mut q, name, UpdateKind::Routine);
+        }
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (batch, last) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 2,
+                max_eligible: 2,
+            },
+            |entry| entry.package.starts_with("held"),
+            |entry| {
+                calls.borrow_mut().push(entry.package.clone());
+                if entry.package == "held2" || entry.package == "c" {
+                    PendingScan::Eligible
+                } else {
+                    PendingScan::Ineligible
+                }
+            },
+        );
+        assert_eq!(names(&batch), vec!["held2"]);
+        assert_eq!(*calls.borrow(), vec!["a", "b", "held1", "held2"]);
+        assert_eq!(last.as_deref(), Some("held2"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        // A classification-skipped beside entry likewise
+        // leaves the reservation for the next beside entry.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for name in ["a", "b", "held1", "held2"] {
+            add_entry(&mut q, name, UpdateKind::Routine);
+        }
+        let (batch, last) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 2,
+                max_eligible: 2,
+            },
+            |entry| entry.package.starts_with("held"),
+            |entry| match entry.package.as_str() {
+                "held1" => PendingScan::Skipped,
+                "held2" => PendingScan::Eligible,
+                _ => PendingScan::Ineligible,
+            },
+        );
+        assert_eq!(names(&batch), vec!["held2"]);
+        assert_eq!(last.as_deref(), Some("held2"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        // An eligible urgent entry fills the urgent cap; the
+        // urgent beside entry behind it evaluates beside the
+        // cap and spends no eligible slot, so the Routine
+        // entry still fills the eligible bound.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "s1", UpdateKind::Security);
+        add_entry(&mut q, "held", UpdateKind::Security);
+        add_entry(&mut q, "r1", UpdateKind::Routine);
+        add_entry(&mut q, "r2", UpdateKind::Routine);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (batch, _) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 10,
+                max_eligible: 2,
+            },
+            |entry| entry.package == "held",
+            |entry| {
+                calls.borrow_mut().push(entry.package.clone());
+                PendingScan::Eligible
+            },
+        );
+        assert_eq!(names(&batch), vec!["s1", "held", "r1"]);
+        assert_eq!(*calls.borrow(), vec!["s1", "held", "r1"]);
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        // Eligible Routine entries fill the eligible bound
+        // before the beside entry; it still evaluates, and
+        // the fresh entry behind it does not.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for name in ["r1", "r2", "held", "r3"] {
+            add_entry(&mut q, name, UpdateKind::Routine);
+        }
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (batch, _) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 10,
+                max_eligible: 2,
+            },
+            |entry| entry.package == "held",
+            |entry| {
+                calls.borrow_mut().push(entry.package.clone());
+                PendingScan::Eligible
+            },
+        );
+        assert_eq!(names(&batch), vec!["r1", "r2", "held"]);
+        assert_eq!(*calls.borrow(), vec!["r1", "r2", "held"]);
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+
+        // One beside entry only: a beside entry eligible
+        // inside the bounds spends the reservation, and the
+        // beside entry behind the filled eligible bound is
+        // not evaluated.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for name in ["held1", "held2"] {
+            add_entry(&mut q, name, UpdateKind::Routine);
+        }
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (batch, _) = q.pending_matching_bounded(
+            &config,
+            0,
+            PendingScanBounds {
+                urgent_cap: 1,
+                max_evaluated: 10,
+                max_eligible: 1,
+            },
+            |entry| entry.package.starts_with("held"),
+            |entry| {
+                calls.borrow_mut().push(entry.package.clone());
+                PendingScan::Eligible
+            },
+        );
+        assert_eq!(names(&batch), vec!["held1"]);
+        assert_eq!(*calls.borrow(), vec!["held1"]);
+        drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
