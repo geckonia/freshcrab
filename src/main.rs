@@ -2931,11 +2931,15 @@ fn run_forward_check_cli(
     // does not exist, or a config that fails to load, fails
     // the check instead of silently judging without its
     // decisions.
-    if config_explicit && !std::path::Path::new(config_path).exists() {
+    // symlink_metadata, not exists(): a dangling symlink at
+    // the config path is a broken config the daemon would
+    // fail to load, not an absent one to judge without.
+    let config_present = std::fs::symlink_metadata(config_path).is_ok();
+    if config_explicit && !config_present {
         eprintln!("config {config_path} does not exist");
         return ExitCode::from(1);
     }
-    let downgrade_overrides = if std::path::Path::new(config_path).exists() {
+    let downgrade_overrides = if config_present {
         match load_config(config_path) {
             Ok(config) => config.downgrade_overrides,
             Err(e) => {

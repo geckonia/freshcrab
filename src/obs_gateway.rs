@@ -1094,16 +1094,22 @@ impl<'a> GeectlObsGateway<'a> {
     /// would otherwise refuse at filing what the gate allowed
     /// on the recorded decision. Forcing downgrades every
     /// registry error to a surfaced warning for this one
-    /// filing; the other validators already judged the
-    /// stamped, revision-pinned tree at the gate. Any read
-    /// failure forces nothing — the registry then refuses
-    /// as it always has, fail-closed.
+    /// filing, source-urls included: those errors surface as
+    /// warnings on this one filing. The source specs are
+    /// read at the payload's pinned revision (listing and
+    /// content); the target reads current, as the filing's
+    /// own reads do. Any read failure, or a pinned revision
+    /// that does not parse, forces nothing — the registry
+    /// then refuses as it always has, fail-closed.
     fn downgrade_force(&self, payload: &SrPayload) -> bool {
         if self.downgrade_overrides.is_empty() {
             return false;
         }
         let read_specs = |project: &str, package: &str, rev: Option<RevisionSpec>| {
-            let listing = self.source_files(project, package).ok()?;
+            let listing = match &rev {
+                Some(rev) => self.source_files_at_rev(project, package, rev).ok()?,
+                None => self.source_files(project, package).ok()?,
+            };
             let mut pairs = Vec::new();
             for name in listing
                 .keys()
@@ -1114,9 +1120,13 @@ impl<'a> GeectlObsGateway<'a> {
             }
             Some(pairs)
         };
-        let source_rev = payload
-            .source_rev()
-            .and_then(|rev| RevisionSpec::parse(rev).ok());
+        let source_rev = match payload.source_rev() {
+            Some(rev) => match RevisionSpec::parse(rev) {
+                Ok(rev) => Some(rev),
+                Err(_) => return false,
+            },
+            None => None,
+        };
         let Some(source) = read_specs(
             payload.source_project(),
             payload.source_package(),
@@ -1128,37 +1138,22 @@ impl<'a> GeectlObsGateway<'a> {
         else {
             return false;
         };
-        let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
+        match crate::downgrade_guard::filing_force_authorized(
             &source,
-            Some(&target),
-            Some(payload.target_package()),
-            Some(payload.target_project()),
+            &target,
+            payload.target_package(),
+            payload.target_project(),
             &self.downgrade_overrides,
-        );
-        let version_lower = crate::downgrade_guard::authorized_version_lower(
-            &source,
-            Some(&target),
-            Some(payload.target_package()),
-            Some(payload.target_project()),
-            &self.downgrade_overrides,
-        );
-        let authorized = !judgement.allowed.is_empty() || !version_lower.is_empty();
-        if authorized && judgement.downgrades.is_empty() && judgement.unknowns.is_empty() {
-            eprintln!(
-                "filing {} to {} on a recorded downgrade decision: {}",
-                payload.target_package(),
-                payload.target_project(),
-                judgement
-                    .allowed
-                    .iter()
-                    .chain(version_lower.iter())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            );
-            true
-        } else {
-            false
+        ) {
+            Some(message) => {
+                eprintln!(
+                    "filing {} to {} on a recorded downgrade decision: {message}",
+                    payload.target_package(),
+                    payload.target_project(),
+                );
+                true
+            }
+            None => false,
         }
     }
 

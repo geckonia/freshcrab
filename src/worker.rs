@@ -6360,9 +6360,19 @@ impl<'a> Worker<'a> {
         // movement cannot misbind the stamp, which binds the
         // fix branch tree alone.
         // The base snapshot carries the same names the branch
-        // snapshot read, so a second spec's changelog,
-        // downgrade, and copyright comparisons judge too.
-        let target_names: Vec<String> = local.files.keys().cloned().collect();
+        // snapshot read, plus every spec/changes name standing
+        // on the base itself, so a renamed base spec still
+        // judges instead of reading Unknown forever.
+        let mut target_names: Vec<String> = local.files.keys().cloned().collect();
+        if let Ok(tree) = gateway.gitea_branch_tree(base_owner, repo, base_branch) {
+            for name in tree.files.keys() {
+                if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
+                    && !target_names.contains(name)
+                {
+                    target_names.push(name.clone());
+                }
+            }
+        }
         let target = self.read_gitea_changelog_snapshot(
             gateway,
             base_owner,
@@ -6499,9 +6509,21 @@ impl<'a> Worker<'a> {
             ));
         }
         // The target snapshot carries the same names the branch
-        // snapshot read, so a second spec's changelog,
-        // downgrade, and copyright comparisons judge too.
-        let target_names: Vec<String> = local.files.keys().cloned().collect();
+        // snapshot read, plus every spec/changes name standing
+        // in the target package itself, so a renamed target
+        // spec still judges instead of reading Unknown forever.
+        let mut target_names: Vec<String> = local.files.keys().cloned().collect();
+        if let Some((project, package)) = target
+            && let Ok(listing) = gateway.source_files(project, package)
+        {
+            for name in listing.keys() {
+                if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
+                    && !target_names.contains(name)
+                {
+                    target_names.push(name.clone());
+                }
+            }
+        }
         let target_snapshot = match target {
             None => None,
             Some((project, package)) => self.read_changelog_snapshot(

@@ -1465,7 +1465,9 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   target, the devel-to-Factory forward against
   `openSUSE:Factory` — so the operator records one entry per
   leg target the downgrade crosses; the package named is the
-  OBS package, not the spec `Name:`. The epoch-bump sibling
+  OBS package that leg files under (plan package at the
+  gate/changelog, SR target package in grading/filing,
+  Factory package in the forward), not the spec `Name:`. The epoch-bump sibling
   (newer epoch, older version) records the same way. A filing
   the entry authorizes runs the geectl registry forced for
   that one filing, so the filing-time version-only validator
