@@ -57,7 +57,11 @@
 //! from upstream (`geectl changelog generate`, TODO filled in),
 //! so it cannot match a generated template entry — `geectl
 //! changelog validate` over the branch snapshot is the only
-//! changelog gate. Gate verdicts are daemon-computed from the
+//! changelog gate, and that leaf judges the history
+//! insertion-only against the target snapshot: an older entry
+//! edited, re-headed or removed refuses the gate, while a
+//! defect in untouched frozen history stays scoped out. Gate
+//! verdicts are daemon-computed from the
 //! exact checked tree, never worker-attested: the daemon
 //! recomputes the source validators over the expanded listing
 //! view (service-generated files under their plain names, every
@@ -3525,6 +3529,188 @@ mod tests {
                 files: target_files,
             },
         )
+    }
+
+    /// One `.changes` entry in the insertion-only fixtures.
+    fn history_entry(header: &str, body: &str) -> String {
+        format!("{}\n{header}\n\n{body}\n", "-".repeat(67))
+    }
+
+    /// A snapshot pair for the insertion-only history cases: the
+    /// local spec carries 1.1, the target 1.0, and the two
+    /// `.changes` texts are the case under judgement.
+    fn history_pair(
+        local_changes: String,
+        target_changes: String,
+    ) -> (PackageSnapshot, PackageSnapshot) {
+        let spec = |version: &str| {
+            format!(
+                "Name:           foo\n\
+                 Version:        {version}\n\
+                 Release:        0\n\
+                 Summary:        Foo test package\n\
+                 License:        MIT\n\
+                 Source0:        foo-{version}.tar.gz\n\
+                 \n\
+                 %description\n\
+                 Foo test package.\n\
+                 \n\
+                 %changelog\n"
+            )
+        };
+        let snapshot = |version: &str, changes: String| PackageSnapshot {
+            files: BTreeMap::from([
+                ("foo.spec".to_string(), spec(version)),
+                ("foo.changes".to_string(), changes),
+            ]),
+        };
+        (
+            snapshot("1.1", local_changes),
+            snapshot("1.0", target_changes),
+        )
+    }
+
+    fn insertion_only_outcome(local_changes: String, target_changes: String) -> CheckOutcome {
+        let (local, target) = history_pair(local_changes, target_changes);
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.1",
+            "foo.spec",
+            &ExpectedRefs::default(),
+        )
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_passes_an_insertion_only_prepend() {
+        // The ordinary filing shape: one new entry over the
+        // target history, byte-identical below it.
+        let old = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.\n  * Fix the crash when opening an empty file.",
+        );
+        let older = history_entry(
+            "Mon Nov  2 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 0.9.",
+        );
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        assert_eq!(
+            insertion_only_outcome(format!("{new}\n{old}\n{older}"), format!("{old}\n{older}"),),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_refuses_an_edited_older_entry() {
+        // Insertion-only history, proven through the pinned
+        // geectl leaf: rewriting the body of an entry the target
+        // already carries refuses, even under a clean new entry.
+        let old = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.\n  * Fix the crash when opening an empty file.",
+        );
+        let edited = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.\n  * Fix a different crash entirely.",
+        );
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        match insertion_only_outcome(format!("{new}\n{edited}"), old) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("changes-file-format"),
+                    "fail names the format rule: {reason}"
+                );
+                assert!(
+                    reason.contains("never alter a previous entry"),
+                    "fail names the insertion-only rule: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the edited older entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_refuses_a_reheaded_older_entry() {
+        // The same body under a new header is a rewritten entry,
+        // not a surviving one.
+        let body = "- Update to 1.0.\n  * Fix the crash when opening an empty file.";
+        let old = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            body,
+        );
+        let reheaded = history_entry(
+            "Sat Dec  5 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            body,
+        );
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        match insertion_only_outcome(format!("{new}\n{reheaded}"), old) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("never alter a previous entry"),
+                    "fail names the insertion-only rule: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the re-headed older entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_refuses_a_removed_older_entry() {
+        // Dropping a middle entry under a clean new entry (the
+        // tail survives byte-identical), and shrinking the file
+        // outright, both refuse.
+        let old = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.\n  * Fix the crash when opening an empty file.",
+        );
+        let older = history_entry(
+            "Mon Nov  2 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 0.9.",
+        );
+        let tail = history_entry(
+            "Mon Oct  5 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 0.8.",
+        );
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        match insertion_only_outcome(
+            format!("{new}\n{old}\n{tail}"),
+            format!("{old}\n{older}\n{tail}"),
+        ) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("an older entry was removed"),
+                    "fail names the removal: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the removed older entry, got {other:?}"),
+        }
+        match insertion_only_outcome(new, format!("{old}\n{older}")) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("entries removed vs the target"),
+                    "fail names the entry-count shrink: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the shrunken history, got {other:?}"),
+        }
     }
 
     #[test]

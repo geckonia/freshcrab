@@ -1042,7 +1042,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   generated template entry, but the executor generates the real
   entry from upstream (`geectl changelog generate`, TODO filled
   in), so the two can never match — `geectl changelog validate`
-  is the only changelog gate. Gate verdicts are daemon-computed
+  is the only changelog gate, and it judges the `.changes`
+  history insertion-only against the target snapshot: an older
+  entry edited, re-headed or removed refuses the gate, while a
+  defect in untouched frozen history stays scoped out. Gate
+  verdicts are daemon-computed
   from the exact checked tree, never worker-attested: the worker
   completion is a claim, not evidence. The daemon recomputes the
   source validators and changelog validation through geectl typed
