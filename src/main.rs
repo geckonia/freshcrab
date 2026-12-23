@@ -114,7 +114,7 @@ type RecordTokensArgs = (String, String, String, String, u64, u64, u64, u64);
 /// json), carried from detection — before the hygiene branch
 /// moves `cli.command` — to the forward-check arm below, after
 /// the config path resolves.
-type ForwardCheckArgs = (String, Option<String>, bool);
+type ForwardCheckArgs = (String, Option<String>, bool, String, bool);
 
 /// The `gate-stamp-identity` subcommand args (project, package,
 /// tree, gitea owner, gitea repo, gitea branch, instance),
@@ -844,30 +844,33 @@ fn main() -> ExitCode {
         {
             return code;
         }
-        if let Some(code) = refuse_unused_flag(
-            &matches,
-            "config",
-            "forward-check",
-            "forward-check reads no freshcrab config",
-        )
-        .or_else(|| refuse_scope_flags(&matches, "forward-check", "the check answers one package"))
-        .or_else(|| {
-            refuse_unused_flags(
-                &matches,
-                "forward-check",
-                &[
-                    ("queue", "the check reads no queue store"),
-                    ("review_ruleset", "the check reads no ruleset"),
-                    ("review_decide", "the check records no human decision"),
-                    ("dry_run", "the check is read-only"),
-                    ("testing", "the check files nothing"),
-                    ("no_testing", "the check files nothing"),
-                ],
+        if let Some(code) =
+            refuse_scope_flags(&matches, "forward-check", "the check answers one package").or_else(
+                || {
+                    refuse_unused_flags(
+                        &matches,
+                        "forward-check",
+                        &[
+                            ("queue", "the check reads no queue store"),
+                            ("review_ruleset", "the check reads no ruleset"),
+                            ("review_decide", "the check records no human decision"),
+                            ("dry_run", "the check is read-only"),
+                            ("testing", "the check files nothing"),
+                            ("no_testing", "the check files nothing"),
+                        ],
+                    )
+                },
             )
-        }) {
+        {
             return code;
         }
-        forward_check_args = Some((package.clone(), instance.clone(), *json));
+        forward_check_args = Some((
+            package.clone(),
+            instance.clone(),
+            *json,
+            cli.config.clone(),
+            matches.value_source("config") == Some(clap::parser::ValueSource::CommandLine),
+        ));
     }
     // The gate-stamp-identity leaf is detected the same way: live
     // and read-only, it reads no freshcrab config, no queue
@@ -1489,14 +1492,16 @@ fn main() -> ExitCode {
         };
     }
 
-    if let Some((package, instance, json)) = forward_check_args {
+    if let Some((package, instance, json, config_path, config_explicit)) = forward_check_args {
         // The forward check is live and read-only: it reads the
         // forges and prints the verdicts, touching no state — so it
-        // runs here, before the config load. It reads no freshcrab
-        // config, no queue store, and no ruleset. The kill switch
-        // never blocks it: the switch pauses queueing and filing,
-        // and the check does neither.
-        return run_forward_check_cli(package, instance, json);
+        // runs here, before the daemon config load. It reads the
+        // config only for the recorded downgrade overrides, so
+        // the diagnostic agrees with the daemon's forward
+        // evaluation; no queue store, no ruleset. The kill
+        // switch never blocks it: the switch pauses queueing
+        // and filing, and the check does neither.
+        return run_forward_check_cli(package, instance, json, &config_path, config_explicit);
     }
 
     if let Some(args) = gate_stamp_identity_args {
@@ -2879,7 +2884,13 @@ fn resolve_instance_obs_client<'a>(
     }
 }
 
-fn run_forward_check_cli(package: String, instance: Option<String>, json: bool) -> ExitCode {
+fn run_forward_check_cli(
+    package: String,
+    instance: Option<String>,
+    json: bool,
+    config_path: &str,
+    config_explicit: bool,
+) -> ExitCode {
     if !valid_obs_name(&package) {
         eprintln!("invalid package {package:?}: expected a valid OBS package name");
         return ExitCode::from(2);
@@ -2913,7 +2924,34 @@ fn run_forward_check_cli(package: String, instance: Option<String>, json: bool) 
     // the Gitea arm fails closed.
     let gitea = maintenance_client_for_scan(&scan, &geectl_http);
     let gateway = forward_check_gateway(&obs, gitea.as_ref());
-    let report = freshcrab::forward_check::check_forward(&gateway, &package, &label);
+    // The recorded intentional-downgrade decisions, when a
+    // config stands at the named path: the check judges the
+    // same forward the daemon would. No config at the default
+    // path means no override; an explicitly named config that
+    // does not exist, or a config that fails to load, fails
+    // the check instead of silently judging without its
+    // decisions.
+    if config_explicit && !std::path::Path::new(config_path).exists() {
+        eprintln!("config {config_path} does not exist");
+        return ExitCode::from(1);
+    }
+    let downgrade_overrides = if std::path::Path::new(config_path).exists() {
+        match load_config(config_path) {
+            Ok(config) => config.downgrade_overrides,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let report = freshcrab::forward_check::check_forward_with_overrides(
+        &gateway,
+        &package,
+        &label,
+        &downgrade_overrides,
+    );
     if json {
         println!("{}", report.to_json());
     } else {

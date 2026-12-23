@@ -3112,6 +3112,10 @@ pub enum GraderBudget {
     /// artifact name / uncovered soname removal then fails
     /// that leg.
     package_overrides: &'a [PackageOverride],
+    /// The operator's recorded intentional-downgrade
+    /// decisions from config, for the daemon gate's EVR
+    /// downgrade leg. Empty authorizes nothing.
+    downgrade_overrides: &'a [crate::config::DowngradeOverride],
 }
 
 impl<'a> Worker<'a> {
@@ -3149,6 +3153,7 @@ impl<'a> Worker<'a> {
             grader_spends: std::cell::RefCell::new(Vec::new()),
             grader_budget: std::cell::RefCell::new(GraderBudget::Unchecked),
             package_overrides: &[],
+            downgrade_overrides: &[],
         }
     }
 
@@ -3182,6 +3187,15 @@ impl<'a> Worker<'a> {
     /// list; a worker without it pre-approves no cycle.
     pub fn with_build_cycle_allowlist(mut self, allowlist: Vec<Vec<String>>) -> Self {
         self.build_cycle_allowlist = allowlist;
+    /// Attach the operator's recorded intentional-downgrade
+    /// decisions: a builder, so the existing `Worker::new`
+    /// call sites don't change. Without it no downgrade is
+    /// authorized.
+    pub fn with_downgrade_overrides(
+        mut self,
+        overrides: &'a [crate::config::DowngradeOverride],
+    ) -> Self {
+        self.downgrade_overrides = overrides;
         self
     }
 
@@ -5199,6 +5213,7 @@ impl<'a> Worker<'a> {
                     local: local_snapshot.as_ref(),
                     target: target_snapshot.as_ref(),
                     target_project: gate_target_project.as_deref(),
+                    package: Some(&plan.package),
                     changelog: changelog.clone(),
                     build: build.clone(),
                     spec_cleaner: spec_cleaner.clone(),
@@ -5216,6 +5231,7 @@ impl<'a> Worker<'a> {
                     sibling_packages: &sibling_packages,
                     source_binaries_allow,
                     soname_abi: soname_abi.clone(),
+                    downgrade_overrides: self.downgrade_overrides,
                 },
                 adversarial,
                 &spec_notices,
@@ -5969,11 +5985,58 @@ impl<'a> Worker<'a> {
     /// `validate_changelog_snapshots`. The branch entry is the
     /// generated entry, judged on its own by the validator — no
     /// plan-entry match is asked for.
+    #[cfg(test)]
     fn changelog_validate_options() -> ValidateOptions<'static> {
+        Self::changelog_validate_options_allowing(false)
+    }
+
+    /// The changelog options with the downgrade rule allowed:
+    /// only when the operator's recorded override authorizes
+    /// exactly the downgrade these snapshots carry (see
+    /// `downgrade_authorized`), so the changelog leg does not
+    /// refuse a second time what the source leg let through
+    /// on the recorded decision.
+    fn changelog_validate_options_allowing(downgrade_allowed: bool) -> ValidateOptions<'static> {
         ValidateOptions {
             expected_author: Some(CHANGELOG_AUTHOR),
+            downgrade_allowed,
             ..Default::default()
         }
+    }
+
+    /// Whether a recorded override authorizes every proven
+    /// downgrade between these snapshots against
+    /// `target_project`: the shared guard's verdict, so the
+    /// changelog leg and the source leg cannot diverge.
+    fn downgrade_authorized(
+        &self,
+        package: &str,
+        local: &PackageSnapshot,
+        target: Option<&PackageSnapshot>,
+        target_project: Option<&str>,
+    ) -> bool {
+        if self.downgrade_overrides.is_empty() {
+            return false;
+        }
+        let local_pairs = crate::gates::snapshot_pairs(local);
+        let target_pairs = target.map(crate::gates::snapshot_pairs);
+        let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
+            &local_pairs,
+            target_pairs.as_deref(),
+            Some(package),
+            target_project,
+            self.downgrade_overrides,
+        );
+        let version_lower = crate::downgrade_guard::authorized_version_lower(
+            &local_pairs,
+            target_pairs.as_deref(),
+            Some(package),
+            target_project,
+            self.downgrade_overrides,
+        );
+        (!judgement.allowed.is_empty() || !version_lower.is_empty())
+            && judgement.downgrades.is_empty()
+            && judgement.unknowns.is_empty()
     }
 
     /// The CVEs the plan's submission claims to fix, as the
@@ -6101,10 +6164,16 @@ impl<'a> Worker<'a> {
             bugs: None,
         };
         let spec_name = format!("{}.spec", plan.package);
+        let release_project = maintenance_release_project(&plan.target);
         let outcome = validate_changelog_snapshots(
             &local,
             target.as_ref(),
-            &Self::changelog_validate_options(),
+            &Self::changelog_validate_options_allowing(self.downgrade_authorized(
+                &plan.package,
+                &local,
+                target.as_ref(),
+                release_project.as_deref(),
+            )),
             Self::planned_spec_version(plan),
             &spec_name,
             &expected,
@@ -6240,7 +6309,12 @@ impl<'a> Worker<'a> {
             validate_changelog_snapshots(
                 &local,
                 target_snapshot.as_ref(),
-                &Self::changelog_validate_options(),
+                &Self::changelog_validate_options_allowing(self.downgrade_authorized(
+                    &plan.package,
+                    &local,
+                    target_snapshot.as_ref(),
+                    target.map(|(project, _)| project),
+                )),
                 Self::planned_spec_version(plan),
                 &spec_name,
                 &expected,
