@@ -35,8 +35,8 @@ use freshcrab::queue::{day_key, now_unix};
 use freshcrab::review_queue::{format_cap, format_cap_with};
 use freshcrab::status::{
     credential_sources, dispatch_orphan_entries, escalated_entries, escalated_records,
-    format_micros, held_filings, in_progress_entries, in_progress_records, orphaned_records,
-    parked_records,
+    format_micros, held_filings, in_progress_entries, in_progress_records, lock_staleness_label,
+    orphaned_records, parked_records,
 };
 use freshcrab_api::{
     ConfigViewDto, EfficiencyMetricsDto, EntryViewDto, PollCounters, PollLatestOutcome, PollState,
@@ -1122,23 +1122,31 @@ fn render_in_progress_at(snapshot: &QueueSnapshot, now: u64) -> String {
     out.push_str("<ul>\n");
     for (entry, lock) in entries {
         let step = lock.step.as_deref().unwrap_or("no step yet");
+        let staleness = lock_staleness_label(lock, now)
+            .map(|label| format!(" &mdash; {}", escape_html(&label)))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> in progress &mdash; {} &mdash; {}{}</li>\n",
+            "<li><a href=\"{}\">{}</a> in progress &mdash; {} &mdash; {}{}{}</li>\n",
             escape_html(&item_href_updater(entry)),
             escape_html(&entry.package),
             escape_html(&lock.locked_by),
             escape_html(step),
             builds::running(entry, now),
+            staleness,
         ));
     }
     for (record, lock) in records {
         let step = lock.step.as_deref().unwrap_or("no step yet");
+        let staleness = lock_staleness_label(lock, now)
+            .map(|label| format!(" &mdash; {}", escape_html(&label)))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> in progress &mdash; {} &mdash; {}</li>\n",
+            "<li><a href=\"{}\">{}</a> in progress &mdash; {} &mdash; {}{}</li>\n",
             escape_html(&item_href_reviewer(record)),
             escape_html(&record.location()),
             escape_html(&lock.locked_by),
             escape_html(step),
+            staleness,
         ));
     }
     for (entry, intent) in orphans {
