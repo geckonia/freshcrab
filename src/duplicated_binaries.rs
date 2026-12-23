@@ -14,7 +14,12 @@
 //! an incomplete candidate set (a judged cell that did not
 //! succeed, an unparsable RPM file name), a published row with
 //! no source attribution, or no candidate binaries at all. A
-//! duplicate proven on partial evidence still fails — partial
+//! malformed name or arch spelling (empty, whitespace or
+//! control characters; a source arch on a candidate binary)
+//! is unattributed evidence where it touches a candidate
+//! name, never a non-matching or foreign spelling that
+//! proves green. A duplicate proven on partial evidence
+//! still fails — partial
 //! evidence can prove red, it just cannot prove green.
 //!
 //! Scope stated plainly: the listing is the target project's
@@ -77,6 +82,63 @@ pub enum RepoListing {
     Unread,
 }
 
+/// Whether a binary name is malformed evidence: empty, or
+/// carrying whitespace or a control character. No RPM name
+/// or arch carries either, so a spelling that does cannot
+/// be matched or excluded by exact comparison. Both gate
+/// judges share this one validation: malformed identity
+/// reads Unknown where it touches the candidate, never as
+/// a non-matching or foreign spelling that proves green.
+pub(crate) fn malformed_name(name: &str) -> bool {
+    name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Whether a binary name is malformed evidence: a
+/// [`malformed_name`], or carrying a character outside the
+/// RPM name charset (alphanumerics and `-._+~`). A spelling
+/// like `f/oo` is not a different package name; it is
+/// malformed evidence collapsing to `foo`.
+pub(crate) fn malformed_binary_name(name: &str) -> bool {
+    malformed_name(name)
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._+~".contains(c))
+}
+
+/// Whether an arch spelling is malformed evidence: empty,
+/// or carrying a character outside the arch charset
+/// (lowercase alphanumerics and `_`). A case or
+/// punctuation variant of a real arch (`X86_64`, `x86-64`)
+/// is malformed evidence, not a foreign arch. A
+/// well-formed foreign or source arch is not malformed;
+/// it is judged by the arch rules of each leg.
+pub(crate) fn malformed_arch(arch: &str) -> bool {
+    arch.is_empty()
+        || !arch
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Whether an arch spelling cannot name a binary at all:
+/// malformed, or a source arch (`src`/`nosrc`). Where a
+/// binary arch is required - a candidate binary, a judged
+/// cell - this reads Unknown.
+pub(crate) fn malformed_binary_arch(arch: &str) -> bool {
+    malformed_arch(arch) || matches!(arch, "src" | "nosrc")
+}
+
+/// A name with every character outside the RPM name
+/// charset removed: the name a malformed spelling
+/// collapses to. A malformed row or survivor name
+/// collapsing to a candidate name touches that candidate;
+/// one collapsing to nothing cannot be ruled unrelated
+/// where the listing is scoped to the candidate names.
+pub(crate) fn normalized_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-._+~".contains(*c))
+        .collect()
+}
+
 /// Parse one RPM file name (`libfoo1-1.2-3.x86_64.rpm`) into its
 /// binary name and arch. Version and release are the last two
 /// hyphen segments (neither carries a hyphen in RPM), the arch
@@ -98,7 +160,7 @@ pub fn parse_rpm_file_name(file_name: &str) -> Option<CandidateBinary> {
     }
     let stem = file_name.strip_suffix(".rpm")?;
     let (name_version_release, arch) = stem.rsplit_once('.')?;
-    if arch.is_empty() || arch == "src" || arch == "nosrc" {
+    if malformed_binary_arch(arch) {
         return None;
     }
     let (name_version, release) = name_version_release.rsplit_once('-')?;
@@ -164,7 +226,7 @@ fn source_base(source: &str) -> &str {
 /// reads Unknown unless a separate well-formed row proves the
 /// duplicate.
 fn well_formed_source(source: &str) -> bool {
-    if source.is_empty() || source.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if malformed_name(source) {
         return false;
     }
     match source.split_once(':') {
@@ -196,19 +258,16 @@ pub fn duplicated_binaries_outcome(
             reason: "candidate build produced no binaries to judge for duplicates".to_string(),
         };
     }
-    // A candidate binary with a malformed name or arch
-    // (empty, whitespace or control characters) cannot be
+    // A candidate binary with a malformed name, or an arch
+    // that cannot name a binary (empty, whitespace or
+    // control characters, or a source arch), cannot be
     // judged colliding or not, however it was constructed:
     // Unknown, never a non-colliding Pass.
-    if candidate.binaries.iter().any(|binary| {
-        binary.name.is_empty()
-            || binary.arch.is_empty()
-            || binary
-                .name
-                .chars()
-                .chain(binary.arch.chars())
-                .any(|c| c.is_whitespace() || c.is_control())
-    }) {
+    if candidate
+        .binaries
+        .iter()
+        .any(|binary| malformed_binary_name(&binary.name) || malformed_binary_arch(&binary.arch))
+    {
         return CheckOutcome::Unknown {
             reason: "candidate binary set carries a malformed binary name or arch".to_string(),
         };
@@ -226,21 +285,30 @@ pub fn duplicated_binaries_outcome(
     let mut unattributed = false;
     for binary in &candidate.binaries {
         for row in rows {
+            // A row whose name is a malformed spelling
+            // collapsing to the candidate name, or to no
+            // name at all in a listing scoped to the
+            // candidate names, is unattributed evidence:
+            // exact comparison cannot rule it non-colliding,
+            // and its arch field establishes no exclusion
+            // either. A malformed spelling of a name the
+            // candidate does not produce is out of scope.
+            if malformed_binary_name(&row.name) {
+                let normalized = normalized_name(&row.name);
+                if normalized.is_empty() || normalized == binary.name {
+                    unattributed = true;
+                }
+                continue;
+            }
             // Source rows are not installable binaries and never
-            // collide; a row with no arch, or a malformed
-            // (whitespace/control-bearing) arch, cannot be
+            // collide; a row with a malformed arch cannot be
             // judged colliding or not, so it is unattributed
             // evidence, never a foreign arch that cannot
             // collide.
             if row.name != binary.name || row.arch == "src" || row.arch == "nosrc" {
                 continue;
             }
-            if row.arch.is_empty()
-                || row
-                    .arch
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
-            {
+            if malformed_arch(&row.arch) {
                 unattributed = true;
                 continue;
             }
@@ -499,6 +567,110 @@ mod tests {
             let listing = RepoListing::Complete(vec![bad]);
             assert!(matches!(
                 duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+                CheckOutcome::Unknown { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_row_name_and_candidate_source_arch_are_unknown() {
+        let cand = candidate(&[("foo", "x86_64")], true);
+        // A published row whose name is a malformed spelling
+        // of the candidate name (padded, split, control
+        // bearing) or carries no name at all is unattributed
+        // evidence in a listing scoped to the candidate
+        // names: Unknown, never a non-matching Pass. The
+        // arch field does not rescue it - a foreign or
+        // source arch beside a malformed name establishes
+        // no exclusion either.
+        for bad_name in ["foo ", " foo", "f oo", "foo\u{1}", "", "   "] {
+            for arch in ["x86_64", "aarch64", "src"] {
+                let listing = RepoListing::Complete(vec![row(bad_name, arch, Some("other"))]);
+                assert!(
+                    matches!(
+                        duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+                        CheckOutcome::Unknown { .. }
+                    ),
+                    "{bad_name:?} {arch}"
+                );
+            }
+        }
+        // A malformed spelling of a name the candidate does
+        // not produce is outside the judged scope.
+        let listing = RepoListing::Complete(vec![row("bar ", " x86_64", Some("other"))]);
+        assert_eq!(
+            duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+            CheckOutcome::Pass
+        );
+        // A candidate binary on a source arch is not a
+        // binary: the set cannot prove green, beside a
+        // foreign row or an empty listing alike.
+        for arch in ["src", "nosrc"] {
+            let cand = candidate(&[("foo", arch)], true);
+            for listing in [
+                RepoListing::Complete(vec![row("foo", "x86_64", Some("other"))]),
+                RepoListing::Complete(vec![]),
+            ] {
+                assert!(
+                    matches!(
+                        duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+                        CheckOutcome::Unknown { .. }
+                    ),
+                    "{arch}"
+                );
+            }
+        }
+        // Arch spellings outside the arch charset and
+        // binary names outside the RPM name charset are
+        // malformed identity, not foreign spellings: a
+        // case or punctuation variant of the candidate
+        // arch or name cannot prove non-collision.
+        for arch in ["X86_64", "x86-64", "SRC"] {
+            let cand = candidate(&[("foo", arch)], true);
+            assert!(
+                matches!(
+                    duplicated_binaries_outcome(
+                        &own(),
+                        Some(&cand),
+                        &RepoListing::Complete(vec![])
+                    ),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{arch}"
+            );
+            let listing = RepoListing::Complete(vec![row("foo", arch, Some("other"))]);
+            assert!(
+                matches!(
+                    duplicated_binaries_outcome(
+                        &own(),
+                        Some(&candidate(&[("foo", "x86_64")], true)),
+                        &listing
+                    ),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "row {arch}"
+            );
+        }
+        let cand = candidate(&[("foo/bar", "x86_64")], true);
+        assert!(matches!(
+            duplicated_binaries_outcome(&own(), Some(&cand), &RepoListing::Complete(vec![])),
+            CheckOutcome::Unknown { .. }
+        ));
+        let listing = RepoListing::Complete(vec![row("f/oo", "x86_64", Some("other"))]);
+        assert!(matches!(
+            duplicated_binaries_outcome(
+                &own(),
+                Some(&candidate(&[("foo", "x86_64")], true)),
+                &listing
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Control characters in a candidate name or arch
+        // are malformed identity, like whitespace.
+        for (name, arch) in [("foo\u{1}", "x86_64"), ("foo", "x86_64\u{1}")] {
+            let cand = candidate(&[(name, arch)], true);
+            assert!(matches!(
+                duplicated_binaries_outcome(&own(), Some(&cand), &RepoListing::Complete(vec![])),
                 CheckOutcome::Unknown { .. }
             ));
         }

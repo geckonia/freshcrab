@@ -63,11 +63,19 @@
 //!   or a candidate arch outside the cell, `noarch` and the
 //!   cell's compat arches (`i586` in an `x86_64` cell) is
 //!   Unknown, never a guessed verdict. A provider or
-//!   survivor on a foreign arch is not installable in the
-//!   cell: it satisfies no requirement, its own broken
-//!   requirement is not this cell's, and its files clash
-//!   with nothing here. Target binaries
-//!   are the whole repository - multilib arches and
+//!   survivor on a well-formed foreign or source arch is
+//!   not installable in the cell: it satisfies no
+//!   requirement, its own broken requirement is not this
+//!   cell's, and its files clash with nothing here. A
+//!   malformed name, arch or EVR is not a foreign spelling:
+//!   a malformed provider satisfies nothing, and a
+//!   malformed survivor or replaced binary touching the
+//!   candidate replacement - by name, by a requirement on
+//!   a replaced capability, or by a file path the
+//!   candidate owns - reads Unknown, never a dropped
+//!   Pass. A malformed target binary touching nothing
+//!   stays lenient. Target binaries are the whole
+//!   repository - multilib arches and
 //!   duplicate versions coexist, parenthesised
 //!   capabilities (`pkgconfig(foo)`) are ordinary, and an
 //!   unparsable target capability only poisons the cell
@@ -85,7 +93,10 @@
 //! `DaemonGateEvidence::installcheck`), never an attested
 //! or defaulted Pass.
 
-use crate::duplicated_binaries::compat_host;
+use crate::duplicated_binaries::{
+    compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, malformed_name,
+    normalized_name,
+};
 use crate::gates::CheckOutcome;
 use crate::version::compare_evr;
 use std::cmp::Ordering;
@@ -130,7 +141,7 @@ impl Capability {
         }
         let mut parts = text.split_whitespace();
         let name = parts.next()?;
-        if name.is_empty()
+        if malformed_name(name)
             || name.contains(['<', '>', '=', '!', '&', '|'])
             || !balanced_parens(name)
             || matches!(
@@ -414,6 +425,16 @@ fn parse_caps_lenient(
     caps
 }
 
+/// Whether a binary carries a malformed identity: a
+/// malformed name or arch under the shared validation, or
+/// an EVR the judge cannot order. A candidate binary with
+/// a malformed identity is Unknown; a target binary with
+/// one satisfies nothing, and reads Unknown where it
+/// touches the candidate replacement.
+fn malformed_identity(pkg: &BinaryPackage) -> bool {
+    malformed_binary_name(&pkg.name) || malformed_arch(&pkg.arch) || !valid_evr(&pkg.evr)
+}
+
 fn parse_pkg(pkg: &BinaryPackage) -> Result<Parsed<'_>, String> {
     parse_pkg_inner(pkg, true)
 }
@@ -428,12 +449,7 @@ fn parse_pkg_lenient(pkg: &BinaryPackage) -> Result<Parsed<'_>, String> {
 }
 
 fn parse_pkg_inner(pkg: &BinaryPackage, strict: bool) -> Result<Parsed<'_>, String> {
-    if pkg.name.is_empty()
-        || pkg.name.chars().any(|c| c.is_whitespace())
-        || pkg.arch.is_empty()
-        || pkg.arch.chars().any(|c| c.is_whitespace())
-        || !valid_evr(&pkg.evr)
-    {
+    if malformed_identity(pkg) {
         if strict {
             return Err(format!(
                 "binary {:?} carries a malformed name, arch or EVR",
@@ -503,6 +519,29 @@ fn valid_path(path: &str) -> bool {
         && !path.ends_with('/')
         && !path.split('/').any(|part| part == ".." || part == ".")
         && !path.contains("//")
+        && !path.chars().any(|c| c.is_control())
+}
+
+/// The path a file spelling lexically names: empty, `.`
+/// and control-bearing segments collapse, `..` pops one
+/// segment, and a relative spelling names the same path
+/// from the root. A survivor path whose spelling differs
+/// from the candidate path it lexically names is
+/// malformed evidence touching the candidate, never a
+/// non-matching path that proves no clash.
+fn normalized_path(path: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.split('/') {
+        let part: String = part.chars().filter(|c| !c.is_control()).collect();
+        match part.as_str() {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }
 
 /// Name-indexed provides over a package set: capability
@@ -517,6 +556,13 @@ type ProvideIndex<'a> = BTreeMap<String, Vec<(&'a Parsed<'a>, Capability)>>;
 fn provide_index<'a>(pkgs: &[&'a Parsed<'a>]) -> ProvideIndex<'a> {
     let mut index: ProvideIndex<'a> = BTreeMap::new();
     for parsed in pkgs {
+        // Malformed identity evidence satisfies nothing:
+        // no recorded provide, self-provide or owned file
+        // path of a malformed binary resolves a
+        // requirement.
+        if malformed_identity(parsed.pkg) {
+            continue;
+        }
         for cap in &parsed.provides {
             index
                 .entry(cap.name.clone())
@@ -612,13 +658,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             "target repository set is empty, so the merged repo was not read".to_string(),
         );
     }
-    if cell.arch.is_empty()
-        || cell
-            .arch
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        || matches!(cell.arch.as_str(), "src" | "nosrc")
-    {
+    if malformed_binary_arch(&cell.arch) {
         return CellVerdict::Unknown(format!(
             "cell arch {:?} is not a binary architecture",
             cell.arch
@@ -706,11 +746,19 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         for text in &surv.unparsable {
             // Substring, fail-closed: a rich dependency
             // naming the dropped soname anywhere in its
-            // boolean shape touches the replacement.
-            let touched = replaced_names
+            // boolean shape touches the replacement, and
+            // so does a whitespace/control spelling of the
+            // name.
+            let normalized_text = normalized_name(text);
+            let normalized_touch = |name: &str| {
+                let normalized = normalized_name(name);
+                !normalized.is_empty() && normalized_text.contains(&normalized)
+            };
+            let touched = replaced_names.iter().any(|name| {
+                (!name.is_empty() && text.contains(name.as_str())) || normalized_touch(name)
+            }) || candidate_req_names
                 .iter()
-                .any(|name| text.contains(name.as_str()))
-                || candidate_req_names.iter().any(|name| text.contains(name));
+                .any(|name| text.contains(name) || normalized_touch(name));
             if touched {
                 return CellVerdict::Unknown(format!(
                     "{}: unparsable capability {text:?} touches the candidate replacement",
@@ -827,13 +875,76 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             }
         }
     }
-    if problems.is_empty() {
-        CellVerdict::Pass
-    } else {
+    if !problems.is_empty() {
         problems.sort();
         problems.dedup();
-        CellVerdict::Fail(problems)
+        return CellVerdict::Fail(problems);
     }
+    // Malformed identity evidence touching the candidate
+    // replacement cannot be judged, and a proven failure
+    // above already dominates it: a replaced binary whose
+    // name, arch or EVR is malformed (what the replacement
+    // removes cannot be read whole), a malformed survivor
+    // whose name collapses to a candidate, replaced or
+    // obsoleted name, whose recorded requirements name a
+    // replaced capability, or whose files own a candidate
+    // path, and any survivor file path spelled so it only
+    // lexically names a candidate path. A malformed
+    // survivor touching none of these stays lenient.
+    if replaced_pkgs.iter().any(|pkg| malformed_identity(pkg.pkg)) {
+        return CellVerdict::Unknown(
+            "a replaced target binary carries a malformed name, arch or EVR, so what the replacement removes cannot be read whole"
+                .to_string(),
+        );
+    }
+    let touch_names: BTreeSet<&str> = candidate
+        .iter()
+        .map(|cand| cand.pkg.name.as_str())
+        .chain(replaced_pkgs.iter().map(|pkg| pkg.pkg.name.as_str()))
+        .chain(
+            candidate
+                .iter()
+                .flat_map(|cand| cand.obsoletes.iter().map(|cap| cap.name.as_str())),
+        )
+        .collect();
+    let replaced_normalized: BTreeSet<String> = replaced_names
+        .iter()
+        .map(|name| normalized_name(name))
+        .filter(|name| !name.is_empty())
+        .collect();
+    for surv in &survivors {
+        let malformed_path_touch = surv.pkg.files.iter().any(|file| {
+            let normalized = normalized_path(&file.path);
+            normalized != file.path && candidate_paths.contains(normalized.as_str())
+        });
+        if malformed_path_touch {
+            return CellVerdict::Unknown(format!(
+                "{:?}: a survivor file path is spelled so it only lexically names a candidate path",
+                surv.pkg.name
+            ));
+        }
+        if !malformed_identity(surv.pkg) {
+            continue;
+        }
+        let name_touch = touch_names.contains(normalized_name(&surv.pkg.name).as_str());
+        let requirement_touch = surv.pkg.requires.iter().any(|text| {
+            text.split_whitespace().next().is_some_and(|token| {
+                replaced_normalized.contains(&normalized_name(token.trim_start_matches('(')))
+            })
+        });
+        let file_touch = surv
+            .pkg
+            .files
+            .iter()
+            .any(|file| candidate_paths.contains(file.path.as_str()));
+        if name_touch || requirement_touch || file_touch {
+            return CellVerdict::Unknown(format!(
+                "{:?}: malformed name, arch or EVR on a survivor touching the candidate replacement",
+                surv.pkg.name
+            ));
+        }
+    }
+    CellVerdict::Pass
 }
 
 fn provably_identical(a: &PackageFile, b: &PackageFile) -> bool {
@@ -1336,6 +1447,250 @@ mod tests {
             outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
             CheckOutcome::Pass
         );
+    }
+
+    #[test]
+    fn malformed_survivor_identity_touching_candidate_is_unknown() {
+        // A survivor whose arch is malformed (padded, empty,
+        // control bearing) rather than foreign, owning a
+        // candidate path: the clash evidence is in the
+        // snapshot and only the malformed arch hides it.
+        // Unknown, never dropped as foreign.
+        for arch in [" x86_64", "x86_64 ", "", "x86_64\u{1}"] {
+            let mut other = pkg("other", "1.0-1");
+            other.arch = arch.to_string();
+            other.files = vec![file("/usr/bin/foo")];
+            let outcome = outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), other]);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{arch:?}: {outcome:?}"
+            );
+        }
+        // A case variant of the cell arch is a malformed
+        // spelling, not a foreign arch.
+        let mut other = pkg("other", "1.0-1");
+        other.arch = "X86_64".to_string();
+        other.files = vec![file("/usr/bin/foo")];
+        assert!(matches!(
+            outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // A survivor name outside the RPM name charset
+        // collapsing to the replaced name touches it.
+        let mut slashed = pkg("f/oo", "1.0-1");
+        slashed.files = vec![file("/usr/share/other")];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![pkg("foo", "1.0-1"), slashed]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            outcome(vec![pkg("foo/bar", "2.0-1")], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // A well-formed foreign or source arch survivor is
+        // not installable in the cell: its files clash with
+        // nothing here.
+        for arch in ["aarch64", "src", "nosrc"] {
+            let mut other = pkg("other", "1.0-1");
+            other.arch = arch.to_string();
+            other.files = vec![file("/usr/bin/foo")];
+            assert_eq!(
+                outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), other]),
+                CheckOutcome::Pass,
+                "{arch}"
+            );
+        }
+        // A malformed survivor that touches nothing the
+        // candidate replaces or owns stays lenient: the
+        // whole-repository target does not poison the cell.
+        let mut other = pkg("other", "1.0-1");
+        other.arch = " x86_64".to_string();
+        assert_eq!(
+            outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Pass
+        );
+        // A survivor whose name is a malformed spelling of
+        // the replaced name, or of a name the candidate
+        // obsoletes, touches the replacement.
+        let mut padded = pkg("foo ", "1.0-1");
+        padded.files = vec![file("/usr/share/other")];
+        assert!(matches!(
+            outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), padded]),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut cand = pkg("newfoo", "2.0-1");
+        cand.obsoletes = vec!["oldfoo".to_string()];
+        let mut padded = pkg("oldfoo ", "1.0-1");
+        padded.files = vec![file("/usr/share/other")];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("oldfoo", "1.0-1"), padded]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // An empty-name survivor owning a candidate path
+        // is malformed evidence touching the candidate; an
+        // empty-name survivor touching nothing is lenient.
+        let mut nameless = pkg("", "1.0-1");
+        nameless.files = vec![file("/usr/bin/foo")];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![pkg("foo", "1.0-1"), nameless]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut nameless = pkg("", "1.0-1");
+        nameless.files = vec![file("/usr/bin/other")];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![pkg("foo", "1.0-1"), nameless]
+            ),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn malformed_identity_hides_no_broken_requirement() {
+        // A malformed-identity survivor requiring the
+        // capability the replacement drops: its requirement
+        // cannot be judged satisfied-before/after, so the
+        // cell is Unknown, never a skipped Pass.
+        let mut old_lib = pkg("libfoo1", "1.0-1");
+        old_lib.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+        let mut new_lib = pkg("libfoo2", "2.0-1");
+        new_lib.provides = vec!["libfoo.so.2()(64bit)".to_string()];
+        new_lib.obsoletes = vec!["libfoo1".to_string()];
+        for mutate in [
+            (|p: &mut BinaryPackage| p.arch = " x86_64".to_string()) as fn(&mut BinaryPackage),
+            |p: &mut BinaryPackage| p.evr = "1:2:3".to_string(),
+            |p: &mut BinaryPackage| p.name = "user ".to_string(),
+        ] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+            mutate(&mut user);
+            let outcome = outcome(vec![new_lib.clone()], vec![old_lib.clone(), user]);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{outcome:?}"
+            );
+        }
+        // A control-bearing spelling of the dropped
+        // capability in a survivor requirement touches the
+        // replacement the same way.
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["libfoo.so.1\u{1}()(64bit)".to_string()];
+        assert!(matches!(
+            outcome(vec![new_lib.clone()], vec![old_lib.clone(), user]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // The replaced binary itself carrying a malformed
+        // arch or EVR: what the replacement removes cannot
+        // be read whole, so a dependent on its capability
+        // is Unknown, never Pass.
+        for mutate in [
+            (|p: &mut BinaryPackage| p.arch = " x86_64".to_string()) as fn(&mut BinaryPackage),
+            |p: &mut BinaryPackage| p.evr = "1:2:3".to_string(),
+        ] {
+            let mut old = pkg("foo", "1.0-1");
+            old.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+            mutate(&mut old);
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+            let outcome = outcome(vec![pkg("foo", "2.0-1")], vec![old, user]);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_provider_satisfies_nothing_and_proven_fail_dominates() {
+        // A malformed-identity provider satisfies no
+        // candidate requirement, by provide or by owned
+        // file path: unresolved on trustworthy evidence
+        // fails, it does not pass on malformed evidence.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["/usr/bin/bar".to_string()];
+        let mut padded = pkg("bar ", "1.0-1");
+        padded.files = vec![file("/usr/bin/bar")];
+        assert!(matches!(
+            outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), padded]),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut bad_evr = pkg("bar", "1:2:3");
+        bad_evr.files = vec![file("/usr/bin/bar")];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), bad_evr]),
+            CheckOutcome::Fail { .. }
+        ));
+        // A proven failure in the cell dominates the
+        // malformed-survivor Unknown.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["libgone.so.2()(64bit)".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.arch = " x86_64".to_string();
+        other.files = vec![file("/usr/bin/foo")];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Fail { .. }
+        ));
+        // Candidate identity and capability names carrying
+        // control characters are malformed, like
+        // whitespace.
+        assert!(matches!(
+            outcome(vec![pkg("foo\u{1}", "2.0-1")], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["bar\u{1}".to_string()];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![file("/usr/bin/foo\u{1}")];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_replaced_path_touches_no_unparsable_survivor() {
+        let mut old = pkg("foo", "1.0-1");
+        old.files = vec![file("")];
+        let mut other = pkg("other", "1.0-1");
+        other.requires = vec!["(liba or libb)".to_string()];
+        assert_eq!(
+            outcome(vec![pkg("foo", "2.0-1")], vec![old, other]),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn malformed_survivor_path_spelling_hides_no_clash() {
+        // A survivor file path spelled so it only
+        // lexically names the candidate path is malformed
+        // evidence touching the candidate: Unknown, never
+        // a non-matching Pass.
+        for path in [
+            "/usr/bin//foo",
+            "/usr/lib/../bin/foo",
+            "/usr/bin/./foo",
+            "/usr/bin/foo\u{1}",
+        ] {
+            let mut other = pkg("other", "1.0-1");
+            other.files = vec![file(path)];
+            let outcome = outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), other]);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{path:?}: {outcome:?}"
+            );
+        }
     }
 
     #[test]
