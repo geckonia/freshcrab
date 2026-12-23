@@ -2716,25 +2716,75 @@ fn lock_progress_text(lock: &ItemLock) -> String {
     format!("{step}, {refs}")
 }
 
+/// A lock age as `45m` / `3h` / `2d`, the dashboard's
+/// duration shape.
+fn lock_age_text(secs: u64) -> String {
+    if secs >= 86_400 {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{}h", secs / 3_600)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// The stale/reclaimable label for a lock, with ages: a
+/// reclaimable lock (held past the reclaim bound with no
+/// progress) names both ages, a merely stale one (no progress
+/// past the worker limit) names the progress age, and a live
+/// lock carries no label. Shared by the status view and the
+/// dashboard so the two surfaces cannot drift.
+pub fn lock_staleness_label(lock: &ItemLock, now: u64) -> Option<String> {
+    let progress_age = now.saturating_sub(lock.last_progress_at.parse::<u64>().unwrap_or(0));
+    if lock.reclaimable(now) {
+        let held_age = now.saturating_sub(lock.locked_at.parse::<u64>().unwrap_or(0));
+        Some(format!(
+            "reclaimable lock (held {}, no progress for {})",
+            lock_age_text(held_age),
+            lock_age_text(progress_age)
+        ))
+    } else if lock.is_stale(now) {
+        Some(format!(
+            "stale lock (no progress for {})",
+            lock_age_text(progress_age)
+        ))
+    } else {
+        None
+    }
+}
+
+/// The staleness label as a row suffix: ` — <label>` when the
+/// lock is stale or reclaimable, empty while it is live.
+fn lock_staleness_suffix(lock: &ItemLock, now: u64) -> String {
+    match lock_staleness_label(lock, now) {
+        Some(label) => format!(" \u{2014} {label}"),
+        None => String::new(),
+    }
+}
+
 /// One in-progress updater entry, one line: the package, the lock
 /// holder, and the lock's step and refs.
-fn in_progress_entry_row(entry: &QueueEntry, lock: &ItemLock) -> String {
+fn in_progress_entry_row(entry: &QueueEntry, lock: &ItemLock, now: u64) -> String {
     format!(
-        "{} in progress \u{2014} held by {} \u{2014} {}",
+        "{} in progress \u{2014} held by {} \u{2014} {}{}",
         strip_newlines(&entry.package),
         strip_newlines(&lock.locked_by),
-        lock_progress_text(lock)
+        lock_progress_text(lock),
+        lock_staleness_suffix(lock, now)
     )
 }
 
 /// One in-progress review record, one line: the record's
 /// location, the lock holder, and the lock's step and refs.
-fn in_progress_record_row(record: &ReviewRecord, lock: &ItemLock) -> String {
+fn in_progress_record_row(record: &ReviewRecord, lock: &ItemLock, now: u64) -> String {
     format!(
-        "{} in progress \u{2014} held by {} \u{2014} {}",
+        "{} in progress \u{2014} held by {} \u{2014} {}{}",
         strip_newlines(&record.location()),
         strip_newlines(&lock.locked_by),
-        lock_progress_text(lock)
+        lock_progress_text(lock),
+        lock_staleness_suffix(lock, now)
     )
 }
 
@@ -2758,17 +2808,18 @@ fn in_progress_section(data: &StatusData, packages: Option<&[String]>) -> String
         return data.store_warning("in progress");
     };
     let filter = package_filter(packages);
+    let now = crate::queue::now_unix();
     let mut rows: Vec<String> = Vec::new();
     for (entry, lock) in in_progress_entries(queue.entries()) {
         if filter
             .as_ref()
             .is_none_or(|filter| filter.contains(entry.package.as_str()))
         {
-            rows.push(in_progress_entry_row(entry, lock));
+            rows.push(in_progress_entry_row(entry, lock, now));
         }
     }
     for (record, lock) in in_progress_records(queue.reviews()) {
-        rows.push(in_progress_record_row(record, lock));
+        rows.push(in_progress_record_row(record, lock, now));
     }
     for (entry, intent) in dispatch_orphan_entries(queue.entries()) {
         if filter
@@ -5143,6 +5194,27 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn lock_staleness_label_names_stale_and_reclaimable_with_ages() {
+        // Live lock: no label. No progress past the worker
+        // limit: stale with the progress age. Held past the
+        // reclaim bound as well: reclaimable with both ages.
+        let now = 1_000_000;
+        let mut lock = ItemLock::new("worker", now - 60);
+        assert_eq!(lock_staleness_label(&lock, now), None);
+        lock.last_progress_at = (now - 45 * 60).to_string();
+        assert_eq!(
+            lock_staleness_label(&lock, now).as_deref(),
+            Some("stale lock (no progress for 45m)")
+        );
+        lock.locked_at = (now - 3 * 3600).to_string();
+        lock.last_progress_at = (now - 2 * 3600).to_string();
+        assert_eq!(
+            lock_staleness_label(&lock, now).as_deref(),
+            Some("reclaimable lock (held 3h, no progress for 2h)")
+        );
     }
 
     #[test]
