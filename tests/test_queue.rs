@@ -21,7 +21,9 @@ fn perf_queue_status() {
     let dir = freshcrab::test_support::test_tempdir().unwrap();
     let path = dir.path().join("queue.json");
     let config = dir.path().join("config.yaml");
-    fs::write(&config, "{}\n").unwrap();
+    // A valid live config: an unreadable config fails the
+    // in-flight gate closed, so the benchmark must not seed one.
+    fs::write(&config, "dry_run: false\n").unwrap();
     let (path, config) = (path.to_str().unwrap(), config.to_str().unwrap());
     freshcrab::observer::Observer::initialize(
         &freshcrab::config::Config::default().observer,
