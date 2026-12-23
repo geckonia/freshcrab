@@ -6104,6 +6104,72 @@ mod workflow_reviewers_tests {
         assert!(parse_workflow_reviewers(body).is_err());
     }
     #[test]
+    fn duplicated_binaries_adapter_reads_through_the_gateway() {
+        use super::{GeectlObsGateway, ObsGateway};
+        use crate::http::FakeHttpClient;
+        // The adapter past candidate_cells: results and binary
+        // listings over fake HTTP. A valid cell yields its
+        // installable binaries complete; a source-only cell and
+        // a malformed RPM name are incomplete evidence, never a
+        // silently smaller candidate set. The published search
+        // preserves package attribution and reports completeness
+        // unproven until the checked geectl leaf is pinned.
+        let results = "<resultlist state=\"abc\"><result project=\"home:alice:branches:foo\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>";
+        let read = |binaries: &str| {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/build/home:alice:branches:foo/_result?package=foo&multibuild=1",
+                    results,
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:alice:branches:foo/openSUSE_Factory/x86_64/foo",
+                    binaries,
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            gateway
+                .candidate_binaries(
+                    "home:alice:branches:foo",
+                    "foo",
+                    crate::scope::ValidationContext::Devel,
+                    None,
+                )
+                .unwrap()
+        };
+        let valid = read(
+            "<binarylist><binary filename=\"libfoo1-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"_buildenv\" size=\"10\" mtime=\"1\"/></binarylist>",
+        );
+        assert!(valid.complete, "{valid:?}");
+        assert_eq!(valid.binaries.len(), 1, "{valid:?}");
+        assert_eq!(valid.binaries[0].name, "libfoo1");
+        assert_eq!(valid.binaries[0].arch, "x86_64");
+        let source_only = read(
+            "<binarylist><binary filename=\"foo-1.0-1.src.rpm\" size=\"10\" mtime=\"1\"/></binarylist>",
+        );
+        assert!(!source_only.complete, "{source_only:?}");
+        assert!(source_only.binaries.is_empty(), "{source_only:?}");
+        let malformed = read(
+            "<binarylist><binary filename=\"libfoo1-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/><binary filename=\"foo-1.0.x86_64.rpm\" size=\"10\" mtime=\"1\"/></binarylist>",
+        );
+        assert!(!malformed.complete, "{malformed:?}");
+        assert_eq!(malformed.binaries.len(), 1, "{malformed:?}");
+
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27libfoo1%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"2\"><binary name=\"libfoo1\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\" package=\"bar\"/><binary name=\"libfoo1\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"aarch64\" package=\"foo:bootstrap\"/></collection>",
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let (rows, complete) = gateway
+            .published_binary_sources("openSUSE:Factory", "standard", "libfoo1")
+            .unwrap();
+        assert!(!complete, "pinned leaf cannot prove completeness");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].source.as_deref(), Some("bar"));
+        assert_eq!(rows[1].source.as_deref(), Some("foo:bootstrap"));
+    }
+
+    #[test]
     fn candidate_cells_judge_only_the_build_legs_scope() {
         use super::{BuildResults, candidate_cells};
         use crate::scope::ValidationContext;

@@ -130,12 +130,30 @@ fn arches_collide(a: &str, b: &str) -> bool {
 
 /// The base source name of a listing source: a multibuild flavor
 /// travels as `package:flavor` and is the same source as
-/// `package`. An empty flavor (`package:`) is not a flavor
-/// spelling and keeps its full name, so it never reads as own.
+/// `package`.
 fn source_base(source: &str) -> &str {
     match source.split_once(':') {
-        Some((base, flavor)) if !flavor.is_empty() => base,
+        Some((base, _flavor)) => base,
         _ => source,
+    }
+}
+
+/// Whether a listing source attribution is a well-formed source
+/// name: a plain package name, or `package:flavor` with both
+/// sides non-empty and no further colon. A malformed attribution
+/// (`foo:`, `:flavor`, `foo::bar`, whitespace or control
+/// characters) establishes neither the own source nor a distinct
+/// foreign one — `foo:` beside candidate `foo` does not prove a
+/// second producer — so the row is unattributed evidence and
+/// reads Unknown unless a separate well-formed row proves the
+/// duplicate.
+fn well_formed_source(source: &str) -> bool {
+    if source.is_empty() || source.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    match source.split_once(':') {
+        None => true,
+        Some((base, flavor)) => !base.is_empty() && !flavor.is_empty() && !flavor.contains(':'),
     }
 }
 
@@ -189,8 +207,9 @@ pub fn duplicated_binaries_outcome(
                 continue;
             }
             match &row.source {
-                Some(source) if !source.is_empty() && own.contains(source_base(source)) => {}
-                Some(source) if !source.is_empty() => {
+                Some(source) if well_formed_source(source) && own.contains(source_base(source)) => {
+                }
+                Some(source) if well_formed_source(source) => {
                     duplicates.insert(format!(
                         "{} ({}) also produced by {}",
                         strip_newlines(&binary.name),
@@ -391,8 +410,24 @@ mod tests {
             duplicated_binaries_outcome(&own(), Some(&cand32), &listing),
             CheckOutcome::Fail { .. }
         ));
-        // An empty flavor spelling is not the own source.
-        let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some("foo:"))]);
+        // A malformed attribution establishes neither own nor a
+        // distinct foreign producer: Unknown, never Fail, and
+        // never Pass. A separate well-formed foreign row beside
+        // it still proves the duplicate.
+        for malformed in ["foo:", ":flavor", "foo::bar", "foo bar", " foo"] {
+            let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some(malformed))]);
+            assert!(
+                matches!(
+                    duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{malformed:?}"
+            );
+        }
+        let listing = RepoListing::Complete(vec![
+            row("foo", "x86_64", Some("foo:")),
+            row("foo", "x86_64", Some("other")),
+        ]);
         assert!(matches!(
             duplicated_binaries_outcome(&own(), Some(&cand), &listing),
             CheckOutcome::Fail { .. }

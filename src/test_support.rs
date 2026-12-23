@@ -2497,13 +2497,17 @@ pub struct FakeObsGateway {
     /// side.
     pub binary_abi_arch_calls: std::cell::RefCell<Vec<Option<Vec<String>>>>,
     /// The canned candidate-binaries answer for the
-    /// duplicated-binaries leg. Default: one complete binary, so
-    /// with the default empty published listing the leg passes;
+    /// duplicated-binaries leg. Default: one complete binary;
     /// a test that judges a duplicate or an incomplete set pins
     /// both fields.
     pub candidate_binaries: Result<crate::duplicated_binaries::CandidateBinaries, GeectlError>,
     /// The canned published-binary rows, returned for every
-    /// searched name. Default: none — no duplicate.
+    /// searched name. Default mirrors the pinned production
+    /// adapter: no rows and completeness unproven (`false`), so
+    /// the leg reads Unknown by default and a green gate in a
+    /// test is always an explicit complete fixture
+    /// (`complete_gate_listings` or a pinned `true`), never the
+    /// fake masking the geectl completeness dependency.
     pub published_binary_rows:
         Result<(Vec<crate::duplicated_binaries::PublishedBinaryRow>, bool), GeectlError>,
     /// (project, repository, binary) triples
@@ -2514,13 +2518,20 @@ pub struct FakeObsGateway {
     /// `candidate_binaries` was called with, in call order.
     pub candidate_binaries_calls: std::cell::RefCell<Vec<CandidateBinariesCall>>,
     /// Pinned merged-repo installcheck snapshot. `None`
-    /// (default) answers one clean judged Factory cell
-    /// carrying the queried package as candidate over its
-    /// previous target binary, so an unpinned filing
-    /// passes the installcheck leg like it passes parity;
-    /// a test that needs an unresolved, conflicting or
-    /// unread leg pins `Some(..)` here.
+    /// (default) mirrors the production adapter: unread
+    /// (`Ok(None)`), so the installcheck leg reads Unknown
+    /// until a test explicitly opts into the clean judged
+    /// cell (`merged_repo_clean_default` via
+    /// `complete_gate_listings`) or pins `Some(..)` here. A
+    /// green gate is never the fake masking the missing
+    /// geectl merged-repo leaf.
     pub merged_repo_cells: Option<Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError>>,
+    /// Opt-in clean merged-repo cell for an unpinned
+    /// `merged_repo_cells`: one clean judged cell carrying
+    /// the queried package as candidate over its previous
+    /// target binary. Default false (production-shaped
+    /// unread); set only through `complete_gate_listings`.
+    pub merged_repo_clean_default: bool,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
     /// route reads and mutates this map, so a test pins the
@@ -2781,6 +2792,20 @@ pub struct FakeObsGateway {
 }
 
 impl FakeObsGateway {
+    /// Explicit complete-listing fixture for the two gate legs
+    /// whose production adapters cannot yet prove their
+    /// evidence (duplicated-binaries completeness pending the
+    /// geectl checked search leaf, merged-repo installcheck
+    /// pending the geectl merged-repo leaf): a complete empty
+    /// published listing and the clean merged-repo cell. A test
+    /// whose gate must go green calls this so the green is a
+    /// stated fixture, never the default fake masking either
+    /// dependency blocker.
+    pub fn complete_gate_listings(&mut self) {
+        self.published_binary_rows = Ok((Vec::new(), true));
+        self.merged_repo_clean_default = true;
+    }
+
     pub fn new() -> Self {
         FakeObsGateway {
             devel_project: Ok(None),
@@ -2802,10 +2827,11 @@ impl FakeObsGateway {
                 }],
                 complete: true,
             }),
-            published_binary_rows: Ok((Vec::new(), true)),
+            published_binary_rows: Ok((Vec::new(), false)),
             published_binary_calls: Default::default(),
             candidate_binaries_calls: Default::default(),
             merged_repo_cells: None,
+            merged_repo_clean_default: false,
             repositories_by_project: Default::default(),
             add_repository_calls: Default::default(),
             devel_version: Ok(None),
@@ -3349,6 +3375,12 @@ impl ObsGateway for FakeObsGateway {
     ) -> Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError> {
         if let Some(pinned) = &self.merged_repo_cells {
             return pinned.clone();
+        }
+        if !self.merged_repo_clean_default {
+            // Production-shaped default: no geectl leaf reads
+            // merged repository metadata yet, so the leg is
+            // unread and Unknown.
+            return Ok(None);
         }
         let binary = |evr: &str| crate::installcheck::BinaryPackage {
             name: package.to_string(),
@@ -4844,6 +4876,11 @@ impl ProjectMetaRead for FakeSource {
 #[cfg(test)]
 pub(crate) fn gateway_for_foo(devel_version: &str, open_sr: bool) -> FakeObsGateway {
     let mut gateway = FakeObsGateway::new();
+    // Explicit complete-listing fixture: this canned world is
+    // the green-gate world, so the duplicated-binaries and
+    // installcheck legs carry complete evidence here — stated,
+    // not the default fake masking either geectl dependency.
+    gateway.complete_gate_listings();
     gateway.acting_login = Some("scarabeus_iv".to_string());
     gateway.devel_project = Ok(Some((
         "devel:languages:python".to_string(),
@@ -4949,6 +4986,11 @@ pub(crate) fn build_matrix(
 #[cfg(test)]
 pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
     let mut gateway = FakeObsGateway::new();
+    // Explicit complete-listing fixture: this canned world is
+    // the green-gate world, so the duplicated-binaries and
+    // installcheck legs carry complete evidence here — stated,
+    // not the default fake masking either geectl dependency.
+    gateway.complete_gate_listings();
     gateway.acting_login = Some("scarabeus_iv".to_string());
     // Production repository shape: the Leap release project
     // builds in `standard`; the candidate branch project
@@ -5000,6 +5042,11 @@ pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
 #[cfg(test)]
 pub(crate) fn gateway_for_leap_foo() -> FakeObsGateway {
     let mut gateway = FakeObsGateway::new();
+    // Explicit complete-listing fixture: this canned world is
+    // the green-gate world, so the duplicated-binaries and
+    // installcheck legs carry complete evidence here — stated,
+    // not the default fake masking either geectl dependency.
+    gateway.complete_gate_listings();
     gateway.acting_login = Some("scarabeus_iv".to_string());
     // Production repository shape: the update project builds
     // in `standard`; the maintenance branch project carries

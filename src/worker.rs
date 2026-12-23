@@ -4850,12 +4850,15 @@ impl<'a> Worker<'a> {
         ) {
             Ok(candidate) => candidate,
             Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
-            Err(_) => {
-                return Ok(duplicated_binaries_outcome(
-                    std::slice::from_ref(&plan.package),
-                    None,
-                    &RepoListing::Unread,
-                ));
+            Err(e) => {
+                // The failed read is the diagnostic: name the
+                // candidate project and build package and keep
+                // the error, never a bare unread.
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!(
+                        "candidate binaries for {build_package} in {candidate_project} could not be read ({e}), so the duplicated-binaries comparison did not run"
+                    ),
+                });
             }
         };
         // Only the target-repository source name is own there:
@@ -4871,6 +4874,7 @@ impl<'a> Worker<'a> {
 
         let mut rows = Vec::new();
         let mut partial = false;
+        let mut read_failure: Option<String> = None;
         for name in names {
             match gateway.published_binary_sources(&target_project, "standard", name) {
                 Ok((found, complete)) => {
@@ -4881,8 +4885,15 @@ impl<'a> Worker<'a> {
                     partial |= !complete;
                 }
                 Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
-                Err(_) => {
+                Err(e) => {
                     partial = true;
+                    // Preserve which target project and binary
+                    // the failed search was for, and the error:
+                    // a bare partial listing hides why the leg
+                    // could not prove absence.
+                    read_failure = Some(format!(
+                        "published-binary search for {name} in {target_project}/standard failed ({e})"
+                    ));
                     break;
                 }
             }
@@ -4892,11 +4903,15 @@ impl<'a> Worker<'a> {
         } else {
             RepoListing::Complete(rows)
         };
-        Ok(duplicated_binaries_outcome(
-            &own_sources,
-            Some(&candidate),
-            &listing,
-        ))
+        let outcome = duplicated_binaries_outcome(&own_sources, Some(&candidate), &listing);
+        // A duplicate already proven on the rows read dominates
+        // the failed search; an Unknown carries the failure.
+        Ok(match (outcome, read_failure) {
+            (CheckOutcome::Unknown { reason }, Some(failure)) => CheckOutcome::Unknown {
+                reason: format!("{failure}; {reason}"),
+            },
+            (outcome, _) => outcome,
+        })
     }
 
     /// Record the gate run for a completed plan and return the
@@ -19002,7 +19017,8 @@ mod tests {
             Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
                 .unwrap();
         assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
-        // A failed published search is a partial listing: Unknown.
+        // A failed published search is a partial listing: Unknown
+        // naming the target project, the binary, and the error.
         gateway.published_binary_rows = Err(GeectlError::new(
             ErrorKind::ServerError,
             "search unavailable".to_string(),
@@ -19010,10 +19026,53 @@ mod tests {
         let outcome =
             Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
                 .unwrap();
+        let CheckOutcome::Unknown { reason } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("openSUSE:Factory"), "{reason}");
+        assert!(reason.contains("libfoo1"), "{reason}");
+        assert!(reason.contains("search unavailable"), "{reason}");
+        // A failed candidate read is Unknown naming the candidate
+        // project, build package, and error.
+        let mut gateway = FakeObsGateway::new();
+        gateway.candidate_binaries = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "results unavailable".to_string(),
+        ));
+        let outcome =
+            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
+                .unwrap();
+        let CheckOutcome::Unknown { reason } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("home:scarabeus_iv"), "{reason}");
+        assert!(reason.contains("foo"), "{reason}");
+        assert!(reason.contains("results unavailable"), "{reason}");
+        // The production-shaped default — a published listing
+        // whose completeness cannot be proven — reads Unknown
+        // through the leg, never Pass; only an explicit complete
+        // fixture passes.
+        let gateway = FakeObsGateway::new();
+        let outcome =
+            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
+                .unwrap();
         assert!(
             matches!(outcome, CheckOutcome::Unknown { .. }),
-            "{outcome:?}"
+            "default incomplete listing must not pass: {outcome:?}"
         );
+        let mut gateway = FakeObsGateway::new();
+        gateway.complete_gate_listings();
+        gateway.candidate_binaries = Ok(CandidateBinaries {
+            binaries: vec![CandidateBinary {
+                name: "libfoo1".to_string(),
+                arch: "x86_64".to_string(),
+            }],
+            complete: true,
+        });
+        let outcome =
+            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
+                .unwrap();
+        assert_eq!(outcome, CheckOutcome::Pass);
         // An unproven-complete listing is partial: own row only
         // still reads Unknown, never Pass.
         gateway.published_binary_rows = Ok((
@@ -19090,8 +19149,11 @@ mod tests {
             }
         ));
         // The leg itself with a maintenance target judges the
-        // Update project in the specified repository.
+        // Update project in the specified repository. The
+        // complete listing is explicit: the default fake mirrors
+        // the production adapter's unproven completeness.
         let mut gateway = FakeObsGateway::new();
+        gateway.complete_gate_listings();
         gateway.candidate_binaries = Ok(CandidateBinaries {
             binaries: vec![CandidateBinary {
                 name: "libfoo1".to_string(),
