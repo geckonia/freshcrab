@@ -1157,6 +1157,78 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     CheckOutcome::Pass
 }
 
+/// The `source_validator` outcome with the typed remainder in
+/// `crate::source_validator` composed over it: a remainder
+/// error fails the leg whatever the geectl validators read, a
+/// remainder Unknown leaves it unproven, and warnings alone
+/// leave the outcome standing. Every remainder finding
+/// surfaces: a Fail or Unknown reason lists them all beside
+/// the base reason, and a warning on a passing leg is logged,
+/// never dropped. With no snapshot the listing-name checks
+/// still judge; the spec checks judge the specs read, and a
+/// proven red on those bytes stays Fail beside an Unknown
+/// base.
+fn source_validator_remainder_outcome(
+    evidence: &DaemonGateEvidence<'_>,
+    base: CheckOutcome,
+) -> CheckOutcome {
+    let plain_names: BTreeSet<String> = evidence
+        .listing
+        .keys()
+        .map(|name| {
+            generated_plain_name(name)
+                .unwrap_or(name.as_str())
+                .to_string()
+        })
+        .collect();
+    let specs: Vec<(&str, &str)> = evidence
+        .local
+        .map(|local| {
+            local
+                .files
+                .iter()
+                .filter(|(name, _)| is_spec_file(name))
+                .map(|(name, text)| (name.as_str(), text.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let remainder = crate::source_validator::validate(&plain_names, &specs);
+    if remainder.is_empty() {
+        return base;
+    }
+    let rendered = remainder
+        .iter()
+        .map(|finding| strip_newlines(&finding.render()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let has_error = remainder
+        .iter()
+        .any(|finding| finding.severity == crate::source_validator::RemainderSeverity::Error);
+    let has_unknown = remainder
+        .iter()
+        .any(|finding| finding.severity == crate::source_validator::RemainderSeverity::Unknown);
+    match base {
+        CheckOutcome::Fail { reason } => CheckOutcome::Fail {
+            reason: format!("{reason}; {rendered}"),
+        },
+        CheckOutcome::Unknown { reason } if has_error => CheckOutcome::Fail {
+            reason: format!("{reason}; {rendered}"),
+        },
+        CheckOutcome::Unknown { reason } if has_unknown => CheckOutcome::Unknown {
+            reason: format!("{reason}; {rendered}"),
+        },
+        _base if has_error => CheckOutcome::Fail { reason: rendered },
+        base if has_unknown => {
+            let _ = base;
+            CheckOutcome::Unknown { reason: rendered }
+        }
+        base => {
+            eprintln!("source_validator: {rendered}");
+            base
+        }
+    }
+}
+
 /// The build legs' outcome from the OBS build state the daemon
 /// read itself through the gateway, judged with the shared
 /// evidence discipline ([`settled_build_state`]): an in-scope
@@ -1409,7 +1481,8 @@ pub fn daemon_gate_outcomes(
             )
         }
     };
-    let source_validator = source_validator_outcome(&evidence);
+    let source_validator =
+        source_validator_remainder_outcome(&evidence, source_validator_outcome(&evidence));
     let download_files = download_files_outcome(&evidence);
     // A listing spec/changes the snapshot did not read leaves
     // the changelog and spec-cleaner family judging a partial
@@ -4317,5 +4390,84 @@ mod tests {
         assert!(input.build_green);
         assert!(input.review_pass);
         assert_eq!(pool_route(&input), PoolRoute::Open);
+    }
+    fn remainder_leg_outcome(spec: &str, extra_listing: &[&str]) -> CheckOutcome {
+        let mut listing = BTreeMap::from([
+            ("foo.spec".to_string(), "a".repeat(32)),
+            ("foo.changes".to_string(), "b".repeat(32)),
+            ("foo-2.0.tar.gz".to_string(), "c".repeat(32)),
+        ]);
+        for name in extra_listing {
+            listing.insert(name.to_string(), "d".repeat(32));
+        }
+        let local = PackageSnapshot {
+            files: BTreeMap::from([
+                ("foo.spec".to_string(), spec.to_string()),
+                ("foo.changes".to_string(), "entry".to_string()),
+            ]),
+        };
+        let evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        source_validator_remainder_outcome(&evidence, source_validator_outcome(&evidence))
+    }
+
+    #[test]
+    fn source_validator_remainder_unapplied_patch_fails() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nPatch0: fix.patch\n\n%description\nFoo.\n\n%prep\n%setup -q\n";
+        let outcome = remainder_leg_outcome(spec, &["fix.patch"]);
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn source_validator_remainder_dashed_version_fails() {
+        let spec = "Name: foo\nVersion: 2.0-beta\nSource0: foo-2.0.tar.gz\n\n%description\nFoo.\n";
+        let outcome = remainder_leg_outcome(spec, &[]);
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn source_validator_remainder_rust_packaging_fails() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nBuildRequires: rust-packaging\n\n%description\nFoo.\n";
+        let outcome = remainder_leg_outcome(spec, &[]);
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn source_validator_remainder_forbidden_filelist_path_fails() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n\n%description\nFoo.\n\n%files\n/usr/man/man1/foo.1.gz\n";
+        let outcome = remainder_leg_outcome(spec, &[]);
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn source_validator_remainder_keyring_signature_is_unknown() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nSource1: foo-2.0.tar.gz.sig\n\n%description\nFoo.\n";
+        let outcome = remainder_leg_outcome(
+            spec,
+            &["foo-2.0.tar.gz.sig", "foo.keyring", "baselibs.conf"],
+        );
+        // Every remainder finding surfaces in the reason, not
+        // a sample of one.
+        match &outcome {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("keyring-signature-unverified"), "{reason}");
+                assert!(reason.contains("baselibs-unread"), "{reason}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_validator_remainder_tar_scm_and_http_source_pass() {
+        // Calibration: a tar_scm-generated tarball resolves its
+        // source and an http: source URL is the #1099 leg, not
+        // this one; neither reads as a remainder finding.
+        let spec = "Name: foo\nVersion: 2.0\nSource0: http://example.invalid/foo-2.0.tar.gz\n\n%description\nFoo.\n";
+        let outcome = remainder_leg_outcome(spec, &["_service", "_service:tar_scm:foo-2.0.tar.gz"]);
+        assert_eq!(outcome, CheckOutcome::Pass, "{outcome:?}");
     }
 }

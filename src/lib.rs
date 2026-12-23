@@ -57,6 +57,7 @@ pub mod provenance;
 pub mod queue;
 pub mod review_queue;
 pub(crate) mod scope;
+pub(crate) mod source_validator;
 pub mod sources;
 pub mod status;
 pub(crate) mod submitter;

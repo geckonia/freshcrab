@@ -1044,8 +1044,12 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   is the only changelog gate. Gate verdicts are daemon-computed
   from the exact checked tree, never worker-attested: the worker
   completion is a claim, not evidence. The daemon recomputes the
-  source validators and changelog validation through geectl typed
-  surfaces over the expanded listing view (service-generated
+  source validators through geectl typed surfaces plus the typed
+  source-validator remainder in `src/source_validator.rs` (its
+  module doc inventories every upstream check as ingested,
+  already covered, warning-only, or the source-policy leg), and
+  changelog validation through geectl, over the expanded listing
+  view (service-generated
   files under their plain names, so a generated tarball
   resolves its spec source; every spec/changes in the listing
   read into the hash-verified snapshot, and a listing
