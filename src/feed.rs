@@ -161,32 +161,37 @@ impl FeedCoverage {
     }
 }
 
-/// Read a `--packages-file` file: one package per line, `#`
-/// comments and blank lines skipped, duplicates dropped in
-/// first-seen order. An unreadable file fails loudly with the
-/// path and the error; a line that is not a bare package name
-/// fails with the file and the line number, so a long file's bad
-/// entry is findable. The reader only splits lines — the
-/// watcher-run validation (`check_packages`) still re-checks
-/// the merged scope.
 /// Largest `--packages-file` read, in bytes: a package list is
 /// far smaller, and a body past the bound errors instead of
 /// expanding without limit in memory.
 const MAX_PACKAGES_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Read a `--packages-file` file: one package per line, `#`
+/// comments and blank lines skipped, duplicates dropped in
+/// first-seen order. An unreadable or oversized file fails
+/// loudly with the path and the error; a line that is not a
+/// bare package name fails with the file and the line number,
+/// so a long file's bad entry is findable. The reader only
+/// splits lines — the watcher-run validation
+/// (`check_packages`) still re-checks the merged scope.
 pub fn read_packages_file(path: &str) -> Result<Vec<String>, String> {
     use std::io::Read;
     let file = std::fs::File::open(path)
         .map_err(|e| format!("cannot read --packages-file {path:?}: {e}"))?;
-    let mut text = String::new();
+    // Bytes first, bound before decoding: an oversized file
+    // reads as oversized even when the cutoff lands inside a
+    // multi-byte character or the body is not UTF-8 at all.
+    let mut bytes = Vec::new();
     file.take(MAX_PACKAGES_FILE_BYTES + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read --packages-file {path:?}: {e}"))?;
-    if text.len() as u64 > MAX_PACKAGES_FILE_BYTES {
+    if bytes.len() as u64 > MAX_PACKAGES_FILE_BYTES {
         return Err(format!(
-            "--packages-file {path:?} exceeds the {MAX_PACKAGES_FILE_BYTES}-byte bound"
+            "cannot read --packages-file {path:?}: exceeds the {MAX_PACKAGES_FILE_BYTES}-byte bound"
         ));
     }
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("cannot read --packages-file {path:?}: {e}"))?;
     let mut packages = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (index, line) in text.lines().enumerate() {
@@ -485,6 +490,16 @@ mod tests {
             "oversized",
             &"foo\n".repeat((MAX_PACKAGES_FILE_BYTES / 4 + 1) as usize),
         );
+        let err = read_packages_file(path.to_str().unwrap()).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            err.contains("cannot read --packages-file") && err.contains("bound"),
+            "{err}"
+        );
+        // Oversized and not UTF-8 still reads as oversized:
+        // the bound is checked on bytes, before decoding.
+        let path = packages_file_fixture("oversized-bytes", "foo\n");
+        std::fs::write(&path, vec![0xff; (MAX_PACKAGES_FILE_BYTES + 1) as usize]).unwrap();
         let err = read_packages_file(path.to_str().unwrap()).unwrap_err();
         std::fs::remove_file(&path).unwrap();
         assert!(err.contains("bound"), "{err}");

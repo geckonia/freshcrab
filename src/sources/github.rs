@@ -305,10 +305,13 @@ fn split_repo_entry(repo: &str) -> Option<(&str, &str)> {
     split_repository(ForgeKind::GitHub, trimmed)
 }
 
-/// Charge one skipped repo against the shared page budget: a 404
-/// is a request made, a malformed entry is a loop step spent, and
-/// neither may run past the cap for free. Returns true when the
-/// budget is spent and the repo loop must stop.
+/// Charge one skipped in-scope repo against the shared page
+/// budget: a 404 or a list failure is a request made against
+/// that repo's share. Returns true when the budget is spent
+/// and the repo loop must stop. A malformed entry is never
+/// charged here: it makes no request and cannot be
+/// scope-checked, so charging it would let malformed entries
+/// starve the in-scope repos of their allowance.
 fn count_skip(pages: &mut u32, budget: u32, ledger: &mut PollLedger) -> bool {
     ledger.note_truncated();
     *pages = pages.saturating_add(1);
@@ -1142,10 +1145,10 @@ impl<'a> GitHubSource<'a> {
         // could not read reports truncated too: a 404 skips the
         // repo, and a malformed entry is never read, so the list
         // omits that repo's items and is a prefix, never a
-        // complete list. A skipped repo consumes one page of the
-        // shared budget: a 404 is a request made, and a malformed
-        // entry is a loop step spent, so neither runs past the
-        // cap for free.
+        // complete list. A skipped in-scope repo consumes one
+        // page of the shared budget (a request was made); a
+        // malformed entry consumes none — it makes no request,
+        // and charging it would starve the in-scope repos.
         let prepared_scope = scope.prepare(ForgeKind::GitHub);
         let mut ledger = PollLedger::new(scope);
         let page_size = ledger.probe_page_size(GITHUB_MAX_PER_PAGE);
@@ -1155,9 +1158,8 @@ impl<'a> GitHubSource<'a> {
         // repos the first repo would otherwise be capped at its
         // share of the full list while the reserved pages sit
         // idle. A malformed entry cannot be scope-checked, so it
-        // reserves no share; it still consumes a skip page when
-        // the loop encounters it. A 404 repo does count: it was
-        // admitted, it just cannot be read.
+        // reserves no share and spends no page. A 404 repo does
+        // count: it was admitted, it just cannot be read.
         let repo_count = self
             .repos
             .iter()
@@ -1193,9 +1195,10 @@ impl<'a> GitHubSource<'a> {
                 eprintln!(
                     "github: skipping malformed github_repos entry {repo:?}: expected owner/repo"
                 );
-                if count_skip(&mut pages, budget, &mut ledger) {
-                    break 'repos;
-                }
+                // Truncated (never read), but no page charged:
+                // malformed entries must not eat the in-scope
+                // repos' allowance, however many precede them.
+                ledger.note_truncated();
                 continue;
             };
             let target = format!("{owner}/{name}");
@@ -4331,6 +4334,28 @@ mod tests {
             &http,
             &["geckonia/freshcrab".to_string(), "not-a-repo".to_string()],
         );
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
+    }
+
+    #[test]
+    fn malformed_entries_do_not_eat_the_in_scope_page_budget() {
+        // Malformed entries make no request and cannot be
+        // scope-checked, so they reserve no share and spend no
+        // page: more malformed entries than the whole budget,
+        // ahead of the in-scope repos, must not starve them.
+        // The poll still reports truncated (the malformed
+        // entries were never read).
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let mut repos: Vec<String> = (0..MAX_POLL_PAGES + 5)
+            .map(|index| format!("not-a-repo-{index}"))
+            .collect();
+        repos.push("geckonia/freshcrab".to_string());
+        let source = new_source(&http, &repos);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.truncated);
         assert_eq!(page.items.len(), 2);

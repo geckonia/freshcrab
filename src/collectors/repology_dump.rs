@@ -450,8 +450,23 @@ struct Row {
     effname: String,
     version: String,
     versionclass: i64,
-    shadow: bool,
 }
+
+/// One parsed COPY row: a usable non-shadow row, a row that
+/// drops out (a missing field, a shadow placeholder, an
+/// empty version), or a row whose present-but-unknown shape
+/// poisons its project — scoped to that project, never the
+/// whole dump, and never silently skipped for the project
+/// being queried.
+enum ParsedRow {
+    Row(Row),
+    Skip,
+    Lost { effname: String, error: HttpError },
+}
+
+/// The scanned dump by project: the candidate, or the
+/// unknown-shape error that project's rows carried.
+type DumpMap = HashMap<String, Result<Candidate, HttpError>>;
 
 /// Unescape one COPY text-format field: `\N` is NULL, `\\`, `\t`,
 /// `\n`, `\r`, `\b`, `\f`, `\v` are the escapes pg_dump emits.
@@ -536,10 +551,18 @@ fn parse_copy_header(line: &str) -> Result<Option<Columns>, HttpError> {
 /// Parse one COPY row: fields split on raw tabs (COPY escapes a
 /// literal tab as the two characters `\t`, so a raw split is
 /// exact). A row with the wrong field count is a structural
-/// error; a row with an unusable value (NULL/empty version or
-/// effname, unparsable versionclass, non-boolean shadow) is
-/// skipped — one bad row must not fail the whole dump.
-fn parse_copy_row(line: &str, cols: &Columns) -> Result<Option<Row>, HttpError> {
+/// error for the whole dump — its fields cannot be attributed
+/// at all. Every other bad row is scoped: a missing field
+/// (NULL/empty versionclass or shadow, like a missing API
+/// status), a shadow placeholder, or an empty repo/version
+/// drops the row out, while a present-but-unknown shape — an
+/// unparsable or unknown versionclass, a non-boolean shadow,
+/// on a shadow row too — poisons that row's project, so the
+/// queried project reads Lost instead of silently passing on
+/// its remaining rows, and no other project is affected. A
+/// row with no effname cannot be attributed to a project and
+/// drops out.
+fn parse_copy_row(line: &str, cols: &Columns) -> Result<ParsedRow, HttpError> {
     let fields: Vec<&str> = line.split('\t').collect();
     if fields.len() != cols.total {
         return Err(HttpError::Other(format!(
@@ -549,26 +572,6 @@ fn parse_copy_row(line: &str, cols: &Columns) -> Result<Option<Row>, HttpError> 
         )));
     }
     let field = |idx: usize| unescape_copy_field(fields[idx]);
-    let Some(repo) = field(cols.repo).filter(|v| !v.trim().is_empty()) else {
-        return Ok(None);
-    };
-    let Some(effname) = field(cols.effname).filter(|v| !v.trim().is_empty()) else {
-        return Ok(None);
-    };
-    let Some(version) = field(cols.version).filter(|v| !v.trim().is_empty()) else {
-        return Ok(None);
-    };
-    let Some(versionclass) = field(cols.versionclass).and_then(|v| v.trim().parse::<i64>().ok())
-    else {
-        return Ok(None);
-    };
-    let Some(shadow) = field(cols.shadow).and_then(|v| match v.trim() {
-        "t" => Some(true),
-        "f" => Some(false),
-        _ => None,
-    }) else {
-        return Ok(None);
-    };
     // Repo and effname trim like version, as on the API path:
     // a padded repo is the same source as its unpadded form,
     // and a padded effname aggregates with its project.
@@ -576,12 +579,69 @@ fn parse_copy_row(line: &str, cols: &Columns) -> Result<Option<Row>, HttpError> 
         std::borrow::Cow::Owned(value) => crate::collectors::trim_owned(value),
         std::borrow::Cow::Borrowed(value) => value.trim().to_string(),
     };
-    Ok(Some(Row {
+    let Some(effname) = field(cols.effname).filter(|v| !v.trim().is_empty()) else {
+        return Ok(ParsedRow::Skip);
+    };
+    let effname = owned_trimmed(effname);
+    let lost = |message: String| ParsedRow::Lost {
+        effname: effname.clone(),
+        error: HttpError::Other(message),
+    };
+    // Present-but-unknown shape first, before any missing-field
+    // tolerance or the shadow exemption: an unknown
+    // versionclass on a shadow row is still a shape change
+    // for that project, not a row to silently ignore.
+    let versionclass_field = field(cols.versionclass);
+    let versionclass_text = versionclass_field
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let versionclass = match versionclass_text {
+        Some(text) => match text.parse::<i64>() {
+            Ok(class) if (1..=10).contains(&class) => Some(class),
+            Ok(class) => {
+                return Ok(lost(format!(
+                    "repology dump packages row has unknown versionclass {class}"
+                )));
+            }
+            Err(_) => {
+                return Ok(lost(
+                    "repology dump packages row has unparsable versionclass".to_string(),
+                ));
+            }
+        },
+        None => None,
+    };
+    let shadow_field = field(cols.shadow);
+    let shadow = match shadow_field.as_deref().map(str::trim) {
+        Some("t") => Some(true),
+        Some("f") => Some(false),
+        Some("") | None => None,
+        Some(_) => {
+            return Ok(lost(
+                "repology dump packages row has non-boolean shadow".to_string(),
+            ));
+        }
+    };
+    // A missing versionclass or shadow is a missing field:
+    // the row drops out, like an API entry with no status.
+    let (Some(versionclass), Some(shadow)) = (versionclass, shadow) else {
+        return Ok(ParsedRow::Skip);
+    };
+    if shadow {
+        return Ok(ParsedRow::Skip);
+    }
+    let Some(repo) = field(cols.repo).filter(|v| !v.trim().is_empty()) else {
+        return Ok(ParsedRow::Skip);
+    };
+    let Some(version) = field(cols.version).filter(|v| !v.trim().is_empty()) else {
+        return Ok(ParsedRow::Skip);
+    };
+    Ok(ParsedRow::Row(Row {
         repo: owned_trimmed(repo),
-        effname: owned_trimmed(effname),
+        effname,
         version: owned_trimmed(version),
         versionclass,
-        shadow,
     }))
 }
 
@@ -650,6 +710,10 @@ struct ProjectAgg {
     newest_stable: NewestAgg,
     release_best: Option<String>,
     release_stable_best: Option<String>,
+    /// The first unknown-shape error this project's rows
+    /// carried: the project reads Lost, however good its
+    /// other rows are.
+    lost: Option<HttpError>,
 }
 
 impl ProjectAgg {
@@ -687,32 +751,43 @@ impl ProjectAgg {
         }
     }
 
-    fn candidate(self) -> Option<Candidate> {
+    fn note_lost(&mut self, error: HttpError) {
+        if self.lost.is_none() {
+            self.lost = Some(error);
+        }
+    }
+
+    fn candidate(self) -> Option<Result<Candidate, HttpError>> {
+        if let Some(error) = self.lost {
+            return Some(Err(error));
+        }
         if let Some(version) = self.newest_stable.best {
-            return Some(Candidate {
+            return Some(Ok(Candidate {
                 collector: "repology",
                 version,
                 multi_source: self.newest_stable.multi_source,
-            });
+            }));
         }
         if let Some(version) = self.release_stable_best {
-            return Some(Candidate {
+            return Some(Ok(Candidate {
                 collector: "repology",
                 version,
                 multi_source: false,
-            });
+            }));
         }
         if let Some(version) = self.newest.best {
-            return Some(Candidate {
+            return Some(Ok(Candidate {
                 collector: "repology",
                 version,
                 multi_source: self.newest.multi_source,
-            });
+            }));
         }
-        self.release_best.map(|version| Candidate {
-            collector: "repology",
-            version,
-            multi_source: false,
+        self.release_best.map(|version| {
+            Ok(Candidate {
+                collector: "repology",
+                version,
+                multi_source: false,
+            })
         })
     }
 }
@@ -722,7 +797,7 @@ impl ProjectAgg {
 /// block is aggregated; the scan stops aggregating at its end, but
 /// the decoder is consumed to EOF before the map is published, so
 /// a corrupt tail fails the scan instead of passing silently.
-fn scan_dump<R: std::io::BufRead>(read: R) -> Result<HashMap<String, Candidate>, HttpError> {
+fn scan_dump<R: std::io::BufRead>(read: R) -> Result<DumpMap, HttpError> {
     scan_dump_bounded(read, MAX_DUMP_DECOMPRESSED_BYTES, MAX_DUMP_PROJECTS)
 }
 
@@ -736,7 +811,7 @@ fn scan_dump_bounded<R: std::io::BufRead>(
     mut read: R,
     max_decompressed_bytes: u64,
     max_projects: usize,
-) -> Result<HashMap<String, Candidate>, HttpError> {
+) -> Result<DumpMap, HttpError> {
     let mut columns: Option<Columns> = None;
     let mut terminated = false;
     let mut aggs: HashMap<String, ProjectAgg> = HashMap::new();
@@ -796,37 +871,34 @@ fn scan_dump_bounded<R: std::io::BufRead>(
             terminated = true;
             break;
         }
-        if let Some(row) = parse_copy_row(line, cols)?
-            && !row.shadow
-        {
-            // A versionclass outside the known set is a shape
-            // change, like an unknown API status: the row could
-            // be a new release class the candidate rules do not
-            // know, so the scan is Lost instead of silently
-            // ignoring it.
-            if !(1..=10).contains(&row.versionclass) {
-                return Err(HttpError::Other(format!(
-                    "repology dump packages row has unknown versionclass {}",
-                    row.versionclass
-                )));
+        match parse_copy_row(line, cols)? {
+            ParsedRow::Skip => {}
+            ParsedRow::Lost { effname, error } => {
+                if aggs.len() >= max_projects && !aggs.contains_key(&effname) {
+                    return Err(HttpError::Other(format!(
+                        "repology dump project count exceeds the {max_projects}-project bound"
+                    )));
+                }
+                aggs.entry(effname).or_default().note_lost(error);
             }
-            // Count first: rows below the cap avoid the
-            // extra aggregate lookup.
-            if aggs.len() >= max_projects && !aggs.contains_key(&row.effname) {
-                return Err(HttpError::Other(format!(
-                    "repology dump project count exceeds the {max_projects}-project bound"
-                )));
+            ParsedRow::Row(row) => {
+                // Count first: rows below the cap avoid the
+                // extra aggregate lookup.
+                if aggs.len() >= max_projects && !aggs.contains_key(&row.effname) {
+                    return Err(HttpError::Other(format!(
+                        "repology dump project count exceeds the {max_projects}-project bound"
+                    )));
+                }
+                let Row {
+                    repo,
+                    effname,
+                    version,
+                    versionclass,
+                } = row;
+                aggs.entry(effname)
+                    .or_default()
+                    .add(repo, version, versionclass);
             }
-            let Row {
-                repo,
-                effname,
-                version,
-                versionclass,
-                ..
-            } = row;
-            aggs.entry(effname)
-                .or_default()
-                .add(repo, version, versionclass);
         }
     }
     if columns.is_none() {
@@ -858,7 +930,7 @@ fn scan_dump_bounded<R: std::io::BufRead>(
         .collect())
 }
 
-fn scan_file(path: &Path) -> Result<HashMap<String, Candidate>, HttpError> {
+fn scan_file(path: &Path) -> Result<DumpMap, HttpError> {
     if !path.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(HttpError::Other(
             "repology dump open failed: not a regular file".to_string(),
@@ -1052,7 +1124,7 @@ fn is_corrupt_dump_error(error: &HttpError) -> bool {
 /// retries the scan; a successful scan clears the record.
 #[derive(Default)]
 struct ScanCache {
-    map: Option<(String, Arc<HashMap<String, Candidate>>)>,
+    map: Option<(String, Arc<DumpMap>)>,
     failure: Option<(String, DumpIdentity, HttpError)>,
     /// A corrupt read-through (live) dump identity rejected in
     /// dry-run: never deleted, never served again this process;
@@ -1139,13 +1211,18 @@ impl<'a> RepologyDump<'a> {
     /// Look a project up in the dump, downloading and scanning on
     /// first use for the dump's date. `None` when the dump has no
     /// usable entry for the project; `Err` when the dump cannot be
-    /// used at all (no state dir, download failed, scan failed).
+    /// used at all (no state dir, download failed, scan failed)
+    /// or when the project's own rows carry an unknown shape.
     pub fn lookup(&self, project: &str) -> Result<Option<Candidate>, HttpError> {
         let map = self.candidates()?;
-        Ok(map.get(project).cloned())
+        match map.get(project) {
+            Some(Ok(candidate)) => Ok(Some(candidate.clone())),
+            Some(Err(error)) => Err(error.clone()),
+            None => Ok(None),
+        }
     }
 
-    fn candidates(&self) -> Result<Arc<HashMap<String, Candidate>>, HttpError> {
+    fn candidates(&self) -> Result<Arc<DumpMap>, HttpError> {
         self.candidates_with_invalidate_hook(&mut || {})
     }
 
@@ -1155,7 +1232,7 @@ impl<'a> RepologyDump<'a> {
     fn candidates_with_invalidate_hook(
         &self,
         on_invalidate: &mut dyn FnMut(),
-    ) -> Result<Arc<HashMap<String, Candidate>>, HttpError> {
+    ) -> Result<Arc<DumpMap>, HttpError> {
         let generation = dump_generation_date_now();
         {
             let cache = lock_cache(&self.cache);
@@ -1674,7 +1751,7 @@ mod tests {
         // block, and every fallback lookup fails.
         let sql = "COPY repology.packages (id, repo, effname, version, versionclass, shadow) FROM stdin;\n1\tdebian\ttmux\t3.8a\t1\tf\n2\tfedora\ttmux\t3.8a\t1\tf\n\\.\n";
         let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
-        let candidate = map.get("tmux").unwrap();
+        let candidate = map.get("tmux").unwrap().as_ref().unwrap();
         assert_eq!(candidate.version, "3.8a");
         assert!(candidate.multi_source);
     }
@@ -1687,7 +1764,7 @@ mod tests {
         // silently regress it.
         let sql = "COPY public.packages (id, repo, effname, version, versionclass, shadow) FROM stdin;\n1\tdebian\ttmux\t3.8a\t1\tf\n2\tfedora\ttmux\t3.8a\t1\tf\n\\.\n";
         let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
-        let candidate = map.get("tmux").unwrap();
+        let candidate = map.get("tmux").unwrap().as_ref().unwrap();
         assert_eq!(candidate.version, "3.8a");
         assert!(candidate.multi_source);
     }
@@ -1737,7 +1814,7 @@ mod tests {
         add(&mut agg, "debian", "2.0");
         assert!(!agg.newest.multi_source);
         add(&mut agg, "fedora", "2.1");
-        let candidate = agg.candidate().unwrap();
+        let candidate = agg.candidate().unwrap().unwrap();
         assert_eq!(candidate.version, "2.1");
         assert!(candidate.multi_source);
     }
@@ -1760,18 +1837,70 @@ mod tests {
         );
         agg.add("arch".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
         agg.add("gentoo".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
-        let candidate = agg.candidate().unwrap();
+        let candidate = agg.candidate().unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
         assert!(candidate.multi_source);
         let mut agg = ProjectAgg::default();
         agg.add("Debian".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
         agg.add("debian".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
-        assert!(!agg.candidate().unwrap().multi_source);
-        // An unknown versionclass reads Lost, like an unknown
-        // API status.
+        assert!(!agg.candidate().unwrap().unwrap().multi_source);
+        // An unknown versionclass reads Lost for its project,
+        // like an unknown API status for the queried project.
         let row = ROW_TMUX_DEBIAN.replace("\t1\t{}\t", "\t99\t{}\t");
         let sql = [HEADER, &row, "\\."].join("\n");
-        assert!(scan_dump(std::io::Cursor::new(sql)).is_err());
+        let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
+        assert!(map.get("tmux").unwrap().is_err());
+    }
+
+    #[test]
+    fn unknown_versionclass_poisons_only_its_project() {
+        // Present-but-unknown shape — unknown or unparsable
+        // versionclass, non-boolean shadow, on a shadow row
+        // too — poisons only its own project: the scan stands,
+        // other projects answer, and the poisoned project
+        // reads Lost even beside a good row of its own. A
+        // missing versionclass/shadow is a missing field: the
+        // row drops out and the project is simply absent.
+        let row = |class: &str, shadow: &str| {
+            format!(
+                "debian\tbadclass\t\\N\tbadclass\tbadclass\t9.9\t9.9\t{class}\t{{}}\t\\N\t\\N\t\\N\t{{}}\t{{}}\t0\t{shadow}\tf\t{{}}\t{{}}"
+            )
+        };
+        let good_badclass = row("2", "f");
+        for (class, shadow) in [
+            ("99", "f"),
+            ("0", "f"),
+            ("foo", "f"),
+            ("99", "t"),
+            ("foo", "t"),
+            ("1", "x"),
+        ] {
+            let sql = [
+                HEADER,
+                ROW_TMUX_DEBIAN,
+                ROW_TMUX_FEDORA,
+                &good_badclass,
+                &row(class, shadow),
+                "\\.",
+            ]
+            .join("\n");
+            let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
+            assert_eq!(
+                map.get("tmux").unwrap().as_ref().unwrap().version,
+                "3.8a",
+                "{class}/{shadow}"
+            );
+            assert!(
+                map.get("badclass").unwrap().is_err(),
+                "{class}/{shadow} must poison badclass"
+            );
+        }
+        for (class, shadow) in [("\\N", "f"), ("", "f"), ("1", "\\N"), ("1", "")] {
+            let sql = [HEADER, ROW_TMUX_DEBIAN, &row(class, shadow), "\\."].join("\n");
+            let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
+            assert!(map.contains_key("tmux"), "{class}/{shadow}");
+            assert!(!map.contains_key("badclass"), "{class}/{shadow}");
+        }
     }
 
     #[test]
@@ -1788,7 +1917,7 @@ mod tests {
                 VERSIONCLASS_NEWEST,
             );
             agg.add("debian".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
-            let candidate = agg.candidate().unwrap();
+            let candidate = agg.candidate().unwrap().unwrap();
             assert_eq!(candidate.version, "2.0", "{prefixed}");
             assert!(candidate.multi_source, "{prefixed}");
         }
@@ -1798,11 +1927,11 @@ mod tests {
     fn scan_aggregates_like_the_api_parse() {
         let map = scan_dump(std::io::Cursor::new(fixture_sql())).unwrap();
         // Newest 3.8a from two repos: multi-source.
-        let tmux = map.get("tmux").unwrap();
+        let tmux = map.get("tmux").unwrap().as_ref().unwrap();
         assert_eq!(tmux.version, "3.8a");
         assert!(tmux.multi_source);
         // Release-class only: best release version, never multi-source.
-        let other = map.get("other").unwrap();
+        let other = map.get("other").unwrap().as_ref().unwrap();
         assert_eq!(other.version, "1.0");
         assert!(!other.multi_source);
         // All-shadow project: no candidate. Empty version: no candidate.
@@ -1823,13 +1952,13 @@ mod tests {
         // only when the padded effname aggregates with `tmux`.
         let sql = [HEADER, &padded, ROW_TMUX_FEDORA, "\\."].join("\n");
         let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
-        let tmux = map.get("tmux").unwrap();
+        let tmux = map.get("tmux").unwrap().as_ref().unwrap();
         assert_eq!(tmux.version, "3.8a");
         assert!(tmux.multi_source);
         // The same repo padded and unpadded is one source.
         let sql = [HEADER, &padded, ROW_TMUX_DEBIAN, "\\."].join("\n");
         let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
-        assert!(!map.get("tmux").unwrap().multi_source);
+        assert!(!map.get("tmux").unwrap().as_ref().unwrap().multi_source);
     }
 
     #[test]
@@ -2486,7 +2615,7 @@ mod tests {
         // is consumed, not rejected — only a corrupt tail fails.
         let sql = format!("{}\n-- later statements\n", fixture_sql());
         let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
-        assert_eq!(map.get("tmux").unwrap().version, "3.8a");
+        assert_eq!(map.get("tmux").unwrap().as_ref().unwrap().version, "3.8a");
     }
 
     #[test]
@@ -2546,7 +2675,7 @@ mod tests {
         let path = dir.path().join("dump.sql.zst");
         std::fs::write(&path, compress(&fixture_sql())).unwrap();
         let map = scan_file(&path).unwrap();
-        assert_eq!(map.get("tmux").unwrap().version, "3.8a");
+        assert_eq!(map.get("tmux").unwrap().as_ref().unwrap().version, "3.8a");
     }
 
     #[test]
@@ -2561,11 +2690,11 @@ mod tests {
             let mut map = HashMap::new();
             map.insert(
                 "tmux".to_string(),
-                Candidate {
+                Ok(Candidate {
                     collector: "repology-dump",
                     version: "3.8a".to_string(),
                     multi_source: false,
-                },
+                }),
             );
             cache.map = Some((dump_generation_date_now(), Arc::new(map)));
         }
