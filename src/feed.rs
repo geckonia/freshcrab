@@ -108,13 +108,15 @@ impl FeedReport {
     /// The feed for a run the kill switch paused before anything
     /// was checked: no entries, nothing failed, nothing checked —
     /// and `paused` true, so it never reads as a checked-empty
-    /// feed.
+    /// feed. The verdict is `partial`, not `complete`: nothing
+    /// was checked, so a consumer reading only the verdict must
+    /// not take the empty feed as a complete sweep.
     pub fn paused() -> Self {
         FeedReport {
             schema_version: FEED_SCHEMA_VERSION,
             entries: Vec::new(),
             coverage: FeedCoverage {
-                verdict: FeedCoverageVerdict::Complete,
+                verdict: FeedCoverageVerdict::Partial,
                 checked: 0,
                 failed: Vec::new(),
                 lost_sources: Vec::new(),
@@ -167,10 +169,26 @@ impl FeedCoverage {
 /// entry is findable. The reader only splits lines — the
 /// watcher-run validation (`check_packages`) still re-checks
 /// the merged scope.
+/// Largest `--packages-file` read, in bytes: a package list is
+/// far smaller, and a body past the bound errors instead of
+/// expanding without limit in memory.
+const MAX_PACKAGES_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 pub fn read_packages_file(path: &str) -> Result<Vec<String>, String> {
-    let text = std::fs::read_to_string(path)
+    use std::io::Read;
+    let file = std::fs::File::open(path)
         .map_err(|e| format!("cannot read --packages-file {path:?}: {e}"))?;
+    let mut text = String::new();
+    file.take(MAX_PACKAGES_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read --packages-file {path:?}: {e}"))?;
+    if text.len() as u64 > MAX_PACKAGES_FILE_BYTES {
+        return Err(format!(
+            "--packages-file {path:?} exceeds the {MAX_PACKAGES_FILE_BYTES}-byte bound"
+        ));
+    }
     let mut packages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (index, line) in text.lines().enumerate() {
         let entry = line.split('#').next().unwrap_or("").trim();
         if entry.is_empty() {
@@ -182,7 +200,7 @@ pub fn read_packages_file(path: &str) -> Result<Vec<String>, String> {
                 index + 1
             ));
         }
-        if !packages.iter().any(|p| p == entry) {
+        if seen.insert(entry.to_string()) {
             packages.push(entry.to_string());
         }
     }
@@ -400,12 +418,12 @@ mod tests {
     }
 
     #[test]
-    fn paused_envelope_marks_paused_and_complete() {
+    fn paused_envelope_marks_paused_and_partial() {
         let report = FeedReport::paused();
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["paused"], true);
-        assert_eq!(json["coverage"]["verdict"], "complete");
+        assert_eq!(json["coverage"]["verdict"], "partial");
         assert_eq!(json["coverage"]["checked"], 0);
         assert_eq!(json["entries"].as_array().unwrap().len(), 0);
         assert_eq!(json["save_failed"], false);
@@ -459,6 +477,17 @@ mod tests {
             err.contains(path.to_str().unwrap()),
             "missing-file error names no path: {err}"
         );
+    }
+
+    #[test]
+    fn read_packages_file_is_bounded() {
+        let path = packages_file_fixture(
+            "oversized",
+            &"foo\n".repeat((MAX_PACKAGES_FILE_BYTES / 4 + 1) as usize),
+        );
+        let err = read_packages_file(path.to_str().unwrap()).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.contains("bound"), "{err}");
     }
 
     #[test]
