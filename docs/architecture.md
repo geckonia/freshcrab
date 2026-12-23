@@ -1030,7 +1030,8 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   skill-scripts, source_validator, download_files, rpmspec, prep,
   spec-cleaner, changelog-validate, branch-attestation,
   adversarial-audit, build-summary,
-  spec-notices, spec-header, spec-comments, patch-tags.
+  spec-notices, spec-header, spec-comments, patch-tags,
+  build-cycle.
   The list is the skill's `gate.sh` at the merged
   skill state: `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
@@ -1062,6 +1063,23 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   leaves its check UNKNOWN and the run NOT-PROVEN. The
   `download_files` leg proves only generated output that names
   a spec source — unmatched generated output reads UNKNOWN.
+  The `build-cycle` leg judges the target project's
+  solver-resolved build dependency graph in one deliberate
+  cell (`standard`/`x86_64`); other repositories and
+  architectures are not judged and no claim is made over them
+  — an arch-only cycle passes this leg. Widening needs
+  per-arch candidate evidence and absent-arch semantics.
+  With the candidate's resolved dependencies substituted, a
+  cycle the submission closes or enlarges fails unless every
+  member is allowlisted together (subset semantics, never
+  one-member masking; the allowlist is the operator config's
+  `build_cycle_allowlist:`, empty by default, so an intentional
+  bootstrap cycle is an explicit config decision naming the
+  whole cycle — no code change or redeploy — and malformed or
+  dead entries fail config load); a pre-existing cycle the
+  submission keeps or shrinks does not block its members, and
+  an unread graph or candidate entry reads UNKNOWN, never
+  acyclic.
   The version-downgrade rule judges on every arm: the Gitea
   arm classifies by the Leap release project against the pool
   base snapshot, and no target kind reads UNKNOWN in the

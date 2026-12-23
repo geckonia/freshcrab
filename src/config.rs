@@ -96,6 +96,7 @@ const KNOWN_KEYS: &[&str] = &[
     "review_accept_stage",
     "review_follow_up_stage",
     "hygiene_projects",
+    "build_cycle_allowlist",
     "observer",
     "planner",
     "agent",
@@ -711,6 +712,17 @@ pub struct Config {
     /// nothing. Pass `--project` to sweep a different project for
     /// one run.
     pub hygiene_projects: Vec<String>,
+    /// The intentional build cycles the `build-cycle` gate leg
+    /// allows to close (`build_cycle_allowlist:`): one entry
+    /// per known cycle, each naming every member package, a
+    /// single member naming a self-cycle. Empty (the default)
+    /// pre-approves nothing: a submission closing a cycle
+    /// fails the gate until the operator names the whole cycle
+    /// here. Validated at load — malformed and dead entries
+    /// fail the load (see `validate_build_cycle_allowlist`).
+    /// Reloaded with the rest of the config each cycle, so
+    /// naming a bootstrap cycle needs no redeploy.
+    pub build_cycle_allowlist: Vec<Vec<String>>,
     /// The central observer's budget settings (the `observer:`
     /// section): the per-lab token and money caps and the per-model
     /// pricing. Default: unlimited.
@@ -913,6 +925,7 @@ impl Default for Config {
             review_accept_stage: false,
             review_follow_up_stage: false,
             hygiene_projects: Vec::new(),
+            build_cycle_allowlist: Vec::new(),
             observer: ObserverSettings::default(),
             planner: PlannerSettings::default(),
             agent: None,
@@ -2316,6 +2329,10 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         review_accept_stage: require_bool(map, "review_accept_stage", false)?,
         review_follow_up_stage: require_bool(map, "review_follow_up_stage", false)?,
         hygiene_projects: validate_hygiene_projects(require_list(map, "hygiene_projects")?)?,
+        build_cycle_allowlist: validate_build_cycle_allowlist(require_list(
+            map,
+            "build_cycle_allowlist",
+        )?)?,
         observer,
         planner: require_planner(map)?,
         agent,
@@ -3257,6 +3274,63 @@ pub(crate) fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<Str
         }
     }
     Ok(projects)
+}
+
+/// Validate the `build_cycle_allowlist` value at config load:
+/// one entry per intentional build cycle the `build-cycle`
+/// gate leg may let close, each entry the cycle's member
+/// package names comma-separated (`- gcc, glibc`; a single
+/// name is a self-cycle). Members are stored sorted. Every
+/// member must be an exact OBS package name — no globs, paths
+/// or project forms — and dead entries fail the load, the
+/// `source_binaries_allow` discipline: a duplicate member, a
+/// duplicate entry, and an entry contained in another (it
+/// exempts nothing the larger entry does not, under the
+/// leg's subset semantics) are config errors, never silent
+/// no-ops. Whether a named cycle exists in a target graph is
+/// not load-time evidence; an entry naming packages no graph
+/// carries simply never matches.
+pub fn validate_build_cycle_allowlist(
+    entries: Vec<String>,
+) -> Result<Vec<Vec<String>>, ConfigError> {
+    let mut allowlist: Vec<Vec<String>> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let mut members: Vec<String> = Vec::new();
+        for member in entry.split(',') {
+            let member = member.trim();
+            if member.is_empty() || member.contains(':') || !valid_obs_name(member) {
+                return Err(ConfigError(format!(
+                    "invalid build_cycle_allowlist entry {entry:?}: {member:?} is not an exact package name"
+                )));
+            }
+            if members.iter().any(|seen| seen == member) {
+                return Err(ConfigError(format!(
+                    "invalid build_cycle_allowlist entry {entry:?}: duplicate member {member:?}"
+                )));
+            }
+            members.push(member.to_string());
+        }
+        members.sort();
+        if allowlist.contains(&members) {
+            return Err(ConfigError(format!(
+                "invalid build_cycle_allowlist entry {entry:?}: duplicate entry"
+            )));
+        }
+        allowlist.push(members);
+    }
+    for (index, entry) in allowlist.iter().enumerate() {
+        if allowlist.iter().enumerate().any(|(other, larger)| {
+            other != index
+                && entry.len() < larger.len()
+                && entry.iter().all(|member| larger.contains(member))
+        }) {
+            return Err(ConfigError(format!(
+                "invalid build_cycle_allowlist entry {:?}: contained in another entry, it would exempt nothing",
+                entry.join(", ")
+            )));
+        }
+    }
+    Ok(allowlist)
 }
 
 /// The observer section's subkeys.
@@ -6457,6 +6531,47 @@ mod tests {
             "{err}"
         );
         assert!(load_config_text("home_project: home:foo bar\n").is_err());
+    }
+
+    #[test]
+    fn build_cycle_allowlist_parses_and_rejects_dead_entries() {
+        // Absent: no cycle is pre-approved.
+        assert!(
+            load_config_text("concurrency: 4\n")
+                .unwrap()
+                .build_cycle_allowlist
+                .is_empty()
+        );
+        // One entry names a whole intentional cycle, members
+        // stored sorted; a single member names a self-cycle.
+        let cfg = load_config_text("build_cycle_allowlist:\n  - glibc, gcc\n  - rust\n").unwrap();
+        assert_eq!(
+            cfg.build_cycle_allowlist,
+            vec![
+                vec!["gcc".to_string(), "glibc".to_string()],
+                vec!["rust".to_string()],
+            ]
+        );
+        for bad in [
+            // Empty member, trailing comma, duplicate member.
+            "build_cycle_allowlist:\n  - gcc,,glibc\n",
+            "build_cycle_allowlist:\n  - gcc,\n",
+            "build_cycle_allowlist:\n  - gcc, gcc\n",
+            // Not an exact package name: glob, path, project form.
+            "build_cycle_allowlist:\n  - \"gcc*\"\n",
+            "build_cycle_allowlist:\n  - devel/gcc\n",
+            "build_cycle_allowlist:\n  - devel:gcc\n",
+            // Duplicate entry (same set, other order) is dead.
+            "build_cycle_allowlist:\n  - gcc, glibc\n  - glibc, gcc\n",
+            // An entry contained in another exempts nothing the
+            // larger entry does not: dead, rejected at load.
+            "build_cycle_allowlist:\n  - gcc, glibc\n  - gcc\n",
+            // Not a list of strings.
+            "build_cycle_allowlist: gcc\n",
+            "build_cycle_allowlist:\n  - 123\n",
+        ] {
+            assert!(load_config_text(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -2271,6 +2271,13 @@ pub fn tmp_path(suffix: &str) -> String {
 /// (own, package, devel).
 pub type ChangelogTargetCall = (String, String, Option<(String, String)>);
 
+/// Canned build dependency graphs by (project, repository,
+/// arch, package) for the fake gateway.
+pub type BuildDependenciesByKey = BTreeMap<
+    (String, String, String, Option<String>),
+    Result<Vec<geectl::obs::PackageDeps>, GeectlError>,
+>;
+
 /// The expanded srcmd5 the fake gateway reports by default:
 /// the checked revision test filings pin.
 pub const TEST_SOURCE_SRCMD5: &str = "0123456789abcdef0123456789abcdef";
@@ -2313,6 +2320,13 @@ pub struct FakeObsGateway {
     /// (project, package) pairs `build_results` was called
     /// for, in call order.
     pub build_results_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// Canned build dependency graphs by (project, repository,
+    /// arch, package) for the build-cycle gate leg. Default: a
+    /// one-package acyclic table for a whole-graph read, and
+    /// the named package with no dependencies for a candidate
+    /// read, so an unpinned filing passes the leg; a test that
+    /// judges a cycle or an unread graph pins both reads here.
+    pub build_dependencies_by_key: BuildDependenciesByKey,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
     /// route reads and mutates this map, so a test pins the
@@ -2555,6 +2569,7 @@ impl FakeObsGateway {
             devel_project_staged: std::cell::RefCell::new(std::collections::VecDeque::new()),
             build_results_by_key: BTreeMap::new(),
             build_results_calls: Default::default(),
+            build_dependencies_by_key: BTreeMap::new(),
             repositories_by_project: Default::default(),
             add_repository_calls: Default::default(),
             devel_version: Ok(None),
@@ -2936,6 +2951,29 @@ impl ObsGateway for FakeObsGateway {
                     }],
                 }],
             }),
+        }
+    }
+    fn build_dependencies(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: Option<&str>,
+    ) -> Result<Vec<geectl::obs::PackageDeps>, GeectlError> {
+        let key = (
+            project.to_string(),
+            repository.to_string(),
+            arch.to_string(),
+            package.map(str::to_string),
+        );
+        match self.build_dependencies_by_key.get(&key) {
+            Some(canned) => canned.clone(),
+            None => Ok(vec![geectl::obs::PackageDeps {
+                name: package.unwrap_or("fake-graph-root").to_string(),
+                source: None,
+                dependencies: Vec::new(),
+                subpackages: Vec::new(),
+            }]),
         }
     }
     fn list_repositories(
