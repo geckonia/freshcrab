@@ -56,6 +56,7 @@ mod outcomes;
 pub mod pipeline;
 pub mod provenance;
 pub mod queue;
+pub(crate) mod rdeps;
 pub mod review_queue;
 pub(crate) mod scope;
 pub mod sources;

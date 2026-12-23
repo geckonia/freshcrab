@@ -21,7 +21,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use freshcrab::cleanup::{
-    CLEANUP_GRACE_SECS, HygienePartition, execute_cleanup, partition_qualified, plan_cleanup,
+    CLEANUP_GRACE_SECS, HygienePartition, QualifiedStale, execute_cleanup, partition_qualified,
+    plan_cleanup,
 };
 use freshcrab::credential_policy::SshObsClient;
 use freshcrab::dry_run::DryRun;
@@ -1291,6 +1292,15 @@ fn due_partition() -> HygienePartition {
 /// `:` `%3A`, `,` `%2C`, `(` `%28`, `)` `%29`).
 const DELETE_URL: &str = "https://api.opensuse.org/source/home:alice/broken?comment=freshcrab%20hygiene%3A%20long-broken%20package%2C%20never%20integrated%20%28no%20successful%20build%20in%2090%20days%29";
 
+/// The whatdependson URL the delete-rdeps judge reads for one
+/// repository cell, in the shape geectl builds it; the test
+/// cans a response under that key.
+fn rdeps_url_for(project: &str, repo: &str, arch: &str, package: &str) -> String {
+    format!(
+        "https://api.opensuse.org/build/{project}/{repo}/{arch}/_builddepinfo?view=revpkgnames&package={package}"
+    )
+}
+
 /// The open-requests search URL geectl builds for the delete
 /// pre-check. The executor owns the call, geectl owns the URL
 /// shape, so the test asks geectl for the key to can under.
@@ -1334,6 +1344,14 @@ fn execute_cleanup_deletes_due_packages_and_removes_due_repositories() {
         .with(DEVEL_PACKAGES_INDEX_URL, "broken\n")
         .with_delete(DELETE_URL, "<status code=\"ok\"/>")
         .with(&meta_url("home:alice"), &alice_meta())
+        .with(
+            &rdeps_url_for("home:alice", "openSUSE_Tumbleweed", "x86_64", "broken"),
+            "<builddepinfo/>",
+        )
+        .with(
+            &rdeps_url_for("home:alice", "openSUSE_Leap_15.6", "x86_64", "broken"),
+            "<builddepinfo/>",
+        )
         .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
     let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
@@ -1385,6 +1403,14 @@ fn execute_cleanup_open_request_blocks_delete_but_not_removal() {
             "<collection matches=\"1\"><request id=\"1398492\" /></collection>",
         )
         .with(&meta_url("home:alice"), &alice_meta())
+        .with(
+            &rdeps_url_for("home:alice", "openSUSE_Tumbleweed", "x86_64", "broken"),
+            "<builddepinfo/>",
+        )
+        .with(
+            &rdeps_url_for("home:alice", "openSUSE_Leap_15.6", "x86_64", "broken"),
+            "<builddepinfo/>",
+        )
         .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
     let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
@@ -1405,8 +1431,8 @@ fn execute_cleanup_open_request_blocks_delete_but_not_removal() {
 #[test]
 fn execute_cleanup_records_failures_and_continues() {
     let partition = due_partition();
-    // The package delete succeeds; the repository removal fails
-    // (no canned meta read).
+    // The package delete succeeds (rdeps clear); the repository
+    // removal fails (no canned meta write).
     let http = FakeHttpClient::new()
         .with(&open_requests_url_for(), &empty_collection())
         .with(
@@ -1414,6 +1440,15 @@ fn execute_cleanup_records_failures_and_continues() {
             &empty_collection(),
         )
         .with(DEVEL_PACKAGES_INDEX_URL, "broken\n")
+        .with(&meta_url("home:alice"), &alice_meta())
+        .with(
+            &rdeps_url_for("home:alice", "openSUSE_Tumbleweed", "x86_64", "broken"),
+            "<builddepinfo/>",
+        )
+        .with(
+            &rdeps_url_for("home:alice", "openSUSE_Leap_15.6", "x86_64", "broken"),
+            "<builddepinfo/>",
+        )
         .with_delete(DELETE_URL, "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
     let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
@@ -1429,7 +1464,9 @@ fn execute_cleanup_repo_project_gone_is_already_gone() {
     // removal 404s, and that is already-gone, not a failure —
     // the same already-gone path the package delete has, so the
     // sweep does not retry the removal as a failure every
-    // trigger. The package delete still runs.
+    // trigger. The package delete does not run: the same 404
+    // meta leaves its reverse dependencies unread, and Unknown
+    // refuses the delete (fail-closed), recorded as a failure.
     let partition = due_partition();
     let http = FakeHttpClient::new()
         .with(&open_requests_url_for(), &empty_collection())
@@ -1442,12 +1479,14 @@ fn execute_cleanup_repo_project_gone_is_already_gone() {
         .with_status(&meta_url("home:alice"), 404, "");
     let obs = obs_with_creds(&http);
     let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
-    assert_eq!(report.deleted_packages, vec!["pkg:home:alice/broken"]);
+    assert!(report.deleted_packages.is_empty());
     assert_eq!(
         report.already_gone,
         vec!["repo:home:alice/openSUSE_Leap_15.6"]
     );
-    assert!(report.failures.is_empty());
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].key, "pkg:home:alice/broken");
+    assert!(report.failures[0].error.contains("delete-rdeps"));
     assert!(report.removed_repositories.is_empty());
     assert!(http.puts().is_empty());
 }
@@ -1465,4 +1504,211 @@ fn execute_cleanup_read_failure_blocks_delete() {
     assert!(report.removed_repositories.is_empty());
     assert!(http.deletes().is_empty());
     assert!(http.puts().is_empty());
+}
+
+#[test]
+fn execute_cleanup_rdeps_dependent_blocks_delete_but_not_removal() {
+    let partition = due_partition();
+    let http = FakeHttpClient::new()
+        .with(&meta_url("home:alice"), &alice_meta())
+        .with(
+            &rdeps_url_for("home:alice", "openSUSE_Leap_15.6", "x86_64", "broken"),
+            "<builddepinfo/>",
+        )
+        .with(
+            &rdeps_url_for("home:alice", "openSUSE_Tumbleweed", "x86_64", "broken"),
+            "<builddepinfo><package name=\"consumer\"><pkgdep>broken</pkgdep></package></builddepinfo>",
+        )
+        .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    assert!(report.deleted_packages.is_empty());
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].key, "pkg:home:alice/broken");
+    assert!(report.failures[0].error.contains("consumer"));
+    assert!(http.deletes().is_empty());
+    // The repository removal still runs.
+    assert_eq!(
+        report.removed_repositories,
+        vec!["repo:home:alice/openSUSE_Leap_15.6"]
+    );
+}
+
+#[test]
+fn execute_cleanup_home_standard_only_package_deletes_when_rdeps_clear() {
+    // Hygiene can qualify a home package whose only repository
+    // is `standard`; the delete judge must be able to prove
+    // that cell instead of refusing every such cleanup.
+    let partition = HygienePartition {
+        due_packages: vec![QualifiedStale {
+            project: "home:alice".to_string(),
+            package: "broken".to_string(),
+            in_factory: false,
+            failures: Vec::new(),
+        }],
+        due_repositories: Vec::new(),
+        newly_qualified: Vec::new(),
+        stale_keys: Vec::new(),
+    };
+    let meta = meta_xml(
+        "home:alice",
+        &[(
+            "standard",
+            &["x86_64"][..],
+            &[("openSUSE:Leap:15.6", "standard")][..],
+        )],
+    );
+    let http = FakeHttpClient::new()
+        .with(&open_requests_url_for(), &empty_collection())
+        .with(
+            &devel_package_search_url_for("home:alice", "broken"),
+            &empty_collection(),
+        )
+        .with(DEVEL_PACKAGES_INDEX_URL, "broken\n")
+        .with_delete(DELETE_URL, "<status code=\"ok\"/>")
+        .with(&meta_url("home:alice"), &meta)
+        .with(
+            &rdeps_url_for("home:alice", "standard", "x86_64", "broken"),
+            "<builddepinfo/>",
+        );
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    assert_eq!(report.deleted_packages, vec!["pkg:home:alice/broken"]);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+}
+
+#[test]
+fn execute_cleanup_reuses_project_meta_across_due_packages() {
+    // Two due packages in one project: the project meta (and
+    // its resolved rdeps cells) is read once for the sweep,
+    // while the dependency read stays per package. Both are
+    // blocked by a dependent, so no delete guard reads the
+    // meta again and the count is the judge's alone.
+    let due = |package: &str| QualifiedStale {
+        project: "home:alice".to_string(),
+        package: package.to_string(),
+        in_factory: false,
+        failures: Vec::new(),
+    };
+    let partition = HygienePartition {
+        due_packages: vec![due("broken"), due("other")],
+        due_repositories: Vec::new(),
+        newly_qualified: Vec::new(),
+        stale_keys: Vec::new(),
+    };
+    let mut http = FakeHttpClient::new().with(&meta_url("home:alice"), &alice_meta());
+    for package in ["broken", "other"] {
+        http = http
+            .with(
+                &rdeps_url_for("home:alice", "openSUSE_Leap_15.6", "x86_64", package),
+                "<builddepinfo/>",
+            )
+            .with(
+                &rdeps_url_for("home:alice", "openSUSE_Tumbleweed", "x86_64", package),
+                &format!(
+                    "<builddepinfo><package name=\"consumer\"><pkgdep>{package}</pkgdep></package></builddepinfo>"
+                ),
+            );
+    }
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    assert!(report.deleted_packages.is_empty());
+    assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
+    let gets = http.authed_gets();
+    let meta_gets = gets
+        .iter()
+        .filter(|url| *url == &meta_url("home:alice"))
+        .count();
+    assert_eq!(meta_gets, 1, "meta fetched per package: {gets:?}");
+    for package in ["broken", "other"] {
+        let url = rdeps_url_for("home:alice", "openSUSE_Tumbleweed", "x86_64", package);
+        assert_eq!(
+            gets.iter().filter(|get| *get == &url).count(),
+            1,
+            "dependency read for {package} not exactly once: {gets:?}"
+        );
+    }
+}
+
+#[test]
+fn execute_cleanup_judges_each_project_against_its_own_cells() {
+    // Two due packages with the same name in two projects
+    // whose metas carry different cells: each project is
+    // judged against its own meta/cells — the resolved-cells
+    // cache is per project, never shared across projects.
+    // Both are blocked by a dependent in their own cell, so
+    // no delete guard reads either meta again.
+    let due = |project: &str| QualifiedStale {
+        project: project.to_string(),
+        package: "broken".to_string(),
+        in_factory: false,
+        failures: Vec::new(),
+    };
+    let partition = HygienePartition {
+        due_packages: vec![due("home:alice"), due("home:bob")],
+        due_repositories: Vec::new(),
+        newly_qualified: Vec::new(),
+        stale_keys: Vec::new(),
+    };
+    let alice_meta = meta_xml(
+        "home:alice",
+        &[(
+            "standard",
+            &["x86_64"][..],
+            &[("openSUSE:Leap:15.6", "standard")][..],
+        )],
+    );
+    let bob_meta = meta_xml(
+        "home:bob",
+        &[(
+            "custom",
+            &["aarch64"][..],
+            &[("openSUSE:Factory", "snapshot")][..],
+        )],
+    );
+    let http = FakeHttpClient::new()
+        .with(&meta_url("home:alice"), &alice_meta)
+        .with(&meta_url("home:bob"), &bob_meta)
+        .with(
+            &rdeps_url_for("home:alice", "standard", "x86_64", "broken"),
+            "<builddepinfo><package name=\"consumer\"><pkgdep>broken</pkgdep></package></builddepinfo>",
+        )
+        .with(
+            &rdeps_url_for("home:bob", "custom", "aarch64", "broken"),
+            "<builddepinfo><package name=\"consumer\"><pkgdep>broken</pkgdep></package></builddepinfo>",
+        );
+    let obs = obs_with_creds(&http);
+    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    assert!(report.deleted_packages.is_empty());
+    assert!(http.deletes().is_empty());
+    assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
+    assert_eq!(report.failures[0].key, "pkg:home:alice/broken");
+    assert!(
+        report.failures[0]
+            .error
+            .contains("consumer (standard/x86_64)"),
+        "{}",
+        report.failures[0].error
+    );
+    assert_eq!(report.failures[1].key, "pkg:home:bob/broken");
+    assert!(
+        report.failures[1]
+            .error
+            .contains("consumer (custom/aarch64)"),
+        "{}",
+        report.failures[1].error
+    );
+    let gets = http.authed_gets();
+    for url in [
+        meta_url("home:alice"),
+        meta_url("home:bob"),
+        rdeps_url_for("home:alice", "standard", "x86_64", "broken"),
+        rdeps_url_for("home:bob", "custom", "aarch64", "broken"),
+    ] {
+        assert_eq!(
+            gets.iter().filter(|get| *get == &url).count(),
+            1,
+            "{url} not read exactly once: {gets:?}"
+        );
+    }
 }

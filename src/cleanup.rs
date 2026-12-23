@@ -722,6 +722,13 @@ pub fn execute_cleanup(
     // The geectl leaves take geectl's DryRun: convert at the seam,
     // like obs_gateway.rs does.
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+    // Resolved delete-rdeps cells per project, for this sweep
+    // only: due packages in one project share the one meta
+    // read and cell set, while the dependency reads stay per
+    // package. An unread meta resolves to Unknown cells and
+    // is reused the same way; an auth rejection is never
+    // cached — enforcement stops on it below.
+    let mut rdeps_cells: HashMap<String, crate::rdeps::DeleteRdepsCells> = HashMap::new();
     for stale in &partition.due_packages {
         // One credential set for every due entry: an auth
         // rejection stops enforcement instead of presenting
@@ -730,6 +737,44 @@ pub fn execute_cleanup(
             break;
         }
         let key = stale_package_key(&stale.project, &stale.package);
+        // Reverse-dependency gate: a package other packages in
+        // its project still build-require is never deleted, and
+        // an unread rdeps cell refuses the same way (Unknown is
+        // not clear). The shared judge reads every repository
+        // of the project on every judged arch.
+        if !rdeps_cells.contains_key(&stale.project) {
+            match crate::rdeps::resolve_delete_rdeps_cells(obs, &stale.project) {
+                Ok(cells) => {
+                    rdeps_cells.insert(stale.project.clone(), cells);
+                }
+                Err(e) => {
+                    crate::error::note_geectl_auth_rejection(&e);
+                    report.failures.push(ExecutionFailure {
+                        key,
+                        error: e.to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+        match rdeps_cells[&stale.project].judge(obs, &stale.project, &stale.package) {
+            Ok(crate::rdeps::DeleteRdepsOutcome::Clear) => {}
+            Ok(crate::rdeps::DeleteRdepsOutcome::Dependent { reason })
+            | Ok(crate::rdeps::DeleteRdepsOutcome::Unknown { reason }) => {
+                report
+                    .failures
+                    .push(ExecutionFailure { key, error: reason });
+                continue;
+            }
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                report.failures.push(ExecutionFailure {
+                    key,
+                    error: e.to_string(),
+                });
+                break;
+            }
+        }
         let options = DeletePackageOptions {
             force: false,
             message: Some(delete_message()),
@@ -829,6 +874,88 @@ mod tests {
         assert!(report.removed_repositories.is_empty());
         assert!(report.failures.is_empty());
         assert!(http.gets().is_empty(), "presented after auth rejection");
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn execute_cleanup_stops_on_rdeps_auth_rejection() {
+        // The first due package's meta read is refused: the
+        // sweep records that one failure and stops, never
+        // presenting the rejected credential for the second
+        // package (whose cells would come from the same meta).
+        let _ = crate::error::take_auth_rejection();
+        let http = crate::http::FakeHttpClient::new().with_status(
+            "https://api.opensuse.org/source/home:test/_meta",
+            401,
+            "",
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let due = |package: &str| QualifiedStale {
+            project: "home:test".to_string(),
+            package: package.to_string(),
+            in_factory: false,
+            failures: Vec::new(),
+        };
+        let partition = HygienePartition {
+            due_packages: vec![due("foo"), due("bar")],
+            due_repositories: Vec::new(),
+            newly_qualified: Vec::new(),
+            stale_keys: Vec::new(),
+        };
+        let report = execute_cleanup(&obs, &partition, &crate::dry_run::DryRun::new(false));
+        assert!(report.deleted_packages.is_empty());
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert_eq!(report.failures[0].key, "pkg:home:test/foo");
+        assert_eq!(http.authed_gets().len(), 1, "{:?}", http.authed_gets());
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn execute_cleanup_stops_on_rdeps_judge_auth_rejection() {
+        // The meta reads fine but the dependency cell read is
+        // refused: the sweep records that one failure and
+        // stops, never presenting the rejected credential for
+        // the next project's package.
+        let _ = crate::error::take_auth_rejection();
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:test/_meta",
+                "<project name=\"home:test\"><repository name=\"standard\">\
+                 <arch>x86_64</arch></repository></project>",
+            )
+            .with_status(
+                "https://api.opensuse.org/build/home:test/standard/x86_64/_builddepinfo?view=revpkgnames&package=foo",
+                401,
+                "",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let due = |project: &str, package: &str| QualifiedStale {
+            project: project.to_string(),
+            package: package.to_string(),
+            in_factory: false,
+            failures: Vec::new(),
+        };
+        let partition = HygienePartition {
+            due_packages: vec![due("home:test", "foo"), due("home:other", "bar")],
+            due_repositories: Vec::new(),
+            newly_qualified: Vec::new(),
+            stale_keys: Vec::new(),
+        };
+        let report = execute_cleanup(&obs, &partition, &crate::dry_run::DryRun::new(false));
+        assert!(report.deleted_packages.is_empty());
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert_eq!(report.failures[0].key, "pkg:home:test/foo");
+        // The refusal is recorded as itself, not folded into
+        // a judge Unknown reason.
+        assert!(
+            !report.failures[0].error.contains("delete-rdeps:"),
+            "{}",
+            report.failures[0].error
+        );
+        assert!(crate::error::auth_rejection_noted());
+        // One meta read and the refused cell read; the second
+        // project's meta is never fetched.
+        assert_eq!(http.authed_gets().len(), 2, "{:?}", http.authed_gets());
         let _ = crate::error::take_auth_rejection();
     }
 

@@ -1225,6 +1225,23 @@ runs the same body on its weekly timer by default.
   threshold with no success does not qualify — both fail closed. All reads go
   through geectl: the build-results matrix, job history, and request
   search.
+- **Delete reverse dependencies.** Enforcement deletes a qualified
+  package only when the shared delete-rdeps judge (`src/rdeps.rs`)
+  clears it: geectl `whatdependson` over every repository of the
+  package project on every judged arch the meta carries (x86_64
+  and aarch64) names no dependent. The repository scope is every
+  repository in the meta — a home or devel project's own
+  `standard` included — not the Factory/Leap-16 validation subset,
+  because hygiene qualifies packages on those repositories and a
+  dependent there breaks the same way. A dependent, an unread
+  meta or cell, or no repository cell on a judged arch refuses
+  the delete and records the reason; the gateway delete-request
+  filing runs the same judge (a proven dependent refuses as
+  `ValidationFailed`, unavailable evidence as `ServerError`), and
+  repository or whole-project delete requests refuse unjudged.
+  Dependents on unjudged archs, runtime-only requirements and
+  consumers in other projects are outside the judged scope and
+  no claim is made over them.
 
 ## Leap and CVE validation
 
@@ -1774,6 +1791,9 @@ crates/
                        (`cat` for the spec, `list_packages` for the list)
   hygiene.rs           project-hygiene sweeps (report-only): obsolete
                        repositories + long-broken packages
+  rdeps.rs             delete reverse-dependency judge over every
+                       repository cell on a judged arch (shared by
+                       hygiene delete + gateway)
   target.rs            distribution targets (Factory / Leap) + the
                        per-target update-policy hook
   cve.rs               CVE validation: the changelog-carries-the-CVE rule
