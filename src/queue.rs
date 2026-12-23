@@ -17158,6 +17158,64 @@ mod tests {
     }
 
     #[test]
+    fn devel_auth_failure_propagates_and_is_not_represented() {
+        // An AuthFailed devel check propagates out of `add`
+        // (the caller stops the loop), and once the rejection
+        // is noted the next candidate's check is refused
+        // before presentation: the checker is not called again.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let rejected = |_pkg: &str| {
+            calls.set(calls.get() + 1);
+            Err(GeectlError::new(ErrorKind::AuthFailed, "token rejected"))
+        };
+        let _ = crate::error::take_auth_rejection();
+        let err = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks {
+                    devel_version: Some(&rejected),
+                    devel_package: None,
+                    has_open_sr: None,
+                },
+                &live(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        crate::error::note_auth_rejection("token rejected".to_string());
+        let err = q
+            .add(
+                QueueEntry::new(
+                    "bar",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks {
+                    devel_version: Some(&rejected),
+                    devel_package: None,
+                    has_open_sr: None,
+                },
+                &live(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(calls.get(), 1, "rejected token presented again");
+        let _ = crate::error::take_auth_rejection();
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn open_sr_is_skipped() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
