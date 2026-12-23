@@ -664,14 +664,26 @@ pub struct ConfigViewDto {
 /// present set is recomputed per request from the daemon's
 /// scan cache plus the reloaded config's forge labels — caching
 /// this DTO at scan time would freeze the labels. A failed
-/// rescan keeps serving the last-good scan with no warning;
-/// only a failure before any good scan yields `present: None`.
+/// rescan keeps serving the last-good scan marked `stale`,
+/// with no `warning` and the raw error only in the daemon
+/// log; only a failure before any good scan yields
+/// `present: None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstancesDto {
     /// Instance names still configured; `None` when the scan
     /// failed before any good scan, in which case the orphaned
     /// section says so instead of guessing.
     pub present: Option<BTreeSet<String>>,
+    /// True when `present` is the last-good scan and the
+    /// latest rescan failed: data is available but may lag
+    /// the config on disk. Distinct from `warning`, which
+    /// means no data at all; the raw rescan error stays in
+    /// the daemon's stderr log. False while the served scan
+    /// is current and when `present` is absent. Omitted on
+    /// the wire when false, and an omitted flag decodes as
+    /// current.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     /// Why `present` is absent, as the fixed page text
     /// ("instance scan unavailable"); the raw scan error stays
     /// in the daemon's stderr log, as today. `None` whenever a

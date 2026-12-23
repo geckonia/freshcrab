@@ -1648,6 +1648,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         snapshot.snapshot_at,
         config.planner.poll_interval_seconds,
         None,
+        false,
         snapshot.snapshot_at,
         true,
     );
@@ -1704,6 +1705,7 @@ fn dashboard_shows_kill_switch_banner() {
         snapshot.snapshot_at,
         config.planner.poll_interval_seconds,
         None,
+        false,
         snapshot.snapshot_at,
         true,
     );
@@ -1728,6 +1730,44 @@ fn dashboard_shows_kill_switch_banner() {
         html.contains("instance scan unavailable, orphaned state unknown"),
         "got: {html}"
     );
+}
+
+#[test]
+fn operator_banner_distinguishes_stale_scan_from_unavailable() {
+    // Stale: last-good data is serving, so the banner says
+    // stale and never unavailable. Unavailable: no data, the
+    // reverse. The two states must not share wording.
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let banner = |warning, stale| {
+        freshcrab_ui::webui::operator_banner(
+            false,
+            None,
+            None,
+            None,
+            None,
+            &CycleStatus::default(),
+            snapshot.snapshot_at,
+            config.planner.poll_interval_seconds,
+            warning,
+            stale,
+            snapshot.snapshot_at,
+            true,
+        )
+    };
+    let stale = banner(None, true);
+    assert!(stale.contains("Instance scan stale"), "got: {stale}");
+    assert!(!stale.contains("Instance scan unavailable"), "got: {stale}");
+    let unavailable = banner(Some("instance scan unavailable"), false);
+    assert!(
+        unavailable.contains("Instance scan unavailable"),
+        "got: {unavailable}"
+    );
+    assert!(
+        !unavailable.contains("Instance scan stale"),
+        "got: {unavailable}"
+    );
+    assert_eq!(banner(None, false), "");
 }
 
 #[test]

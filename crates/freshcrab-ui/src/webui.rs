@@ -115,7 +115,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
 /// The one operator-health banner every page carries: kill
 /// switch, config error (with its detail), partial discovery
 /// coverage, latest poll failure/skip, budget degradation,
-/// instance-scan failure, and cycle/snapshot age. Each warning
+/// instance-scan failure or staleness, and cycle/snapshot age. Each warning
 /// is its own line — none hides behind another — and every
 /// interpolated value is escaped. Empty when healthy. The
 /// dashboard cycle tab renders its own cycle/poll section, so
@@ -132,6 +132,7 @@ pub fn operator_banner(
     snapshot_at: u64,
     poll_interval_seconds: u64,
     instance_warning: Option<&str>,
+    instance_stale: bool,
     now: u64,
     include_cycle_poll: bool,
 ) -> String {
@@ -224,6 +225,15 @@ pub fn operator_banner(
             escape_html(warning)
         ));
     }
+    if instance_stale {
+        // Data is available, just last-good: never worded as
+        // unavailable, and the rescan error stays in the
+        // daemon log.
+        lines.push(
+            "Instance scan stale &mdash; showing the last good scan; the latest rescan failed (see the daemon log)."
+                .to_string(),
+        );
+    }
     let age = now.saturating_sub(snapshot_at);
     if include_cycle_poll && cycle.in_progress {
         lines.push(format!(
@@ -302,6 +312,7 @@ pub fn route_html(
         snapshot.snapshot_at,
         config.planner.poll_interval_seconds,
         state.instances.warning.as_deref(),
+        state.instances.stale,
         now_unix(),
         // The cycle tab's own section states cycle and poll.
         !(request.path == "/" && ListQuery::from_dashboard(&request.query).tab == Some("cycle")),
