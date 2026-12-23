@@ -9850,11 +9850,9 @@ fn dedupe_candidate_cells(cells: &[BuildCell]) -> Vec<BuildCell> {
         if settled(a) != settled(b) {
             return false;
         }
-        let no_evidence =
-            |cell: &BuildCell| matches!(cell.code.as_str(), "excluded" | "disabled" | "locked");
         let building =
             |cell: &BuildCell| matches!(build_code_kind(&cell.code), BuildCodeKind::Building);
-        a.code == b.code || (no_evidence(a) && no_evidence(b)) || (building(a) && building(b))
+        a.code == b.code || (building(a) && building(b))
     }
     let mut deduped: Vec<BuildCell> = Vec::new();
     let mut index: std::collections::HashMap<(String, String, String), usize> =
@@ -35102,6 +35100,19 @@ mod tests {
             let deduped = dedupe_candidate_cells(&[cell(codes[0], false), cell(codes[1], false)]);
             assert_eq!(deduped.len(), 1, "{codes:?}");
             assert_eq!(deduped[0].code, "building", "{codes:?}");
+        }
+        // No-evidence duplicates never reach equivalence: the
+        // standing cell decides, and an evidence cell replaces
+        // a standing no-evidence cell, in either order.
+        for (codes, want) in [
+            (["excluded", "disabled"], "excluded"),
+            (["disabled", "excluded"], "disabled"),
+            (["excluded", "succeeded"], "succeeded"),
+            (["succeeded", "locked"], "succeeded"),
+        ] {
+            let deduped = dedupe_candidate_cells(&[cell(codes[0], false), cell(codes[1], false)]);
+            assert_eq!(deduped.len(), 1, "{codes:?}");
+            assert_eq!(deduped[0].code, want, "{codes:?}");
         }
         // A conflict canonicalizes dirty/repository in either
         // order, including beside a genuine unknown cell.
