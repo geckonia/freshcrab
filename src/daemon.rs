@@ -178,7 +178,7 @@ fn salt_hex(salt: &[u8; 16]) -> String {
 /// characters [`salt_hex`] writes. Anything else is malformed
 /// state and the caller fails safe.
 fn salt_from_hex(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 || !text.bytes().all(is_lower_hex) {
+    if !crate::digest::is_lower_hex_digest(text, 32) {
         return None;
     }
     let bytes = text
@@ -191,17 +191,13 @@ fn salt_from_hex(text: &str) -> Option<[u8; 16]> {
     bytes.try_into().ok()
 }
 
-fn is_lower_hex(byte: u8) -> bool {
-    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-}
-
 /// Whether `text` is a persisted credential fingerprint:
 /// exactly the 64 lowercase hex characters of a SHA-256 digest,
 /// the only shape [`credential_fingerprint`] writes. A truncated
 /// or otherwise malformed value beside a valid salt is malformed
 /// state, never a credential rotation the breaker probes on.
 fn is_fingerprint(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(is_lower_hex)
+    crate::digest::is_lower_hex_digest(text, 64)
 }
 
 #[derive(Debug)]
@@ -3052,8 +3048,8 @@ fn cycle(
     // would report clean, and the next reload would discard
     // the unsaved holds.
     let mut queue_clean = queue_clean;
-    let drains = dry_run.live()
-        && crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()).drains();
+    let gate = crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled());
+    let drains = dry_run.live() && gate.drains();
     let filing_alias = drains.then(crate::pipeline::filing_alias).flatten();
     if drains {
         let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_alias.as_deref());
@@ -3082,8 +3078,8 @@ fn cycle(
                 queue,
                 observer,
                 dry_run,
-                testing.enabled(),
                 metrics,
+                gate,
             )
             .unwrap_or_else(|e| {
                 eprintln!("kill switch drain failed: {e}");
@@ -3111,7 +3107,7 @@ fn cycle(
     // skips the cycle
     // (like a paused one), it never acts; a gate that cannot be
     // trusted stops the daemon, like exhaustion.
-    let live = dry_run.live() && !config.report_only;
+    let live = gate.may_act();
     // A failed config reload pauses the live stages, like the
     // kill switch: the last good config stays loaded for the
     // read-only surfaces, but acting on it live would defeat the
@@ -3191,8 +3187,8 @@ fn cycle(
             queue,
             observer,
             dry_run,
-            testing.enabled(),
             metrics,
+            gate,
         )
         .unwrap_or_else(|e| {
             eprintln!("cancellation collection failed: {e}");
@@ -3627,6 +3623,19 @@ fn start_api_listener(
     spawn_api_server(state, &config.api_bind, config.api_port, config.clone()).map(Some)
 }
 
+/// Daemon-startup budget gate: an acting run (`may_act`)
+/// refuses an unlimited budget before anything mutates; every
+/// brake — kill switch included — keeps unlimited valid,
+/// because nothing acts under it.
+fn startup_budget_check(
+    config: &Config,
+    dry_run: &DryRun,
+    observer: &Observer,
+) -> Result<(), crate::observer::BudgetError> {
+    let live = crate::live_gate::LiveGate::resolve(config, dry_run, false).may_act();
+    observer.require_finite_for_live(live)
+}
+
 /// Run the daemon: reclaim stale locks, check the budget is
 /// finite for a live run, then loop forever (until the monthly
 /// budget is spent). The config is reloaded each cycle, clamped
@@ -3716,8 +3725,7 @@ pub fn run_daemon(
             return ExitCode::from(1);
         }
     };
-    let live = dry_run.live() && !config.report_only;
-    if let Err(e) = observer.require_finite_for_live(live) {
+    if let Err(e) = startup_budget_check(&config, dry_run, &observer) {
         eprintln!("{e}");
         return ExitCode::from(1);
     }
@@ -3960,9 +3968,7 @@ pub fn run_daemon(
                 })
                 .filter(|_| {
                     !requested
-                        && dry_run.live()
-                        && !current.report_only
-                        && !current.kill_switch
+                        && crate::live_gate::LiveGate::resolve(&current, dry_run, false).may_act()
                         && !auth_breaker.is_tripped()
                         && queue.entries().iter().any(crate::obs_build::active)
                 })
@@ -4084,6 +4090,40 @@ mod tests {
             .local_addr()
             .unwrap()
             .port()
+    }
+
+    #[test]
+    fn startup_budget_check_exempts_kill_switch_from_finite_budget() {
+        // Kill switch at daemon startup: nothing acts, so an
+        // unlimited budget stays valid (the pre-may_act
+        // derivation omitted kill and refused). Live without a
+        // brake still refuses; report-only/dry stay exempt.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let observer = Observer::initialize(
+            &ObserverSettings::default(),
+            queue_path.to_str().unwrap(),
+            &DryRun::new(false),
+        )
+        .unwrap();
+        assert!(observer.is_unlimited());
+        let killed = Config {
+            kill_switch: true,
+            report_only: false,
+            ..Config::default()
+        };
+        assert!(startup_budget_check(&killed, &DryRun::new(false), &observer).is_ok());
+        let live = Config {
+            report_only: false,
+            ..Config::default()
+        };
+        assert!(startup_budget_check(&live, &DryRun::new(false), &observer).is_err());
+        assert!(startup_budget_check(&live, &DryRun::new(true), &observer).is_ok());
+        let report_only = Config {
+            report_only: true,
+            ..Config::default()
+        };
+        assert!(startup_budget_check(&report_only, &DryRun::new(false), &observer).is_ok());
     }
 
     #[test]

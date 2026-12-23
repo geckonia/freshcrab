@@ -60,9 +60,12 @@ pub(super) fn enabled(
     panel: &BudgetPanel,
     dry_run_override: Option<bool>,
 ) -> bool {
-    !config.kill_switch
-        && !config.report_only
-        && !effective_dry_run(dry_run_override, config.dry_run)
+    crate::live_gate::LiveGate::resolve(
+        config,
+        &DryRun::new(effective_dry_run(dry_run_override, config.dry_run)),
+        false,
+    )
+    .may_act()
         && panel.config_warning.is_none()
 }
 

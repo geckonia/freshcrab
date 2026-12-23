@@ -845,16 +845,26 @@ fn route_ready_to_file(
 pub(crate) struct CollectRouter<'a> {
     config: &'a Config,
     dry_run: &'a DryRun,
-    testing: bool,
+    gate: crate::live_gate::LiveGate,
 }
 
 impl<'a> CollectRouter<'a> {
-    pub(crate) fn new(config: &'a Config, dry_run: &'a DryRun, testing: bool) -> Self {
+    pub(crate) fn new(
+        config: &'a Config,
+        dry_run: &'a DryRun,
+        gate: crate::live_gate::LiveGate,
+    ) -> Self {
         CollectRouter {
             config,
             dry_run,
-            testing,
+            gate,
         }
+    }
+
+    /// The resolved gate, threaded from the collect caller
+    /// so routing judges by the same decision.
+    pub(crate) fn gate(&self) -> crate::live_gate::LiveGate {
+        self.gate
     }
 
     /// Route one collected outcome. `observer` is the cycle's
@@ -1055,7 +1065,7 @@ impl<'a> CollectRouter<'a> {
                 // into the hold when kill/report-only lands.
                 let gate = crate::live_gate::LiveGate::effective(
                     entry.spawn_record.as_ref().and_then(|s| s.mode),
-                    crate::live_gate::LiveGate::resolve(self.config, self.dry_run, self.testing),
+                    self.gate,
                 );
                 match route_ready_to_file(
                     queue,
@@ -13675,7 +13685,11 @@ pub(crate) mod tests {
     #[test]
     fn collect_router_skips_an_already_handled_entry() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, false);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, false),
+        );
         let mut report = empty_report();
         router
             .route(
@@ -13696,7 +13710,11 @@ pub(crate) mod tests {
     #[test]
     fn collect_router_escalates_no_devel_project() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, false);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, false),
+        );
         let mut report = empty_report();
         router
             .route(
@@ -13715,7 +13733,11 @@ pub(crate) mod tests {
     #[test]
     fn collect_router_escalates_not_maintained() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, false);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, false),
+        );
         let mut report = empty_report();
         router
             .route(
@@ -13735,7 +13757,11 @@ pub(crate) mod tests {
     #[test]
     fn held_run_is_ready_but_not_submitted() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, true);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, true),
+        );
         let mut item = entry("foo", UpdateKind::Routine);
         item.spawn_record = Some(SpawnRecord::new("held", "c", "c", "work"));
         router
@@ -13759,7 +13785,11 @@ pub(crate) mod tests {
     #[test]
     fn collect_router_routes_ready_to_file() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, false);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, false),
+        );
         let mut report = empty_report();
         router
             .route(
@@ -13783,7 +13813,11 @@ pub(crate) mod tests {
     #[test]
     fn collect_router_escalates_verdict_tree_mismatch() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, false);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, false),
+        );
         let mut report = empty_report();
         router
             .route(
@@ -13811,7 +13845,11 @@ pub(crate) mod tests {
     #[test]
     fn collect_router_parks_a_stuck_handoff() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, false);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, false),
+        );
         let mut report = empty_report();
         let record = HandoffRecord::new(
             HandoffKind::Llm,
@@ -13841,7 +13879,11 @@ pub(crate) mod tests {
     #[test]
     fn collect_router_escalates_without_handoff() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, false);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, false),
+        );
         let mut report = empty_report();
         router
             .route(
@@ -13862,7 +13904,11 @@ pub(crate) mod tests {
     #[test]
     fn collect_router_rejects_auth_and_unexpected_outcomes() {
         let (cfg, live, mut queue) = collect_router_setup();
-        let router = CollectRouter::new(&cfg, &live, false);
+        let router = CollectRouter::new(
+            &cfg,
+            &live,
+            crate::live_gate::LiveGate::resolve(&cfg, &live, false),
+        );
         let mut report = empty_report();
         let entry = entry("foo", UpdateKind::Routine);
         assert!(

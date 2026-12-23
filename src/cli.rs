@@ -2265,12 +2265,7 @@ mod tests {
         let Some((image, digest)) = image.split_once("@sha256:") else {
             return Err(format!("Containerfile FROM is not digest-pinned: {value}"));
         };
-        if image.is_empty()
-            || digest.len() != 64
-            || !digest
-                .chars()
-                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
-        {
+        if image.is_empty() || !crate::digest::is_lower_hex_digest(digest, 64) {
             return Err(format!("Containerfile FROM digest is malformed: {value}"));
         }
         // `AS` and the stage alias are case-insensitive in the

@@ -252,14 +252,14 @@ pub struct GiteaBranchTree {
 /// True when `value` is a source md5 digest: exactly 32 hex
 /// digits. A pin that is not a digest proves nothing.
 pub(crate) fn is_srcmd5_digest(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::digest::is_hex_digest(value, 32)
 }
 
 /// True when `value` is a git commit SHA: exactly 40
 /// (SHA-1) or 64 (SHA-256) hex digits, the shapes geectl's
 /// forge reads accept. A pin that is neither proves nothing.
 pub(crate) fn is_commit_sha(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::digest::is_hex_digest(value, 40) || crate::digest::is_hex_digest(value, 64)
 }
 
 /// True when a listing's service state is settled: no

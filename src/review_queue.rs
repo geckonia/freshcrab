@@ -5862,11 +5862,7 @@ impl<'a> ReviewQueue<'a> {
                     .to_string(),
             ));
         }
-        if stamp_key.len() != 64
-            || !stamp_key
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !crate::digest::is_stamp_key(stamp_key) {
             return Err(ReviewQueueError(
                 "invalid stamp key: expected 64 lowercase hex characters".to_string(),
             ));

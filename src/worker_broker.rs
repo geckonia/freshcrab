@@ -127,11 +127,11 @@ pub struct BrokerScope {
     pub obs_url: String,
 }
 
-/// A stamped package name: one plain segment, never a path. The
-/// checkout path derivation percent-encodes `:`/`%`, so a
-/// separator in a stamped name would be the one way a coordinate
-/// could still walk out of the checkout root.
-fn plain_package_name(value: &str) -> bool {
+/// A stamped name segment: never a path. The checkout path
+/// derivation percent-encodes `:`/`%`, so a separator in a
+/// stamped name would be the one way a coordinate could still
+/// walk out of the checkout root.
+fn plain_name_segment(value: &str) -> bool {
     !value.trim().is_empty()
         && value != "."
         && value != ".."
@@ -139,14 +139,15 @@ fn plain_package_name(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-/// A stamped project name: colon-separated segments, never a
-/// path.
+/// A stamped package name: one plain segment.
+fn plain_package_name(value: &str) -> bool {
+    plain_name_segment(value)
+}
+
+/// A stamped project name: colon-separated plain segments,
+/// never a path and never an empty segment.
 fn plain_project_name(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value != "."
-        && value != ".."
-        && !value.contains(['/', '\\'])
-        && !value.chars().any(char::is_control)
+    value.split(':').all(plain_name_segment)
 }
 
 impl BrokerScope {
@@ -2439,6 +2440,16 @@ mod tests {
             instance_is_default: true,
             obs_url: "https://api.opensuse.org".to_string(),
         }
+    }
+
+    #[test]
+    fn project_name_rejects_empty_colon_segments() {
+        assert!(plain_project_name("devel:languages:python"));
+        assert!(!plain_project_name("devel::python"));
+        assert!(!plain_project_name(":devel"));
+        assert!(!plain_project_name("devel:"));
+        assert!(!plain_project_name("devel:.."));
+        assert!(plain_package_name("foo"));
     }
 
     fn leap_scope(arm: BrokerArm) -> BrokerScope {

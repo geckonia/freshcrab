@@ -230,6 +230,17 @@ pub fn shadow_path(path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(shadow)
 }
 
+/// A named directory in the shadow or live namespace:
+/// `<dir>/<name>.dry-run` or `<dir>/<name>`. The one spelling
+/// of the shadow-directory suffix beside a live directory.
+pub fn shadow_dir_path(dir: &std::path::Path, name: &str, shadow: bool) -> std::path::PathBuf {
+    if shadow {
+        shadow_path(&dir.join(name))
+    } else {
+        dir.join(name)
+    }
+}
+
 /// String form of `shadow_path`, for the queue store's path type.
 pub fn shadow_path_str(path: &str) -> String {
     if path.ends_with(SHADOW_SUFFIX) {
@@ -622,6 +633,23 @@ mod tests {
         let live = DryRun::new(false);
         assert!(live.allow_state("enqueue foo"));
         assert!(live.plan().is_empty());
+    }
+
+    #[test]
+    fn shadow_dir_path_names_the_namespace() {
+        let dir = std::path::Path::new("/data");
+        assert_eq!(
+            shadow_dir_path(dir, "handover", false),
+            dir.join("handover")
+        );
+        assert_eq!(
+            shadow_dir_path(dir, "handover", true),
+            dir.join("handover.dry-run")
+        );
+        assert_eq!(
+            shadow_dir_path(dir, "repology", true),
+            dir.join("repology.dry-run")
+        );
     }
 
     #[test]
