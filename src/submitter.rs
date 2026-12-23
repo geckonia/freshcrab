@@ -385,8 +385,10 @@ enum FileOutcome {
     /// filed id exact reconciliation found — one of the exact
     /// ids when several stand, since one filing landed and the
     /// cap count must not be lost — and escalate for a human to
-    /// decline the duplicates. `None` only when no exact lookup
-    /// exists for the arm (the Gitea pull request): the
+    /// decline the duplicates. `None` when no exact id can be
+    /// recorded for the arm (the Gitea pull request has no
+    /// exact lookup; a maintenance incident's pinned revision
+    /// cannot be judged, so exact adoption is refused): the
     /// escalation reason carries the filing error, which names
     /// the filed request.
     FiledForeign {
@@ -1901,13 +1903,28 @@ fn ocr_nogo_reason(entry: &QueueEntry, verdict: &OcrVerdict) -> String {
     )
 }
 
+/// Why a maintenance incident is never adopted as filed: the
+/// payload pins every source package's revision, but geectl's
+/// `RequestAction::MaintenanceIncident` exposes no source
+/// revision to judge against the pins, so an otherwise-exact
+/// incident may pin an older tree. Exact adoption is refused
+/// until the type exposes the revision, and no search can
+/// change that answer — the residue and filed-foreign arms
+/// escalate on this wording directly instead of searching
+/// and deferring on a login, search, or truncation error.
+/// One wording for both arms, so neither claims no exact
+/// incident stands or that one could be reconciled yet.
+const MAINTENANCE_UNADOPTABLE: &str = "an exact maintenance incident may stand, but its pinned source revision cannot be judged: the incident type exposes no source revision to judge against the filing's pins, so no incident is recorded as filed";
+
 /// Reconcile a residue filing intent exactly, before any
 /// re-POST: adopt the open request that is exactly this filing
 /// as filed, defer unresolved when the reconcile read fails,
 /// and escalate (Duplicate) otherwise — including the Gitea
 /// arm, which has no exact pull-request lookup in the gateway,
 /// so its intent escalates for a human instead of re-POSTing
-/// into the head-branch dedup blind.
+/// into the head-branch dedup blind, and the maintenance arm,
+/// whose exact adoption is refused outright
+/// ([`MAINTENANCE_UNADOPTABLE`]) with no search at all.
 fn reconcile_residue_intent(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -1926,7 +1943,17 @@ fn reconcile_residue_intent(
                 .unwrap_or(entry.package.as_str());
             exact_open_submit_request(gateway, filing, package)
         }
-        "maintenance-obs" => exact_open_maintenance_incident(gateway, filing),
+        "maintenance-obs" => {
+            // No search: the answer is refused adoption
+            // whatever stands, so a login, search, or
+            // truncation error must not gate the escalation.
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            return FileOutcome::Duplicate {
+                reason: format!(
+                    "unreconciled action intent: {intent} ({MAINTENANCE_UNADOPTABLE}; a human must check whether it landed)"
+                ),
+            };
+        }
         _ => {
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             return FileOutcome::Duplicate {
@@ -2006,9 +2033,10 @@ fn reconcile_residue_intent(
 /// defers on: with no proven acting identity the creator leg
 /// cannot prove an open request is ours, so nothing is
 /// adopted and the caller defers instead of adopting blind.
-/// One helper for the direct, maintenance, and forward exact
-/// lookups (and the stranded leg's identical refusal), so no
-/// sibling abstains loginless.
+/// One helper for the direct and forward exact lookups (and
+/// the stranded leg's identical refusal), so no sibling
+/// abstains loginless. The maintenance arm runs no exact
+/// lookup at all ([`MAINTENANCE_UNADOPTABLE`]).
 fn require_acting_login(gateway: &dyn ObsGateway, what: &str) -> Result<String, GeectlError> {
     gateway
         .acting_login()
@@ -2024,137 +2052,6 @@ fn require_acting_login(gateway: &dyn ObsGateway, what: &str) -> Result<String, 
                 ),
             )
         })
-}
-
-/// The open maintenance incident that is exactly this filing,
-/// if one stands: searched by source package, judged on every
-/// identity leg the incident payload sets — creator (the
-/// acting login; no proven login refuses the lookup),
-/// description, no title/priority/accept-at, open and not
-/// superseded, and maintenance-incident actions covering
-/// exactly the filing's source packages from the filing's
-/// source project to the maintenance project, cleanup on
-/// accept, no make-origin-older, no acceptinfo, and a target
-/// package the payload could have produced (none named, or
-/// the base package the server fills from the source name).
-/// The pinned source revision cannot be judged: geectl's
-/// `RequestAction::MaintenanceIncident` exposes no source
-/// revision (the parser discards it), while the payload pins
-/// every package — so an otherwise-exact incident pinning an
-/// older tree is indistinguishable from this filing, and
-/// exact adoption is refused (`None`) until the type exposes
-/// the revision. The residue caller escalates and the
-/// filed-foreign caller retains its intent; neither records
-/// a lookalike id as filed. A truncated search is an error,
-/// never a guess.
-fn exact_open_maintenance_incident(
-    gateway: &dyn ObsGateway,
-    filing: &PendingFiling,
-) -> Result<ExactOpenSr, GeectlError> {
-    let acting_login = require_acting_login(gateway, "an exact open maintenance incident")?;
-    let search = RequestSearch::new()
-        .source_packages(filing.source_packages.clone())
-        .states(vec![RequestState::New, RequestState::Review])
-        .limit(100);
-    let found = gateway.search_requests(&search)?;
-    if found.len() >= 100 {
-        return Err(GeectlError::new(
-            ErrorKind::ServerError,
-            "too many open maintenance incidents to judge an exact match".to_string(),
-        ));
-    }
-    let mut exact: Vec<String> = Vec::new();
-    for request in &found {
-        if request.title.is_some()
-            || request.priority.is_some()
-            || request.accept_at.is_some()
-            || request.description != filing.description
-            || request.creator != acting_login
-            || !matches!(request.state.name, RequestState::New | RequestState::Review)
-            || request.state.superseded_by.is_some()
-            || request.actions.is_empty()
-        {
-            continue;
-        }
-        let mut packages: Vec<String> = Vec::new();
-        let mut identity = true;
-        for action in &request.actions {
-            match action {
-                RequestAction::MaintenanceIncident {
-                    source_project,
-                    source_package,
-                    target_project,
-                    target_package,
-                    sourceupdate,
-                    makeoriginolder,
-                    acceptinfo,
-                } if source_project == &filing.source_project
-                    && target_project == MAINTENANCE_PROJECT
-                    && *sourceupdate == Some(SourceUpdate::Cleanup)
-                    && !*makeoriginolder
-                    && acceptinfo.is_none() =>
-                {
-                    match source_package {
-                        Some(package)
-                            if maintenance_target_package_matches(
-                                filing,
-                                package,
-                                target_package.as_deref(),
-                            ) =>
-                        {
-                            packages.push(package.clone());
-                        }
-                        _ => identity = false,
-                    }
-                }
-                _ => identity = false,
-            }
-        }
-        packages.sort();
-        let mut wanted = filing.source_packages.clone();
-        wanted.sort();
-        if identity && packages == wanted {
-            let id = request.id.to_string();
-            if !exact.contains(&id) {
-                exact.push(id);
-            }
-        }
-    }
-    // Every identity leg the type exposes is judged above, and
-    // the matches are still not adopted: the payload pins each
-    // source package's revision and the incident type exposes
-    // no revision to judge against the pin, so a match may pin
-    // an older tree. Refusing adoption is the fail-closed leg;
-    // the matches stay unrecorded until geectl exposes the
-    // maintenance action's source revision.
-    let _ = exact;
-    Ok(ExactOpenSr::None)
-}
-
-/// Whether a maintenance incident action's target package is
-/// one this filing could have produced: the payload names no
-/// target package, so the action names none, or the base
-/// package the server fills from the source name (the source
-/// package without its specified-repository suffix, the
-/// parity baseline's derivation). Any other target package is
-/// another incident's shape.
-fn maintenance_target_package_matches(
-    filing: &PendingFiling,
-    source_package: &str,
-    target_package: Option<&str>,
-) -> bool {
-    let Some(target_package) = target_package else {
-        return true;
-    };
-    let base = filing
-        .target_releaseproject
-        .as_deref()
-        .filter(|project| !project.is_empty())
-        .and_then(|project| {
-            source_package.strip_suffix(&format!(".{}", specified_repository(project)))
-        })
-        .unwrap_or(source_package);
-    target_package == base
 }
 
 /// The exact id recorded when several exact open requests
@@ -2740,15 +2637,19 @@ fn file_maintenance_obs(
         Ok(None) => FileOutcome::Planned,
         Err(err) => {
             if dry_run.live() && is_filed_foreign_duplicate(&err.error().error) {
-                return filed_foreign_outcome(
-                    queue,
-                    entry,
-                    exact_open_maintenance_incident(gateway, filing),
-                    &entry.package,
-                    "maintenance incident",
-                    &err.error().error,
-                    dry_run,
-                );
+                // No exact lookup: adoption is refused whatever
+                // stands ([`MAINTENANCE_UNADOPTABLE`]), so the
+                // escalation is immediate with no id recorded,
+                // like the Gitea arm — a login, search, or
+                // truncation error must not defer it.
+                return FileOutcome::FiledForeign {
+                    reason: format!(
+                        "maintenance incident filed for {} but a foreign duplicate stands next to it; {MAINTENANCE_UNADOPTABLE}: {}",
+                        entry.package,
+                        err.error().error
+                    ),
+                    filed_id: None,
+                };
             }
             map_filing_error(
                 err,
@@ -4690,16 +4591,46 @@ fn evaluate_forward_for_record(
             ],
             _ => &[RequestState::Declined],
         };
-        let exact = forward_expected_pin(gateway, candidate).and_then(|pin| {
-            exact_forward(
-                gateway,
-                candidate,
-                &factory_package,
-                description.as_str(),
-                states,
-                &pin,
-            )
-        });
+        let pin = match forward_expected_pin(gateway, candidate) {
+            Ok(pin) => pin,
+            Err(ForwardPinError::Unprovable(reason)) => {
+                // Deterministic: retrying re-derives the same
+                // unprovable pin forever, so escalate like
+                // `build_forward_payload`'s Fatal arm instead
+                // of deferring with the intent standing. The
+                // pin is re-derived from the current binding:
+                // a binding changed since the POST re-derives
+                // a different pin than the POST filed, which
+                // the human checking the escalation must know.
+                return escalate_forward(
+                    queue,
+                    candidate,
+                    format!(
+                        "{reason}; the expected pin is re-derived from the current review binding, so if the binding changed since the POST the re-derived pin may not be the pin the POST filed — a human must check whether the forward landed"
+                    ),
+                    dry_run,
+                );
+            }
+            Err(ForwardPinError::Read(err)) => {
+                if is_auth_error(&err) {
+                    return Ok(ForwardOutcome::AuthFailed);
+                }
+                let reason = format!(
+                    "cannot reconcile the unreconciled forward intent for {}: {err}",
+                    candidate.package
+                );
+                set_submitter_retry(queue, candidate, &reason, dry_run)?;
+                return Ok(ForwardOutcome::Skipped(reason));
+            }
+        };
+        let exact = exact_forward(
+            gateway,
+            candidate,
+            &factory_package,
+            description.as_str(),
+            states,
+            &pin,
+        );
         match exact {
             Ok(ExactOpenSr::Adopted(id)) => {
                 let marked = intent_escalates_on_reconcile(&intent);
@@ -6021,30 +5952,47 @@ fn exact_forward_request(
         && acceptinfo.is_none()
 }
 
+/// Why the expected forward pin could not be re-derived.
+enum ForwardPinError {
+    /// Deterministic: no binding revision, a git SHA, an
+    /// unparsable or floating binding, or the pinned revision
+    /// gone. Retrying re-derives the same answer forever, so
+    /// the reconcile escalates like `build_forward_payload`'s
+    /// Fatal arm instead of deferring.
+    Unprovable(String),
+    /// A read failed, or the pinned listing carries no
+    /// expanded digest yet (an unsettled service can settle,
+    /// as in `build_forward_payload`'s Retryable arm): the
+    /// reconcile defers with the intent standing, and an auth
+    /// failure stops the run.
+    Read(GeectlError),
+}
+
 /// The source revision pin the ambiguous forward POST filed,
-/// re-derived from the candidate's binding for the reconcile:
-/// a digest binding is the pin itself (the payload pins the
-/// expanded identity the digest names); a numeric binding
-/// pins the expanded identity of the tree at that revision,
-/// read back from the pinned listing — only while that
-/// listing's expansion does not float, since a floating
+/// re-derived from the candidate's current binding for the
+/// reconcile: a digest binding is the pin itself (the payload
+/// pins the expanded identity the digest names); a numeric
+/// binding pins the expanded identity of the tree at that
+/// revision, read back from the pinned listing — only while
+/// that listing's expansion does not float, since a floating
 /// expansion's identity at POST time cannot be re-derived.
-/// Anything else (no binding, a git SHA, an unparsable or
-/// floating binding, a listing with no digest) is an error:
-/// the reconcile defers with the intent standing instead of
-/// adopting a lookalike blind or consuming the intent unread.
+/// The re-derivation reads the current binding, so a binding
+/// changed since the POST re-derives a different pin than
+/// the POST filed: no exact match then proves only that no
+/// forward pins the new binding's tree. Deterministic
+/// failures are [`ForwardPinError::Unprovable`] and escalate;
+/// read failures and a listing with no digest yet defer
+/// with the intent standing instead of adopting a lookalike
+/// blind or consuming the intent unread.
 fn forward_expected_pin(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
-) -> Result<String, GeectlError> {
+) -> Result<String, ForwardPinError> {
     let unprovable = |detail: String| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "cannot judge an exact forward for {}: {detail}",
-                candidate.package
-            ),
-        )
+        ForwardPinError::Unprovable(format!(
+            "cannot judge an exact forward for {}: {detail}",
+            candidate.package
+        ))
     };
     let head = candidate
         .binding_head
@@ -6054,8 +6002,21 @@ fn forward_expected_pin(
     match RevisionSpec::parse(head) {
         Ok(RevisionSpec::Md5(_)) => Ok(head.to_string()),
         Ok(rev @ RevisionSpec::Rev(_)) => {
-            let pinned =
-                gateway.source_tree_at_rev(&candidate.devel_project, &candidate.package, &rev)?;
+            let pinned = match gateway.source_tree_at_rev(
+                &candidate.devel_project,
+                &candidate.package,
+                &rev,
+            ) {
+                Ok(pinned) => pinned,
+                // The pinned revision is gone: deterministic,
+                // like `build_forward_payload`'s Fatal arm.
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Err(unprovable(format!(
+                        "the devel tree at the binding revision {head} is gone"
+                    )));
+                }
+                Err(err) => return Err(ForwardPinError::Read(err)),
+            };
             if pinned.expansion_floats {
                 return Err(unprovable(format!(
                     "the binding revision {head} expands through a link or service, so the pin the POST filed cannot be re-derived"
@@ -6063,8 +6024,14 @@ fn forward_expected_pin(
             }
             match pinned.srcmd5 {
                 Some(srcmd5) if crate::obs_gateway::is_srcmd5_digest(&srcmd5) => Ok(srcmd5),
-                _ => Err(unprovable(format!(
-                    "the devel tree at the binding revision {head} carries no expanded srcmd5"
+                // No digest yet can settle: defer, as in
+                // `build_forward_payload`'s Retryable arm.
+                _ => Err(ForwardPinError::Read(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "cannot judge an exact forward for {}: the devel tree at the binding revision {head} carries no expanded srcmd5",
+                        candidate.package
+                    ),
                 ))),
             }
         }
@@ -16804,33 +16771,103 @@ mod tests {
     }
 
     #[test]
-    fn exact_maintenance_incident_without_acting_login_is_not_adopted() {
-        // Identity fail-closed, the maintenance sibling of the
-        // direct-submit leg: with no acting login the creator
-        // leg cannot prove the exact incident is ours, so a
-        // foreign creator's incident is never adopted.
-        for login in [None, Some("  ".to_string())] {
+    fn ambiguous_maintenance_residue_escalates_despite_dead_search() {
+        // Maintenance exact adoption is refused outright (the
+        // incident type exposes no pinned revision), so the
+        // search outcome cannot change the answer: a missing
+        // acting login, a failed search, or a truncated search
+        // must not defer the residue forever. The escalation
+        // reason says an exact incident may stand but its pin
+        // cannot be judged — never that no exact request stands.
+        for (login, search) in [
+            (
+                None,
+                Err(GeectlError::new(ErrorKind::NetworkError, "search down")),
+            ),
+            (
+                Some("alice".to_string()),
+                Err(GeectlError::new(ErrorKind::NetworkError, "search down")),
+            ),
+            (Some("alice".to_string()), Ok(Vec::new())),
+        ] {
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_leap156_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", maintenance_obs_filing(tree.clone()), &dry)
+                .expect("record filing");
             let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            gateway.acting_login = Some("alice".to_string());
+            pin_maintenance_builds(&mut gateway);
+            gateway.file_maintenance_update =
+                Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+            run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                .expect("submitter run");
+            assert!(queue.find("foo").expect("entry").action_intent.is_some());
+            let mut filing = maintenance_obs_filing(tree);
+            filing.retry_after = Some("1".to_string());
+            queue
+                .record_pending_filing("foo", filing, &dry)
+                .expect("re-record filing");
             gateway.acting_login = login;
-            gateway.search_requests = Ok(vec![parse_request(
-                r#"<request id="1407900" creator="mallory">
-  <action type="maintenance_incident">
-    <source project="home:scarabeus_iv:branches:OBS_Maintained:foo" package="foo.openSUSE_Leap_15.6_Update" />
-    <target project="openSUSE:Maintenance" package="foo" />
-    <options><sourceupdate>cleanup</sourceupdate></options>
-  </action>
-  <state name="new" who="mallory" when="2026-12-02T00:00:00" />
-  <description>Update foo to 2.0</description>
-</request>"#,
-            )
-            .expect("parse exact incident")]);
-            let filing = maintenance_obs_filing("tree".to_string());
-            let err = match exact_open_maintenance_incident(&gateway, &filing) {
-                Ok(_) => panic!("loginless exact incident must not adopt"),
-                Err(err) => err,
-            };
-            assert!(err.to_string().contains("no acting OBS identity"), "{err}");
+            gateway.search_requests = search;
+            gateway.file_maintenance_update = Ok(Some(geectl::pull_request::Submitted {
+                reference: geectl::pull_request::PullRequestRef::Obs(9999999),
+                superseded: Vec::new(),
+                warnings: Vec::new(),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
+                provenance: None,
+                freshness: None,
+            }));
+            let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                .expect("submitter run");
+            assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+            assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+            assert_eq!(report.outcomes[0].sr_id, None);
+            let reason = &report.outcomes[0].reason;
+            assert!(reason.contains("may stand"), "{reason}");
+            assert!(reason.contains("pinned source revision"), "{reason}");
+            assert!(!reason.contains("no exact open request stands"), "{reason}");
+            assert_eq!(queue.find("foo").expect("entry").status, "escalated");
         }
+    }
+
+    #[test]
+    fn filed_foreign_maintenance_escalates_despite_dead_search() {
+        // The incident filed beside a foreign duplicate: the
+        // exact id cannot be adopted (its pin cannot be
+        // judged), so the escalation is immediate with no id
+        // recorded — a dead search or missing login must not
+        // defer it, and the reason must not claim no exact
+        // incident could be reconciled yet.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_leap156_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.acting_login = None;
+        pin_maintenance_builds(&mut gateway);
+        gateway.search_requests = Err(GeectlError::new(ErrorKind::NetworkError, "search down"));
+        gateway.file_maintenance_update = Err(GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed maintenance incident 1407900: duplicates foreign open maintenance incident 1407000; the duplicate stands, do not retry",
+        ));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        assert_eq!(report.outcomes[0].sr_id, None);
+        let reason = &report.outcomes[0].reason;
+        assert!(reason.contains("may stand"), "{reason}");
+        assert!(reason.contains("pinned source revision"), "{reason}");
+        assert!(reason.contains("foreign duplicate"), "{reason}");
+        assert!(!reason.contains("could be reconciled yet"), "{reason}");
+        assert_eq!(queue.find("foo").expect("entry").status, "escalated");
     }
 
     #[test]
@@ -16961,6 +16998,53 @@ mod tests {
         let record = queue.find_review("default", "obs:1001").expect("record");
         assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
         assert_eq!(queue.srs_filed_today(), 1);
+    }
+
+    #[test]
+    fn forward_unprovable_pin_escalates_instead_of_deferring() {
+        // A deterministic unprovable pin (no binding revision, a
+        // git SHA, an unparsable binding, a floating expansion)
+        // can never reconcile on retry: like build_forward_payload's
+        // Fatal arm it escalates, naming the intent and noting
+        // the pin is re-derived from the current binding.
+        for (binding, floats) in [
+            (None, false),
+            (
+                Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+                false,
+            ),
+            (Some("not a revision!!".to_string()), false),
+            (Some("1".to_string()), true),
+        ] {
+            let dry = live();
+            let mut queue = test_queue();
+            let mut record = forward_record();
+            record.pending_action_intent = Some("file forward for foo".to_string());
+            queue.reviews_mut().push(record);
+            let mut candidate = refusal_candidate();
+            candidate.binding_head = binding.clone();
+            let mut gateway = forward_filing_gateway();
+            gateway.source_expansion_floats = floats;
+            gateway.open_requests_for_package = Ok(vec!["1005".to_string()]);
+            gateway
+                .show_request_by_id
+                .insert("1005".to_string(), Ok(exact_forward_request("1005", "new")));
+            gateway.search_requests = Ok(vec![exact_forward_request("1005", "new")]);
+            let outcome = evaluate_forward_for_record(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                &candidate,
+                &dry,
+            )
+            .expect("forward evaluation");
+            let ForwardOutcome::Escalated(reason) = outcome else {
+                panic!("binding {binding:?} floats {floats}: unprovable pin must escalate");
+            };
+            assert!(reason.contains("cannot judge an exact forward"), "{reason}");
+            assert!(reason.contains("unreconciled action intent"), "{reason}");
+            assert!(reason.contains("re-derived from the current"), "{reason}");
+        }
     }
 
     #[test]
@@ -17102,63 +17186,6 @@ mod tests {
                 ),
                 None => assert!(matches!(exact, ExactOpenSr::None), "{label}: {exact:?}"),
             }
-        }
-    }
-
-    #[test]
-    fn exact_maintenance_lookalike_is_never_adopted() {
-        // Every exposed leg exact — target package the base the
-        // server fills, or none named — still never adopts: the
-        // incident type exposes no pinned revision to judge
-        // against the filing's pin, so the incident may pin an
-        // older tree. A foreign target package is not even a
-        // lookalike.
-        for target in [
-            r#" package="foo""#,
-            "",
-            r#" package="bar""#,
-            r#" package="foo.openSUSE_Leap_15.6_Update""#,
-        ] {
-            let mut gateway = FakeObsGateway::new();
-            gateway.acting_login = Some("alice".to_string());
-            gateway.search_requests = Ok(vec![parse_request(&format!(
-                r#"<request id="1407900" creator="alice">
-  <action type="maintenance_incident">
-    <source project="home:scarabeus_iv:branches:OBS_Maintained:foo" package="foo.openSUSE_Leap_15.6_Update" rev="oldrev123" />
-    <target project="openSUSE:Maintenance"{target} />
-    <options><sourceupdate>cleanup</sourceupdate></options>
-  </action>
-  <state name="new" who="alice" when="2026-12-02T00:00:00" />
-  <description>Update foo to 2.0</description>
-</request>"#
-            ))
-            .expect("parse incident")]);
-            let filing = maintenance_obs_filing("tree".to_string());
-            let exact = exact_open_maintenance_incident(&gateway, &filing).expect("exact read");
-            assert!(
-                matches!(exact, ExactOpenSr::None),
-                "target {target:?} must not adopt"
-            );
-            // The target leg itself: base or none matches, any
-            // other package does not.
-            let target_package = match target {
-                "" => None,
-                _ => Some(
-                    target
-                        .trim()
-                        .trim_start_matches("package=\"")
-                        .trim_end_matches('"'),
-                ),
-            };
-            assert_eq!(
-                maintenance_target_package_matches(
-                    &filing,
-                    "foo.openSUSE_Leap_15.6_Update",
-                    target_package,
-                ),
-                matches!(target_package, None | Some("foo")),
-                "target {target:?}"
-            );
         }
     }
 
