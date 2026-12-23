@@ -1406,45 +1406,136 @@ pub(crate) struct InFlightEntry {
 }
 
 /// The in-flight entries (#632): an entry with a live
-/// (non-reclaimable) lock, whatever its phase, or an `in_progress`
-/// entry with a spawn record. A live lock is work in progress even
-/// on a pending entry — a filing the submitter holds the lock for
-/// is being filed, not idle — so the lock leg never reads the
-/// phase. The spawn leg stays `in_progress`-only: a pending entry
-/// with a spawn record but no lock is stranded work, not work in
-/// flight. A stale or reclaimable lock is dead work and must not
-/// block a restart. Store-read only, so the answer survives a
-/// container restart (it reads the store, not session flags).
+/// (non-reclaimable) lock, whatever its phase, an `in_progress`
+/// entry with a spawn record, or a dispatch-intent orphan (an
+/// intent naming no spawn record's run: the crash shape, where a
+/// worker may be running beside the entry). A live lock is work
+/// in progress even on a pending entry — a filing the submitter
+/// holds the lock for is being filed, not idle — so the lock leg
+/// never reads the phase. The spawn leg stays `in_progress`-only:
+/// a pending entry with a spawn record but no lock is stranded
+/// work, not work in flight. The orphan leg reads every phase:
+/// an unresolved intent stands whatever the entry status until
+/// reclaim resolves it, and a restart beside a possible orphan
+/// worker is exactly what the gate exists to prevent — except
+/// the current assignment's own intent beside its live lock
+/// (the saved pre-spawn state), which is that assignment, not
+/// a second dispatch (see `orphan_intents`). A stale or
+/// reclaimable lock is dead work and must not block a restart.
+/// Store-read only, so the answer survives a container restart
+/// (it reads the store, not session flags).
 pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntry> {
     let Some(queue) = &data.queue else {
         return Vec::new();
     };
-    queue
-        .entries()
-        .iter()
-        .filter_map(|entry| {
-            if let Some(lock) = &entry.lock {
-                if lock.reclaimable(now) {
-                    return None;
-                }
-                Some(InFlightEntry {
+    let mut out = Vec::new();
+    for entry in queue.entries() {
+        let mut assignment_counted = false;
+        if let Some(lock) = &entry.lock {
+            if !lock.reclaimable(now) {
+                assignment_counted = true;
+                out.push(InFlightEntry {
                     package: entry.package.clone(),
                     instance: entry.instance.clone(),
                     step: lock.step.clone(),
                     locked_by: lock.locked_by.clone(),
                     since: lock.locked_at.parse::<u64>().unwrap_or(0),
-                })
-            } else if entry.status == "in_progress" {
-                entry.spawn_record.as_ref().map(|spawn| InFlightEntry {
-                    package: entry.package.clone(),
-                    instance: entry.instance.clone(),
-                    step: None,
-                    locked_by: spawn.run_id.clone(),
-                    since: spawn.started_at.parse::<u64>().unwrap_or(0),
-                })
-            } else {
-                None
+                });
             }
+        } else if entry.status == "in_progress"
+            && let Some(spawn) = &entry.spawn_record
+        {
+            out.push(InFlightEntry {
+                package: entry.package.clone(),
+                instance: entry.instance.clone(),
+                step: None,
+                locked_by: spawn.run_id.clone(),
+                since: spawn.started_at.parse::<u64>().unwrap_or(0),
+            });
+        }
+        for intent in orphan_intents(entry, assignment_counted) {
+            out.push(InFlightEntry {
+                package: entry.package.clone(),
+                instance: entry.instance.clone(),
+                step: Some("dispatch-intent-orphan".to_string()),
+                locked_by: intent.run_id.clone(),
+                since: intent.recorded_at.parse::<u64>().unwrap_or(0),
+            });
+        }
+    }
+    out
+}
+
+/// Whether `intent` is the current assignment's own dispatch
+/// intent, as opposed to a distinct orphan run beside it. The
+/// dispatcher persists the lock and the intent together
+/// before starting the worker, both stamped with the same
+/// `dispatched_at`, so the saved pre-spawn state is a
+/// dispatcher lock whose `locked_at` is the intent's
+/// `recorded_at`. A claim naming its run records that run on
+/// the lock (`external_run`, the provisional `unnamed_run`, or
+/// the holder itself). Any other intent beside a lock — an
+/// extra run, or one predating the assignment — is a distinct
+/// possible orphan and stands.
+fn intent_belongs_to_lock(lock: &ItemLock, intent: &crate::queue::DispatchIntent) -> bool {
+    lock.external_run.as_deref() == Some(intent.run_id.as_str())
+        || lock
+            .unnamed_run
+            .as_ref()
+            .is_some_and(|run| run.id == intent.run_id)
+        || lock.locked_by == intent.run_id
+        || (lock.locked_by == crate::dispatcher::DISPATCHER_EXECUTOR
+            && intent.recorded_at == lock.locked_at)
+}
+
+/// The dispatch-intent orphans on `entry` that count beside
+/// its assignment: every intent naming no spawn record's run,
+/// minus the current assignment's own intent when that
+/// assignment is already counted as a row by the calling view
+/// (`assignment_counted`). One dispatch is one row — the
+/// pre-spawn lock-plus-intent state never emits a lock row
+/// and an orphan row for the same run. Distinct extra runs
+/// always stand, and when the assignment is not counted (a
+/// stale, reclaimable lock in the in-flight gate) its intent
+/// stands as the orphan it is. A spawn record settles the
+/// question the other way: an intent naming another run
+/// beside a spawn is by definition a distinct extra run.
+fn orphan_intents(
+    entry: &QueueEntry,
+    assignment_counted: bool,
+) -> Vec<crate::queue::DispatchIntent> {
+    let mut intents = entry.distinct_orphan_intents();
+    if assignment_counted
+        && entry.spawn_record.is_none()
+        && let Some(lock) = &entry.lock
+        && let Some(position) = intents
+            .iter()
+            .position(|intent| intent_belongs_to_lock(lock, intent))
+    {
+        intents.remove(position);
+    }
+    intents
+}
+
+/// The dispatch-intent orphans across `entries`, with their
+/// entry: the shared predicate the CLI in-progress section
+/// and the dashboard render from, so the crash-orphan shape
+/// is visible on both surfaces and the two cannot drift.
+/// Both surfaces render a row for every lock, so the current
+/// assignment's own intent is reconciled away here (see
+/// `orphan_intents`); distinct extra runs stand. Identity
+/// fields (container, handover paths) never render from this
+/// predicate: run, backend, and recorded time are the
+/// operator facts.
+pub fn dispatch_orphan_entries(
+    entries: &[QueueEntry],
+) -> Vec<(&QueueEntry, crate::queue::DispatchIntent)> {
+    entries
+        .iter()
+        .flat_map(|entry| {
+            orphan_intents(entry, entry.lock.is_some())
+                .into_iter()
+                .map(move |intent| (entry, intent))
         })
         .collect()
 }
@@ -1481,6 +1572,23 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
         } else {
             Vec::new()
         },
+        // Inventory, not a count: every unresolved intent,
+        // including the current assignment's own pre-spawn
+        // intent, so the operator can name the run beside the
+        // lock holder. The row/count views reconcile that
+        // intent away (see `orphan_intents`); this projection
+        // must not lose it.
+        "dispatch_intents": entry
+            .distinct_orphan_intents()
+            .iter()
+            .map(|intent| {
+                serde_json::json!({
+                    "run_id": intent.run_id,
+                    "backend": intent.backend.map(|backend| backend.as_str()),
+                    "recorded_at": intent.recorded_at,
+                })
+            })
+            .collect::<Vec<_>>(),
         "stale": Queue::board_stale(entry, now),
         "updated_at": entry.updated_at,
         "events": entry.events,
@@ -2565,7 +2673,8 @@ fn in_progress_record_row(record: &ReviewRecord, lock: &ItemLock) -> String {
     )
 }
 
-/// The in-progress section: items holding a live assignment lock,
+/// The in-progress section: items holding a live assignment lock
+/// and dispatch-intent orphans (a worker may run beside them),
 /// read from the queue store (never the forges). Each row is the
 /// item, the lock holder, and the lock's step and refs — the
 /// progress signal the holder reported — so a human sees what a
@@ -2595,6 +2704,23 @@ fn in_progress_section(data: &StatusData, packages: Option<&[String]>) -> String
     }
     for (record, lock) in in_progress_records(queue.reviews()) {
         rows.push(in_progress_record_row(record, lock));
+    }
+    for (entry, intent) in dispatch_orphan_entries(queue.entries()) {
+        if filter
+            .as_ref()
+            .is_none_or(|filter| filter.contains(entry.package.as_str()))
+        {
+            rows.push(format!(
+                "{} dispatch-intent orphan \u{2014} run {} \u{2014} backend {} \u{2014} recorded {}",
+                strip_newlines(&entry.package),
+                strip_newlines(&intent.run_id),
+                intent
+                    .backend
+                    .map(|backend| backend.as_str())
+                    .unwrap_or("none"),
+                strip_newlines(&format_cycle_time(&intent.recorded_at))
+            ));
+        }
     }
     if rows.is_empty() {
         out.push_str(&format!(
@@ -7236,6 +7362,248 @@ mod tests {
         assert_eq!(doc["entries"][0]["package"], "alpha");
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn in_flight_counts_a_dispatch_intent_orphan() {
+        // A dispatch intent with no spawn record is the crash
+        // orphan: a worker may be running beside it, so the
+        // restart gate must not read idle, and the status
+        // document must name the orphan run.
+        let (queue_path, config_path) = budget_paths();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let mut entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            let mut intent = crate::queue::DispatchIntent::new("run-orphan", "1700000000");
+            intent.container_id = Some("cid-secret".to_string());
+            intent.handover_path = Some("/secret/handover.json".to_string());
+            entry.dispatch_intent = Some(intent);
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["in_flight"], true);
+        assert_eq!(doc["entries"][0]["package"], "alpha");
+        assert_eq!(doc["entries"][0]["locked_by"], "run-orphan");
+        let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+        let open = status_doc["open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["package"] == "alpha")
+            .unwrap();
+        // Exact projection: run, backend, recorded time only —
+        // no container or handover keys (exact equality pins
+        // their absence, unlike a substring search the
+        // in-flight locked_by would satisfy on its own).
+        assert_eq!(
+            open["dispatch_intents"],
+            serde_json::json!([{
+                "run_id": "run-orphan",
+                "backend": "opencode",
+                "recorded_at": "1700000000",
+            }]),
+            "status doc was: {status_text}"
+        );
+        assert!(
+            !status_text.contains("cid-secret") && !status_text.contains("/secret/"),
+            "identity crossed into the status doc: {status_text}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn saved_pre_spawn_lock_and_intent_count_once() {
+        // The saved pre-spawn state: the dispatcher persists
+        // the lock and the dispatch intent together (same
+        // dispatched_at) before starting the worker. That is
+        // one dispatch, not a lock row plus an orphan row, in
+        // the in-flight gate and the CLI in-progress section.
+        // A distinct extra run beside it still counts, and a
+        // stale (reclaimable) lock does not swallow its orphan:
+        // the gate counts the orphan run itself.
+        let (queue_path, config_path) = budget_paths();
+        let now = crate::queue::now_unix();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let entry = |package: &str, locked_at: u64, run: &str| {
+                let mut entry = QueueEntry::new(
+                    package,
+                    "1",
+                    "2",
+                    "event",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                );
+                entry.lock = Some(ItemLock::new("dispatcher", locked_at));
+                entry.dispatch_intent = Some(crate::queue::DispatchIntent::new(
+                    run,
+                    &locked_at.to_string(),
+                ));
+                entry
+            };
+            queue
+                .add(
+                    entry("alpha", now, "run-alpha"),
+                    crate::queue::DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+            let mut beta = entry("beta", now, "run-beta");
+            beta.dispatch_orphans
+                .push(crate::queue::DispatchIntent::new(
+                    "run-extra",
+                    &now.to_string(),
+                ));
+            queue
+                .add(beta, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue
+                .add(
+                    entry("gamma", now - 7200, "run-gamma"),
+                    crate::queue::DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let holders: Vec<&str> = doc["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["locked_by"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            holders,
+            ["dispatcher", "dispatcher", "run-extra", "run-gamma"],
+            "text was: {text}"
+        );
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &config_path,
+        )
+        .unwrap();
+        assert!(
+            view.contains("): 4 in progress"),
+            "CLI section double-counted the pre-spawn dispatch; view was: {view}"
+        );
+        assert!(
+            view.contains("run-extra") && !view.contains("run-alpha"),
+            "extra run missing or current intent rendered as orphan; view was: {view}"
+        );
+        assert!(
+            view.contains(&format!("recorded {}", format_cycle_time(&now.to_string())))
+                && !view.contains(&format!("recorded {now}")),
+            "orphan row must format the recorded epoch as UTC; view was: {view}"
+        );
+        // The JSON open items are inventory, not a count: the
+        // current assignment's own intent the count views
+        // reconcile away still stands in `dispatch_intents`,
+        // beside the distinct extra and stale-lock runs.
+        // Projecting `orphan_intents` here would lose
+        // run-alpha (and run-beta) without the count
+        // assertions above noticing.
+        let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+        let intents_of = |package: &str| {
+            status_doc["open"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["package"] == package)
+                .unwrap()["dispatch_intents"]
+                .clone()
+        };
+        let intent = |run: &str, recorded_at: u64| {
+            serde_json::json!({
+                "run_id": run,
+                "backend": "opencode",
+                "recorded_at": recorded_at.to_string(),
+            })
+        };
+        assert_eq!(
+            intents_of("alpha"),
+            serde_json::json!([intent("run-alpha", now)]),
+            "status doc was: {status_text}"
+        );
+        assert_eq!(
+            intents_of("beta"),
+            serde_json::json!([intent("run-beta", now), intent("run-extra", now)]),
+            "status doc was: {status_text}"
+        );
+        assert_eq!(
+            intents_of("gamma"),
+            serde_json::json!([intent("run-gamma", now - 7200)]),
+            "status doc was: {status_text}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn orphan_intents_reconciles_only_the_current_assignment() {
+        // Sibling shapes of the pre-spawn double count: a
+        // claim naming its run reconciles that run only; a
+        // distinct intent beside a spawn record is an extra
+        // run and stands; an intent that does not match the
+        // dispatcher lock's stamp is not that assignment's
+        // intent and stands.
+        let entry = |lock: ItemLock, run: &str, recorded_at: &str| {
+            let mut entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            entry.lock = Some(lock);
+            entry.dispatch_intent = Some(crate::queue::DispatchIntent::new(run, recorded_at));
+            entry
+        };
+        let runs = |entry: &QueueEntry| {
+            orphan_intents(entry, true)
+                .iter()
+                .map(|intent| intent.run_id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.external_run = Some("run-claimed".to_string());
+        assert!(runs(&entry(lock, "run-claimed", "900")).is_empty());
+
+        let mut spawned = entry(ItemLock::new("dispatcher", 1000), "run-extra", "1000");
+        spawned.spawn_record = Some(crate::queue::SpawnRecord::new(
+            "run-spawn",
+            "container",
+            "container",
+            "1000",
+        ));
+        assert_eq!(runs(&spawned), ["run-extra"]);
+
+        let mismatched = entry(ItemLock::new("dispatcher", 1000), "run-old", "900");
+        assert_eq!(runs(&mismatched), ["run-old"]);
     }
 
     #[test]

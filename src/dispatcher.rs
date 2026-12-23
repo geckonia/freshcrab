@@ -376,7 +376,7 @@ impl DispatchReport {
 
 /// The executor id the dispatcher locks entries under: the
 /// assignment lock names the executor holding the item.
-const DISPATCHER_EXECUTOR: &str = "dispatcher";
+pub(crate) const DISPATCHER_EXECUTOR: &str = "dispatcher";
 
 /// Distinct packages with LLM-kind handoffs that declare the LLM
 /// backend down (the outage guard): repeated LLM-call failures

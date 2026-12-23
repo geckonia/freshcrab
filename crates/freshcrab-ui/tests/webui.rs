@@ -21,7 +21,7 @@ use freshcrab::dry_run::DryRun;
 use freshcrab::observer::{BudgetSnapshot, Observer, TokenAttribution};
 use freshcrab::queue::day_key;
 use freshcrab::queue::{
-    DAY_SECS, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
+    DAY_SECS, DedupChecks, DispatchIntent, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
     LastCycleDispatch, PendingFiling, Queue, QueueEntry, UpdateKind, day_start, now_unix,
     parse_day,
 };
@@ -185,6 +185,49 @@ fn obs_build_renders_from_served_state_with_safe_links_and_wrapping() {
     .body;
     assert!(html.contains("broken") && html.contains("revision verified"));
     assert!(html.contains(":&lt;debug&gt;"));
+}
+
+#[test]
+fn in_progress_renders_dispatch_orphan_and_counts_pre_spawn_once() {
+    // A dispatch intent without a spawn record renders as an
+    // orphan row; the saved pre-spawn state (dispatcher lock
+    // and its intent persisted together) is one dispatch, so
+    // the total counts it once and no orphan row renders for
+    // its run. A distinct extra run beside a lock still
+    // renders and counts.
+    let mut snapshot = canned_snapshot();
+    let config = canned_config();
+    let now = now_unix();
+    let mut orphan = test_entry("orphan", UpdateKind::Routine);
+    orphan.dispatch_intent = Some(DispatchIntent::new("run-orphan", "1700000000"));
+    let mut prespawn = test_entry("prespawn", UpdateKind::Routine);
+    prespawn.lock = Some(ItemLock::new("dispatcher", now));
+    prespawn.dispatch_intent = Some(DispatchIntent::new("run-current", &now.to_string()));
+    let mut extra = test_entry("extra", UpdateKind::Routine);
+    extra.lock = Some(ItemLock::new("dispatcher", now));
+    extra.dispatch_intent = Some(DispatchIntent::new("run-extra-owner", &now.to_string()));
+    extra
+        .dispatch_orphans
+        .push(DispatchIntent::new("run-extra", &now.to_string()));
+    snapshot.entries = vec![orphan, prespawn, extra];
+    snapshot.reviews = Vec::new();
+    let html = route_test(&get("/?tab=in-progress"), &snapshot, &config).body;
+    assert!(
+        html.contains("In progress (store-read): 4"),
+        "total double-counted the pre-spawn dispatch; html was: {html}"
+    );
+    assert!(
+        html.contains("dispatch-intent orphan") && html.contains("run-orphan"),
+        "orphan row missing; html was: {html}"
+    );
+    assert!(
+        html.contains("recorded 2023-11-14T22:13:20Z") && !html.contains("recorded 1700000000"),
+        "orphan row must format the recorded epoch as UTC; html was: {html}"
+    );
+    assert!(
+        html.contains("run-extra") && !html.contains("run-current"),
+        "extra run missing or current intent rendered as orphan; html was: {html}"
+    );
 }
 
 fn test_record(reference: &str, instance: &str) -> ReviewRecord {

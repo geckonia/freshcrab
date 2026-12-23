@@ -34,8 +34,9 @@ use freshcrab::notify::submission_url;
 use freshcrab::queue::{day_key, now_unix};
 use freshcrab::review_queue::{format_cap, format_cap_with};
 use freshcrab::status::{
-    credential_sources, escalated_entries, escalated_records, format_micros, held_filings,
-    in_progress_entries, in_progress_records, orphaned_records, parked_records,
+    credential_sources, dispatch_orphan_entries, escalated_entries, escalated_records,
+    format_micros, held_filings, in_progress_entries, in_progress_records, orphaned_records,
+    parked_records,
 };
 use freshcrab_api::{
     ConfigViewDto, EfficiencyMetricsDto, EntryViewDto, PollCounters, PollLatestOutcome, PollState,
@@ -1109,11 +1110,12 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
 fn render_in_progress_at(snapshot: &QueueSnapshot, now: u64) -> String {
     let entries = in_progress_entries(&snapshot.entries);
     let records = in_progress_records(&snapshot.reviews);
+    let orphans = dispatch_orphan_entries(&snapshot.entries);
     let mut out = format!(
         "<h2>In progress (store-read): {}</h2>\n",
-        entries.len() + records.len()
+        entries.len() + records.len() + orphans.len()
     );
-    if entries.is_empty() && records.is_empty() {
+    if entries.is_empty() && records.is_empty() && orphans.is_empty() {
         out.push_str("<p>none in progress</p>\n");
         return out;
     }
@@ -1137,6 +1139,19 @@ fn render_in_progress_at(snapshot: &QueueSnapshot, now: u64) -> String {
             escape_html(&record.location()),
             escape_html(&lock.locked_by),
             escape_html(step),
+        ));
+    }
+    for (entry, intent) in orphans {
+        out.push_str(&format!(
+            "<li><a href=\"{}\">{}</a> dispatch-intent orphan &mdash; run {} &mdash; backend {} &mdash; recorded {}</li>\n",
+            escape_html(&item_href_updater(entry)),
+            escape_html(&entry.package),
+            escape_html(&intent.run_id),
+            intent
+                .backend
+                .map(|backend| backend.as_str())
+                .unwrap_or("none"),
+            escape_html(&format_cycle_time(&intent.recorded_at)),
         ));
     }
     out.push_str("</ul>\n");
