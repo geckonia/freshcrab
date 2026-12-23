@@ -8,9 +8,11 @@
 //! it never decides. No authentication is needed for these read-only
 //! queries.
 
-use crate::collectors::{Candidate, Collector, VersionOutcome, encode_query};
+use crate::collectors::{
+    Candidate, Collector, VersionOutcome, encode_query, is_prerelease_shaped_version,
+};
 use crate::http::{HttpClient, HttpError};
-use crate::version::strip_version_prefix;
+use crate::version::{strip_version_prefix, versions_equal};
 use serde::Deserialize;
 
 pub const ANITYA_API: &str = "https://release-monitoring.org/api/v2";
@@ -42,21 +44,36 @@ struct AnityaProject {
 }
 
 impl AnityaProject {
-    /// The project's candidate version: its first stable version.
-    /// An empty first entry is a shape change, not a version, and
-    /// reads Lost instead of falling through to the next entry.
+    /// The project's candidate version: its first
+    /// stable-shaped stable version. An empty first entry is a
+    /// shape change, not a version, and reads Lost instead of
+    /// falling through to the next entry. A prerelease-shaped
+    /// entry (`2.0-rc1` in `stable_versions`) never outranks a
+    /// stable one later in the list; with no stable-shaped
+    /// entry at all the first entry is the candidate, demoted
+    /// downstream in `confirmed_candidate`.
     fn candidate_version(&self) -> Result<Option<String>, HttpError> {
-        match self.stable_versions.as_deref().and_then(<[String]>::first) {
-            None => Ok(None),
-            Some(version) if version.trim().is_empty() => Err(HttpError::Other(
+        let Some(versions) = self.stable_versions.as_deref() else {
+            return Ok(None);
+        };
+        let Some(first) = versions.first() else {
+            return Ok(None);
+        };
+        if first.trim().is_empty() {
+            return Err(HttpError::Other(
                 "invalid Anitya response: empty stable version".to_string(),
-            )),
-            // Normalized like the other collectors: `v2.0`
-            // and `2.0` name one release, so duplicate
-            // projects spelling it differently agree instead
-            // of reading as a disagreement.
-            Some(version) => Ok(Some(strip_version_prefix(version.trim()).to_string())),
+            ));
         }
+        // Normalized like the other collectors: `v2.0`
+        // and `2.0` name one release, so duplicate
+        // projects spelling it differently agree instead
+        // of reading as a disagreement.
+        let normalized = |version: &str| strip_version_prefix(version.trim()).to_string();
+        let stable = versions
+            .iter()
+            .map(|version| normalized(version))
+            .find(|version| !version.is_empty() && !is_prerelease_shaped_version(version));
+        Ok(Some(stable.unwrap_or_else(|| normalized(first))))
     }
 }
 
@@ -88,9 +105,19 @@ pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candida
         .filter(|project| project.name.eq_ignore_ascii_case(package))
     {
         let version = project.candidate_version()?;
+        // Duplicate agreement is by version order, not string
+        // equality: `2.0` and `2.0.0` name one release, and a
+        // string compare read them as a disagreement (Lost)
+        // forever.
+        let agrees = match (&candidate, &version) {
+            (None, _) => false,
+            (Some(None), None) => true,
+            (Some(Some(existing)), Some(version)) => versions_equal(existing, version),
+            (Some(_), _) => false,
+        };
         match &candidate {
             None => candidate = Some(version),
-            Some(existing) if *existing == version => {}
+            Some(_) if agrees => {}
             Some(_) => {
                 return Err(HttpError::Other(format!(
                     "invalid Anitya response: duplicate projects named {package} disagree"
@@ -182,6 +209,40 @@ mod tests {
         }"#;
         let candidate = parse_anitya_response(body, "foo").unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn duplicate_projects_agree_across_version_spelling() {
+        // `2.0` and `2.0.0` are one release: duplicate projects
+        // spelling it differently agree, not Lost forever.
+        let body = r#"{
+            "items": [
+                {"name": "foo", "stable_versions": ["2.0"]},
+                {"name": "foo", "stable_versions": ["2.0.0"]}
+            ],
+            "total_items": 2
+        }"#;
+        let candidate = parse_anitya_response(body, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn prerelease_shaped_stable_version_does_not_outrank_stable() {
+        // A prerelease-shaped entry in `stable_versions` is
+        // skipped for the first stable-shaped entry; with no
+        // stable entry it is still the candidate, demoted
+        // downstream.
+        let body = r#"{"items": [{"name": "foo", "stable_versions": ["2.0-rc1", "2.0"]}], "total_items": 1}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
+        let body =
+            r#"{"items": [{"name": "foo", "stable_versions": ["2.0-rc1"]}], "total_items": 1}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0-rc1"
+        );
     }
 
     #[test]

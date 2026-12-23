@@ -33,8 +33,7 @@
 //! (see `crate::collectors::source0` and the watcher).
 
 use crate::http::HttpError;
-use crate::version::{compare_versions, strip_version_prefix};
-use std::cmp::Ordering;
+use crate::version::{compare_versions, strip_version_prefix, versions_equal};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -367,8 +366,9 @@ pub struct Confirmation {
 /// error (see [`Confirmation`]).
 ///
 /// `candidates` are in priority order (first = highest priority); they
-/// are tried newest first by `compare_versions`, priority order breaking
-/// ties, and the first candidate that confirms wins. Trying only the
+/// are tried stable first, then newest first by `compare_versions`
+/// within each class, priority order breaking ties, and the first
+/// candidate that confirms wins. Trying only the
 /// primary would let a stale primary suppress a newer version the
 /// other collectors agree on, and would queue an older confirmed
 /// version over a newer confirmed one. `upstream` is an optional
@@ -412,11 +412,26 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     // equal versions, so the source reported for an agreed version
     // is the highest-priority collector that produced it.
     let mut ordered: Vec<&Candidate> = eligible.iter().collect();
+    // Stable candidates are tried before prerelease-shaped ones,
+    // whatever the raw version order says: `compare_versions` is
+    // RPM order, where `2.0-rc1` sorts after `2.0`, so a
+    // multi-source prerelease would otherwise self-confirm
+    // before the stable release is even tried. A prerelease
+    // confirms only when no stable candidate does — the
+    // registry policy (a registry never candidates a
+    // prerelease) applied to the generic collectors, without
+    // dropping a prerelease-shaped version outright: a release
+    // merely named like one can still confirm when it is the
+    // only candidate.
     ordered.sort_by(|a, b| {
-        compare_versions(
-            strip_version_prefix(&b.version),
-            strip_version_prefix(&a.version),
-        )
+        is_prerelease_shaped_version(&a.version)
+            .cmp(&is_prerelease_shaped_version(&b.version))
+            .then_with(|| {
+                compare_versions(
+                    strip_version_prefix(&b.version),
+                    strip_version_prefix(&a.version),
+                )
+            })
     });
 
     // The first upstream error, deferred: remaining candidates are
@@ -493,8 +508,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
         // source, not an agreement.
         let agreeing = corroborators.iter().any(|other| {
             other.collector != candidate.collector
-                && compare_versions(strip_version_prefix(&other.version), version)
-                    == Ordering::Equal
+                && versions_equal(strip_version_prefix(&other.version), version)
         });
         if agreeing {
             return Confirmation {
@@ -548,6 +562,98 @@ pub fn pypi_name(package: &str) -> Option<String> {
     } else {
         Some(rest.to_string())
     }
+}
+
+/// True when `version` is prerelease-*shaped* under the generic
+/// spelling rules the non-registry collectors share: a hyphen
+/// suffix carrying a word (`2.0-rc1`, `2.0-alpha`), a known
+/// prerelease marker as a separated or attached segment
+/// (`1.0rc1`, `1.0_beta2`, `1.0.preview1`, `1.0a1`), or a tilde
+/// segment (`2.0~rc1`, which RPM order already sorts before the
+/// release). This is a shape test, not a grammar: the registries
+/// classify by their own grammar (`is_prerelease_version` for
+/// PEP 440, `is_semver_prerelease_version` for SemVer) and never
+/// candidate a prerelease, while Repology, Anitya and
+/// Distrowatch report upstream spellings with no grammar at
+/// all — a `newest` or `stable_versions` entry can still name
+/// a release candidate. A numeric hyphen suffix is a
+/// post-release, not a prerelease (`1.0-1` is PEP 440 post),
+/// as are `-post`/`-final`/`-stable`/`-release`/`-ga`
+/// suffixes; a bare trailing letter is a letter release
+/// (`3.8a`), and build metadata after `+` carries no
+/// prerelease meaning (`1.0+beta`).
+pub(crate) fn is_prerelease_shaped_version(version: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "alpha",
+        "beta",
+        "preview",
+        "snapshot",
+        "prerelease",
+        "milestone",
+        "rc",
+        "dev",
+        "pre",
+    ];
+    const STABLE_SUFFIXES: &[&str] = &["post", "final", "stable", "release", "ga"];
+    let version = strip_version_prefix(version.trim());
+    // An epoch (`1:2.0`, `1!2.0`) is not part of the shape.
+    let version = match version.split_once([':', '!']) {
+        Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
+            rest
+        }
+        _ => version,
+    };
+    // Build metadata after `+` is not a prerelease segment.
+    let version = version.split('+').next().unwrap_or(version);
+    let version = version.to_ascii_lowercase();
+    if version.contains('~') {
+        return true;
+    }
+    // A hyphen suffix carrying a word is a prerelease segment,
+    // unless the word names a post/final release. A numeric
+    // suffix (`1.0-1`) is a post-release.
+    if let Some((_, suffix)) = version.split_once('-') {
+        let word: String = suffix
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        if !word.is_empty() && !STABLE_SUFFIXES.contains(&word.as_str()) {
+            return true;
+        }
+    }
+    // Separated marker segments: `1.0_beta2`, `1.0.preview1`,
+    // `1.0-rc.1` (the hyphen rule above already covers it).
+    for segment in version.split(['.', '_', '-']) {
+        let word: String = segment
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        let rest = &segment[word.len()..];
+        if MARKERS.contains(&word.as_str())
+            && (rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+        // Attached marker: digits, then a marker, then digits
+        // or nothing (`1.0rc1`, `2.0alpha`, `1.0a1`). A bare
+        // trailing letter with no digit (`3.8a`) is a letter
+        // release, so the single-letter markers need the digit.
+        let digits = segment.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && digits < segment.len() {
+            let tail = &segment[digits..];
+            let tail_word: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            let tail_rest = &tail[tail_word.len()..];
+            let marker = MARKERS.contains(&tail_word.as_str())
+                || (matches!(tail_word.as_str(), "a" | "b" | "c") && !tail_rest.is_empty());
+            if marker && tail_rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// True when `version` is a pre-release under PEP 440, or does not
@@ -698,6 +804,74 @@ mod tests {
             .unwrap();
         assert_eq!(confirmed.version, "2.0");
         assert_eq!(confirmed.collector, "repology");
+    }
+
+    #[test]
+    fn prerelease_shaped_versions_classified() {
+        for version in [
+            "2.0-rc1",
+            "2.0-alpha",
+            "1.0rc1",
+            "1.0_beta2",
+            "1.0.preview1",
+            "1.0a1",
+            "2.0~rc1",
+            "v2.1-dev",
+        ] {
+            assert!(is_prerelease_shaped_version(version), "{version}");
+        }
+        // A numeric hyphen suffix is a PEP 440 post-release, a
+        // bare trailing letter a letter release, and build
+        // metadata carries no prerelease meaning.
+        for version in ["2.0", "1.0-1", "1.0.post1", "3.8a", "1.0+beta", "1!2.0"] {
+            assert!(!is_prerelease_shaped_version(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn stable_candidate_tried_before_multi_source_prerelease() {
+        // RPM order puts 2.0-rc1 after 2.0, so the multi-source
+        // prerelease self-confirmed before the stable release
+        // was tried. The stable candidate wins; the prerelease
+        // confirms only when no stable candidate does.
+        let candidates = vec![
+            candidate("repology", "2.0-rc1", true),
+            candidate("anitya", "2.0", false),
+            candidate("distrowatch", "2.0", false),
+        ];
+        let confirmed = confirmed_candidate(&candidates, None, "foo", None)
+            .candidate
+            .unwrap();
+        assert_eq!(confirmed.version, "2.0");
+        // A newer prerelease does not outrank a stable release
+        // either.
+        let candidates = vec![
+            candidate("repology", "2.1rc1", true),
+            candidate("anitya", "2.0", false),
+            candidate("distrowatch", "2.0", false),
+        ];
+        let confirmed = confirmed_candidate(&candidates, None, "foo", None)
+            .candidate
+            .unwrap();
+        assert_eq!(confirmed.version, "2.0");
+        // With no stable candidate confirming, the prerelease
+        // still can: it is demoted, not dropped.
+        let candidates = vec![candidate("repology", "2.0-rc1", true)];
+        let confirmed = confirmed_candidate(&candidates, None, "foo", None)
+            .candidate
+            .unwrap();
+        assert_eq!(confirmed.version, "2.0-rc1");
+        // A PEP 440 post-release is stable-shaped and is not
+        // demoted below the bare release.
+        let candidates = vec![
+            candidate("pypi", "1.0-1", false),
+            candidate("anitya", "1.0-1", false),
+            candidate("repology", "1.0", true),
+        ];
+        let confirmed = confirmed_candidate(&candidates, None, "foo", None)
+            .candidate
+            .unwrap();
+        assert_eq!(confirmed.version, "1.0-1");
     }
 
     #[test]

@@ -46,7 +46,7 @@ use crate::factory::{FactoryClient, parse_spec_version};
 use crate::http::{HttpClient, HttpError};
 use crate::queue::{SourceState, UpdateKind};
 use crate::target::{FactoryPolicy, Target, UpdatePolicy};
-use crate::version::{compare_versions, strip_version_prefix};
+use crate::version::{compare_versions, strip_version_prefix, versions_equal};
 use geectl::error::GeectlError;
 use serde::Serialize;
 use std::cmp::Ordering;
@@ -707,10 +707,10 @@ impl<'a> Watcher<'a> {
         // candidate the track also passed over.
         let corroborated = |version: &str| {
             candidates.iter().any(|tracked| {
-                compare_versions(
+                versions_equal(
                     strip_version_prefix(&tracked.version),
                     strip_version_prefix(version),
-                ) == Ordering::Equal
+                )
             })
         };
         let registry_note = newest_candidate(dropped.iter().filter(|candidate| {
@@ -1534,20 +1534,32 @@ fn tag_rejection_note(
     }
 }
 
-/// The newest candidate by `compare_versions`, priority order breaking
-/// ties. Notes name this candidate, never merely the first in
-/// priority order: a stale primary beside a newer candidate is not
-/// the suppression worth reporting.
+/// The newest candidate by `compare_versions`, stable-shaped
+/// candidates first (a prerelease-shaped candidate never
+/// outranks a stable one, as in `confirmed_candidate`),
+/// priority order breaking ties. Notes name this candidate,
+/// never merely the first in priority order: a stale primary
+/// beside a newer candidate is not the suppression worth
+/// reporting.
 fn newest_candidate<'a>(
     candidates: impl IntoIterator<Item = &'a Candidate>,
 ) -> Option<&'a Candidate> {
     let mut newest: Option<&Candidate> = None;
     for candidate in candidates {
         if newest.is_none_or(|current| {
-            compare_versions(
-                strip_version_prefix(&candidate.version),
-                strip_version_prefix(&current.version),
-            ) == Ordering::Greater
+            match (
+                crate::collectors::is_prerelease_shaped_version(&candidate.version),
+                crate::collectors::is_prerelease_shaped_version(&current.version),
+            ) {
+                (false, true) => true,
+                (true, false) => false,
+                _ => {
+                    compare_versions(
+                        strip_version_prefix(&candidate.version),
+                        strip_version_prefix(&current.version),
+                    ) == Ordering::Greater
+                }
+            }
         }) {
             newest = Some(candidate);
         }

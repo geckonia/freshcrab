@@ -42,9 +42,11 @@
 
 use crate::collectors::repology_dump::RepologyDump;
 use crate::collectors::repology_limiter::{DAILY_CAP, MIN_INTERVAL, RepologyLimiter};
-use crate::collectors::{Candidate, Collector, VersionOutcome, encode_path};
+use crate::collectors::{
+    Candidate, Collector, VersionOutcome, encode_path, is_prerelease_shaped_version,
+};
 use crate::http::{HttpClient, HttpError};
-use crate::version::{compare_versions, strip_version_prefix};
+use crate::version::{compare_versions, strip_version_prefix, versions_equal};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -53,6 +55,23 @@ pub const REPOLOGY_API: &str = "https://repology.org/api/v1";
 
 /// Statuses that denote a real release (used for the fallback max).
 const RELEASE_STATUSES: &[&str] = &["newest", "unique", "outdated", "legacy", "rolling"];
+
+/// Every status Repology reports. A status outside this set is
+/// a shape change: the entry could be a new release class the
+/// candidate rules do not know, so the read is Lost instead of
+/// silently ignoring it (or counting it).
+const KNOWN_STATUSES: &[&str] = &[
+    "newest",
+    "devel",
+    "unique",
+    "outdated",
+    "legacy",
+    "rolling",
+    "noscheme",
+    "incorrect",
+    "untrusted",
+    "ignored",
+];
 
 /// A JSON null reads as the field's default: serde's `default`
 /// covers a missing field, not an explicit null, so one
@@ -109,16 +128,50 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
     if packages.is_empty() {
         return Ok(None);
     }
+    if let Some(package) = packages
+        .iter()
+        .find(|package| !KNOWN_STATUSES.contains(&package.status.as_str()))
+    {
+        return Err(HttpError::Other(format!(
+            "invalid Repology response: unknown status {:?}",
+            package.status
+        )));
+    }
 
-    // Prefer the highest version among `newest` entries — but only
-    // when at least two distinct repos report that version. A single
-    // `newest` entry is a max, not a consensus: one inflated repo entry
-    // confirms only with another source. With a single newest repo the
-    // candidate is returned as not-multi-source, so the confirmation
-    // rule falls through to agreement with another collector or to the
-    // direct upstream check.
+    // Prefer the highest stable-shaped version among `newest`
+    // entries — but only as multi-source when at least two
+    // distinct repos report that version. A single `newest`
+    // entry is a max, not a consensus: one inflated repo entry
+    // confirms only with another source. With a single newest
+    // repo the candidate is returned as not-multi-source, so
+    // the confirmation rule falls through to agreement with
+    // another collector or to the direct upstream check.
+    // A prerelease-shaped `newest` (`2.0-rc1` in two repos)
+    // never outranks a stable release: stable tiers are tried
+    // first — stable `newest`, then stable release statuses —
+    // and a prerelease-shaped candidate is emitted only when
+    // no stable version is reported at all, demoted again in
+    // `confirmed_candidate` against other collectors' stable
+    // candidates.
     let newest: Vec<&RepologyPackage> = packages.iter().filter(|p| p.status == "newest").collect();
-    if let Some(best) = max_version(&newest) {
+    let release: Vec<&RepologyPackage> = packages
+        .iter()
+        .filter(|p| RELEASE_STATUSES.contains(&p.status.as_str()))
+        .collect();
+    for (tier, stable_only) in [
+        (&newest, true),
+        (&release, true),
+        (&newest, false),
+        (&release, false),
+    ] {
+        let entries: Vec<&RepologyPackage> = tier
+            .iter()
+            .copied()
+            .filter(|p| !stable_only || !is_prerelease_shaped_version(&p.version))
+            .collect();
+        let Some(best) = max_version(&entries) else {
+            continue;
+        };
         // Versions are normalized at parse, so this compare reads
         // the normalized values: a padded newest entry matches the
         // best and keeps its repo, preserving self-confirmation.
@@ -127,30 +180,26 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
         // one real newest plus one null-repo newest self-confirm
         // on a single real source, so empty repos are filtered
         // before counting, the same way empty versions are
-        // filtered in `max_version`.
-        let repos: std::collections::HashSet<&str> = newest
-            .iter()
-            .filter(|p| compare_versions(&p.version, &best) == std::cmp::Ordering::Equal)
-            .filter(|p| !p.repo.is_empty())
-            .map(|p| p.repo.as_str())
-            .collect();
+        // filtered in `max_version`. Repo identity folds case:
+        // `Debian` and `debian` are one repo, not two sources.
+        // Only the `newest` tiers can be multi-source; a release
+        // fallback candidate never self-confirms.
+        let multi_source = std::ptr::eq(tier, &newest) && {
+            let repos: std::collections::HashSet<String> = entries
+                .iter()
+                .filter(|p| versions_equal(&p.version, &best))
+                .filter(|p| !p.repo.is_empty())
+                .map(|p| p.repo.to_ascii_lowercase())
+                .collect();
+            repos.len() >= 2
+        };
         return Ok(Some(Candidate {
             collector: "repology",
             version: best,
-            multi_source: repos.len() >= 2,
+            multi_source,
         }));
     }
-
-    // Fallback: highest version among release statuses.
-    let release: Vec<&RepologyPackage> = packages
-        .iter()
-        .filter(|p| RELEASE_STATUSES.contains(&p.status.as_str()))
-        .collect();
-    Ok(max_version(&release).map(|version| Candidate {
-        collector: "repology",
-        version,
-        multi_source: false,
-    }))
+    Ok(None)
 }
 
 /// The highest version (by RPM comparison) in the list, or None.
@@ -393,6 +442,61 @@ mod tests {
         assert_eq!(candidate.version, "2.0");
         assert!(candidate.multi_source);
         assert_eq!(candidate.collector, "repology");
+    }
+
+    #[test]
+    fn prerelease_newest_does_not_outrank_stable() {
+        // A prerelease-shaped `newest` in two repos must not
+        // self-confirm over the stable release: the stable
+        // `newest` tier wins, with its own multi-source count.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.0-rc1", "status": "newest"},
+            {"repo": "debian_12", "version": "2.0-rc1", "status": "newest"},
+            {"repo": "arch", "version": "2.0", "status": "newest"},
+            {"repo": "gentoo", "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(candidate.multi_source);
+        // With the stable release only in a release status, it
+        // still wins over the prerelease `newest`, as a
+        // non-multi-source candidate.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.1rc1", "status": "newest"},
+            {"repo": "debian_12", "version": "2.1rc1", "status": "newest"},
+            {"repo": "arch", "version": "2.0", "status": "outdated"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(!candidate.multi_source);
+        // No stable version at all: the prerelease candidate is
+        // still emitted, demoted downstream.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.0-rc1", "status": "newest"},
+            {"repo": "debian_12", "version": "2.0-rc1", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0-rc1");
+        assert!(candidate.multi_source);
+    }
+
+    #[test]
+    fn repo_identity_folds_case_and_unknown_status_is_lost() {
+        // `Debian` and `debian` are one repo: one source, not a
+        // multi-source self-confirmation.
+        let body = r#"[
+            {"repo": "Debian", "version": "2.0", "status": "newest"},
+            {"repo": "debian", "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert!(!candidate.multi_source);
+        // A status outside the known set is a shape change and
+        // reads Lost, never silently ignored.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.0", "status": "newest"},
+            {"repo": "debian_12", "version": "2.1", "status": "beta"}
+        ]"#;
+        assert!(parse_repology_response(body).is_err());
     }
 
     #[test]

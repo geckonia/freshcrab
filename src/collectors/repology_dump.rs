@@ -45,10 +45,10 @@
 //!   zero when it changes, so a download straddling the 04:00 UTC
 //!   rollover never splices two different dumps.
 
-use crate::collectors::Candidate;
 use crate::collectors::repology_limiter::utc_date_string;
+use crate::collectors::{Candidate, is_prerelease_shaped_version};
 use crate::http::{HttpClient, HttpError, StreamIdentity};
-use crate::version::{compare_versions, strip_version_prefix};
+use crate::version::{compare_versions, strip_version_prefix, versions_equal};
 use fs2::FileExt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -585,24 +585,71 @@ fn parse_copy_row(line: &str, cols: &Columns) -> Result<Option<Row>, HttpError> 
     }))
 }
 
+/// One `newest` tier of a project aggregation: the best
+/// version, the first repo reporting it, and whether a second
+/// distinct repo has reported it. Only two distinct repos are
+/// ever needed to prove multi-source, so the pair replaces a
+/// set: no hash lookup per row, and a hostile stream cannot
+/// grow retained repo strings past the first. Repo identity
+/// folds case, like the API parse: `Debian` and `debian` are
+/// one repo, not two sources.
+#[derive(Debug, Default)]
+struct NewestAgg {
+    best: Option<String>,
+    repo: Option<String>,
+    multi_source: bool,
+}
+
+impl NewestAgg {
+    fn add(&mut self, repo: String, version: String) {
+        match &self.best {
+            // `2.0` and `2.0.0` are one release, however RPM
+            // order ranks the spellings.
+            Some(best) if versions_equal(&version, best) => {
+                if matches!(&self.repo, Some(first) if !first.eq_ignore_ascii_case(&repo)) {
+                    self.multi_source = true;
+                }
+            }
+            Some(best) => match compare_versions(&version, best) {
+                Ordering::Greater => {
+                    self.best = Some(version);
+                    self.repo = Some(repo);
+                    self.multi_source = false;
+                }
+                Ordering::Equal => {
+                    // A best version always carries its first
+                    // repo; a second distinct repo proves
+                    // multi-source.
+                    if matches!(&self.repo, Some(first) if !first.eq_ignore_ascii_case(&repo)) {
+                        self.multi_source = true;
+                    }
+                }
+                Ordering::Less => {}
+            },
+            None => {
+                self.best = Some(version);
+                self.repo = Some(repo);
+            }
+        }
+    }
+}
+
 /// Per-project aggregation while scanning, with the same candidate
-/// rules as `parse_repology_response`: the best newest version
-/// wins, `multi_source` when at least two distinct repos report
-/// that version; otherwise the best release-class version wins,
-/// never multi-source. Shadow rows never reach here — they are
-/// placeholders, not sources, so a project whose rows are all
-/// shadow yields no candidate instead of self-confirming.
+/// rules as `parse_repology_response`: the best stable-shaped
+/// `newest` version wins, `multi_source` when at least two
+/// distinct repos report that version; otherwise the best
+/// stable release-class version, then the prerelease-shaped
+/// tiers in the same order — a prerelease-shaped `newest`
+/// never outranks a stable release. Shadow rows never reach
+/// here — they are placeholders, not sources, so a project
+/// whose rows are all shadow yields no candidate instead of
+/// self-confirming.
 #[derive(Debug, Default)]
 struct ProjectAgg {
-    newest_best: Option<String>,
-    /// The first repo reporting `newest_best`, and whether a
-    /// second distinct repo has reported it. Only two distinct
-    /// repos are ever needed to prove multi-source, so the pair
-    /// replaces a set: no hash lookup per row, and a hostile
-    /// stream cannot grow retained repo strings past the first.
-    newest_repo: Option<String>,
-    newest_multi_source: bool,
+    newest: NewestAgg,
+    newest_stable: NewestAgg,
     release_best: Option<String>,
+    release_stable_best: Option<String>,
 }
 
 impl ProjectAgg {
@@ -615,30 +662,21 @@ impl ProjectAgg {
         // the raw compare would never count the two repos
         // as reporting the same best version.
         let version = strip_version_prefix(&version).to_string();
+        let stable = !is_prerelease_shaped_version(&version);
         if versionclass == VERSIONCLASS_NEWEST {
-            match &self.newest_best {
-                Some(best) => match compare_versions(&version, best) {
-                    Ordering::Greater => {
-                        self.newest_best = Some(version);
-                        self.newest_repo = Some(repo);
-                        self.newest_multi_source = false;
-                    }
-                    Ordering::Equal => {
-                        // A best version always carries its
-                        // first repo; a second distinct repo
-                        // proves multi-source.
-                        if matches!(&self.newest_repo, Some(first) if *first != repo) {
-                            self.newest_multi_source = true;
-                        }
-                    }
-                    Ordering::Less => {}
-                },
-                None => {
-                    self.newest_best = Some(version);
-                    self.newest_repo = Some(repo);
-                }
+            if stable {
+                self.newest_stable.add(repo.clone(), version.clone());
             }
+            self.newest.add(repo, version);
         } else if RELEASE_CLASSES.contains(&versionclass) {
+            if stable
+                && self
+                    .release_stable_best
+                    .as_ref()
+                    .is_none_or(|best| compare_versions(&version, best) == Ordering::Greater)
+            {
+                self.release_stable_best = Some(version.clone());
+            }
             let better = match &self.release_best {
                 Some(best) => compare_versions(&version, best) == Ordering::Greater,
                 None => true,
@@ -650,11 +688,25 @@ impl ProjectAgg {
     }
 
     fn candidate(self) -> Option<Candidate> {
-        if let Some(version) = self.newest_best {
+        if let Some(version) = self.newest_stable.best {
             return Some(Candidate {
                 collector: "repology",
                 version,
-                multi_source: self.newest_multi_source,
+                multi_source: self.newest_stable.multi_source,
+            });
+        }
+        if let Some(version) = self.release_stable_best {
+            return Some(Candidate {
+                collector: "repology",
+                version,
+                multi_source: false,
+            });
+        }
+        if let Some(version) = self.newest.best {
+            return Some(Candidate {
+                collector: "repology",
+                version,
+                multi_source: self.newest.multi_source,
             });
         }
         self.release_best.map(|version| Candidate {
@@ -747,6 +799,17 @@ fn scan_dump_bounded<R: std::io::BufRead>(
         if let Some(row) = parse_copy_row(line, cols)?
             && !row.shadow
         {
+            // A versionclass outside the known set is a shape
+            // change, like an unknown API status: the row could
+            // be a new release class the candidate rules do not
+            // know, so the scan is Lost instead of silently
+            // ignoring it.
+            if !(1..=10).contains(&row.versionclass) {
+                return Err(HttpError::Other(format!(
+                    "repology dump packages row has unknown versionclass {}",
+                    row.versionclass
+                )));
+            }
             // Count first: rows below the cap avoid the
             // extra aggregate lookup.
             if aggs.len() >= max_projects && !aggs.contains_key(&row.effname) {
@@ -1664,19 +1727,51 @@ mod tests {
         // The same repo again is one source, however often it
         // reports the best version.
         add(&mut agg, "fedora", "2.0");
-        assert!(!agg.newest_multi_source);
+        assert!(!agg.newest.multi_source);
         add(&mut agg, "debian", "2.0");
-        assert!(agg.newest_multi_source);
+        assert!(agg.newest.multi_source);
         // A greater version resets the proof to its one repo;
         // a lesser version changes nothing.
         add(&mut agg, "arch", "2.1");
-        assert!(!agg.newest_multi_source);
+        assert!(!agg.newest.multi_source);
         add(&mut agg, "debian", "2.0");
-        assert!(!agg.newest_multi_source);
+        assert!(!agg.newest.multi_source);
         add(&mut agg, "fedora", "2.1");
         let candidate = agg.candidate().unwrap();
         assert_eq!(candidate.version, "2.1");
         assert!(candidate.multi_source);
+    }
+
+    #[test]
+    fn prerelease_newest_does_not_outrank_stable_in_dump() {
+        // The dump twin of the API rule: a prerelease-shaped
+        // `newest` in two repos does not outrank the stable
+        // release, and repo identity folds case.
+        let mut agg = ProjectAgg::default();
+        agg.add(
+            "fedora".to_string(),
+            "2.0-rc1".to_string(),
+            VERSIONCLASS_NEWEST,
+        );
+        agg.add(
+            "debian".to_string(),
+            "2.0-rc1".to_string(),
+            VERSIONCLASS_NEWEST,
+        );
+        agg.add("arch".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
+        agg.add("gentoo".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
+        let candidate = agg.candidate().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(candidate.multi_source);
+        let mut agg = ProjectAgg::default();
+        agg.add("Debian".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
+        agg.add("debian".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
+        assert!(!agg.candidate().unwrap().multi_source);
+        // An unknown versionclass reads Lost, like an unknown
+        // API status.
+        let row = ROW_TMUX_DEBIAN.replace("\t1\t{}\t", "\t99\t{}\t");
+        let sql = [HEADER, &row, "\\."].join("\n");
+        assert!(scan_dump(std::io::Cursor::new(sql)).is_err());
     }
 
     #[test]
