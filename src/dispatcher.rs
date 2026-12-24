@@ -1757,10 +1757,7 @@ impl<'a> Dispatcher<'a> {
                 entry.status != "pending"
                     && entry.status != "in_progress"
                     && (entry.has_distinct_orphan_intent()
-                        || entry
-                            .spawn_record
-                            .as_ref()
-                            .is_some_and(|spawn| !spawn.finished && !entry.cancelling()))
+                        || entry.unfinished_non_cancelling_spawn().is_some())
                     && entry.lock.as_ref().is_none_or(|lock| lock.is_stale(now))
             })
             .cloned()
@@ -1768,9 +1765,7 @@ impl<'a> Dispatcher<'a> {
         let mut changed = false;
         for entry in &terminal {
             let spawn_run = entry
-                .spawn_record
-                .as_ref()
-                .filter(|spawn| !spawn.finished && !entry.cancelling())
+                .unfinished_non_cancelling_spawn()
                 .map(|spawn| spawn.run_id.clone());
             let mut runs: Vec<crate::queue::DispatchIntent> = entry.distinct_orphan_intents();
             if let Some(spawn) = &entry.spawn_record
@@ -1993,12 +1988,8 @@ impl<'a> Dispatcher<'a> {
         // the evaluation too: the arm there leaves it
         // untouched for cancellation, recording the skip.
         let workers = |entry: &crate::queue::QueueEntry| -> u32 {
-            u32::from(
-                entry
-                    .spawn_record
-                    .as_ref()
-                    .is_some_and(|spawn| !spawn.finished),
-            ) + entry.distinct_orphan_intent_count() as u32
+            u32::from(entry.unfinished_spawn().is_some())
+                + entry.distinct_orphan_intent_count() as u32
         };
         let guard_live = self.dry_run.live() && !queue.is_shadow();
         let is_guard_residue = |entry: &crate::queue::QueueEntry| {

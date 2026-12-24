@@ -3729,11 +3729,7 @@ impl QueueEntry {
     /// duplicate.
     pub fn dispatch_intents(&self) -> Vec<DispatchIntent> {
         let mut intents: Vec<DispatchIntent> = Vec::new();
-        for intent in self
-            .dispatch_intent
-            .iter()
-            .chain(self.dispatch_orphans.iter())
-        {
+        for intent in self.dispatch_intents_ref() {
             match intents.iter_mut().find(|i| i.run_id == intent.run_id) {
                 // A stored duplicate of one run merges its
                 // identity halves instead of first-wins
@@ -3750,6 +3746,58 @@ impl QueueEntry {
         self.dispatch_intent.is_some() || !self.dispatch_orphans.is_empty()
     }
 
+    /// Every recorded dispatch intent, primary first then
+    /// orphans, borrowed: the one traversal ordering the
+    /// cloned identity list and every run-id accessor read,
+    /// so no two readers can disagree on which candidates
+    /// exist or their order. Stored duplicates of one run
+    /// appear per record; deduplication is the caller's
+    /// (the cloned list merges, the count dedupes,
+    /// presence and first do not need to).
+    fn dispatch_intents_ref(&self) -> impl Iterator<Item = &DispatchIntent> {
+        self.dispatch_intent
+            .iter()
+            .chain(self.dispatch_orphans.iter())
+    }
+
+    /// Every recorded dispatch intent, primary first then
+    /// orphans, mutably borrowed: the mutable form of the
+    /// one traversal ordering (identity scrubbing walks it).
+    pub(crate) fn dispatch_intents_mut(&mut self) -> impl Iterator<Item = &mut DispatchIntent> {
+        self.dispatch_intent
+            .iter_mut()
+            .chain(self.dispatch_orphans.iter_mut())
+    }
+
+    /// Every recorded dispatch-intent run id, in the one
+    /// traversal ordering, borrowed.
+    fn dispatch_intent_run_ids(&self) -> impl Iterator<Item = &str> {
+        self.dispatch_intents_ref()
+            .map(|intent| intent.run_id.as_str())
+    }
+
+    /// Whether `run` is a distinct orphan beside the spawn
+    /// record: any run other than the standing spawn's
+    /// (a matching intent is the spawn's duplicate). The
+    /// one spawn-exclusion predicate the borrowed run-id
+    /// accessors and the cloned distinct-orphan list judge.
+    fn is_distinct_orphan_run(&self, run: &str) -> bool {
+        self.spawn_record
+            .as_ref()
+            .is_none_or(|spawn| spawn.run_id != run)
+    }
+
+    /// Distinct orphan run ids beside the spawn record
+    /// (primary-then-orphans order, standing-spawn run
+    /// excluded), borrowed: the one candidate set the
+    /// presence, count, first, and except accessors all
+    /// judge, so the dispatch guard and the slot count see
+    /// the same runs `distinct_orphan_intents` lists.
+    fn distinct_orphan_run_ids(&self) -> impl Iterator<Item = &str> {
+        self.dispatch_intent_run_ids()
+            .filter(|run| self.is_distinct_orphan_run(run))
+    }
+
     /// Whether a distinct orphan run stands beside the spawn
     /// record (see `distinct_orphan_intents`), without cloning
     /// any intent: the per-cycle predicate form, so an entry
@@ -3757,11 +3805,7 @@ impl QueueEntry {
     /// matching intent) is never cloned for work it cannot
     /// produce.
     pub fn has_distinct_orphan_intent(&self) -> bool {
-        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
-        self.dispatch_intent
-            .iter()
-            .chain(self.dispatch_orphans.iter())
-            .any(|intent| Some(intent.run_id.as_str()) != spawn_run)
+        self.distinct_orphan_run_ids().next().is_some()
     }
 
     /// How many distinct orphan runs stand beside the spawn
@@ -3769,15 +3813,9 @@ impl QueueEntry {
     /// intent: the per-cycle counting form of
     /// `distinct_orphan_intents().len()`.
     pub fn distinct_orphan_intent_count(&self) -> usize {
-        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
         let mut seen: Vec<&str> = Vec::new();
-        for intent in self
-            .dispatch_intent
-            .iter()
-            .chain(self.dispatch_orphans.iter())
-        {
-            let run = intent.run_id.as_str();
-            if Some(run) != spawn_run && !seen.contains(&run) {
+        for run in self.distinct_orphan_run_ids() {
+            if !seen.contains(&run) {
                 seen.push(run);
             }
         }
@@ -3789,55 +3827,55 @@ impl QueueEntry {
     /// without cloning any intent: the refusal/reason form,
     /// where only the run id is read.
     pub fn first_distinct_orphan_run_id(&self) -> Option<&str> {
-        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
-        self.dispatch_intent
-            .iter()
-            .chain(self.dispatch_orphans.iter())
-            .find(|intent| Some(intent.run_id.as_str()) != spawn_run)
-            .map(|intent| intent.run_id.as_str())
+        self.distinct_orphan_run_ids().next()
     }
 
     /// The first orphan run id other than `run` and other
     /// than the spawn record's run (see
     /// `orphan_intents_except`), without cloning any intent.
     pub fn first_orphan_run_id_except(&self, run: Option<&str>) -> Option<&str> {
-        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
-        self.dispatch_intent
-            .iter()
-            .chain(self.dispatch_orphans.iter())
-            .find(|intent| {
-                Some(intent.run_id.as_str()) != spawn_run && Some(intent.run_id.as_str()) != run
-            })
-            .map(|intent| intent.run_id.as_str())
+        self.distinct_orphan_run_ids()
+            .find(|candidate| Some(*candidate) != run)
     }
 
     /// The first recorded dispatch-intent run id, without
     /// cloning any intent.
     pub fn first_dispatch_intent_run_id(&self) -> Option<&str> {
-        self.dispatch_intent
-            .iter()
-            .chain(self.dispatch_orphans.iter())
-            .next()
-            .map(|intent| intent.run_id.as_str())
+        self.dispatch_intent_run_ids().next()
     }
 
     /// Whether a dispatch intent naming `run_id` stands,
     /// without cloning any intent.
     pub fn has_dispatch_intent_run(&self, run_id: &str) -> bool {
-        self.dispatch_intent
-            .iter()
-            .chain(self.dispatch_orphans.iter())
-            .any(|intent| intent.run_id == run_id)
+        self.dispatch_intent_run_ids().any(|run| run == run_id)
+    }
+
+    /// The standing spawn while it is unfinished, borrowed:
+    /// the one unfinished-spawn selection the slot count and
+    /// terminal reconciliation both read.
+    pub fn unfinished_spawn(&self) -> Option<&SpawnRecord> {
+        self.spawn_record.as_ref().filter(|spawn| !spawn.finished)
+    }
+
+    /// The standing spawn while it is unfinished and not
+    /// cancelling, borrowed: terminal reconciliation's
+    /// spawn selection. The pre-clone filter and the
+    /// reconciliation loop judge this one helper, so the
+    /// filter cannot silently exclude a run the loop would
+    /// handle (or clone one it would skip). A cancelling
+    /// spawn is cancellation's and never resolves here;
+    /// distinct orphans beside it are judged separately.
+    pub fn unfinished_non_cancelling_spawn(&self) -> Option<&SpawnRecord> {
+        self.unfinished_spawn().filter(|_| !self.cancelling())
     }
 
     /// The orphan runs that are not the spawn record's run:
     /// a matching intent is the spawn's duplicate, every other
     /// run is a distinct possible orphan beside it.
     pub fn distinct_orphan_intents(&self) -> Vec<DispatchIntent> {
-        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
         self.dispatch_intents()
             .into_iter()
-            .filter(|intent| Some(intent.run_id.as_str()) != spawn_run)
+            .filter(|intent| self.is_distinct_orphan_run(&intent.run_id))
             .collect()
     }
 
@@ -19394,6 +19432,56 @@ mod tests {
             entry.distinct_orphan_intent_count(),
             entry.distinct_orphan_intents().len()
         );
+    }
+
+    #[test]
+    fn unfinished_spawn_selection_is_one_shared_rule() {
+        // Terminal reconciliation's pre-clone filter and loop
+        // and the slot count all judge unfinished_spawn /
+        // unfinished_non_cancelling_spawn: unfinished stands,
+        // finished stands for neither, cancelling stands for
+        // the slot count but never for reconciliation.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(entry.unfinished_spawn().is_none());
+        assert!(entry.unfinished_non_cancelling_spawn().is_none());
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-a",
+            "cid-a",
+            "renamed-a",
+            "/srv/work/run-a",
+        ));
+        assert_eq!(
+            entry.unfinished_spawn().map(|s| s.run_id.as_str()),
+            Some("run-a")
+        );
+        assert_eq!(
+            entry
+                .unfinished_non_cancelling_spawn()
+                .map(|s| s.run_id.as_str()),
+            Some("run-a")
+        );
+        entry.cancellation = Some(Cancellation {
+            run_id: "run-a".to_string(),
+            generation: 0,
+            phase: CancelPhase::Requested,
+            requested_at: 1000,
+            reconciled_at: None,
+            updated_at: 1000,
+            kill: KillProgress::Unsent,
+        });
+        assert!(entry.unfinished_spawn().is_some());
+        assert!(entry.unfinished_non_cancelling_spawn().is_none());
+        entry.cancellation = None;
+        entry.spawn_record.as_mut().unwrap().finished = true;
+        assert!(entry.unfinished_spawn().is_none());
+        assert!(entry.unfinished_non_cancelling_spawn().is_none());
     }
 
     #[test]
