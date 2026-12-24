@@ -47,7 +47,7 @@
 //! number here recounts by hand; the stamp-length and
 //! inventory expectations derive from the list, never a
 //! second hand-kept count.
-//! Four checks are absent from the inventory, and the inventory
+//! Three checks are absent from the inventory, and the inventory
 //! is pinned to the merged skill state: `changes-patches` is
 //! not a gate check — the patch-mention rule is rule V4
 //! (`patches-mentioned-in-changelog`)
@@ -5896,7 +5896,7 @@ mod tests {
         assert_eq!(names.len(), all.len());
         assert!(GateCheck::BuildCycle.is_red_able());
         assert!(GateCheck::Rdeps.is_red_able());
-        assert_eq!(all.last(), Some(&GateCheck::Ownership));
+        assert_eq!(all.last(), Some(&GateCheck::Installcheck));
         assert!(GateCheck::Ownership.is_red_able());
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
