@@ -3577,7 +3577,11 @@ mod tests {
         evidence.installcheck = CheckOutcome::Unknown {
             reason: "merged-repo metadata was not read".to_string(),
         };
-        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        let run = evaluate_gate(daemon_gate_outcomes(
+            evidence,
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        ));
         assert_eq!(run.unproven_checks(), vec!["installcheck"], "{run:?}");
 
         let mut evidence = daemon_evidence(
@@ -3589,7 +3593,11 @@ mod tests {
         evidence.installcheck = CheckOutcome::Fail {
             reason: "installcheck: unresolved".to_string(),
         };
-        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        let run = evaluate_gate(daemon_gate_outcomes(
+            evidence,
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        ));
         assert_eq!(run.failed_checks(), vec!["installcheck"], "{run:?}");
 
         let siblings = vec!["bar".to_string()];
@@ -3600,7 +3608,11 @@ mod tests {
             CheckOutcome::Pass,
         );
         evidence.sibling_packages = &siblings;
-        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        let run = evaluate_gate(daemon_gate_outcomes(
+            evidence,
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        ));
         assert!(run.unproven_checks().contains(&"installcheck"), "{run:?}");
     }
 
@@ -6836,7 +6848,7 @@ mod tests {
                 CheckOutcome::Pass,
             );
             evidence.source_binaries_allow = allow;
-            daemon_gate_outcomes(evidence, true, true)
+            daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg())
                 .into_iter()
                 .find(|outcome| outcome.check == GateCheck::SourceBinaries)
                 .unwrap()
@@ -8352,8 +8364,8 @@ mod tests {
                 CheckOutcome::Pass,
                 CheckOutcome::Pass,
             ),
-            true,
-            true,
+            &daemon_go_leg(),
+            &spec_notices_leg(),
         ));
         assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
 
@@ -8369,8 +8381,8 @@ mod tests {
                 CheckOutcome::Pass,
                 CheckOutcome::Pass,
             ),
-            true,
-            true,
+            &daemon_go_leg(),
+            &spec_notices_leg(),
         ));
         assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
 
@@ -8386,8 +8398,8 @@ mod tests {
                 CheckOutcome::Pass,
                 CheckOutcome::Pass,
             ),
-            true,
-            true,
+            &daemon_go_leg(),
+            &spec_notices_leg(),
         ));
         assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
     }
@@ -8406,8 +8418,8 @@ mod tests {
                 CheckOutcome::Pass,
                 CheckOutcome::Pass,
             ),
-            true,
-            true,
+            &daemon_go_leg(),
+            &spec_notices_leg(),
         ));
         assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
     }
@@ -8488,8 +8500,8 @@ mod tests {
                 CheckOutcome::Pass,
                 CheckOutcome::Pass,
             ),
-            true,
-            true,
+            &daemon_go_leg(),
+            &spec_notices_leg(),
         );
         let source = outcomes
             .iter()
@@ -8510,7 +8522,7 @@ mod tests {
                 CheckOutcome::Pass,
             );
             evidence.url_downloader = Some(&downloader);
-            let outcomes = daemon_gate_outcomes(evidence, true, true);
+            let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
             let source = outcomes
                 .iter()
                 .find(|outcome| outcome.check == GateCheck::SourceValidator)
@@ -8531,7 +8543,7 @@ mod tests {
             CheckOutcome::Pass,
         );
         evidence.url_downloader = Some(downloader);
-        let outcomes = daemon_gate_outcomes(evidence, true, true);
+        let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
         let source = outcomes
             .iter()
             .find(|outcome| outcome.check == GateCheck::SourceValidator)
