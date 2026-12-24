@@ -250,11 +250,31 @@ impl AuthBreaker {
     /// after the cycle published.
     pub fn sync_broker_auth_latch(
         &mut self,
-        state: &crate::worker_broker::BrokerState,
+        state: &std::sync::Arc<crate::worker_broker::BrokerState>,
         now: u64,
         fingerprint: &str,
         stamp: crate::worker_broker::GenerationStamp,
     ) {
+        // One state for both operations: the latch is read
+        // from the supplied state and the trip judges that
+        // state's epoch, so bind it first when it is not the
+        // bound state. A split pair (read one state, trip
+        // through another or none) treats the same rejection
+        // as new on every sync. Binding mirrors nothing: a
+        // latch already standing in the supplied state is
+        // unjudged evidence, and mirroring the tripped
+        // fingerprint over it would read a fresh rejection
+        // as already seen. The mirror rides the sync itself,
+        // under the latch guard, only when no current
+        // rejection stands.
+        if !self
+            .broker_state
+            .as_ref()
+            .is_some_and(|bound| std::sync::Arc::ptr_eq(bound, state))
+        {
+            self.seen_latch_epoch = 0;
+            self.broker_state = Some(state.clone());
+        }
         // The latch binds to the generation that was
         // rejected: a rotation between the broker rejection
         // and this sync releases it instead of charging the
@@ -265,7 +285,8 @@ impl AuthBreaker {
         // state, so a current-generation rejection landing
         // during the sync is preserved, not erased.
         use crate::worker_broker::AuthLatchSync;
-        match state.sync_auth_latch(fingerprint, stamp) {
+        let mirror = self.tripped_fingerprint().map(str::to_string);
+        match state.sync_auth_latch_mirroring(fingerprint, stamp, mirror.as_deref()) {
             AuthLatchSync::StaleReleased { epoch } => {
                 self.seen_latch_epoch = epoch;
                 eprintln!(
@@ -318,8 +339,10 @@ impl AuthBreaker {
         // already standing there trips this breaker at the
         // next sync instead of reading as already seen.
         self.seen_latch_epoch = 0;
-        if let Some(fingerprint) = self.tripped_fingerprint().map(str::to_string) {
-            self.seen_latch_epoch = state.trip_auth_latch_for(Some(&fingerprint));
+        if let Some(fingerprint) = self.tripped_fingerprint().map(str::to_string)
+            && let Some(epoch) = state.trip_auth_latch_for_if_unlatched(Some(&fingerprint))
+        {
+            self.seen_latch_epoch = epoch;
         }
         self.broker_state = Some(state);
     }
@@ -10228,6 +10251,94 @@ mod tests {
                 .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, FP)
                 .is_none(),
             "unchanged trip refreshed by a later sync"
+        );
+    }
+
+    #[test]
+    fn broker_auth_latch_sync_binds_the_supplied_state() {
+        // The sync reads the latch from the supplied state, so
+        // the trip it causes must judge that same state's
+        // epoch: a breaker never bound to the state (the test
+        // cycle wrapper's fresh state) must not treat the same
+        // rejection as new on every sync and refresh the probe
+        // interval each time.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        let stamp = state.set_credential_generation(FP, None);
+        state.trip_auth_latch();
+        breaker.sync_broker_auth_latch(&state, 1000, FP, stamp);
+        breaker.sync_broker_auth_latch(&state, 1000 + AUTH_BREAKER_PROBE_SECONDS - 1, FP, stamp);
+        assert!(
+            breaker
+                .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, FP)
+                .is_none(),
+            "same rejection retripped on the second sync"
+        );
+        // The supplied state is the bound state: the probe
+        // snapshot and clear judge its latch.
+        let snapshot = breaker.latch_snapshot();
+        assert!(snapshot.is_some(), "sync left the state unbound");
+        assert!(breaker.clear_proved(snapshot));
+        assert!(!state.auth_latched());
+    }
+
+    #[test]
+    fn broker_auth_latch_sync_to_other_state_judges_its_standing_rejection() {
+        // Binding the supplied state must not mirror the
+        // tripped fingerprint over a rejection already
+        // standing there: that rejection is new evidence and
+        // re-arms the probe interval, even on the fingerprint
+        // the breaker already tripped on.
+        let bound = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(bound.clone());
+        breaker.trip(1000, FP, "rejected".to_string());
+        let supplied = Arc::new(crate::worker_broker::BrokerState::default());
+        let stamp = supplied.set_credential_generation(FP, None);
+        supplied.trip_auth_latch();
+        let probe_at = 1000 + AUTH_BREAKER_PROBE_SECONDS;
+        breaker.sync_broker_auth_latch(&supplied, probe_at, FP, stamp);
+        assert!(
+            breaker.blocks(probe_at, FP).is_some(),
+            "fresh rejection on the supplied state swallowed by the bind mirror"
+        );
+        // The same rejection synced again does not refresh.
+        breaker.sync_broker_auth_latch(
+            &supplied,
+            probe_at + AUTH_BREAKER_PROBE_SECONDS - 1,
+            FP,
+            stamp,
+        );
+        assert!(
+            breaker
+                .blocks(probe_at + AUTH_BREAKER_PROBE_SECONDS, FP)
+                .is_none(),
+            "unchanged rejection refreshed by a later sync"
+        );
+    }
+
+    #[test]
+    fn broker_auth_latch_sync_never_downgrades_an_unknown_latch() {
+        // An unknown-generation latch on the supplied state
+        // fails closed against every generation: neither the
+        // bind nor the sync trip may rebind it to the current
+        // fingerprint, or a rotation would release it.
+        let supplied = Arc::new(crate::worker_broker::BrokerState::default());
+        let stamp = supplied.set_credential_generation(FP, None);
+        supplied.trip_auth_latch_for(None);
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(1000, FP, "rejected".to_string());
+        breaker.sync_broker_auth_latch(&supplied, 1000, FP, stamp);
+        assert!(supplied.auth_latched());
+        supplied.set_credential_generation(FP_OTHER, None);
+        assert!(
+            supplied.auth_latched(),
+            "unknown latch downgraded to the old fingerprint and released by rotation"
+        );
+        breaker.sync_broker_auth_latch(&supplied, 2000, FP_OTHER, stamp);
+        assert!(
+            breaker.blocks(2000, FP_OTHER).is_some(),
+            "unknown latch did not trip the breaker on the rotated credential"
         );
     }
 

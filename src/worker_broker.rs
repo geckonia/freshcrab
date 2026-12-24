@@ -425,6 +425,16 @@ impl BrokerState {
     }
 
     fn trip_auth_latch_locked(auth: &mut BrokerAuth, generation: Option<&str>) -> u64 {
+        // An unknown-generation latch fails closed against
+        // every generation until cleared: a bound rejection
+        // never downgrades it to that generation, or a later
+        // rotation would release a refusal that was never
+        // proven to bind the rotated-away credential. A fresh
+        // unknown rejection still bumps the epoch, so a probe
+        // clear cannot erase it.
+        if matches!(auth.latched, Some(None)) && generation.is_some() {
+            return auth.epoch;
+        }
         // The standing latch binds unless it is proven stale
         // against the published generation; the incoming
         // rejection binds only when it is proven current (or
@@ -447,6 +457,23 @@ impl BrokerState {
         auth.latched = Some(generation.map(str::to_string));
         auth.epoch += 1;
         auth.epoch
+    }
+
+    /// Latch `generation` only when no latch stands: the
+    /// breaker mirror into a newly bound state. A standing
+    /// latch is newer evidence than the mirror and stands
+    /// unjudged for the next sync; overwriting it would
+    /// destroy the epoch that distinguishes a fresh
+    /// rejection from one already judged. Returns the latch
+    /// epoch after the mirror, or `None` when a latch stood.
+    pub fn trip_auth_latch_for_if_unlatched(&self, generation: Option<&str>) -> Option<u64> {
+        let mut auth = self.auth();
+        if auth.latched.is_some() {
+            return None;
+        }
+        auth.latched = Some(generation.map(str::to_string));
+        auth.epoch += 1;
+        Some(auth.epoch)
     }
 
     /// Snapshot the latch before a probe: the clear after
@@ -501,9 +528,34 @@ impl BrokerState {
     /// latch bound to that newer resolved generation is a
     /// current rejection, never a stale release.
     pub fn sync_auth_latch(&self, current: &str, stamp: GenerationStamp) -> AuthLatchSync {
+        self.sync_auth_latch_mirroring(current, stamp, None)
+    }
+
+    /// [`BrokerState::sync_auth_latch`] plus the breaker
+    /// mirror under the same guard: when no current
+    /// rejection stands (unlatched, or a stale latch just
+    /// released) and the breaker already tripped on
+    /// `mirror`, the latch takes the tripped generation so
+    /// brokers refuse it without waiting for a fresh
+    /// rejection. A standing current rejection is never
+    /// mirrored over: its epoch is the evidence that it is
+    /// new. The returned epoch is the latch epoch after
+    /// any mirror.
+    pub fn sync_auth_latch_mirroring(
+        &self,
+        current: &str,
+        stamp: GenerationStamp,
+        mirror: Option<&str>,
+    ) -> AuthLatchSync {
         let mut auth = self.auth();
         match &auth.latched {
-            None => AuthLatchSync::Unlatched { epoch: auth.epoch },
+            None => {
+                if let Some(mirror) = mirror {
+                    auth.latched = Some(Some(mirror.to_string()));
+                    auth.epoch += 1;
+                }
+                AuthLatchSync::Unlatched { epoch: auth.epoch }
+            }
             Some(None) => AuthLatchSync::CurrentRejected { epoch: auth.epoch },
             Some(Some(bound)) if bound == current => {
                 AuthLatchSync::CurrentRejected { epoch: auth.epoch }
@@ -515,7 +567,7 @@ impl BrokerState {
                 AuthLatchSync::CurrentRejected { epoch: auth.epoch }
             }
             Some(Some(_)) => {
-                auth.latched = None;
+                auth.latched = mirror.map(|mirror| Some(mirror.to_string()));
                 auth.epoch += 1;
                 AuthLatchSync::StaleReleased { epoch: auth.epoch }
             }
