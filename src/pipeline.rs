@@ -5303,8 +5303,11 @@ pub fn run_pipeline_once_with_state(
     // effective-Testing gate as the accept stage judges
     // here, so the dry-run preview survives toggling
     // testing. The read-only reconcile pass after it still
-    // runs.
-    let follow_up_suppressed_testing = testing_gate
+    // runs. The flip is rechecked at this boundary: a
+    // Live -> Testing flip landing during the accept stage
+    // binds the follow-up landing, like a safe flip does
+    // through the recomputed stage config.
+    let follow_up_suppressed_testing = (testing_gate || flipped_testing(config))
         && matches!(
             review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp),
             Ok(true)
