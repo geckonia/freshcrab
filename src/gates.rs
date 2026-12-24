@@ -75,8 +75,8 @@
 //! over the exact checked tree, its verdict bound to the tree,
 //! pin identity, listing and staged snapshots by an evidence
 //! digest — a worker-attested GO never proves it, and an
-//! unavailable grader leaves the leg NOT-PROVEN. One leg remains
-//! attested, named: `spec-notices` (rpmcrab over built RPMs the
+//! unavailable grader leaves the leg NOT-PROVEN. The residual leg
+//! attested on bound evidence is `spec-notices` (rpmcrab over built RPMs the
 //! daemon does not hold), and only on bound evidence — the
 //! rpmcrab counters, clean and plausibly bounded, digested
 //! over the exact tree; a bare attested boolean stays
@@ -87,11 +87,25 @@
 //! the tree without proving rpmcrab ran — the residual is
 //! named, with `attested` provenance, until the daemon holds
 //! the built RPMs and runs rpmcrab itself.
+//! Legs the daemon does not judge itself are attested, never
+//! proven: `target` (the caller's resolved filing target),
+//! `skill-scripts` (the executor's attested skill-driven
+//! steps), passing `rpmspec`/`prep`/`build-summary` (inferred
+//! from the build state the daemon reads, not judged from the
+//! log), and passing `spec-header` / `spec-comments` /
+//! `patch-tags` (inferred from the spec-cleaner run, not
+//! judged separately); an unattested skill-scripts leg or an
+//! unresolved target reads Unknown with unknown provenance
+//! and stamps nothing, however clean the daemon legs read.
+//! `tracked` is proven from the daemon's config-scope read,
+//! or Unknown when no scope was supplied.
 //! `parse-surface` records a note with unknown provenance: the parse evidence
 //! the stamp carries is the `rpmspec` build-cell leg and the
 //! pinned spec-cleaner over every spec in the snapshot, and the
 //! note claims no parse of every spec in the listing beyond
-//! those legs.
+//! those legs. The run provenance is therefore attested
+//! whenever it is GREEN, and no leg claims daemon proof the
+//! daemon did not compute.
 //! A gate that ends UNKNOWN-not-red (no verified snapshot, an
 //! unread spec in the listing, no settled build cell, the pinned
 //! tool unavailable) surfaces as "not proven" and is never read
@@ -352,8 +366,23 @@ impl GateOutcome {
         }
     }
 
+    /// An outcome resting on an executor-attested step, for
+    /// a leg the daemon does not judge itself (target,
+    /// skill-scripts, inferred passes). The evidence-bound
+    /// legs never construct here: they convert from
+    /// [`LegEvidence`].
+    pub fn attested(check: GateCheck, outcome: CheckOutcome) -> Self {
+        Self {
+            check,
+            outcome,
+            provenance: EvidenceProvenance::Attested,
+            evidence_digest: None,
+        }
+    }
+
     /// An outcome no evidence stands behind: recorded for the
-    /// inventory, claiming no proof.
+    /// inventory, claiming no proof. Unknown provenance blocks
+    /// filing downstream; it never reads as attested.
     pub fn unknown(check: GateCheck, outcome: CheckOutcome) -> Self {
         Self {
             check,
@@ -1140,9 +1169,13 @@ fn local_spec_version(local: &PackageSnapshot, spec_name: &str) -> Option<String
 /// when one exists, and the outcomes the daemon already computed
 /// itself (changelog validation, the OBS build-state read, the
 /// pinned spec-cleaner run). The worker's claimed steps are not
-/// evidence here: the adversarial leg reads the daemon grader's
-/// bound verdict and the spec-notices leg reads bound rpmcrab
-/// metrics evidence, both passed as [`LegEvidence`].
+/// evidence here: the adversarial leg reads the daemon
+/// grader's bound verdict and the spec-notices leg reads
+/// bound rpmcrab metrics evidence, both passed as
+/// [`LegEvidence`]; only the claim-decided skill-scripts leg
+/// reads a claim, as a plain boolean in the evidence; the
+/// remaining attested legs are inferred from daemon
+/// evidence, never claimed.
 pub struct DaemonGateEvidence<'a> {
     /// The exact branch listing: file name to content hash.
     pub listing: &'a BTreeMap<String, String>,
@@ -1184,6 +1217,22 @@ pub struct DaemonGateEvidence<'a> {
     /// the candidate drops, or Unknown when the graph or
     /// candidate read failed).
     pub rdeps: CheckOutcome,
+    /// The daemon's tracked read for the plan package: the
+    /// loaded config scope does not exclude it. `Some(true)`
+    /// is a proven Pass, `Some(false)` a proven Fail (the
+    /// operator excluded the package; it must not file),
+    /// `None` no scope was supplied and the leg is Unknown —
+    /// never an attested Pass nobody attested. Listed-scope
+    /// membership is enforced at discovery/dispatch; the
+    /// gate re-reads the exclusion, the one scope fact that
+    /// must still hold at filing time for every arm
+    /// (maintenance included).
+    pub tracked: Option<bool>,
+    /// The executor attested the skill-driven steps (branch
+    /// and bump ran under the packaging skill): the
+    /// skill-scripts leg rests on that attestation, like
+    /// the residual legs. Unattested it reads Unknown.
+    pub skill_scripts_attested: bool,
     /// Filing source packages beyond the branch package this
     /// evidence binds (a multi-package maintenance payload):
     /// their source, download, spec-cleaner, changelog,
@@ -1228,6 +1277,63 @@ pub(crate) fn is_spec_file(name: &str) -> bool {
 /// case-insensitively like [`is_spec_file`].
 pub(crate) fn is_changes_file(name: &str) -> bool {
     has_suffix_ignore_case(name, ".changes")
+}
+
+/// The entry count of a `.changes` text: separator lines
+/// (unindented, ten or more hyphens) immediately followed by
+/// an entry header (`<weekday> <month> <day> ... <year> ...`).
+/// A dash-only rule inside an entry body — indented, or
+/// followed by body text rather than a header — is not an
+/// entry, so the count names actual entries, not every
+/// hyphen run the text carries.
+fn changes_entry_count(text: &str) -> usize {
+    let lines: Vec<&str> = text.lines().collect();
+    lines
+        .windows(2)
+        .filter(|pair| {
+            let separator = pair[0];
+            separator.len() >= 10
+                && separator.bytes().all(|b| b == b'-')
+                && is_changes_entry_header(pair[1])
+        })
+        .count()
+}
+
+/// True for a `.changes` entry header line: weekday, month,
+/// day of month, and a four-digit year among the remaining
+/// words (`Tue Dec 23 12:00:00 UTC 2026 - Name <mail>`,
+/// `Tue Nov 24 2026 mail`). The weekday/month/day shape pins
+/// it to a header rather than entry body text.
+fn is_changes_entry_header(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let weekday = matches!(
+        words.next(),
+        Some("Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
+    );
+    let month = matches!(
+        words.next(),
+        Some(
+            "Jan"
+                | "Feb"
+                | "Mar"
+                | "Apr"
+                | "May"
+                | "Jun"
+                | "Jul"
+                | "Aug"
+                | "Sep"
+                | "Oct"
+                | "Nov"
+                | "Dec"
+        )
+    );
+    let day = words
+        .next()
+        .is_some_and(|day| day.parse::<u32>().is_ok_and(|day| (1..=31).contains(&day)));
+    weekday
+        && month
+        && day
+        && words.any(|word| word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether a name is a spec/changes text file.
@@ -1704,29 +1810,51 @@ pub fn spec_cleaner_outcome(
 /// The gate outcomes for a completed plan, daemon-computed from
 /// the exact checked tree: every leg the daemon can judge reads
 /// Pass only on daemon evidence and carries `proven` provenance,
-/// whatever the worker claimed. The `adversarial-audit` leg is
-/// the daemon grader's bound verdict (proven on GO, red on
-/// NO-GO, Unknown when the grader is unavailable — never a
-/// worker-attested fallback); `spec-notices` reads Pass only on
-/// bound rpmcrab metrics evidence and carries `attested`.
-/// `branch-attestation` is proven by construction here: the
-/// daemon itself read the exact branch tree this evidence
-/// binds. `parse-surface` and
-/// `changes-range` record notes, never proof: `parse-surface`
-/// carries unknown provenance, because no daemon parse scan
-/// judges every spec in the listing — the build cell parses
-/// the package spec on OBS and the pinned spec-cleaner formats
-/// every spec in the snapshot, and neither leg is a parse of
-/// every spec. A filing naming sibling source packages beyond
-/// the branch package ([`DaemonGateEvidence::sibling_packages`])
-/// is a named NOT-PROVEN residual, not a third attested leg:
-/// the per-package legs read Unknown naming the siblings, so no
+/// whatever the worker claimed. Legs the daemon does not judge
+/// — a resolved `target`, attested `skill-scripts`, passing
+/// `rpmspec`/`prep`/`build-summary`, passing
+/// `spec-header`/`spec-comments`/`patch-tags` — carry
+/// `attested` on Pass, never a hardcoded proven Pass; an
+/// unresolved target or unattested skill-scripts leg reads
+/// Unknown with unknown provenance. `tracked` is proven from
+/// the daemon's config-scope read (or Unknown when no scope
+/// was supplied). The `adversarial-audit` leg is the daemon
+/// grader's bound verdict (proven on GO, red on NO-GO,
+/// Unknown when the grader is unavailable — never a
+/// worker-attested fallback); `spec-notices` reads Pass only
+/// on bound rpmcrab metrics evidence and carries `attested`.
+/// `branch-attestation` is proven only when the listing the
+/// daemon read is non-empty. `parse-surface` records a note,
+/// never proof, with unknown provenance, because no daemon
+/// parse scan judges every spec in the listing — the build
+/// cell parses the package spec on OBS and the pinned
+/// spec-cleaner formats every spec in the snapshot, and
+/// neither leg is a parse of every spec. A filing naming
+/// sibling source packages beyond the branch package
+/// ([`DaemonGateEvidence::sibling_packages`]) is a named
+/// NOT-PROVEN residual, not another attested leg: the
+/// per-package legs read Unknown naming the siblings, so no
 /// proven GREEN stamps over trees the daemon never judged.
 pub fn daemon_gate_outcomes(
     evidence: DaemonGateEvidence<'_>,
     adversarial: &LegEvidence,
     spec_notices: &LegEvidence,
 ) -> Vec<GateOutcome> {
+    // An unattested leg is unknown provenance, not attested:
+    // no step stands behind it, so it stays out of the
+    // attested checks like an unresolved target does.
+    let attested_or_unknown = |check: GateCheck, attested: bool, step: &str| {
+        if attested {
+            GateOutcome::attested(check, CheckOutcome::Pass)
+        } else {
+            GateOutcome::unknown(
+                check,
+                CheckOutcome::Unknown {
+                    reason: format!("no {step} attested by the executor"),
+                },
+            )
+        }
+    };
     let source_validator = source_validator_outcome(&evidence);
     let download_files = download_files_outcome(&evidence);
     // A listing spec/changes the snapshot did not read leaves
@@ -1778,40 +1906,144 @@ pub fn daemon_gate_outcomes(
     };
     let build = guard_siblings(evidence.build);
     let spec_cleaner = guard_siblings(spec_cleaner);
-    vec![
-        GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass),
-        GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
-        GateOutcome::proven(GateCheck::SkillScripts, CheckOutcome::Pass),
-        GateOutcome::unknown(
-            GateCheck::ParseSurface,
-            CheckOutcome::Note {
-                detail: "no daemon parse scan over every spec in the listing; \
-                         parse evidence is the rpmspec and spec-cleaner legs"
-                    .to_string(),
+    // A Pass inferred from another leg's evidence is attested;
+    // a Fail/Unknown the daemon read itself stays proven.
+    let pass_attested = |check: GateCheck, outcome: CheckOutcome| {
+        if matches!(outcome, CheckOutcome::Pass) {
+            GateOutcome::attested(check, outcome)
+        } else {
+            GateOutcome::proven(check, outcome)
+        }
+    };
+    // Target is dispatch scope: the daemon gate does not
+    // judge it, so a resolved target is attested at best. An
+    // unresolved filing target is Unknown with unknown
+    // provenance — nothing resolved or attested it — never a
+    // Pass and never an attested check.
+    let target = match evidence.target_project {
+        Some(_) => GateOutcome::attested(GateCheck::Target, CheckOutcome::Pass),
+        None => GateOutcome::unknown(
+            GateCheck::Target,
+            CheckOutcome::Unknown {
+                reason: "no filing target resolved for the gate".to_string(),
             },
         ),
-        GateOutcome::proven(GateCheck::SourceValidator, guard_siblings(source_validator)),
-        GateOutcome::proven(GateCheck::DownloadFiles, guard_siblings(download_files)),
-        GateOutcome::proven(GateCheck::Rpmspec, build.clone()),
-        GateOutcome::proven(GateCheck::Prep, build.clone()),
-        GateOutcome::proven(GateCheck::SpecCleaner, spec_cleaner.clone()),
-        GateOutcome::proven(GateCheck::ChangelogValidate, guard_siblings(changelog)),
+    };
+    // Tracked is the daemon's config-scope read: proven
+    // Pass/Fail from the exclusion check, Unknown when no
+    // scope was supplied — never an attested Pass with no
+    // attestor behind it.
+    let tracked = match evidence.tracked {
+        Some(true) => GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
+        Some(false) => GateOutcome::proven(
+            GateCheck::Tracked,
+            CheckOutcome::Fail {
+                reason: "package is excluded by the loaded config scope".to_string(),
+            },
+        ),
+        None => GateOutcome::unknown(
+            GateCheck::Tracked,
+            CheckOutcome::Unknown {
+                reason: "no config scope supplied to the gate".to_string(),
+            },
+        ),
+    };
+    // Skill-scripts rests on the executor's attested
+    // skill-driven steps, like the residual legs.
+    let skill_scripts = attested_or_unknown(
+        GateCheck::SkillScripts,
+        evidence.skill_scripts_attested,
+        "skill-scripts step",
+    );
+    // Parse-surface records a note with unknown provenance:
+    // no daemon parse scan judges every spec in the listing,
+    // so the leg claims no proof however whole the verified
+    // snapshot read was. The parse evidence is the rpmspec
+    // build-cell leg and the pinned spec-cleaner leg.
+    let parse_surface = GateOutcome::unknown(
+        GateCheck::ParseSurface,
+        CheckOutcome::Note {
+            detail: "no daemon parse scan over every spec in the listing; \
+                     parse evidence is the rpmspec and spec-cleaner legs"
+                .to_string(),
+        },
+    );
+    let branch_attestation = if evidence.listing.is_empty() {
+        GateOutcome::unknown(
+            GateCheck::BranchAttestation,
+            CheckOutcome::Unknown {
+                reason: "branch listing the daemon read is empty".to_string(),
+            },
+        )
+    } else {
         GateOutcome::proven(
             GateCheck::BranchAttestation,
             guard_siblings(CheckOutcome::Pass),
-        ),
-        guard_leg(adversarial, GateCheck::AdversarialAudit),
-        GateOutcome::proven(
+        )
+    };
+    // Changes-range note: count the entry headers in the
+    // verified snapshot's .changes files. No snapshot (or no
+    // .changes in it) is an unattributed note, never a
+    // hardcoded count.
+    let changes_range = match evidence.local {
+        Some(local) => {
+            let changes: Vec<&String> = local
+                .files
+                .iter()
+                .filter(|(name, _)| is_changes_file(name))
+                .map(|(_, text)| text)
+                .collect();
+            if changes.is_empty() {
+                GateOutcome::unknown(
+                    GateCheck::ChangesRange,
+                    CheckOutcome::Note {
+                        detail: "not counted: snapshot carries no .changes".to_string(),
+                    },
+                )
+            } else {
+                let entries: usize = changes.iter().map(|text| changes_entry_count(text)).sum();
+                GateOutcome::proven(
+                    GateCheck::ChangesRange,
+                    guard_siblings(guard_partial(CheckOutcome::Note {
+                        detail: format!(
+                            "{entries} changelog {} in the verified snapshot",
+                            if entries == 1 { "entry" } else { "entries" }
+                        ),
+                    })),
+                )
+            }
+        }
+        None => GateOutcome::unknown(
             GateCheck::ChangesRange,
             CheckOutcome::Note {
-                detail: "one entry".to_string(),
+                detail: "not counted: no verified snapshot".to_string(),
             },
         ),
-        GateOutcome::proven(GateCheck::BuildSummary, build),
+    };
+    vec![
+        target,
+        tracked,
+        skill_scripts,
+        parse_surface,
+        GateOutcome::proven(GateCheck::SourceValidator, guard_siblings(source_validator)),
+        GateOutcome::proven(GateCheck::DownloadFiles, guard_siblings(download_files)),
+        // A passing rpmspec/prep is inferred from build
+        // state (a settled cell proves the server got past
+        // parse and %prep; the daemon judged neither
+        // directly), so the Pass is attested like
+        // build-summary. A Fail/Unknown stays proven.
+        pass_attested(GateCheck::Rpmspec, build.clone()),
+        pass_attested(GateCheck::Prep, build.clone()),
+        GateOutcome::proven(GateCheck::SpecCleaner, spec_cleaner.clone()),
+        GateOutcome::proven(GateCheck::ChangelogValidate, guard_siblings(changelog)),
+        branch_attestation,
+        guard_leg(adversarial, GateCheck::AdversarialAudit),
+        changes_range,
+        pass_attested(GateCheck::BuildSummary, build),
         guard_leg(spec_notices, GateCheck::SpecNotices),
-        GateOutcome::proven(GateCheck::SpecHeader, spec_cleaner.clone()),
-        GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
-        GateOutcome::proven(GateCheck::PatchTags, spec_cleaner),
+        pass_attested(GateCheck::SpecHeader, spec_cleaner.clone()),
+        pass_attested(GateCheck::SpecComments, spec_cleaner.clone()),
+        pass_attested(GateCheck::PatchTags, spec_cleaner),
         GateOutcome::proven(GateCheck::BuildCycle, guard_siblings(evidence.build_cycle)),
         GateOutcome::proven(GateCheck::Rdeps, guard_siblings(evidence.rdeps)),
     ]
@@ -2135,6 +2367,8 @@ mod tests {
             spec_cleaner,
             build_cycle: CheckOutcome::Pass,
             rdeps: CheckOutcome::Pass,
+            tracked: Some(true),
+            skill_scripts_attested: true,
             sibling_packages: &[],
         }
     }
@@ -2184,10 +2418,16 @@ mod tests {
 
     #[test]
     fn daemon_gate_agreement_is_green_with_only_residual_attested() {
-        // Daemon evidence clean, the daemon grader GO bound, and
-        // spec-notices on bound metrics evidence: GREEN, and the
-        // only attested check is spec-notices — the adversarial
-        // leg is daemon-proven now.
+        // Daemon evidence clean, the daemon grader GO bound,
+        // spec-notices on bound metrics evidence, and the
+        // claim-decided skill-scripts leg claimed: GREEN. The
+        // attested checks are exactly the legs the daemon does
+        // not judge itself — target, skill-scripts, the
+        // inferred rpmspec/prep/build-summary and
+        // spec-header/comments/patch-tags passes, and
+        // spec-notices. The adversarial leg is daemon-proven
+        // and tracked is proven from the scope read.
+        // No hardcoded proven Pass.
         let (listing, local) = clean_listing_and_snapshot();
         let run = evaluate_gate(daemon_gate_outcomes(
             daemon_evidence(
@@ -2200,7 +2440,20 @@ mod tests {
             &spec_notices_leg(),
         ));
         assert_eq!(run.verdict, GateVerdict::Green, "{run:?}");
-        assert_eq!(run.attested_checks(), vec!["spec-notices"]);
+        assert_eq!(
+            run.attested_checks(),
+            vec![
+                "target",
+                "skill-scripts",
+                "rpmspec",
+                "prep",
+                "build-summary",
+                "spec-notices",
+                "spec-header",
+                "spec-comments",
+                "patch-tags",
+            ]
+        );
         assert_eq!(run.provenance(), EvidenceProvenance::Attested);
     }
 
@@ -2340,8 +2593,10 @@ mod tests {
 
     #[test]
     fn daemon_gate_unattested_residuals_stay_not_proven() {
-        // Daemon legs clean but no audit/rpmcrab claim: NOT-PROVEN
-        // naming only the residuals; daemon legs still Pass proven.
+        // Daemon legs clean but no grader verdict and no bound
+        // rpmcrab evidence: NOT-PROVEN naming only the
+        // residuals; daemon-judged legs Pass proven, unjudged
+        // legs Pass attested.
         let (listing, local) = clean_listing_and_snapshot();
         let outcomes = daemon_gate_outcomes(
             daemon_evidence(
@@ -2366,14 +2621,297 @@ mod tests {
                 GateCheck::AdversarialAudit | GateCheck::SpecNotices
             ) {
                 assert!(matches!(result.outcome, CheckOutcome::Unknown { .. }));
+                // The unavailable daemon grader is a daemon
+                // read: proven provenance on an Unknown outcome.
+                // The bare spec-notices claim carries attested
+                // provenance on an Unknown outcome: no bound
+                // evidence, so it never reads Pass.
+                let expected = if result.check == GateCheck::AdversarialAudit {
+                    EvidenceProvenance::Proven
+                } else {
+                    EvidenceProvenance::Attested
+                };
+                assert_eq!(result.provenance, expected);
                 assert!(result.evidence_digest.is_none());
             } else if result.check.is_red_able() {
                 assert_eq!(result.outcome, CheckOutcome::Pass, "{:?}", result.check);
-                assert_eq!(result.provenance, EvidenceProvenance::Proven);
+                let expected = if matches!(
+                    result.check,
+                    GateCheck::Target
+                        | GateCheck::SkillScripts
+                        | GateCheck::Rpmspec
+                        | GateCheck::Prep
+                        | GateCheck::BuildSummary
+                        | GateCheck::SpecHeader
+                        | GateCheck::SpecComments
+                        | GateCheck::PatchTags
+                ) {
+                    EvidenceProvenance::Attested
+                } else {
+                    EvidenceProvenance::Proven
+                };
+                assert_eq!(result.provenance, expected, "{:?}", result.check);
             }
         }
         let run = evaluate_gate(outcomes);
         assert!(matches!(run.verdict, GateVerdict::NotProven { .. }));
+    }
+
+    #[test]
+    fn daemon_gate_unjudged_legs_bind_to_evidence() {
+        // No resolved filing target: target reads Unknown, never
+        // a hardcoded Pass. No snapshot: parse-surface and the
+        // changes-range note are unattributed, and the note
+        // claims no count. Skill-scripts is attested, never
+        // proven — the daemon runs no skill scripts.
+        let (listing, local) = clean_listing_and_snapshot();
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target_project = None;
+        let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
+        let leg = |check: GateCheck| {
+            outcomes
+                .iter()
+                .find(|result| result.check == check)
+                .unwrap()
+                .clone()
+        };
+        assert!(matches!(
+            leg(GateCheck::Target).outcome,
+            CheckOutcome::Unknown { .. }
+        ));
+        assert_eq!(
+            leg(GateCheck::Target).provenance,
+            EvidenceProvenance::Unknown
+        );
+        assert_eq!(
+            leg(GateCheck::SkillScripts).provenance,
+            EvidenceProvenance::Attested
+        );
+        // Tracked with a scope read is proven; excluded is a
+        // proven Fail, no scope is Unknown, and unattested
+        // skill-scripts reads Unknown.
+        assert_eq!(
+            leg(GateCheck::Tracked).provenance,
+            EvidenceProvenance::Proven
+        );
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.tracked = Some(false);
+        evidence.skill_scripts_attested = false;
+        let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
+        let leg = |check: GateCheck| {
+            outcomes
+                .iter()
+                .find(|result| result.check == check)
+                .unwrap()
+                .clone()
+        };
+        assert!(matches!(
+            leg(GateCheck::Tracked).outcome,
+            CheckOutcome::Fail { .. }
+        ));
+        assert!(matches!(
+            leg(GateCheck::SkillScripts).outcome,
+            CheckOutcome::Unknown { .. }
+        ));
+        assert_eq!(
+            leg(GateCheck::SkillScripts).provenance,
+            EvidenceProvenance::Unknown
+        );
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.tracked = None;
+        let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
+        let tracked = outcomes
+            .iter()
+            .find(|result| result.check == GateCheck::Tracked)
+            .unwrap();
+        assert!(matches!(tracked.outcome, CheckOutcome::Unknown { .. }));
+        assert_eq!(tracked.provenance, EvidenceProvenance::Unknown);
+        // The fixture .changes carries no entry separator: the
+        // note counts zero, it does not claim "one entry".
+        match outcomes
+            .iter()
+            .find(|result| result.check == GateCheck::ChangesRange)
+            .unwrap()
+            .outcome
+            .clone()
+        {
+            CheckOutcome::Note { detail } => {
+                assert!(detail.starts_with("0 changelog entries"), "{detail}")
+            }
+            other => panic!("changes-range must note, got {other:?}"),
+        }
+        // A case-variant .CHANGES counts like .changes: the
+        // leg reads is_changes_file, not an exact suffix.
+        let listing = BTreeMap::from([
+            ("foo.spec".to_string(), "a".repeat(32)),
+            ("foo.CHANGES".to_string(), "b".repeat(32)),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([
+                (
+                    "foo.spec".to_string(),
+                    "Name: foo\nVersion: 2.0\n".to_string(),
+                ),
+                (
+                    "foo.CHANGES".to_string(),
+                    "-------------------------------------------------------------------\nTue Dec 23 12:00:00 UTC 2026 - Someone <someone@example.com>\n\n- Update\n  ----------\n  indented rule in the entry body\n".to_string(),
+                ),
+            ]),
+        };
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        );
+        let changes_range = outcomes
+            .iter()
+            .find(|result| result.check == GateCheck::ChangesRange)
+            .unwrap();
+        match &changes_range.outcome {
+            CheckOutcome::Note { detail } => {
+                assert!(detail.starts_with("1 changelog entry"), "{detail}")
+            }
+            other => panic!("changes-range must note, got {other:?}"),
+        }
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(&listing, None, CheckOutcome::Pass, CheckOutcome::Pass),
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        );
+        let leg = |check: GateCheck| {
+            outcomes
+                .iter()
+                .find(|result| result.check == check)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            leg(GateCheck::ParseSurface).provenance,
+            EvidenceProvenance::Unknown
+        );
+        assert_eq!(
+            leg(GateCheck::ChangesRange).provenance,
+            EvidenceProvenance::Unknown
+        );
+        // An empty listing attests no branch.
+        let empty = BTreeMap::new();
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(&empty, Some(&local), CheckOutcome::Pass, CheckOutcome::Pass),
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        );
+        let branch = outcomes
+            .iter()
+            .find(|result| result.check == GateCheck::BranchAttestation)
+            .unwrap();
+        assert!(matches!(branch.outcome, CheckOutcome::Unknown { .. }));
+        assert_eq!(branch.provenance, EvidenceProvenance::Unknown);
+    }
+
+    #[test]
+    fn daemon_gate_parse_surface_note_and_rpmspec_bind_to_evidence() {
+        // Parse-surface is a note with unknown provenance in
+        // every view — whole snapshot, partial snapshot (a
+        // listing spec the snapshot did not read), and beside
+        // sibling packages alike: no daemon parse scan judges
+        // every spec in the listing, so the leg never reads
+        // Pass, proven or otherwise. Rpmspec/prep passes are
+        // inferred from build state, so they are attested; a
+        // build Fail stays proven.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("bar.spec".to_string(), "d".repeat(32));
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        );
+        let leg = |check: GateCheck| {
+            outcomes
+                .iter()
+                .find(|result| result.check == check)
+                .unwrap()
+                .clone()
+        };
+        assert!(
+            matches!(
+                leg(GateCheck::ParseSurface).outcome,
+                CheckOutcome::Note { .. }
+            ),
+            "{:?}",
+            leg(GateCheck::ParseSurface)
+        );
+        assert_eq!(
+            leg(GateCheck::ParseSurface).provenance,
+            EvidenceProvenance::Unknown
+        );
+        assert_eq!(
+            leg(GateCheck::Rpmspec).provenance,
+            EvidenceProvenance::Attested
+        );
+        assert_eq!(
+            leg(GateCheck::Prep).provenance,
+            EvidenceProvenance::Attested
+        );
+        let (listing, local) = clean_listing_and_snapshot();
+        let siblings = vec!["bar.openSUSE_Leap_15.6_Update".to_string()];
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Fail {
+                reason: "build failed".to_string(),
+            },
+            CheckOutcome::Pass,
+        );
+        evidence.sibling_packages = &siblings;
+        let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
+        let leg = |check: GateCheck| {
+            outcomes
+                .iter()
+                .find(|result| result.check == check)
+                .unwrap()
+                .clone()
+        };
+        assert!(
+            matches!(
+                leg(GateCheck::ParseSurface).outcome,
+                CheckOutcome::Note { .. }
+            ),
+            "{:?}",
+            leg(GateCheck::ParseSurface)
+        );
+        assert_eq!(
+            leg(GateCheck::ParseSurface).provenance,
+            EvidenceProvenance::Unknown
+        );
+        assert_eq!(
+            leg(GateCheck::Rpmspec).provenance,
+            EvidenceProvenance::Proven
+        );
     }
 
     #[test]

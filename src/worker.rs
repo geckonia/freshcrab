@@ -194,8 +194,9 @@ pub enum Execution {
     /// daemon-judgeable leg from the exact checked tree; the
     /// adversarial leg is the daemon grader's bound verdict and
     /// only the attested spec-notices leg reads a claimed step
-    /// (rpmcrab, beside its bound counters) — a bare
-    /// Completed with no attested steps leaves spec-notices
+    /// (rpmcrab, beside its bound counters) and skill-scripts
+    /// reads the attested branch+bump steps — a bare
+    /// Completed with no attested steps leaves both
     /// Unknown, so the run stays NOT-PROVEN however clean the
     /// daemon legs read, and a forged GREEN claim recomputes
     /// RED or NOT-PROVEN on daemon evidence. The reported verdict is
@@ -301,12 +302,13 @@ impl CompletedEvidence {
 /// The update steps an executor attests it performed (see
 /// [`Execution::Completed`]): branch, bump, spec-cleaner, OBS
 /// build, rpmcrab, and the adversarial audit — the step list the
-/// [`UpdateExecutor`] trait promises. The claim decides no
-/// gate leg by itself: the adversarial leg is the daemon-run
-/// grader's bound verdict and the spec-notices leg judges the
-/// bound rpmcrab counters in [`CompletedEvidence`]; every
-/// other leg is daemon-computed from the exact tree, so an
-/// unattested or forged step neither proves nor blocks them.
+/// [`UpdateExecutor`] trait promises. The claim decides only
+/// the attested skill-scripts leg (branch+bump steps): the
+/// adversarial leg is the daemon-run grader's bound verdict
+/// and the spec-notices leg judges the bound rpmcrab
+/// counters in [`CompletedEvidence`]; every other leg is
+/// daemon-computed from the exact tree, so an unattested or
+/// forged step neither proves nor blocks them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletedSteps {
@@ -1676,8 +1678,9 @@ fn ocr_no_go_evidence(verdict: &OcrVerdict) -> String {
 /// Completed, it errors instead. The completion is a claim: the
 /// gate recomputes every daemon-judgeable leg from the exact
 /// tree; the adversarial leg is the daemon grader's bound
-/// verdict and only the attested spec-notices leg reads a
-/// claimed step (rpmcrab, beside its bound counters). A plan
+/// verdict, only the attested spec-notices leg reads a
+/// claimed step (rpmcrab, beside its bound counters), and
+/// skill-scripts reads the attested branch+bump steps. A plan
 /// alone files nothing.
 pub trait UpdateExecutor {
     /// Execute the update steps for `plan`. Returns [`Execution::Planned`]
@@ -2603,6 +2606,12 @@ pub struct Worker<'a> {
     /// (`build_cycle_allowlist:` in config.yaml). Empty by
     /// default: no cycle is pre-approved.
     build_cycle_allowlist: Vec<Vec<String>>,
+    /// The loaded config's watch scope, for the gate's
+    /// tracked leg: the daemon re-reads the exclusion at
+    /// filing time. `None` until the pipeline attaches it
+    /// with [`Worker::with_watch_scope`] — the tracked leg
+    /// then reads Unknown, never an unattested Pass.
+    watch_scope: Option<crate::config::PreparedWatchScope>,
     /// The daemon-run grader for the adversarial leg: the
     /// separate container the pipeline wires from the agent
     /// config in production, a clean test double under test
@@ -2684,6 +2693,15 @@ impl<'a> Worker<'a> {
             home_project: home_project.to_string(),
             dry_run,
             metrics: None,
+            // Production starts scopeless (tracked Unknown,
+            // fail-closed) until the pipeline attaches the
+            // loaded config's scope; tests get the
+            // empty-config scope, like the clean spec-cleaner
+            // double above.
+            #[cfg(any(test, feature = "test-support"))]
+            watch_scope: Some(crate::test_support::broad_watch_scope()),
+            #[cfg(not(any(test, feature = "test-support")))]
+            watch_scope: None,
             #[cfg(any(test, feature = "test-support"))]
             spec_cleaner: &crate::test_support::CLEAN_SPEC_CLEANER,
             #[cfg(not(any(test, feature = "test-support")))]
@@ -2729,6 +2747,15 @@ impl<'a> Worker<'a> {
     /// list; a worker without it pre-approves no cycle.
     pub fn with_build_cycle_allowlist(mut self, allowlist: Vec<Vec<String>>) -> Self {
         self.build_cycle_allowlist = allowlist;
+        self
+    }
+
+    /// Attach the loaded config's watch scope for the
+    /// gate's tracked leg. A builder, so the existing
+    /// `Worker::new` call sites don't change; the pipeline
+    /// attaches it at every production construction.
+    pub fn with_watch_scope(mut self, scope: crate::config::PreparedWatchScope) -> Self {
+        self.watch_scope = Some(scope);
         self
     }
 
@@ -4328,8 +4355,9 @@ impl<'a> Worker<'a> {
     /// daemon-run grader's bound verdict over the exact tree
     /// (unavailable reads Unknown, never an attested fallback);
     /// spec-notices judges the bound rpmcrab counters and stays
-    /// attested. A check with no daemon evidence reads Unknown,
-    /// never Pass.
+    /// attested, and skill-scripts rests on the executor's
+    /// attested branch+bump steps. A check with no daemon
+    /// evidence reads Unknown, never Pass.
     #[allow(clippy::too_many_arguments)]
     fn record_gate_for_completed(
         &self,
@@ -4569,7 +4597,8 @@ impl<'a> Worker<'a> {
         // verified snapshot, and the typed validators judge
         // the exact listing. Only the attested spec-notices
         // leg reads a claimed step (rpmcrab, beside its bound
-        // counters); the adversarial leg is the daemon
+        // counters) and skill-scripts reads the attested
+        // branch+bump steps; the adversarial leg is the daemon
         // grader's. An auth failure on the
         // build read propagates: it aborts the run, it does
         // not escalate one package.
@@ -4671,6 +4700,14 @@ impl<'a> Worker<'a> {
                     spec_cleaner: spec_cleaner.clone(),
                     build_cycle: build_cycle.clone(),
                     rdeps: rdeps.clone(),
+                    tracked: self
+                        .watch_scope
+                        .as_ref()
+                        .map(|scope| !scope.excludes_name(&plan.package)),
+                    // The skill-driven steps: branch and bump ran
+                    // under the packaging skill. Their attestation
+                    // is the skill-scripts leg's evidence.
+                    skill_scripts_attested: steps.branch && steps.bump,
                     sibling_packages: &sibling_packages,
                 },
                 adversarial,
