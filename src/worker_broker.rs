@@ -1137,20 +1137,6 @@ pub fn mint_token() -> Result<String, String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Compare two tokens without an early exit on the first
-/// differing byte.
-pub(crate) fn token_matches(expected: &str, presented: &str) -> bool {
-    let (a, b) = (expected.as_bytes(), presented.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 /// The identity of a socket file (device + inode), so a broker
 /// only ever removes the socket it bound: a replacement broker
 /// for the same run rebinds the same path, and the replaced
@@ -1799,7 +1785,7 @@ fn handle_connection(
     }
     let response = match read_request(&stream) {
         Ok(request) => {
-            if !token_matches(token, &request.token) {
+            if !crate::digest::constant_time_eq(request.token.as_bytes(), token.as_bytes()) {
                 BrokerResponse {
                     ok: false,
                     result: None,

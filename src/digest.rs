@@ -48,6 +48,21 @@ pub(crate) fn is_gate_tree_prefix(value: &str) -> bool {
     value.len() >= 12 && is_lower_hex_digest(value, value.len())
 }
 
+/// Constant-time equality over SHA-256 digests, so the
+/// comparison leaks neither length nor prefix. The one
+/// constant-time compare in the workspace: API token,
+/// decision revision, worker-broker/egress tokens and the
+/// freshcrab-ui session/CSRF/user compares all judge
+/// through here (re-exported at the crate root for the UI
+/// crate, which depends on this one).
+pub fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq as _;
+    Sha256::digest(presented)
+        .ct_eq(&Sha256::digest(expected))
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,5 +82,14 @@ mod tests {
         assert!(is_gate_tree_prefix("abcdef012345"));
         assert!(!is_gate_tree_prefix("ABCDEF012345"));
         assert!(!is_gate_tree_prefix("abcdef01234"));
+    }
+
+    #[test]
+    fn constant_time_eq_judges_equality_only() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreu"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
     }
 }

@@ -74,6 +74,9 @@ sandogasa-rpmvercmp = "0.29"
 # SHA-256 for the review stamp keys and the gate tree key (sha2 0.11
 # is already in the lock via geectl; the direct dependency pins it).
 sha2 = "0.11"
+# Constant-time compare for the digest equality (src/digest.rs),
+# the one helper the UI crate shares through the crate root.
+subtle = "2"
 # MD5 for the gate tree-vs-validation check: the OBS listing carries
 # per-file md5s, so the branch snapshot bytes are verified against
 # them (md5 0.8 is already in the lock via geectl).

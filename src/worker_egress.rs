@@ -1112,7 +1112,8 @@ fn authorized(request: &ParsedRequest, token: &str) -> bool {
     let (Some(scheme), Some(presented), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
-    scheme.eq_ignore_ascii_case("bearer") && crate::worker_broker::token_matches(token, presented)
+    scheme.eq_ignore_ascii_case("bearer")
+        && crate::digest::constant_time_eq(presented.as_bytes(), token.as_bytes())
 }
 
 /// Parse an authority (`host`, `host:port`, `[v6]`,

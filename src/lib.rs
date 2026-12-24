@@ -31,6 +31,9 @@ pub mod credential_policy;
 pub mod cve;
 pub mod daemon;
 pub(crate) mod digest;
+// The one constant-time compare, for the freshcrab-ui crate:
+// the digest module itself stays crate-private.
+pub use digest::constant_time_eq;
 pub mod discovery;
 pub mod dispatcher;
 pub mod dry_run;
