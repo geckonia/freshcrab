@@ -6128,8 +6128,7 @@ fn queued_package_set(
             Ok(None) => {
                 devel.insert(package.clone(), None);
             }
-            Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
+            Err(_) => {
                 unresolved.push(package);
             }
         }
@@ -6150,7 +6149,7 @@ fn devel_project_lookup(
     project: &str,
     package: &str,
 ) -> Result<Option<DevelRecord>, GeectlError> {
-    crate::error::guarded_geectl(|| obs.devel_project(project, package))
+    obs.devel_project(project, package)
 }
 
 /// The discovery budgets for a scoped run over `set_len` queued
@@ -8882,7 +8881,6 @@ pub(crate) fn discover_updates(
         fetched = match factory.list_packages() {
             Ok(all) => all,
             Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
                 return scope_error(queue, format!("cannot list Factory packages: {e}"));
             }
         };
@@ -9069,7 +9067,6 @@ pub(crate) fn discover_updates(
             Ok(version) => Ok(version),
             Err(e) if devel_credentials_unavailable(&e) => Err(e),
             Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!("warning: devel version check failed for {pkg}: {e}");
                 Ok(None)
             }
@@ -9113,7 +9110,6 @@ pub(crate) fn discover_updates(
             Ok(None) => Ok(None),
             Err(e) if devel_credentials_unavailable(&e) => Err(e),
             Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!("warning: devel package lookup failed for {pkg}: {e}");
                 Ok(None)
             }
@@ -9336,9 +9332,9 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
         {
             return Ok(cached.clone());
         }
-        let resolved =
-            crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, package))?
-                .map(|record| (record.project, record.package));
+        let resolved = obs
+            .devel_project(FACTORY_PROJECT, package)?
+            .map(|record| (record.project, record.package));
         self.devel_cache
             .borrow_mut()
             .insert((alias, package.to_string()), resolved.clone());
@@ -9560,18 +9556,16 @@ impl GateSource for PipelineGateSource<'_, '_> {
             }
         }
         // Scmsync + reviewer role (preflight checks 4-5).
-        let devel_scmsync =
-            match crate::error::guarded_geectl(|| obs.project_has_scmsync(&devel_project)) {
-                Ok(has) => Some(has),
-                Err(e) => {
-                    if e.kind() == ErrorKind::AuthFailed {
-                        crate::error::note_geectl_auth_rejection(&e);
-                        return Err(GateError::Auth(format!("scmsync lookup failed: {e}")));
-                    }
-                    input_errors.push(format!("scmsync lookup failed: {e}"));
-                    None
+        let devel_scmsync = match obs.project_has_scmsync(&devel_project) {
+            Ok(has) => Some(has),
+            Err(e) => {
+                if e.kind() == ErrorKind::AuthFailed {
+                    return Err(GateError::Auth(format!("scmsync lookup failed: {e}")));
                 }
-            };
+                input_errors.push(format!("scmsync lookup failed: {e}"));
+                None
+            }
+        };
         // The reviewer role is read on the entry's instance
         // (`obs`, the per-entry client resolved above via
         // `obs_for_entry`), so only the entry instance's acting

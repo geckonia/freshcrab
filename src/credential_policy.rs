@@ -98,11 +98,25 @@ fn refusal(form: &str) -> String {
 /// constructing a client around a resolution boundary — a
 /// Basic pair, a Bearer key, a bare SSH key, a blank-username
 /// Signature, and no credential all refuse at construction,
-/// before anything is presented. Deref exposes geectl's
-/// presenting methods on the proven Signature credential;
-/// the crate-private `as_obs` hands the inner client to
-/// the in-crate geectl surfaces that take it directly,
-/// which guard the presentation themselves.
+/// before anything is presented. There is no Deref to the
+/// raw client: the presenting methods are the guarded
+/// wrappers below, each running under `guarded_geectl`, so
+/// presenting the credential unguarded is not spellable.
+/// The crate-private `as_obs` hands the inner client only
+/// to in-crate geectl surfaces that take it directly, each
+/// guarding the presentation: the unified pull-request
+/// client construction, the hygiene membership list and
+/// the obs-gateway filing/changelog calls (inside their
+/// guarded calls, `guarded_geectl` / `guarded_filing`),
+/// the review follow-up working copy (checkout/commit
+/// under `guarded_geectl`), and the
+/// worker-broker working copy, whose checkout/commit run
+/// only after the same operation's guarded `server_scmsync`
+/// read proved the credential and latched any rejection —
+/// the working copy's own git-transport failures
+/// deliberately do not latch the broker, and the next
+/// operation re-proves through a guarded wrapper before it
+/// presents again.
 pub struct SshObsClient<'a> {
     inner: ObsClient<'a>,
 }
@@ -154,22 +168,414 @@ impl<'a> SshObsClient<'a> {
         })
     }
 
+    /// Guarded presenting wrappers: every OBS-presenting
+    /// method freshcrab calls runs under `guarded_geectl`
+    /// (refused without presenting once a rejection is
+    /// noted, `AuthFailed` noted at the site). No Deref to
+    /// the raw client exists, so presenting unguarded is
+    /// not spellable on this type.
+    pub fn project_meta(
+        &self,
+        project: &str,
+    ) -> Result<geectl::obs::ProjectMeta, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.project_meta(project))
+    }
+    pub fn list_files(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&geectl::obs::RevisionSpec>,
+        include_deleted: bool,
+    ) -> Result<geectl::obs::DirectoryListing, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .list_files(project, package, rev, include_deleted)
+        })
+    }
+    pub fn devel_project(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<geectl::obs::DevelRecord>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.devel_project(project, package))
+    }
+    pub fn cat(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<geectl::obs::RevisionSpec>,
+    ) -> Result<String, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.cat(project, package, file, rev))
+    }
+    pub fn list_repositories(
+        &self,
+        project: &str,
+    ) -> Result<Vec<geectl::obs::Repository>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.list_repositories(project))
+    }
+    pub fn list_packages(&self, project: &str) -> Result<Vec<String>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.list_packages(project))
+    }
+    pub fn credentials(&self) -> &geectl::auth::Credentials {
+        self.inner.credentials()
+    }
+    pub fn results(
+        &self,
+        project: &str,
+        query: &geectl::obs::ResultsQuery,
+    ) -> Result<geectl::obs::BuildResults, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.results(project, query))
+    }
+    pub fn package_scmsync(
+        &self,
+        meta_scmsync: Option<String>,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<String>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.package_scmsync(meta_scmsync, project, package))
+    }
+    pub fn package_meta(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<geectl::obs::PackageMeta, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.package_meta(project, package))
+    }
+    pub fn list_files_expanded(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&geectl::obs::RevisionSpec>,
+    ) -> Result<geectl::obs::DirectoryListing, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.list_files_expanded(project, package, rev))
+    }
+    pub fn group_members(&self, group: &str) -> Result<Vec<String>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.group_members(group))
+    }
+    pub fn search_requests(
+        &self,
+        search: &geectl::obs::RequestSearch,
+    ) -> Result<Vec<geectl::obs::Request>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.search_requests(search))
+    }
+    pub fn maintenance_branch(
+        &self,
+        package: &str,
+        options: &geectl::obs::MaintenanceBranchOptions,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<geectl::obs::MaintenanceBranchResult>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.maintenance_branch(package, options, dry_run))
+    }
+    pub fn job_history(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: Option<&str>,
+        limit: Option<u32>,
+        code: Option<&str>,
+    ) -> Result<Vec<geectl::obs::JobHistoryEntry>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .job_history(project, repository, arch, package, limit, code)
+        })
+    }
+    pub fn has_open_sr(&self, package: &str) -> Result<bool, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.has_open_sr(package))
+    }
+    pub fn devel_version(
+        &self,
+        package: &str,
+    ) -> Result<Option<String>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.devel_version(package))
+    }
+    /// The Factory devel-packages index read presents the
+    /// injected Gitea token to the Gitea index host, not
+    /// the OBS credential, so the OBS auth guard does not
+    /// apply: a noted OBS rejection must not block it.
+    pub fn devel_packages_lookup(
+        &self,
+        package: &str,
+    ) -> Result<Option<(String, String)>, geectl::error::GeectlError> {
+        self.inner.devel_packages_lookup(package)
+    }
+    pub fn add_repository(
+        &self,
+        project: &str,
+        repository: &geectl::obs::Repository,
+        disable_publish: bool,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<geectl::obs::AddRepositoryOutcome, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .add_repository(project, repository, disable_publish, dry_run)
+        })
+    }
+    pub fn whatdependson(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: &str,
+    ) -> Result<Vec<geectl::obs::PackageDeps>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner.whatdependson(project, repository, arch, package)
+        })
+    }
+    pub fn source_revision_carries_current(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<bool, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .source_revision_carries_current(project, package, rev)
+        })
+    }
+    pub fn show_request(
+        &self,
+        id: &str,
+    ) -> Result<geectl::obs::Request, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.show_request(id))
+    }
+    pub fn set_project_config(
+        &self,
+        project: &str,
+        config: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<geectl::obs::PrjconfSetResult, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.set_project_config(project, config, dry_run))
+    }
+    pub fn search_packages_by_devel_package(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<geectl::obs::PackageMatch>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .search_packages_by_devel_package(project, package)
+        })
+    }
+    pub fn remove_repository(
+        &self,
+        project: &str,
+        name: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<bool, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.remove_repository(project, name, dry_run))
+    }
+    pub fn rebuild_package(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .rebuild_package(project, repository, arch, package, dry_run)
+        })
+    }
+    pub fn project_owners(
+        &self,
+        project: &str,
+    ) -> Result<Vec<geectl::obs::Owner>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.project_owners(project))
+    }
+    pub fn project_config(&self, project: &str) -> Result<String, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.project_config(project))
+    }
+    pub fn package_log(
+        &self,
+        project: &str,
+        package: &str,
+        range: Option<&geectl::obs::RevisionRange>,
+        limit: Option<u32>,
+    ) -> Result<Vec<geectl::obs::HistoryEntry>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.package_log(project, package, range, limit))
+    }
+    pub fn owners(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<geectl::obs::Owner>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.owners(project, package))
+    }
+    pub fn open_requests_for_package(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<String>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.open_requests_for_package(project, package))
+    }
+    pub fn maintained_instances(
+        &self,
+        package: &str,
+        options: &geectl::obs::MaintenanceBranchOptions,
+    ) -> Result<Vec<geectl::obs::MaintainedInstance>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.maintained_instances(package, options))
+    }
+    pub fn list_binaries(
+        &self,
+        project: &str,
+        package: Option<&str>,
+        repository: &str,
+        arch: &str,
+    ) -> Result<Vec<geectl::obs::BinaryFile>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner.list_binaries(project, package, repository, arch)
+        })
+    }
+    pub fn job_status(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<Option<geectl::obs::JobStatus>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.job_status(project, package, repository, arch))
+    }
+    pub fn download_binary_to_file(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+        dest: &std::path::Path,
+    ) -> Result<u64, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .download_binary_to_file(project, package, repository, arch, filename, dest)
+        })
+    }
+    pub fn dependson(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: Option<&str>,
+    ) -> Result<Vec<geectl::obs::PackageDeps>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.dependson(project, repository, arch, package))
+    }
+    pub fn delete_package(
+        &self,
+        project: &str,
+        package: &str,
+        options: &geectl::obs::DeletePackageOptions,
+        dry_run: &geectl::obs::DryRun,
+        bypass: geectl::obs::DevelGuardBypass,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .delete_package(project, package, options, dry_run, bypass)
+        })
+    }
+    pub fn cat_bytes_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<geectl::obs::RevisionSpec>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .cat_bytes_capped(project, package, file, rev, max_bytes)
+        })
+    }
+    pub fn build_status(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<Option<String>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.build_status(project, package, repository, arch))
+    }
+    /// The build log text and truncation flag: geectl's
+    /// `BuildLogResult` is not nameable outside geectl, so
+    /// the wrapper returns the fields callers read.
+    pub fn build_log(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        query: &geectl::obs::BuildLogQuery,
+    ) -> Result<Option<(String, bool)>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .build_log(project, package, repository, arch, query)
+                .map(|log| log.map(|log| (log.text, log.truncated)))
+        })
+    }
+    pub fn build_display(
+        &self,
+        project: &str,
+        package: &str,
+        revision: &str,
+    ) -> Result<geectl::obs::BuildDisplay, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.build_display(project, package, revision))
+    }
+    pub fn branch_package(
+        &self,
+        project: &str,
+        package: &str,
+        options: &geectl::obs::BranchOptions,
+        dry_run: &geectl::obs::DryRun,
+        bypass: geectl::obs::DevelGuardBypass,
+    ) -> Result<Option<geectl::obs::BranchResult>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .branch_package(project, package, options, dry_run, bypass)
+        })
+    }
+
+    /// The hop-scoped request-search URL: a pure URL
+    /// builder, presents nothing, so no guard.
+    pub fn search_url_for_target(
+        &self,
+        source_project: &str,
+        source_package: &str,
+        target_project: &str,
+        target_package: &str,
+    ) -> Result<String, geectl::error::GeectlError> {
+        self.inner.search_url_for_target(
+            source_project,
+            source_package,
+            target_project,
+            target_package,
+        )
+    }
+
+    /// The package request-search URL: pure builder.
+    pub fn package_requests_search_url(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<String, geectl::error::GeectlError> {
+        self.inner.package_requests_search_url(project, package)
+    }
+
     /// The inner geectl client, for geectl surfaces that take
     /// it directly. Its credential is the proven Signature
     /// form, so presenting through it cannot break the
     /// credential policy, but it bypasses the auth guard, so
     /// it stays crate-private like
     /// [`SshPullRequestClient::inner`]: only in-crate call
-    /// sites that guard the presentation may take it.
+    /// sites that guard the presentation may take it — the
+    /// unified pull-request construction, the hygiene
+    /// membership list and obs-gateway filing/changelog
+    /// calls inside their guarded calls, the review follow-up
+    /// working copy under `guarded_geectl`, and the
+    /// worker-broker working copy behind its operation's
+    /// guarded latch read (see the struct doc). A new
+    /// consumer guards the same way or does not take it.
     pub(crate) fn as_obs(&self) -> &ObsClient<'a> {
-        &self.inner
-    }
-}
-
-impl<'a> std::ops::Deref for SshObsClient<'a> {
-    type Target = ObsClient<'a>;
-
-    fn deref(&self) -> &ObsClient<'a> {
         &self.inner
     }
 }
@@ -506,5 +912,24 @@ mod tests {
             assert!(refusal.contains("SSH"), "{refusal}");
             assert!(refusal.contains(named), "{refusal}");
         }
+    }
+
+    #[test]
+    fn guarded_wrapper_refuses_after_noted_rejection_without_presenting() {
+        // No Deref: presenting goes through the guarded
+        // wrapper, so once a rejection is noted the next
+        // presentation is refused before any HTTP request.
+        let _ = crate::error::take_auth_rejection();
+        let http = crate::http::FakeHttpClient::new();
+        let client = crate::test_support::test_obs_client(&http);
+        crate::error::note_auth_rejection("rejected".to_string());
+        let err = client.project_meta("openSUSE:Factory").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(http.gets().is_empty(), "{:?}", http.gets());
+        // Signature credentials record in authed_gets, not
+        // gets: both must be empty to prove nothing was
+        // presented.
+        assert!(http.authed_gets().is_empty(), "{:?}", http.authed_gets());
+        let _ = crate::error::take_auth_rejection();
     }
 }

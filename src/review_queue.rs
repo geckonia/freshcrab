@@ -7454,13 +7454,12 @@ fn queued_repositories(
             unresolved.push(package.clone());
             continue;
         }
-        match crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, package)) {
+        match obs.devel_project(FACTORY_PROJECT, package) {
             Ok(Some(record)) => {
                 repositories.insert(format!("{}/{}", record.project, record.package));
             }
             Ok(None) => {}
             Err(error) => {
-                crate::error::note_geectl_auth_rejection(&error);
                 eprintln!(
                     "review queue: devel name for {} could not be resolved: {error}; the gate fails that package closed",
                     strip_newlines(package)
@@ -19711,15 +19710,22 @@ fn follow_up_write_obs(
     let dir = TempDir::new().map_err(|e| {
         FollowUpWriteError::Commit(format!("cannot create the checkout scratch dir: {e}"))
     })?;
-    let mut wc = geectl::working_copy::checkout(
-        &client,
-        &inputs.target.0,
-        &inputs.target.1,
-        Some(&target_rev),
-        dir.path(),
-        None,
-        dry_run,
-    )
+    // Guarded like every presenting wrapper: a rejection
+    // noted earlier this cycle refuses the checkout without
+    // presenting, and an AuthFailed checkout is noted here
+    // so the next record refuses at its loop head instead
+    // of presenting the rejected credential again.
+    let mut wc = crate::error::guarded_geectl(|| {
+        geectl::working_copy::checkout(
+            client.as_obs(),
+            &inputs.target.0,
+            &inputs.target.1,
+            Some(&target_rev),
+            dir.path(),
+            None,
+            dry_run,
+        )
+    })
     .map_err(|e| {
         FollowUpWriteError::Commit(format!(
             "cannot check out {}/{}: {e}",
@@ -19745,23 +19751,28 @@ fn follow_up_write_obs(
         crate::atomic::write_regular_file_no_follow(&wc.root.join(file), &bytes)
             .map_err(FollowUpWriteError::Commit)?;
     }
-    let report = geectl::working_copy::commit(
-        &mut wc,
-        Some(&client),
-        &instance.url,
-        &config,
-        message,
-        geectl::working_copy::ServiceSkips::none(),
-        true,
-        // `require_clean_worktree: false` disables the
-        // clean-worktree guard: geectl skips the read entirely
-        // when the flag is off, so a default commit pays no
-        // extra subprocess and gains no new failure mode.
-        false,
-        None,
-        dry_run,
-        DevelGuardBypass::Enforce,
-    )
+    // Guarded like the checkout above: the commit presents
+    // the OBS credential on the OBS arm, so its AuthFailed
+    // notes the rejection for the rest of the cycle.
+    let report = crate::error::guarded_geectl(|| {
+        geectl::working_copy::commit(
+            &mut wc,
+            Some(client.as_obs()),
+            &instance.url,
+            &config,
+            message,
+            geectl::working_copy::ServiceSkips::none(),
+            true,
+            // `require_clean_worktree: false` disables the
+            // clean-worktree guard: geectl skips the read entirely
+            // when the flag is off, so a default commit pays no
+            // extra subprocess and gains no new failure mode.
+            false,
+            None,
+            dry_run,
+            DevelGuardBypass::Enforce,
+        )
+    })
     .map_err(|e| FollowUpWriteError::Commit(format!("commit failed: {e}")))?
     .ok_or_else(|| {
         FollowUpWriteError::Commit("commit returned nothing in live mode".to_string())

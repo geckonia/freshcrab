@@ -799,7 +799,6 @@ pub fn execute_cleanup(
                     rdeps_cells.insert(stale.project.clone(), cells);
                 }
                 Err(e) => {
-                    crate::error::note_geectl_auth_rejection(&e);
                     report.failures.push(ExecutionFailure {
                         key,
                         error: e.to_string(),
@@ -818,7 +817,6 @@ pub fn execute_cleanup(
                 continue;
             }
             Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
                 report.failures.push(ExecutionFailure {
                     key,
                     error: e.to_string(),
@@ -846,7 +844,6 @@ pub fn execute_cleanup(
             // already-gone path the repository removal has.
             Err(e) if e.kind() == ErrorKind::NotFound => report.already_gone.push(key),
             Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
                 report.failures.push(ExecutionFailure {
                     key,
                     error: e.to_string(),
@@ -868,7 +865,6 @@ pub fn execute_cleanup(
             // the removal as a failure every trigger.
             Err(e) if e.kind() == ErrorKind::NotFound => report.already_gone.push(key),
             Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
                 report.failures.push(ExecutionFailure {
                     key,
                     error: e.to_string(),

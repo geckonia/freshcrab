@@ -574,7 +574,7 @@ impl ProjectMetaRead for SshObsClient<'_> {
         // members once per run, through the shared cache.
         let mut logins = BTreeSet::new();
         let mut expanded: BTreeSet<String> = BTreeSet::new();
-        for owner in crate::error::guarded_geectl(|| self.project_owners(project))? {
+        for owner in self.project_owners(project)? {
             for person in owner.persons {
                 if person.role == "maintainer" {
                     logins.insert(person.name);
@@ -582,9 +582,9 @@ impl ProjectMetaRead for SshObsClient<'_> {
             }
             for group in owner.groups {
                 if group.role == "maintainer" && expanded.insert(group.name.clone()) {
-                    for member in memberships.members_via(&group.name, |group| {
-                        crate::error::guarded_geectl(|| self.group_members(group))
-                    })? {
+                    for member in
+                        memberships.members_via(&group.name, |group| self.group_members(group))?
+                    {
                         logins.insert(member);
                     }
                 }
@@ -594,13 +594,13 @@ impl ProjectMetaRead for SshObsClient<'_> {
     }
 
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError> {
-        let meta = crate::error::guarded_geectl(|| self.project_meta(project))?;
+        let meta = self.project_meta(project)?;
         Ok(meta.scmsync.is_some_and(|value| !value.trim().is_empty()))
     }
 
     fn reviewers(&self, project: &str, package: &str) -> Result<Vec<String>, GeectlError> {
         let mut holders: BTreeSet<String> = BTreeSet::new();
-        for person in crate::error::guarded_geectl(|| self.project_meta(project))?.persons {
+        for person in self.project_meta(project)?.persons {
             if person.role == "reviewer" {
                 holders.insert(person.name);
             }
@@ -610,12 +610,11 @@ impl ProjectMetaRead for SshObsClient<'_> {
         // read — the project reviewers still count, and a new
         // package does not force Unknown/CheckFailed. Any other
         // failure still errors (fail closed).
-        let package_persons =
-            match crate::error::guarded_geectl(|| self.package_meta(project, package)) {
-                Ok(meta) => meta.persons,
-                Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e),
-            };
+        let package_persons = match self.package_meta(project, package) {
+            Ok(meta) => meta.persons,
+            Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         for person in package_persons {
             if person.role == "reviewer" {
                 holders.insert(person.name);

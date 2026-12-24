@@ -224,6 +224,28 @@ pub fn test_obs_client(
     test_obs_client_as(http, "test")
 }
 
+/// The raw geectl client behind `test_obs_client_as`, for
+/// integration tests that drive a geectl surface taking the
+/// raw type (`SrFiling`): test-support only, never a
+/// production presenting path.
+pub fn test_raw_obs_client_as<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    username: &str,
+) -> geectl::obs::ObsClient<'a> {
+    geectl::obs::ObsClient::with_credentials(
+        http,
+        geectl::auth::Credentials::Signature {
+            username: username.to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+        },
+    )
+    .expect("test credentials are a Signature credential")
+    .with_gitea_credentials(geectl::auth::Credentials::Bearer {
+        token: "test".to_string(),
+    })
+    .expect("test Gitea credentials are a Bearer token")
+}
+
 /// A credentialed OBS client over `http` for tests, as
 /// `username`: the same construction as `test_obs_client` for
 /// the suites whose canned maintainership names the

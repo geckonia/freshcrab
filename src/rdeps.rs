@@ -151,7 +151,7 @@ pub(crate) fn resolve_rdeps_cells(
     obs: &SshObsClient,
     project: &str,
 ) -> Result<RdepsCells, GeectlError> {
-    let meta = match crate::error::guarded_geectl(|| obs.project_meta(project)) {
+    let meta = match obs.project_meta(project) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::AuthFailed => return Err(error),
         Err(error) => {

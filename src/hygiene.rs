@@ -244,7 +244,7 @@ fn repo_is_tumbleweed_resolved(
             return Ok(false);
         }
         if !cache.contains_key(&path_project) {
-            match crate::error::guarded_geectl(|| obs.project_meta(&path_project)) {
+            match obs.project_meta(&path_project) {
                 Ok(target) => {
                     cache.insert(path_project.clone(), Some(target));
                 }
@@ -455,7 +455,7 @@ pub fn sweep_obsolete_repositories(
     project: &str,
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
     require_credentials(obs)?;
-    let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
+    let meta = obs.project_meta(project)?;
     sweep_obsolete_repositories_with_meta(obs, project, &meta, None)
 }
 
@@ -481,7 +481,7 @@ fn sweep_obsolete_repositories_with_meta(
             // past it.
             check_sweep_deadline(deadline)?;
             if !target_metas.contains_key(path_project) {
-                match crate::error::guarded_geectl(|| obs.project_meta(path_project)) {
+                match obs.project_meta(path_project) {
                     Ok(target) => {
                         target_metas.insert(path_project.clone(), Some(target));
                     }
@@ -549,7 +549,7 @@ fn ever_integrated(obs: &SshObsClient, project: &str, package: &str) -> Result<b
         .source_packages(vec![package.to_string()])
         .states(vec![RequestState::Accepted])
         .types(vec!["submit".to_string()]);
-    let requests = crate::error::guarded_geectl(|| obs.search_requests(&search))?;
+    let requests = obs.search_requests(&search)?;
     Ok(requests
         .iter()
         .any(|req| request_integrated_package(req, project, package)))
@@ -577,7 +577,7 @@ pub fn sweep_long_broken(
     now_unix: u64,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     require_credentials(obs)?;
-    let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
+    let meta = obs.project_meta(project)?;
     sweep_long_broken_with_meta(obs, project, factory_packages, now_unix, &meta, None)
 }
 
@@ -593,7 +593,7 @@ fn sweep_long_broken_with_meta(
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     check_sweep_deadline(deadline)?;
-    let packages = crate::error::guarded_geectl(|| obs.list_packages(project))?;
+    let packages = obs.list_packages(project)?;
     // Multibuild flavors are separate entries in the listing
     // (`pkg:flavor`), but the matrix below is keyed by base package:
     // normalize to distinct base packages first, so a flavor entry
@@ -799,7 +799,7 @@ fn sweep_project_with_deadline(
 ) -> Result<ProjectHygiene, GeectlError> {
     require_credentials(obs)?;
     check_sweep_deadline(deadline)?;
-    let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
+    let meta = obs.project_meta(project)?;
     let obsolete_repositories =
         sweep_obsolete_repositories_with_meta(obs, project, &meta, deadline)?;
     check_sweep_deadline(deadline)?;
@@ -850,9 +850,7 @@ pub fn run_hygiene_with_deadline(
     }
     check_sweep_deadline(deadline)?;
     let factory_packages: HashSet<String> =
-        crate::error::guarded_geectl(|| obs.list_packages(FACTORY_PROJECT))?
-            .into_iter()
-            .collect();
+        obs.list_packages(FACTORY_PROJECT)?.into_iter().collect();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut report = HygieneReport {
         generated_unix: now_unix,
@@ -910,17 +908,15 @@ fn reject_skipped_auth(skipped: &[SkippedMembership]) -> Result<(), GeectlError>
 /// preserved: a rejected credential is not a vanished project.
 fn lookup_maintained_projects(obs: &SshObsClient, login: &str) -> Result<Vec<String>, GeectlError> {
     require_credentials(obs)?;
-    let client = MembershipClient::new(Some(obs), None);
-    let list = client
-        .list(&MembershipsByPerson {
+    let client = MembershipClient::new(Some(obs.as_obs()), None);
+    let list = crate::error::guarded_geectl(|| {
+        client.list(&MembershipsByPerson {
             login: login.to_string(),
             roles: vec!["maintainer".to_string()],
             kind: Some(MembershipKind::Project),
             backend: Some(PersonBackend::Obs),
         })
-        .inspect_err(|error| {
-            crate::error::note_geectl_auth_rejection(error);
-        })?;
+    })?;
     // A meta read that 404s skips the project instead of failing
     // the list: the skip is reported, one stderr line each, like
     // the pull-request search reports its skipped items — a
@@ -990,17 +986,15 @@ pub fn lookup_maintained_packages(
     login: &str,
 ) -> Result<Vec<String>, GeectlError> {
     require_credentials(obs)?;
-    let client = MembershipClient::new(Some(obs), None);
-    let list = client
-        .list(&MembershipsByPerson {
+    let client = MembershipClient::new(Some(obs.as_obs()), None);
+    let list = crate::error::guarded_geectl(|| {
+        client.list(&MembershipsByPerson {
             login: login.to_string(),
             roles: vec!["maintainer".to_string()],
             kind: Some(MembershipKind::Package),
             backend: Some(PersonBackend::Obs),
         })
-        .inspect_err(|error| {
-            crate::error::note_geectl_auth_rejection(error);
-        })?;
+    })?;
     for skipped in &list.skipped_items {
         eprintln!("{}", skipped_maintained_package_line(skipped));
     }
@@ -1555,10 +1549,7 @@ fn git_maintained_packages_for_group(
         let read = match caches.group_members.get(group_name) {
             Some(cached) => cached.clone(),
             None => {
-                let read = obs.group_members(group_name).map_err(|e| {
-                    crate::error::note_geectl_auth_rejection(&e);
-                    e.to_string()
-                });
+                let read = obs.group_members(group_name).map_err(|e| e.to_string());
                 caches
                     .group_members
                     .insert(group_name.to_string(), read.clone());
@@ -1722,15 +1713,11 @@ fn resolve_devel_link(
     if let Some(cached) = cache.get(factory) {
         return cached.clone();
     }
-    let resolved =
-        match crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, factory)) {
-            Ok(Some(record)) => Ok(Some((record.project, record.package))),
-            Ok(None) => Ok(None),
-            Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
-                Err(e.to_string())
-            }
-        };
+    let resolved = match obs.devel_project(FACTORY_PROJECT, factory) {
+        Ok(Some(record)) => Ok(Some((record.project, record.package))),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    };
     cache.insert(factory.to_string(), resolved.clone());
     resolved
 }
@@ -1895,7 +1882,6 @@ fn resolve_git_repo_groups(
             }
         }
         Err(e) => {
-            crate::error::note_geectl_auth_rejection(&e);
             return Err(e.to_string());
         }
     }
@@ -1958,7 +1944,6 @@ fn resolve_git_repo_groups(
             },
             Ok(None) => {}
             Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
                 if first_error.is_none() {
                     first_error = Some(e.to_string());
                 }
