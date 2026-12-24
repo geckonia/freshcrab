@@ -356,6 +356,18 @@ services:
 
   caddy:
     profiles: [caddy]
+    # The official upstream image (Alpine-based), deliberately not
+    # an openSUSE build: no openSUSE caddy image is published, the
+    # Tumbleweed caddy package cannot carry the .env pin (the
+    # rolling repo serves only the current snapshot, so an
+    # exact-version install breaks on the next roll and an
+    # unpinned one floats past the pin), and a self-built image
+    # around the upstream release binary would own the base-image
+    # rebuild cadence and per-arch checksums for a static Go
+    # binary that uses none of the larger userland. The freshcrab
+    # image is openSUSE because its tools must match the distro
+    # rpm; caddy has no such coupling. README.md (TLS) has the
+    # operator-facing form.
     image: docker.io/library/caddy:${CADDY_VERSION:-missing-caddy-version}
     <<: *hardening
     # The one capability re-added after cap_drop: ALL. The image

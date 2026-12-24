@@ -494,6 +494,25 @@ for local access; remove it in an override file if the proxy
 must be the only way in. Never widen the UI port bind to plain
 HTTP on a network instead.
 
+The image is the official upstream Caddy image, which is
+Alpine-based, not an openSUSE build. openSUSE publishes no
+caddy container image; the Tumbleweed `caddy` package cannot
+carry the `CADDY_VERSION` pin, because the rolling repository
+serves only the current snapshot — an exact-version install
+breaks when the snapshot rolls, and an unpinned install floats
+past the pin, so the running version would stop being the
+named one. Building an image around the upstream release
+binary instead would make this deployment own the base-image
+rebuild cadence and the per-architecture checksums, for a
+static Go binary that uses none of the larger userland. The
+freshcrab image is openSUSE Tumbleweed because its worker
+tools must match the distro rpm; caddy terminates TLS and
+proxies to the UI, and has no such coupling. The Alpine probe
+image in the secret-readability checks above is the same call
+at smaller scale: a throwaway container that only opens a
+file or chowns a volume needs `head`/`chown`, nothing
+distro-specific.
+
 Inside the container caddy binds 80/443 as root with the one
 re-added `NET_BIND_SERVICE` capability in `compose.yaml` (the
 binary carries a file capability, so `cap_drop: ALL` alone
