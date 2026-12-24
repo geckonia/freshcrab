@@ -413,14 +413,14 @@ fn affected_specs(
 }
 
 /// One authorized spec whose filed version is lower: the
-/// exact spec and version pair a version-only downgrade
+/// exact spec and EVR pair a registry downgrade
 /// error names, so a consumer suppresses that error only
 /// for its own authorized spec and preserves a sibling's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedDowngradeSpec {
     pub file: String,
-    pub filed_version: String,
-    pub target_version: String,
+    pub filed_evr: String,
+    pub target_evr: String,
 }
 
 /// The authorized version-lower specs between the two
@@ -445,8 +445,8 @@ pub fn authorized_downgrade_specs(
         })
         .map(|spec| AuthorizedDowngradeSpec {
             file: spec.file,
-            filed_version: spec.filed.version,
-            target_version: spec.current.version,
+            filed_evr: spec.filed.to_string(),
+            target_evr: spec.current.to_string(),
         })
         .collect()
 }

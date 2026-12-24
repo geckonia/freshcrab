@@ -2470,11 +2470,11 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Whether a registry version-downgrade error message
-/// names exactly an authorized spec and version pair:
+/// names exactly an authorized spec and EVR pair:
 /// the suppression matches the whole message the
 /// registry writes for that spec, so an unrelated
 /// sibling's error — another spec, or the same spec at
-/// another version pair — is preserved.
+/// another EVR pair — is preserved.
 fn registry_downgrade_error_authorized(
     message: &str,
     authorized_specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
@@ -2482,8 +2482,8 @@ fn registry_downgrade_error_authorized(
     authorized_specs.iter().any(|spec| {
         message
             == format!(
-                "{}: filed version {} is older than {} in the target — a downgrade",
-                spec.file, spec.filed_version, spec.target_version
+                "{}: filed EVR {} is older than {} in the target — a downgrade",
+                spec.file, spec.filed_evr, spec.target_evr
             )
     })
 }
@@ -39009,23 +39009,23 @@ mod tests {
         // the same spec at another version pair, stand.
         let authorized = vec![crate::downgrade_guard::AuthorizedDowngradeSpec {
             file: "foo.spec".to_string(),
-            filed_version: "1.0".to_string(),
-            target_version: "2.0".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
         }];
         assert!(registry_downgrade_error_authorized(
-            "foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            "foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade",
             &authorized
         ));
         assert!(!registry_downgrade_error_authorized(
-            "bar.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            "bar.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade",
             &authorized
         ));
         assert!(!registry_downgrade_error_authorized(
-            "foo.spec: filed version 0.9 is older than 2.0 in the target — a downgrade",
+            "foo.spec: filed EVR 0.9-0 is older than 2.0-0 in the target — a downgrade",
             &authorized
         ));
         assert!(!registry_downgrade_error_authorized(
-            "foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            "foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade",
             &[]
         ));
         // The message the registry itself generates today
