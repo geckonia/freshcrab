@@ -1187,7 +1187,8 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   duplicated-binaries, installcheck.
   The list is the skill's `gate.sh` at the merged
   skill state plus the daemon-side legs
-  (`branch-attestation`, `adversarial-audit`, `ownership`,
+  (`branch-attestation`, `adversarial-audit`, `build-cycle`,
+  `rdeps`, `ownership`,
   `duplicated-binaries`, `installcheck` and
   `soname-abi`: candidate binaries from every credited
   repository — the specified repository for maintenance,
