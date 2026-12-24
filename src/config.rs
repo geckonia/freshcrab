@@ -2258,7 +2258,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     let observer = require_observer(map)?;
     let agent = require_agent(map, &observer.model_prices)?;
     let packages = validate_packages(require_list(map, "packages")?)?;
-    let exclusions = require_list(map, "exclusions")?;
+    let exclusions = validate_exclusions(require_list(map, "exclusions")?)?;
     let package_overrides = validate_package_overrides(map, &packages, &exclusions)?;
     let deprecated_ui_keys = ["ui_bind", "ui_port"]
         .into_iter()
@@ -2580,7 +2580,7 @@ fn validate_package_overrides(
     let mut overrides: Vec<PackageOverride> = Vec::new();
     for (key, value) in section {
         let package = key_as_str(key);
-        if !valid_obs_name(&package) {
+        if !valid_bare_package_name(&package) {
             return Err(ConfigError(format!(
                 "package_overrides {package:?}: expected a valid OBS package name"
             )));
@@ -2605,7 +2605,7 @@ fn validate_package_overrides(
             None => None,
             Some(serde_yaml::Value::String(s)) => {
                 let partner = s.trim();
-                if !valid_obs_name(partner) {
+                if !valid_bare_package_name(partner) {
                     return Err(ConfigError(format!(
                         "package_overrides {package} lockstep_with: expected a valid OBS package name, got {s:?}"
                     )));
@@ -3213,7 +3213,7 @@ pub(crate) fn validate_home_project(raw: String) -> Result<String, ConfigError> 
             "invalid home_project {raw:?}: expected \"home:<username>\" (or empty to derive it from the acting OBS login)"
         )));
     };
-    if name.is_empty() || name.contains(':') || !valid_obs_name(name) {
+    if !valid_bare_package_name(name) {
         return Err(ConfigError(format!(
             "invalid home_project {raw:?}: expected \"home:<username>\" with a valid OBS username"
         )));
@@ -3256,15 +3256,102 @@ pub(crate) fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, Co
 /// A `packages` entry is a bare package name, or a qualified
 /// repository: `project/package` (OBS), `owner/repo` (Gitea,
 /// GitHub), or a nested GitLab path (`group/subgroup/project`).
-/// Every segment is a valid OBS name, and no segment is empty.
-/// The qualified form is what `watched_repository` matches
-/// against, so rejecting it here would break narrowing the watch
-/// to one repository.
+/// The bare arm reads the bare-name judge, so a project-shaped
+/// entry (`devel:foo`) is refused: it is neither form and
+/// matches nothing the watch reads. The qualified leaf reads
+/// the same bare-name judge — it is a package/repository name,
+/// never a project-shaped one (`devel:foo/devel:bar` names no
+/// package) — while the prefix reads the project judge: one
+/// segment may carry colons (`devel:foo/foo`), a nested prefix
+/// is a GitLab group path and each segment is a bare name. The
+/// qualified form is what `watched_repository` matches
+/// against, so rejecting it here would break narrowing the
+/// watch to one repository.
 pub(crate) fn valid_package_entry(entry: &str) -> bool {
-    if valid_obs_name(entry) {
+    if valid_bare_package_name(entry) {
         return true;
     }
-    entry.contains('/') && entry.split('/').all(valid_obs_name)
+    let Some((prefix, leaf)) = entry.rsplit_once('/') else {
+        return false;
+    };
+    valid_bare_package_name(leaf)
+        && if prefix.contains('/') {
+            prefix.split('/').all(valid_bare_package_name)
+        } else {
+            valid_project_name(prefix)
+        }
+}
+
+/// True when `name` is an OBS project name: colon-separated
+/// bare-name parts (`devel:languages:python`, `openSUSE:Leap:15.6`).
+/// `valid_obs_name` alone also accepts a punctuation-only name
+/// (`---`) and an empty colon part (`devel:`, `devel::foo`),
+/// which name no project. The one project judge the qualified
+/// `packages` prefix and the hygiene project lists share.
+pub(crate) fn valid_project_name(name: &str) -> bool {
+    name.split(':').all(valid_bare_package_name)
+}
+
+/// True when `name` is an `exclusions` entry: a bare package
+/// name, or a single bug component / product-only name, whose
+/// words are bare names separated by single spaces, a word
+/// optionally parenthesised (`openSUSE Tumbleweed`,
+/// `SUSE Studio`, `KDE Workspace (Plasma)`). Exclusions are
+/// read against all three, so the judge admits all three.
+/// A qualified entry (`foo/bar`) or a project-shaped one
+/// (`foo:bar`) is refused even though the Redmine whole-name
+/// match and a colon-bearing component could spell one: the
+/// list is shared, and a slash/colon entry reads as the
+/// qualified package exclusion the package and bug paths
+/// never match — admitting it would restore the silent
+/// never-excludes entry for those paths. A Redmine project
+/// name containing `/` and a component name outside this
+/// grammar therefore cannot be excluded through this list.
+pub(crate) fn valid_exclusion_entry(name: &str) -> bool {
+    name.split(' ').all(|word| {
+        // A parenthesised word carries exactly one balanced pair
+        // (`(Plasma)`); an unbalanced or doubled paren names no
+        // component and is refused, not trimmed into one.
+        let inner = match word.strip_prefix('(') {
+            Some(rest) => match rest.strip_suffix(')') {
+                Some(inner) => inner,
+                None => return false,
+            },
+            None if word.contains(')') => return false,
+            None => word,
+        };
+        valid_bare_package_name(inner)
+    })
+}
+
+/// True when `name` is a bare package name: a valid OBS name
+/// with no colon and at least one ASCII alphanumeric.
+/// `valid_obs_name` alone also accepts a project-shaped name
+/// (`devel:foo`) and punctuation-only names (`---`, `...`),
+/// which can never match the bare package name the package
+/// overrides and the build-cycle allowlist are read against,
+/// nor name a qualified entry's leaf — such an entry would
+/// load and silently never apply. The one bare-name judge the
+/// scope-entry judges above are built from.
+pub fn valid_bare_package_name(name: &str) -> bool {
+    !name.contains(':')
+        && name.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        && valid_obs_name(name)
+}
+
+/// Validate the `exclusions` value at config load: every entry
+/// must be a bare package name or a single bug component /
+/// product-only name (`valid_exclusion_entry`, which states
+/// why qualified and project-shaped entries are refused).
+pub(crate) fn validate_exclusions(exclusions: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    for exclusion in &exclusions {
+        if !valid_exclusion_entry(exclusion) {
+            return Err(ConfigError(format!(
+                "invalid exclusions entry {exclusion:?}: expected a bare package name or a single bug component/product name (no project or repository qualifier)"
+            )));
+        }
+    }
+    Ok(exclusions)
 }
 
 /// Validate the `hygiene_projects` value at config load: every
@@ -3274,7 +3361,7 @@ pub(crate) fn valid_package_entry(entry: &str) -> bool {
 /// nothing.
 pub(crate) fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
     for project in &projects {
-        if !valid_obs_name(project) {
+        if !valid_project_name(project) {
             return Err(ConfigError(format!(
                 "invalid hygiene_projects entry {project:?}: expected a valid OBS project name"
             )));
@@ -3305,7 +3392,7 @@ pub fn validate_build_cycle_allowlist(
         let mut members: Vec<String> = Vec::new();
         for member in entry.split(',') {
             let member = member.trim();
-            if member.is_empty() || member.contains(':') || !valid_obs_name(member) {
+            if !valid_bare_package_name(member) {
                 return Err(ConfigError(format!(
                     "invalid build_cycle_allowlist entry {entry:?}: {member:?} is not an exact package name"
                 )));
@@ -5152,6 +5239,27 @@ mod tests {
         // group, like the two-segment form.
         let cfg = load_config_text("packages:\n  - a/b/c\n").unwrap();
         assert_eq!(cfg.packages, vec!["a/b/c"]);
+        // A project-shaped bare entry is neither a bare package
+        // name nor a qualified repository: it matches nothing
+        // watched() or watched_repository() reads, so it fails
+        // the load instead of silently watching nothing. Quoted,
+        // so the entry reaches the packages judge itself.
+        let err = load_config_text("packages:\n  - \"devel:foo\"\n").unwrap_err();
+        assert!(err.to_string().contains("packages"), "{err}");
+        // A punctuation-only bare entry names no package either.
+        assert!(load_config_text("packages:\n  - ---\n").is_err());
+        assert!(load_config_text("packages:\n  - ...\n").is_err());
+        // The qualified leaf is a package/repository name, never
+        // a project-shaped one: a colon-bearing project segment
+        // loads, a colon-bearing leaf (or a punctuation-only
+        // segment anywhere) names nothing the watch reads.
+        assert!(load_config_text("packages:\n  - devel:foo/devel:bar\n").is_err());
+        assert!(load_config_text("packages:\n  - group/sub/devel:bar\n").is_err());
+        assert!(load_config_text("packages:\n  - devel:foo/---\n").is_err());
+        assert!(load_config_text("packages:\n  - ---/foo\n").is_err());
+        assert!(load_config_text("packages:\n  - group/---/foo\n").is_err());
+        assert!(load_config_text("packages:\n  - devel:foo:bar/foo\n").is_ok());
+        assert!(load_config_text("packages:\n  - group/subgroup/project\n").is_ok());
     }
 
     #[test]
@@ -5575,6 +5683,57 @@ mod tests {
     #[test]
     fn duplicate_key_rejected() {
         assert!(load_config_text("concurrency: 3\nconcurrency: 4\n").is_err());
+    }
+
+    #[test]
+    fn exclusions_must_be_bare_package_or_single_component_names() {
+        // A qualified or project-shaped exclusion is refused:
+        // on the package and bug paths it matches nothing, so
+        // it would silently never exclude there.
+        for entry in [
+            "foo/bar",
+            "\"foo:bar\"",
+            "devel:foo/foo",
+            "''",
+            "..",
+            "---",
+            "...",
+            "+",
+            "\"foo  bar\"",
+            "\" foo\"",
+            "\"foo \"",
+            "\"--- ---\"",
+            "KDE (Plasma",
+            "KDE Plasma)",
+            "KDE ((Plasma))",
+        ] {
+            let err = load_config_text(&format!("exclusions:\n  - {entry}\n")).unwrap_err();
+            assert!(err.to_string().contains("exclusions"), "{entry}: {err}");
+        }
+        let cfg = load_config_text("exclusions:\n  - gcc\n  - gcc-c++\n").unwrap();
+        assert_eq!(cfg.exclusions, ["gcc", "gcc-c++"]);
+        // A single bug component or product-only target may carry
+        // spaces: the exclusion names it exactly and still
+        // excludes the corresponding bugs.
+        let cfg =
+            load_config_text("exclusions:\n  - openSUSE Tumbleweed\n  - SUSE Studio\n").unwrap();
+        assert_eq!(cfg.exclusions, ["openSUSE Tumbleweed", "SUSE Studio"]);
+        assert!(!cfg.watched_bug("openSUSE Tumbleweed"));
+        assert!(!cfg.watched_bug("Some Product/SUSE Studio"));
+        assert!(cfg.watched_bug("Some Product/other"));
+        // A parenthesised component word is a component name too.
+        let cfg = load_config_text("exclusions:\n  - KDE Workspace (Plasma)\n").unwrap();
+        assert!(!cfg.watched_bug("Some Product/KDE Workspace (Plasma)"));
+        // The same bare-name judge reads the package overrides:
+        // a project-shaped override or lockstep partner can
+        // never name the bare package it would apply to.
+        assert!(load_config_text("package_overrides:\n  \"foo:bar\":\n    pin: 1.0\n").is_err());
+        assert!(
+            load_config_text(
+                "packages:\n  - foo\npackage_overrides:\n  foo:\n    lockstep_with: \"foo:bar\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -6590,6 +6749,11 @@ mod tests {
         // reaches the first OBS call.
         assert!(load_config_text("hygiene_projects:\n  - ..\n").is_err());
         assert!(load_config_text("hygiene_projects:\n  - .\n").is_err());
+        // A punctuation-only name or an empty colon part names
+        // no project either.
+        assert!(load_config_text("hygiene_projects:\n  - ---\n").is_err());
+        assert!(load_config_text("hygiene_projects:\n  - \"devel:\"\n").is_err());
+        assert!(load_config_text("hygiene_projects:\n  - \"devel::foo\"\n").is_err());
         // A dotted project name is fine.
         let cfg = load_config_text("hygiene_projects:\n  - devel:languages:python3.11\n").unwrap();
         assert_eq!(cfg.hygiene_projects, vec!["devel:languages:python3.11"]);
@@ -8373,9 +8537,14 @@ mod tests {
         // jira_assignees stays out of the guard.
         let cfg = load_config_text("jira_assignees:\n  - 557058:f14b7e17\n").unwrap();
         assert_eq!(cfg.jira_assignees, vec!["557058:f14b7e17".to_string()]);
-        // A quoted item is literal: it passes the pre-pass and loads.
-        let cfg = load_config_text("packages:\n  - \"foo:bar\"\n").unwrap();
-        assert_eq!(cfg.packages, vec!["foo:bar".to_string()]);
+        // A quoted item is literal: it passes the pre-pass, and
+        // the packages judge then refuses it as a project-shaped
+        // bare entry (not the line-numbered typo message).
+        let err = load_config_text("packages:\n  - \"foo:bar\"\n").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid packages entry"),
+            "got: {err}"
+        );
         // Colon-bearing lists are untouched.
         let cfg = load_config_text("forges:\n  - obs:instance\n").unwrap();
         assert_eq!(cfg.forges.len(), 1);

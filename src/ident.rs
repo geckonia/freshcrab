@@ -183,8 +183,9 @@ pub fn gitea_search_repos<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec
 /// its `project/package` entries as exact pairs — OBS names
 /// are exact, so a case-variant entry is a different target
 /// and both search. A bare or malformed entry names no
-/// target: a half geectl's search would refuse
-/// (`valid_obs_name`) is dropped here, so one malformed
+/// target: an entry the qualified-entry judge refuses — a
+/// project-shaped leaf (`devel:foo/devel:bar`), a
+/// punctuation-only half — is dropped here, so one malformed
 /// entry — a server-supplied devel record, say — cannot
 /// fail the search for every other target. The one
 /// derivation both OBS search sites read — review-queue
@@ -197,8 +198,7 @@ pub fn obs_search_targets<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec
         let Some((project, package)) = split_repository(ForgeKind::Obs, entry) else {
             continue;
         };
-        if !geectl::obs_name::valid_obs_name(project) || !geectl::obs_name::valid_obs_name(package)
-        {
+        if !crate::config::valid_package_entry(entry) {
             continue;
         }
         let pair = (project.to_string(), package.to_string());
@@ -496,14 +496,16 @@ mod tests {
             ]
         );
         assert!(obs_search_targets(["tmux", "a/b/c"]).is_empty());
-        // A one-slash entry whose halves geectl would refuse
-        // names no target, so it cannot poison the search for
-        // every other target.
+        // A one-slash entry whose halves the qualified-entry
+        // judge refuses names no target, so it cannot poison
+        // the search for every other target.
         assert_eq!(
             obs_search_targets([
                 "devel:tools/foo~bar",
                 "devel:tools/..",
                 "../foo",
+                "devel:foo/devel:bar",
+                "---/foo",
                 "devel:tools/foo\u{1}bar",
                 "devel:tools/geectl",
             ]),

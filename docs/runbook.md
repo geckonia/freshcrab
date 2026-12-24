@@ -513,7 +513,9 @@ packages:
   - geectl
   - gcc13
 
-# Outside auto-update:
+# Outside auto-update (bare package names, or a single bug
+# component/product name like "SUSE Studio": a qualified or
+# project-shaped entry fails the config load):
 exclusions:
   - gcc
   - qemu
@@ -946,7 +948,10 @@ Unassigned issues never enter. The OBS package list never
 filters tasks — a task's target is its project name, which the
 package list never names — and the only scope filter is the
 exclusions predicate on the project name
-(`Config::watched_redmine_project`).
+(`Config::watched_redmine_project`). The exclusions judge
+admits bare package and single component/product names only,
+so a Redmine project name containing `/` cannot be excluded
+through the exclusions list.
 
 Status: the query asks the server for open issues
 (`status_id=open`), and the client-side backstop drops any

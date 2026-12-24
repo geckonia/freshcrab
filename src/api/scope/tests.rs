@@ -772,18 +772,21 @@ fn scope_edits_preserve_overrides_and_reject_orphaning_them() {
 }
 
 #[test]
-fn repository_selectors_remain_explicit_and_immutable() {
+fn repository_selectors_remain_explicit_and_editable() {
+    // A qualified selector config load accepts is explicit in
+    // the view and editable through the same entry judge: it
+    // removes and re-adds like a bare package entry.
     let f = Fixture::new("packages:\n  - devel:tools/foo\n  - bar\n");
     let (apply, preview) = f.propose(json!({"remove_package":"bar"}));
     assert_eq!(preview["after"]["packages"], json!(["devel:tools/foo"]));
     assert_eq!(preview["after"]["mode"], "Explicit list");
     f.call("/apply", apply, 200);
-    let current = f.call("", Value::Null, 200);
-    f.call(
-        "/preview",
-        json!({"revision":current["revision"],"edit":{"remove_package":"devel:tools/foo"}}),
-        400,
-    );
+    let (apply, preview) = f.propose(json!({"remove_package":"devel:tools/foo"}));
+    assert_eq!(preview["after"]["packages"], json!([]));
+    f.call("/apply", apply, 200);
+    assert!(load_config(&f.path).unwrap().packages.is_empty());
+    let (apply, _) = f.propose(json!({"add_package":"devel:tools/foo"}));
+    f.call("/apply", apply, 200);
     let (apply, _) = f.propose(json!({"add_package":"baz"}));
     f.call("/apply", apply, 200);
     assert!(
@@ -847,6 +850,41 @@ fn unresolved_alias_exclusions_follow_repository_and_work_selectors() {
             }
         }
     }
+}
+
+#[test]
+fn component_exclusion_is_not_a_forward_alias_candidate() {
+    // A spaced bug-component exclusion names no OBS package
+    // alias: removing it must not surface it as a candidate
+    // name for a deferred forward.
+    let f = Fixture::new("packages:\n  - devel:tools/bar\nexclusions:\n  - SUSE Studio\n");
+    let edit = json!({"remove_exclusion":"SUSE Studio"});
+    let (stale, _) = f.propose(edit.clone());
+    f.defer_forward();
+    let (_, preview) = f.propose(edit);
+    for row in preview["impact"].as_array().unwrap() {
+        for field in ["before_candidates", "after_candidates"] {
+            assert!(
+                !row[field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "SUSE Studio"),
+                "{field}: {row}"
+            );
+        }
+    }
+    assert!(
+        !preview["shared_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "SUSE Studio"),
+        "{preview}"
+    );
+    // No forward impact: the pre-defer proposal still applies.
+    f.call("/apply", stale, 200);
+    assert!(load_config(&f.path).unwrap().exclusions.is_empty());
 }
 
 #[test]
@@ -2608,5 +2646,93 @@ fn scope_daemon_hop_shape_negatives_refuse() {
             .is_err(),
             "{wire}"
         );
+    }
+}
+
+#[test]
+fn scope_edits_judge_entries_as_config_load_does() {
+    // A qualified package entry config load accepts must be
+    // addable and removable through the scope edit judge; a
+    // qualified exclusion config load refuses must be refused
+    // here too, while a bare exclusion still edits.
+    let text = "packages:\n  - foo\n";
+    let before = load_config_text(text).unwrap();
+    let (updated, after, _) = edited(
+        text,
+        &before,
+        &crate::api_dto::ScopeEditDto::AddPackage("devel:foo/foo".into()),
+    )
+    .expect("qualified package add");
+    assert_eq!(after.packages, ["foo", "devel:foo/foo"]);
+    let (_, after, _) = edited(
+        &updated,
+        &after,
+        &crate::api_dto::ScopeEditDto::RemovePackage("devel:foo/foo".into()),
+    )
+    .expect("qualified package remove");
+    assert_eq!(after.packages, ["foo"]);
+    assert!(
+        edited(
+            text,
+            &before,
+            &crate::api_dto::ScopeEditDto::AddExclusion("foo/bar".into()),
+        )
+        .is_none(),
+        "qualified exclusion refused"
+    );
+    assert!(
+        edited(
+            text,
+            &before,
+            &crate::api_dto::ScopeEditDto::AddExclusion("foo:bar".into()),
+        )
+        .is_none(),
+        "project-shaped exclusion refused"
+    );
+    let (_, after, _) = edited(
+        text,
+        &before,
+        &crate::api_dto::ScopeEditDto::AddExclusion("gcc".into()),
+    )
+    .expect("bare exclusion add");
+    assert_eq!(after.exclusions, ["gcc"]);
+    // A single bug component/product exclusion with spaces edits
+    // through the same judge config load reads, add and remove.
+    let (updated, after, _) = edited(
+        text,
+        &before,
+        &crate::api_dto::ScopeEditDto::AddExclusion("SUSE Studio".into()),
+    )
+    .expect("component exclusion add");
+    assert_eq!(after.exclusions, ["SUSE Studio"]);
+    assert!(!after.watched_bug("Some Product/SUSE Studio"));
+    let (_, after, _) = edited(
+        &updated,
+        &after,
+        &crate::api_dto::ScopeEditDto::RemoveExclusion("SUSE Studio".into()),
+    )
+    .expect("component exclusion remove");
+    assert!(after.exclusions.is_empty());
+    // A qualified package leaf that is project-shaped is refused
+    // here exactly as config load refuses it.
+    assert!(
+        edited(
+            text,
+            &before,
+            &crate::api_dto::ScopeEditDto::AddPackage("devel:foo/devel:bar".into()),
+        )
+        .is_none(),
+        "project-shaped qualified leaf refused"
+    );
+    // A project-shaped bare package entry and punctuation-only
+    // entries name nothing config load accepts, so the edit
+    // judge refuses them too.
+    for edit in [
+        crate::api_dto::ScopeEditDto::AddPackage("devel:foo".into()),
+        crate::api_dto::ScopeEditDto::AddPackage("---".into()),
+        crate::api_dto::ScopeEditDto::AddExclusion("---".into()),
+        crate::api_dto::ScopeEditDto::AddExclusion("...".into()),
+    ] {
+        assert!(edited(text, &before, &edit).is_none(), "{edit:?} refused");
     }
 }
