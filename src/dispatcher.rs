@@ -2087,7 +2087,12 @@ impl<'a> Dispatcher<'a> {
             self.config,
             now,
             PendingScanBounds {
-                urgent_cap: batch_size.max(guard_reserved),
+                // Guard classes ride beside every bound: the
+                // urgent cap grows by the reservation like
+                // max_scanned does, or guard residue in the
+                // urgent head fills it and urgent fresh tails
+                // behind Routine refill.
+                urgent_cap: batch_size + guard_reserved,
                 max_evaluated,
                 max_eligible: max_scanned,
             },
@@ -6443,6 +6448,59 @@ pub(crate) mod tests {
             "second fresh refill candidate bound-skipped by guard classes: {:?}",
             report.outcomes
         );
+    }
+
+    #[test]
+    fn dispatch_guard_residue_does_not_fill_urgent_head() {
+        // Cancelling guard residue in the urgent head must
+        // not spend the urgent cap: the urgent fresh entry
+        // behind it evaluates in the head and dispatches
+        // ahead of Routine refill, every pass — the
+        // cancelling class never progresses, so a head slot
+        // it fills is a slot urgent fresh starves behind
+        // while Routine supply lasts.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut cancelling = entry("cancelling", UpdateKind::Security);
+        cancelling.spawn_record = Some(SpawnRecord::new("run-a", "ca", "ca", "/srv/work/run-a"));
+        cancelling.cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-a".to_string(),
+            generation: 0,
+            phase: crate::queue::CancelPhase::Cancelled,
+            requested_at: 1,
+            reconciled_at: Some(2),
+            updated_at: 2,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        queue.add(cancelling, DedupChecks::none(), &live).unwrap();
+        queue
+            .add(
+                entry("urgent", UpdateKind::Security),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        for pkg in ["r1", "r2"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(2, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 1, "{:?}", report.outcomes);
+        assert!(
+            queue.find("urgent").unwrap().spawn_record.is_some(),
+            "urgent fresh starved behind cancelling guard head: {:?}",
+            report.outcomes
+        );
+        assert!(queue.find("r1").unwrap().spawn_record.is_none());
     }
 
     #[test]
