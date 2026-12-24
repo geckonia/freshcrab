@@ -461,6 +461,45 @@ impl<'a> SshObsClient<'a> {
     ) -> Result<Vec<geectl::obs::PackageDeps>, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.dependson(project, repository, arch, package))
     }
+    pub fn fileinfo(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+        ext: bool,
+    ) -> Result<geectl::obs::FileInfo, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .fileinfo(project, package, repository, arch, filename, ext)
+        })
+    }
+    pub fn whois(&self, login: &str) -> Result<geectl::obs::Person, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.whois(login))
+    }
+    pub fn search_published_binaries_checked(
+        &self,
+        project: &str,
+        repository: &str,
+        binary: &str,
+    ) -> Result<geectl::obs::PublishedBinarySearch, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .search_published_binaries_checked(project, repository, binary)
+        })
+    }
+    pub fn merged_repo_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Vec<geectl::obs::MergedRepoCell>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .merged_repo_cells(candidate_project, package, target_project)
+        })
+    }
     pub fn delete_package(
         &self,
         project: &str,

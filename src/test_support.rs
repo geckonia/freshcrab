@@ -241,7 +241,7 @@ pub fn test_raw_obs_client_as<'a>(
     )
     .expect("test credentials are a Signature credential")
     .with_gitea_credentials(geectl::auth::Credentials::Bearer {
-        token: "test".to_string(),
+        token: "test".to_string().into(),
     })
     .expect("test Gitea credentials are a Bearer token")
 }
