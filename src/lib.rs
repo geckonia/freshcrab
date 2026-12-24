@@ -67,7 +67,7 @@ pub mod queue;
 pub(crate) mod rdeps;
 pub mod review_queue;
 pub(crate) mod scope;
-pub mod source_policy;
+pub(crate) mod source_policy;
 pub mod sources;
 pub mod status;
 pub(crate) mod submitter;
