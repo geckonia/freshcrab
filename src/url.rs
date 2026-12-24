@@ -228,6 +228,254 @@ pub fn canonical_url(url: &str) -> String {
     out
 }
 
+/// Whether a forges-entry label (`github:host`,
+/// `github:https://host`) carries a known forge kind: the
+/// one spelling table is `ForgeKind`'s parser, so a newly
+/// supported forge label keeps its diagnostics without a
+/// second list here drifting behind it.
+fn is_known_forge_kind(label: &str) -> bool {
+    use std::str::FromStr as _;
+    crate::sources::ForgeKind::from_str(label).is_ok()
+}
+
+/// A hostport safe to echo: `host`, `host:numeric-port`,
+/// `[ipv6]`, or `[ipv6]:numeric-port`. Returns the host part.
+/// The host must carry real hostname shape
+/// ([`is_hostname_shaped`]) or be an IP literal — the same
+/// bar with and without a scheme, so an underscore or
+/// over-long label cannot echo just because a scheme
+/// precedes it. Any other shape — a non-numeric port, a
+/// second colon segment, an unbracketed or invalid IPv6
+/// literal, an empty host or port — is not a hostport and
+/// returns `None`, so a secret in the port or
+/// trailing-segment position cannot echo as part of one.
+fn validated_hostport(hostport: &str) -> Option<&str> {
+    let valid_port = |port: &str| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        let (inside, rest) = bracketed.split_once(']')?;
+        inside.parse::<std::net::Ipv6Addr>().ok()?;
+        let port_ok = match rest.strip_prefix(':') {
+            Some(port) => valid_port(port),
+            None => rest.is_empty(),
+        };
+        return port_ok.then(|| &hostport[..inside.len() + 2]);
+    }
+    let (host, port) = match hostport.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (hostport, None),
+    };
+    if !is_hostname_shaped(host) && host.parse::<std::net::IpAddr>().is_err() {
+        return None;
+    }
+    match port {
+        Some(port) if !valid_port(port) => None,
+        _ => Some(host),
+    }
+}
+
+/// True when `host` has real hostname shape: dot-separated
+/// labels of 1-63 ASCII alphanumerics/hyphens, no label
+/// starting or ending with a hyphen, no underscore, an
+/// optional trailing root dot, and at most 253 characters
+/// in total (the DNS name limit, trailing dot excluded).
+/// Shape alone does not prove a schemeless value names a
+/// host — a dotted credential shares the syntax — so this
+/// bar gates the host of a schemed URL (where the scheme is
+/// the structural evidence), never a bare echo.
+fn is_hostname_shaped(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// A forge-label host safe to echo in an identifier
+/// diagnostic: a dotted hostname or `localhost`, either
+/// with a numeric port, in real hostname shape. Identifier
+/// fields name their value by design; URL fields never use
+/// this — a schemeless value there is ambiguous between a
+/// host and a dotted credential, so it redacts (see
+/// [`redact_url_for_error`]).
+fn validated_forge_label_host(hostport: &str) -> bool {
+    validated_hostport(hostport).is_some_and(|host| {
+        let bare = host.strip_suffix('.').unwrap_or(host);
+        is_hostname_shaped(host) && (bare.contains('.') || bare.eq_ignore_ascii_case("localhost"))
+    })
+}
+
+/// True when `hostport` is the `localhost` literal (optional
+/// trailing root dot, optional numeric port): a finite known
+/// spelling, so it echoes schemeless like a forge-kind label
+/// does. Any other schemeless host is ambiguous with a
+/// dotted credential and does not echo in a URL diagnostic.
+fn is_localhost_hostport(hostport: &str) -> bool {
+    let (host, port) = match hostport.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (hostport, None),
+    };
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        && port.is_none_or(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A URL (or URL-bearing label) safe to echo in an error
+/// message: scheme and host only — userinfo, path, query and
+/// fragment never ride along, so a credential pasted into a
+/// config URL cannot reach the logs through a validation
+/// error. Only an http/https scheme, a known forge-kind
+/// prefix, and a validated hostport echo. A schemeless value
+/// echoes only as a known forge-kind label or the
+/// `localhost` literal (either with a numeric port): without
+/// a scheme there is no structural evidence the value names
+/// a host, and hostname syntax does not distinguish a dotted
+/// credential from a hostname, so a host-shaped spelling
+/// reads `<redacted>` (a forge-kind prefix keeps its label:
+/// `github:<redacted>`). Identifier fields whose diagnostic
+/// names the value use [`redact_label_for_error`] instead.
+pub fn redact_url_for_error(raw: &str) -> String {
+    redact_for_error(raw, false)
+}
+
+/// An identifier label (package, project, model, assignee,
+/// handle) safe to echo in an error message: a plain label
+/// with no credential-bearing characters echoes as written —
+/// naming the invalid identifier is the diagnostic — while a
+/// URL-shaped or colon-bearing value redacts exactly as
+/// [`redact_url_for_error`] redacts it, so a credential
+/// pasted into an identifier field still cannot ride along
+/// in URL or `label:secret` form.
+pub fn redact_label_for_error(raw: &str) -> String {
+    redact_for_error(raw, true)
+}
+
+fn redact_for_error(raw: &str, bare_label: bool) -> String {
+    let trimmed = raw.trim();
+    // The URL parser strips embedded tab/CR/LF before the
+    // host is read, so text after one could join the echoed
+    // hostname. Any such control redacts whole, before parsing.
+    if trimmed.contains(['\t', '\r', '\n']) {
+        return "<redacted>".to_string();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+        && let Some(host) = parsed.host_str()
+        && !host.is_empty()
+    {
+        // The parser accepts punctuation in a domain
+        // (`https://host;secret` parses with that host), so
+        // the parsed hostport goes through the same
+        // validation as an unparsable one.
+        let hostport = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        if validated_hostport(&hostport).is_some() {
+            return format!("{}://{hostport}", parsed.scheme());
+        }
+        return "<redacted>".to_string();
+    }
+    if let Some(idx) = trimmed.rfind("://") {
+        // The scheme is the label segment right before `://`;
+        // a `forge:` prefix before it is kept.
+        let before = &trimmed[..idx];
+        let scheme_start = before
+            .char_indices()
+            .rfind(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |(pos, c)| pos + c.len_utf8());
+        let (prefix, scheme) = before.split_at(scheme_start);
+        let authority = trimmed[idx + 3..]
+            .split(['/', '?', '#', '\\'])
+            .next()
+            .unwrap_or_default();
+        let hostport = authority.rsplit('@').next().unwrap_or_default();
+        // Every echoed segment is validated: the prefix is
+        // empty or a known forge kind, the scheme is
+        // http/https, and the hostport is `host[:numeric]` or
+        // `[ipv6][:numeric]`. An unvalidated segment could be
+        // the secret itself (`github:SECRET://host`,
+        // `https://host:SECRET`), so anything else redacts
+        // whole.
+        let prefix_ok =
+            prefix.is_empty() || prefix.strip_suffix(':').is_some_and(is_known_forge_kind);
+        let scheme_ok = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+        if prefix_ok && scheme_ok && validated_hostport(hostport).is_some() {
+            return format!("{prefix}{scheme}://{hostport}");
+        }
+        return "<redacted>".to_string();
+    }
+    // No scheme: the charset gate below admits only plain
+    // label/host characters. Anything with
+    // userinfo/query/fragment/whitespace characters could
+    // carry a credential and redacts whole.
+    if !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '+'))
+    {
+        // A colon label is not a plain label: `label:secret`
+        // would echo the secret whole. Only a forge-kind
+        // label naming a host (the forges-entry spelling)
+        // echoes whole; any other colon label echoes its
+        // label alone.
+        if let Some((label, rest)) = trimmed.split_once(':') {
+            if !bare_label {
+                // Schemeless URL-field spellings: only the
+                // `localhost` literal echoes whole. A forge
+                // kind keeps its label with the host redacted
+                // (`github:<redacted>`); a hostport spelling
+                // (`api.example:8443`, missing its scheme) is
+                // ambiguous with a dotted credential and falls
+                // through to the label rule below.
+                if is_localhost_hostport(trimmed) {
+                    return trimmed.to_string();
+                }
+                if is_known_forge_kind(label) {
+                    if is_localhost_hostport(rest) {
+                        return trimmed.to_string();
+                    }
+                    return format!("{label}:<redacted>");
+                }
+            }
+            // An identifier field names its forge-label host:
+            // the field is defined as a label, not a URL.
+            let forge_host = is_known_forge_kind(label) && validated_forge_label_host(rest);
+            if forge_host {
+                return trimmed.to_string();
+            }
+            // The label echoes only in field-name shape
+            // (lowercase snake_case, bounded): a token-shaped
+            // label (uppercase, digits, long) is arbitrary
+            // operator text and redacts whole.
+            if !label.is_empty()
+                && label.len() <= 40
+                && label.starts_with(|c: char| c.is_ascii_lowercase())
+                && label.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            {
+                return format!("{label}:<redacted>");
+            }
+            return "<redacted>".to_string();
+        }
+        if bare_label {
+            return trimmed.to_string();
+        }
+        // A bare URL-field value echoes only as a known
+        // forge-kind label or the `localhost` literal; a
+        // host-shaped spelling could be a dotted credential
+        // pasted without a scheme.
+        if is_known_forge_kind(trimmed) || is_localhost_hostport(trimmed) {
+            return trimmed.to_string();
+        }
+        return "<redacted>".to_string();
+    }
+    "<redacted>".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +488,265 @@ mod tests {
         assert_eq!(
             url_host("https://gitea.example.com:3000/api"),
             "gitea.example.com:3000"
+        );
+    }
+
+    #[test]
+    fn redact_url_for_error_strips_credentials() {
+        assert_eq!(
+            redact_url_for_error("https://user:SECRET@api.example:8443/path?token=SECRET#frag"),
+            "https://api.example:8443"
+        );
+        assert_eq!(
+            redact_url_for_error("github:http://user:SECRET@api.example/x"),
+            "github:http://api.example"
+        );
+        assert_eq!(
+            redact_url_for_error("github:api.example"),
+            "github:<redacted>"
+        );
+        assert_eq!(redact_url_for_error("obs"), "obs");
+        // A bare arbitrary value in a URL field is not a known
+        // label or a host: it redacts whole, so a credential
+        // pasted without a scheme never echoes.
+        assert_eq!(redact_url_for_error("SECRETmarker1234567890"), "<redacted>");
+        // Schemeless host-shaped values are ambiguous: a
+        // dotted credential and a hostname share the same
+        // syntax, so neither the bare value nor a hostport
+        // spelling echoes. The known literals (`localhost`,
+        // a forge kind) are a finite set and still echo.
+        assert_eq!(redact_url_for_error("api.example"), "<redacted>");
+        assert_eq!(redact_url_for_error("localhost"), "localhost");
+        assert_eq!(redact_url_for_error("localhost:8443"), "localhost:8443");
+        assert_eq!(redact_url_for_error("api.example:8443"), "<redacted>");
+        // The label helper names an identifier as written,
+        // while URL/colon forms redact the same way.
+        assert_eq!(redact_label_for_error("ffmpeg-4"), "ffmpeg-4");
+        assert_eq!(
+            redact_label_for_error("https://user:SECRET@api.example/x"),
+            "https://api.example"
+        );
+        assert_eq!(redact_label_for_error("token:SECRET"), "token:<redacted>");
+        // Unparsable credential-bearing spellings redact whole.
+        assert_eq!(
+            redact_url_for_error("user:SECRET@api.example"),
+            "<redacted>"
+        );
+        assert_eq!(redact_url_for_error("not a url SECRET"), "<redacted>");
+        assert_eq!(
+            redact_url_for_error("https://user:SECRET@exa mple"),
+            "<redacted>"
+        );
+        assert!(!redact_url_for_error("https://user:SECRET@api.example").contains("SECRET"));
+        // A colon label is not a plain label: `label:secret`
+        // echoes the label only. A forge-kind label naming a
+        // host keeps its host (the forges-entry spelling).
+        assert_eq!(redact_url_for_error("token:SECRET"), "token:<redacted>");
+        // A token-shaped label redacts whole, label included.
+        assert_eq!(
+            redact_url_for_error("SECRET_token_1234567890:SECRET"),
+            "<redacted>"
+        );
+        assert_eq!(redact_url_for_error("vim:security"), "vim:<redacted>");
+        assert_eq!(
+            redact_url_for_error("home:user:branches:foo"),
+            "home:<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_error("github:api.example:8443"),
+            "github:<redacted>"
+        );
+        assert_eq!(redact_url_for_error("github:localhost"), "github:localhost");
+    }
+
+    #[test]
+    fn redact_url_for_error_bare_dotted_token_redacts() {
+        // A bare dotted credential (JWT-shaped: base64url
+        // segments joined by dots) in a URL field is not a
+        // hostname: an underscore segment, an over-long label,
+        // or a hyphen-edged/empty label redacts whole, marker
+        // included, in every bare host-shaped spelling (bare,
+        // bare with a numeric port, forge-kind host label).
+        let marker = "SECRETmarker";
+        let dotted = format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOi{marker}ifQ.sig_{marker}");
+        // Hostname syntax alone cannot distinguish a dotted
+        // credential from a host: two 16-character hex
+        // segments and three short alphanumeric segments
+        // without underscores are hostname-shaped and still
+        // redact in every schemeless spelling.
+        let dotted_hex = "0123456789abcdef.fedcba9876543210";
+        let three_short = "abc123.def456.ghi789";
+        for raw in [
+            dotted.clone(),
+            format!("{dotted}:8443"),
+            format!("github:{dotted}"),
+            dotted_hex.to_string(),
+            format!("{dotted_hex}:8443"),
+            format!("github:{dotted_hex}"),
+            three_short.to_string(),
+            format!("{three_short}:8443"),
+            format!("github:{three_short}"),
+            format!("{}.example.com", "S".repeat(64)),
+            "-api.example".to_string(),
+            "api-.example".to_string(),
+            "api..example".to_string(),
+            ".api.example".to_string(),
+            "my_host.example".to_string(),
+        ] {
+            let shown = redact_url_for_error(&raw);
+            assert!(!shown.contains(marker), "{raw} -> {shown}");
+            assert!(
+                shown == "<redacted>" || shown == "github:<redacted>",
+                "{raw} -> {shown}"
+            );
+        }
+        // Real hostname shape redacts bare too: interior
+        // hyphens, a 63-char label, and a trailing root dot
+        // do not prove the value names a host. Only the
+        // `localhost` literal echoes schemeless.
+        assert_eq!(redact_url_for_error("my-api.example-1"), "<redacted>");
+        let label63 = format!("{}.example", "a".repeat(63));
+        assert_eq!(redact_url_for_error(&label63), "<redacted>");
+        assert_eq!(redact_url_for_error("api.example."), "<redacted>");
+        assert_eq!(redact_url_for_error("localhost."), "localhost.");
+    }
+
+    #[test]
+    fn redact_url_for_error_hostname_shape_applies_with_scheme() {
+        // The hostname-shape bar is the same with and without a
+        // scheme: an underscore or over-long label redacts in
+        // the parsed branch, the unparsable fallback branch,
+        // and bare, so a token-shaped label cannot echo just
+        // because a scheme precedes it.
+        let long_label = format!("{}.example", "S".repeat(64));
+        for host in ["my_host.example", long_label.as_str(), "-api.example"] {
+            assert_eq!(
+                redact_url_for_error(&format!("https://{host}/path")),
+                "<redacted>",
+                "parsed {host}"
+            );
+            assert_eq!(
+                redact_url_for_error(&format!("github:https://{host}:8443/path")),
+                "<redacted>",
+                "fallback {host}"
+            );
+            assert_eq!(redact_url_for_error(host), "<redacted>", "bare {host}");
+        }
+        // Total length is hostname shape too: labels within
+        // 63 but a host past 253 redacts in every spelling,
+        // like the egress normalizer refuses it.
+        let over_long_total = format!("{}.example", vec!["a".repeat(63); 4].join("."));
+        assert!(over_long_total.len() > 253);
+        for raw in [
+            format!("https://{over_long_total}/path"),
+            format!("github:https://{over_long_total}:8443/path"),
+            over_long_total.clone(),
+        ] {
+            assert_eq!(redact_url_for_error(&raw), "<redacted>", "{raw}");
+        }
+        // Valid IP literals and hostname shape still echo with
+        // a scheme, port included.
+        assert_eq!(
+            redact_url_for_error("https://127.0.0.1:8443/path"),
+            "https://127.0.0.1:8443"
+        );
+        assert_eq!(
+            redact_url_for_error("https://[::1]:8443/path"),
+            "https://[::1]:8443"
+        );
+        let label63 = format!("{}.example", "a".repeat(63));
+        assert_eq!(
+            redact_url_for_error(&format!("https://{label63}/path")),
+            format!("https://{label63}")
+        );
+    }
+
+    #[test]
+    fn redact_url_for_error_unparsable_segments_are_validated() {
+        // Every echoed segment of an unparsable spelling is
+        // validated: the prefix is empty or a known forge kind,
+        // the scheme is http/https, and the hostport is
+        // `host[:numeric]` or `[ipv6][:numeric]`. Anything else
+        // redacts whole, so a secret in any segment position
+        // cannot ride along.
+        for raw in [
+            "https://host:SECRET",
+            "https://user:pass@host:SECRET",
+            "https://host:8443:SECRET",
+            "https://[::1]:SECRET",
+            "github:SECRET://host",
+            "token:SECRET://host",
+            "github:https://host:SECRET",
+            "token:https://host.example",
+            "SECRET:https://host.example",
+            "https://[not-an-ipv6]:8443",
+            "https://[::1]extra:8443",
+            "github:https://host:/x",
+            "ftp://user:SECRET@host.example",
+            "https://host;SECRET",
+            "https://host,SECRET",
+            "https://host=SECRET",
+            "https://host%3ASECRET.example",
+            "https://host%40SECRET.example",
+            "github:https://::1/x",
+            "\u{e9}https://host.example",
+            "github:\u{e9}https://host.example",
+            "user:pass@host:SECRET",
+            "[::1]:SECRET",
+            // The parser strips embedded tab/CR/LF, so text
+            // after one could join the echoed hostname.
+            "https://host\tSECRET.example",
+            "https://host\rSECRET.example",
+            "https://host\nSECRET.example",
+            "github:https://host\tSECRET.example",
+        ] {
+            assert_eq!(redact_url_for_error(raw), "<redacted>", "{raw}");
+        }
+        // Bare colon labels keep only the label.
+        assert_eq!(redact_url_for_error("host:8443:SECRET"), "host:<redacted>");
+        assert_eq!(
+            redact_url_for_error("github:api.example:SECRET"),
+            "github:<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_error("github:api.example:8443:SECRET"),
+            "github:<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_error("github:localhost:SECRET"),
+            "github:<redacted>"
+        );
+        // Validated segments still echo: every known forge kind
+        // (the enumeration itself, so a new kind is covered
+        // without a second list here), a numeric port, a
+        // bracketed IPv6 host, an uppercase scheme, and the
+        // bare forge-host label.
+        for kind in crate::sources::ForgeKind::ALL.map(|kind| kind.as_str()) {
+            assert_eq!(
+                redact_url_for_error(&format!("{kind}:https://user:SECRET@api.example:8443/path")),
+                format!("{kind}:https://api.example:8443"),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            redact_url_for_error("github:https://[::1]:8443/x"),
+            "github:https://[::1]:8443"
+        );
+        assert_eq!(
+            redact_url_for_error("github:https://[::1]/x"),
+            "github:https://[::1]"
+        );
+        assert_eq!(
+            redact_url_for_error("github:HTTPS://api.example:8443/x"),
+            "github:HTTPS://api.example:8443"
+        );
+        assert_eq!(
+            redact_url_for_error("https://[::1]:8443/path"),
+            "https://[::1]:8443"
+        );
+        assert_eq!(
+            redact_url_for_error("github:localhost:8443"),
+            "github:localhost:8443"
         );
     }
 
