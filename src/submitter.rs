@@ -688,21 +688,16 @@ fn run_direct_filings(
     let entry_scope = crate::queue::PreparedEntryScope::new(config).with_queue(queue);
     let mut entries = EntryIndex::prepare(queue);
     for (package, instance, filing) in pending {
-        if crate::error::auth_rejection_noted() {
-            break;
-        }
         // Per-filing boundary recheck: an auth latch or a
         // mode flip landing during this loop binds the next
-        // filing. The latch stops presenting the credential;
-        // a drain/dry flip drain-holds everything pending
-        // and stops; a testing flip engages the testing
-        // hold below for this and every later filing.
-        if broker_state.is_some_and(|state| state.auth_latched()) {
-            eprintln!(
-                "submitter: broker auth latch tripped mid-loop: filing stopped, pending filings stand"
-            );
-            break;
-        }
+        // filing. The flip binds first: a drain/dry flip
+        // drain-holds everything pending and persists it
+        // even when an auth rejection landed beside it —
+        // stopping on auth alone would leave the work
+        // unheld for a restart that lifts the brake. The
+        // latch then stops presenting the credential; a
+        // testing flip engages the testing hold below for
+        // this and every later filing.
         // Only an actual flip binds: an unchanged testing
         // snapshot keeps its own machinery below (graduated
         // and approved entries file), but a Testing -> safe
@@ -728,6 +723,15 @@ fn run_direct_filings(
                 }
                 BoundaryFlip::None => {}
             }
+        }
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
+        if broker_state.is_some_and(|state| state.auth_latched()) {
+            eprintln!(
+                "submitter: broker auth latch tripped mid-loop: filing stopped, pending filings stand"
+            );
+            break;
         }
         entries.refresh(queue);
         let Some(entry) = entries.get(queue, &package, &instance).cloned() else {
@@ -4278,12 +4282,8 @@ fn run_forward_evaluations(
     let mut effective_testing = testing;
     // Boundary recheck before the forward leg: a flip or an
     // auth latch landing during the direct leg binds here.
-    if broker_state.is_some_and(|state| state.auth_latched()) {
-        eprintln!(
-            "submitter: broker auth latch tripped: forward evaluations stopped, forwards stand"
-        );
-        return Ok(());
-    }
+    // The flip binds first, like the direct leg: a drain
+    // flip persists its hold even beside an auth latch.
     let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
     let gate_now = effective_gate(may_act, broker_state);
     if broker_state.is_some() {
@@ -4303,6 +4303,12 @@ fn run_forward_evaluations(
                 }
             BoundaryFlip::None => {}
         }
+    }
+    if broker_state.is_some_and(|state| state.auth_latched()) {
+        eprintln!(
+            "submitter: broker auth latch tripped: forward evaluations stopped, forwards stand"
+        );
+        return Ok(());
     }
     // No top-level login guard: each candidate judges through
     // its own gateway view, and a view with no login abstains
@@ -4543,25 +4549,14 @@ fn run_forward_evaluations(
     }
     let mut candidates = candidates.into_iter().peekable();
     while let Some(candidate) = candidates.next() {
-        // A rejection noted before or during this leg stops it:
-        // evaluating the next candidate would present the same
-        // rejected credential again. The note stays for the
-        // pipeline/daemon to trip the breaker on.
-        if crate::error::auth_rejection_noted() {
-            break;
-        }
         // Per-candidate boundary recheck, like the direct
-        // leg: an auth latch stops presenting the credential,
-        // a drain/dry flip drain-holds and stops, and a
-        // testing flip records the testing hold on the
-        // remaining candidates graduation does not release,
-        // exactly like an initial testing run.
-        if broker_state.is_some_and(|state| state.auth_latched()) {
-            eprintln!(
-                "submitter: broker auth latch tripped mid-loop: forward evaluations stopped, forwards stand"
-            );
-            break;
-        }
+        // leg: the flip binds first — a drain/dry flip
+        // drain-holds, persists and stops even beside an
+        // auth latch or a noted rejection — then the latch
+        // stops presenting the credential, and a testing
+        // flip records the testing hold on the remaining
+        // candidates graduation does not release, exactly
+        // like an initial testing run.
         let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
         let gate_now = effective_gate(may_act, broker_state);
         let flip = if broker_state.is_some() {
@@ -4569,6 +4564,27 @@ fn run_forward_evaluations(
         } else {
             BoundaryFlip::None
         };
+        if flip == BoundaryFlip::DrainHold {
+            drain_hold_and_save(queue, dry_run, filing_instance, report)?;
+            eprintln!(
+                "submitter: mode flipped {} mid-loop: forward evaluations held",
+                gate_now.as_str()
+            );
+            break;
+        }
+        // A rejection noted before or during this leg stops it:
+        // evaluating the next candidate would present the same
+        // rejected credential again. The note stays for the
+        // pipeline/daemon to trip the breaker on.
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
+        if broker_state.is_some_and(|state| state.auth_latched()) {
+            eprintln!(
+                "submitter: broker auth latch tripped mid-loop: forward evaluations stopped, forwards stand"
+            );
+            break;
+        }
         if flip == BoundaryFlip::TestingHold {
             // The flip binds like an initial testing run, through
             // the same partition: destination binding, graduation
@@ -4590,14 +4606,6 @@ fn run_forward_evaluations(
                 gate_now.as_str()
             );
             continue;
-        }
-        if flip == BoundaryFlip::DrainHold {
-            drain_hold_and_save(queue, dry_run, filing_instance, report)?;
-            eprintln!(
-                "submitter: mode flipped {} mid-loop: forward evaluations held",
-                gate_now.as_str()
-            );
-            break;
         }
         // A testing-held forward — or one whose hold was refused
         // for a missing fingerprint — stays held on a later
@@ -9490,6 +9498,62 @@ mod tests {
     }
 
     #[test]
+    fn direct_mid_loop_flip_beside_auth_latch_still_drain_holds() {
+        // A safe flip and an auth latch landing together
+        // mid-loop: the flip binds first, so the remaining
+        // filing is drain-held and persisted. Stopping on
+        // the latch alone would leave it unheld for a
+        // restart that lifts the brake before the next
+        // cycle drains.
+        let dry = live();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap().to_string();
+        let mut queue = Queue::open(&path).unwrap();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let bar = stamped_entry_for("bar");
+        let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+        queue
+            .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
+            .expect("record bar filing");
+        record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
+        queue.save(&dry).unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip_state = state.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            flip_state.tighten_gate(crate::live_gate::LiveGate::KillSwitch);
+            flip_state.trip_auth_latch();
+        }));
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{report:?}");
+        assert_eq!(report.direct_held, 1, "{report:?}");
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        let bar = queue.find("bar").expect("bar entry");
+        assert!(bar.testing, "drain hold beside auth latch lost on reload");
+        assert!(bar.pending_filing.is_some(), "held filing stands");
+    }
+
+    #[test]
     fn drain_hold_save_failure_propagates_and_counts_nothing() {
         // The drain hold persists at the drain point: a store
         // failure propagates as the drain-hold error and the
@@ -9513,6 +9577,61 @@ mod tests {
         );
         assert_eq!(report.direct_held, 0);
         assert_eq!(report.forwards_held, 0);
+    }
+
+    #[test]
+    fn direct_mid_loop_drain_hold_store_failure_names_the_drain() {
+        // A safe flip landing while the first filing is
+        // re-read drain-holds the second filing at its
+        // boundary, and the hold persists there: with the
+        // store broken by the flip, the run fails naming the
+        // drain hold, not the end-of-loop outcome save. An
+        // unsaved mid-loop drain would break to that later
+        // save and fail with its message instead.
+        let dry = live();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let bar = stamped_entry_for("bar");
+        let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+        queue
+            .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
+            .expect("record bar filing");
+        record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
+        queue.save(&dry).unwrap();
+        // The first filing's tree no longer proves: it drops
+        // stale and the loop reaches the second filing.
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(BTreeMap::new());
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip_state = state.clone();
+        let flip_dir = dir.path().to_path_buf();
+        *gateway.source_files_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            flip_state.tighten_gate(crate::live_gate::LiveGate::KillSwitch);
+            let _ = std::fs::remove_dir_all(&flip_dir);
+        }));
+        let err = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect_err("the drain hold cannot persist to a broken store");
+        assert!(
+            err.to_string().contains("cannot save drain hold"),
+            "error names the drain hold: {err}"
+        );
     }
 
     #[test]

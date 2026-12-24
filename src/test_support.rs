@@ -2539,6 +2539,10 @@ pub struct FakeObsGateway {
     /// pre-POST state through it (e.g. that the filing intent is
     /// already durable on disk when the POST runs).
     pub file_submit_hook: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
+    /// Hook run inside `source_files`: tests pin mid-loop
+    /// state through it (e.g. a mode flip landing while the
+    /// first filing's tree is re-read).
+    pub source_files_hook: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
     /// The canned `file_forward` answer, separate from
     /// `file_submit`: forwards file through `file_forward`
     /// only, so a test that cans only `file_submit` proves the
@@ -2701,6 +2705,7 @@ impl FakeObsGateway {
             file_submit: Ok(None),
             file_submit_refusal_rule: None,
             file_submit_hook: std::cell::RefCell::new(None),
+            source_files_hook: std::cell::RefCell::new(None),
             file_forward: Ok(None),
             file_forward_payloads: std::cell::RefCell::new(Vec::new()),
             file_forward_refusal_rule: None,
@@ -3269,6 +3274,10 @@ impl ObsGateway for FakeObsGateway {
         project: &str,
         package: &str,
     ) -> Result<BTreeMap<String, String>, GeectlError> {
+        let hook = self.source_files_hook.borrow().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         if let Some(err) = self
             .source_files_err_by_key
             .get(&(project.to_string(), package.to_string()))

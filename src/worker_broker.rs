@@ -152,6 +152,10 @@ pub struct BrokerScope {
 /// credential it presented was resolved.
 #[derive(Debug)]
 pub struct BrokerState {
+    /// Process-unique identity: a latch snapshot carries it,
+    /// so a clear can never land on a different state's latch
+    /// whose epoch merely coincides.
+    id: u64,
     /// The daemon cycle's gate: the one publication that may
     /// loosen (a held dry flip forcing the kill switch for
     /// one cycle releases when the hold persists).
@@ -207,6 +211,7 @@ pub struct ResolvedGeneration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthLatchSnapshot {
     epoch: u64,
+    state_id: u64,
 }
 
 #[derive(Default)]
@@ -278,7 +283,9 @@ impl Default for BrokerState {
 
 impl BrokerState {
     pub fn new(gate: crate::live_gate::LiveGate) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         BrokerState {
+            id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
             cycle_gate: AtomicU8::new(gate.rank()),
             restriction: AtomicU8::new(crate::live_gate::LiveGate::Live.rank()),
             auth: Mutex::new(BrokerAuth::default()),
@@ -433,6 +440,11 @@ impl BrokerState {
         // unknown rejection still bumps the epoch, so a probe
         // clear cannot erase it.
         if matches!(auth.latched, Some(None)) && generation.is_some() {
+            // The bound rejection is fresh evidence beside
+            // the unknown latch: bump the epoch so a clear
+            // proved against a pre-rejection snapshot cannot
+            // erase it, and the boundary sync re-arms.
+            auth.epoch += 1;
             return auth.epoch;
         }
         // The standing latch binds unless it is proven stale
@@ -482,6 +494,7 @@ impl BrokerState {
     pub fn auth_latch_snapshot(&self) -> AuthLatchSnapshot {
         AuthLatchSnapshot {
             epoch: self.auth().epoch,
+            state_id: self.id,
         }
     }
 
@@ -492,6 +505,9 @@ impl BrokerState {
     /// the latch epoch after the clear, or `None` when the
     /// latch changed and nothing cleared.
     pub fn clear_auth_latch_if_unchanged(&self, snapshot: AuthLatchSnapshot) -> Option<u64> {
+        if snapshot.state_id != self.id {
+            return None;
+        }
         let mut auth = self.auth();
         if auth.epoch != snapshot.epoch {
             return None;
@@ -547,6 +563,13 @@ impl BrokerState {
         stamp: GenerationStamp,
         mirror: Option<&str>,
     ) -> AuthLatchSync {
+        // Mirror only the current generation: a tripped
+        // fingerprint the credential rotated away from binds
+        // nothing brokers present now, and re-latching it on
+        // every sync churns the epoch (stale-release, then
+        // mirror, forever) without refusing anything. A
+        // rotation back re-mirrors at that sync.
+        let mirror = mirror.filter(|mirror| *mirror == current);
         let mut auth = self.auth();
         match &auth.latched {
             None => {
@@ -3587,6 +3610,21 @@ mod tests {
             AuthLatchSync::CurrentRejected { .. }
         ));
         assert!(state.auth_latched());
+        // A bound rejection beside the unknown latch is
+        // fresh evidence: it bumps the epoch, so a clear
+        // proved against the pre-rejection snapshot cannot
+        // erase the latch, and the latch stays unknown.
+        let snapshot = state.auth_latch_snapshot();
+        state.trip_auth_latch_for(Some("gen-b"));
+        assert!(
+            state.clear_auth_latch_if_unchanged(snapshot).is_none(),
+            "pre-rejection snapshot cleared fresh bound evidence"
+        );
+        assert!(matches!(
+            state.sync_auth_latch("gen-c", stamp),
+            AuthLatchSync::CurrentRejected { .. }
+        ));
+        assert!(state.auth_latched(), "unknown latch downgraded or cleared");
     }
 
     #[test]

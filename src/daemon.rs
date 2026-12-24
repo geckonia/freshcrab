@@ -335,6 +335,23 @@ impl AuthBreaker {
     /// the breaker from here on, including a trip restored
     /// at startup, bound to the tripped fingerprint.
     pub fn set_broker_state(&mut self, state: std::sync::Arc<crate::worker_broker::BrokerState>) {
+        // Re-setting the bound state is not a switch: the
+        // seen epoch stands, or an unchanged rejection would
+        // read as new at the next sync and refresh the probe
+        // interval. The mirror still lands if the latch was
+        // cleared beside a standing trip.
+        if self
+            .broker_state
+            .as_ref()
+            .is_some_and(|bound| std::sync::Arc::ptr_eq(bound, &state))
+        {
+            if let Some(fingerprint) = self.tripped_fingerprint().map(str::to_string)
+                && let Some(epoch) = state.trip_auth_latch_for_if_unlatched(Some(&fingerprint))
+            {
+                self.seen_latch_epoch = epoch;
+            }
+            return;
+        }
         // A new state's epoch space starts unjudged: a latch
         // already standing there trips this breaker at the
         // next sync instead of reading as already seen.
@@ -10339,6 +10356,87 @@ mod tests {
         assert!(
             breaker.blocks(2000, FP_OTHER).is_some(),
             "unknown latch did not trip the breaker on the rotated credential"
+        );
+    }
+
+    #[test]
+    fn broker_auth_latch_mirror_after_rotation_is_epoch_stable() {
+        // The breaker tripped on FP and the credential
+        // rotated: syncing the rotated fingerprint releases
+        // the FP latch and must not mirror FP back on every
+        // sync (stale-release, re-mirror, epoch churn). The
+        // epoch stands across unchanged syncs, and rotating
+        // back mirrors FP without refreshing the trip.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        state.set_credential_generation(FP, None);
+        breaker.trip(1000, FP, "rejected".to_string());
+        let stamp = state.set_credential_generation(FP_OTHER, None);
+        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER, stamp);
+        assert!(!state.auth_latched());
+        assert!(breaker.blocks(2000, FP_OTHER).is_none());
+        let snapshot = state.auth_latch_snapshot();
+        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER, stamp);
+        breaker.sync_broker_auth_latch(&state, 2000, FP_OTHER, stamp);
+        assert_eq!(
+            state.auth_latch_snapshot(),
+            snapshot,
+            "unchanged syncs churned the latch epoch"
+        );
+        // Rotating back mirrors the tripped fingerprint at
+        // that sync; the probe interval is not refreshed.
+        let stamp = state.set_credential_generation(FP, None);
+        let probe_at = 1000 + AUTH_BREAKER_PROBE_SECONDS;
+        breaker.sync_broker_auth_latch(&state, probe_at, FP, stamp);
+        assert!(state.auth_latched(), "rotated-back credential not latched");
+        assert!(
+            breaker.blocks(probe_at, FP).is_none(),
+            "mirror refreshed the trip"
+        );
+    }
+
+    #[test]
+    fn broker_auth_latch_snapshot_from_other_state_clears_nothing() {
+        // A snapshot carries its state's identity: syncing a
+        // different state whose fresh rejection lands at a
+        // coincident epoch must not let the old snapshot
+        // clear it.
+        let state_a = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state_a.clone());
+        state_a.set_credential_generation(FP, None);
+        breaker.trip(1000, FP, "rejected".to_string());
+        let snapshot = breaker.latch_snapshot();
+        let state_b = Arc::new(crate::worker_broker::BrokerState::default());
+        let stamp = state_b.set_credential_generation(FP, None);
+        state_b.trip_auth_latch();
+        breaker.sync_broker_auth_latch(&state_b, 1000 + AUTH_BREAKER_PROBE_SECONDS, FP, stamp);
+        assert!(
+            !breaker.clear_proved(snapshot),
+            "cross-state snapshot cleared the fresh rejection"
+        );
+        assert!(state_b.auth_latched());
+        assert!(breaker.is_tripped());
+    }
+
+    #[test]
+    fn broker_auth_latch_resetting_bound_state_keeps_seen_epoch() {
+        // Re-setting the already-bound state is not a switch:
+        // an unchanged rejection must not read as new at the
+        // next sync and refresh the probe interval.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let mut breaker = AuthBreaker::default();
+        breaker.set_broker_state(state.clone());
+        let stamp = state.set_credential_generation(FP, None);
+        state.trip_auth_latch();
+        breaker.sync_broker_auth_latch(&state, 1000, FP, stamp);
+        breaker.set_broker_state(state.clone());
+        let probe_at = 1000 + AUTH_BREAKER_PROBE_SECONDS;
+        breaker.sync_broker_auth_latch(&state, probe_at, FP, stamp);
+        assert!(
+            breaker.blocks(probe_at, FP).is_none(),
+            "re-setting the bound state refreshed the trip"
         );
     }
 
