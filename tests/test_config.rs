@@ -362,6 +362,26 @@ fn compose_caddy_can_bind_the_low_ports() {
 }
 
 #[test]
+fn compose_caddy_uses_the_official_upstream_image() {
+    // Caddy is the one Alpine-based service, deliberately: no
+    // openSUSE caddy image is published, the Tumbleweed package
+    // cannot carry the .env pin (the rolling repo serves only the
+    // current snapshot), and a self-built image would own the
+    // base rebuild cadence for a static binary. The compose file
+    // and the README state the call so the next audit does not
+    // re-derive it.
+    let compose = std::fs::read_to_string("contrib/compose/compose.yaml").unwrap();
+    let caddy = compose
+        .split("\n  caddy:\n")
+        .nth(1)
+        .expect("caddy service block");
+    assert!(caddy.contains("image: docker.io/library/caddy:"));
+    assert!(compose.contains("no openSUSE caddy image is published"));
+    let readme = std::fs::read_to_string("contrib/compose/README.md").unwrap();
+    assert!(readme.contains("official upstream Caddy image"));
+}
+
+#[test]
 fn compose_config_tmp_files_are_ignored() {
     // A priority write creates config.yaml.<pid>.<nanos>.<n>.tmp
     // beside the config before the atomic rename; a crash leaves
