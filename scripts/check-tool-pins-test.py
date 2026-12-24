@@ -48,32 +48,44 @@ FROM registry.opensuse.org/opensuse/tumbleweed:latest AS builder
 ARG GEECTL_VERSION
 """
 
+COMPOSE_ENV = """\
+FRESHCRAB_VERSION=v0.1.4
+BUGWARDEN_VERSION=0.9.0
+RUPROGRESS_VERSION=0.13.0
+CADDY_VERSION=2.10.2-alpine
+"""
+
 QUADLET = """\
 FROM docker.io/library/debian:bookworm-slim@sha256:{old} AS runtime
 """.format(old="a" * 64)
 
 
-def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET):
-    """Run main(['--fix']) against fixtures; return (rc, docker, quad)."""
+def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET, compose=COMPOSE_ENV):
+    """Run main(['--fix']) against fixtures; return (rc, docker, quad, env)."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "contrib/quadlet").mkdir(parents=True)
+        (root / "contrib/compose").mkdir(parents=True)
         docker_path = root / "Dockerfile"
         quadlet_path = root / "contrib/quadlet/Containerfile"
+        compose_path = root / "contrib/compose/.env.example"
         docker_path.write_text(dockerfile)
         quadlet_path.write_text(quadlet)
+        compose_path.write_text(compose)
         saved = (
             pins.DOCKERFILE,
             pins.crates_latest,
             pins.pypi_latest,
             pins.npm_latest,
             pins.base_digest_latest,
+            pins.caddy_alpine_latest,
         )
         pins.DOCKERFILE = docker_path
         pins.crates_latest = lambda crate: latest[crate]
         pins.pypi_latest = lambda package: latest[package]
         pins.npm_latest = lambda package: latest[package]
         pins.base_digest_latest = lambda image, tag: latest["digest"]
+        pins.caddy_alpine_latest = lambda: latest["caddy"]
         try:
             rc = pins.main(["--fix"])
         finally:
@@ -83,8 +95,9 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET):
                 pins.pypi_latest,
                 pins.npm_latest,
                 pins.base_digest_latest,
+                pins.caddy_alpine_latest,
             ) = saved
-        return rc, docker_path.read_text(), quadlet_path.read_text()
+        return rc, docker_path.read_text(), quadlet_path.read_text(), compose_path.read_text()
 
 
 LATEST = {
@@ -93,9 +106,13 @@ LATEST = {
     "spec-cleaner": "1.3.3",  # equal
     "@alibaba-group/open-code-review": "1.15.0",  # behind: bumps
     "digest": "sha256:" + "b" * 64,  # moved: bumps
+    "freshcrab": "0.2.1",  # compose pin behind: bumps, v prefix kept
+    "bugwarden": "0.9.0",  # compose pin equal
+    "ruprogress-mcp": "0.14.0",  # compose pin behind: bumps
+    "caddy": "2.11.9",  # compose pin behind: bumps, -alpine kept
 }
 
-rc, docker, quad = run_fix(LATEST)
+rc, docker, quad, compose = run_fix(LATEST)
 check("fix rc", rc == 0, f"rc={rc}")
 check("geectl bumped", "ARG GEECTL_VERSION=0.4.2" in docker)
 check("rpmcrab ahead untouched", "ARG RPMCRAB_VERSION=0.4.7" in docker)
@@ -103,19 +120,29 @@ check("ocr bumped", "ARG OPEN_CODE_REVIEW_VERSION=1.15.0" in docker)
 check("bare ARG untouched", "\nARG GEECTL_VERSION\n" in docker)
 check("digest bumped", "sha256:" + "b" * 64 in quad)
 check("rolling base untouched", "opensuse/tumbleweed:latest" in docker)
+check("compose freshcrab bumped", "FRESHCRAB_VERSION=v0.2.1" in compose)
+check("compose bugwarden untouched", "BUGWARDEN_VERSION=0.9.0" in compose)
+check("compose ruprogress bumped", "RUPROGRESS_VERSION=0.14.0" in compose)
+check("compose caddy bumped", "CADDY_VERSION=2.11.9-alpine" in compose)
 
 # Nothing behind: no rewrite, rc 0.
-current = dict(LATEST, geectl="0.4.1", digest="sha256:" + "a" * 64)
+current = dict(
+    LATEST,
+    geectl="0.4.1",
+    digest="sha256:" + "a" * 64,
+    freshcrab="0.1.4",
+    **{"ruprogress-mcp": "0.13.0", "caddy": "2.10.2"},
+)
 current["@alibaba-group/open-code-review"] = "1.14.15"
-rc, docker, quad = run_fix(current)
-check("no-op rc", rc == 0 and docker == DOCKERFILE and quad == QUADLET)
+rc, docker, quad, compose = run_fix(current)
+check("no-op rc", rc == 0 and docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
 
 # A hard failure (unorderable version) writes nothing at all, even
 # though another pin was bumpable: no partial bump reaches a PR.
 bad = dict(LATEST, **{"spec-cleaner": "1.4rc1"})
-rc, docker, quad = run_fix(bad)
+rc, docker, quad, compose = run_fix(bad)
 check("unknown fails closed", rc == 1, f"rc={rc}")
-check("no partial write", docker == DOCKERFILE and quad == QUADLET)
+check("no partial write", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
 
 # A registry lookup failure is likewise hard and write-free.
 def boom(crate):
@@ -125,20 +152,24 @@ def boom(crate):
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root / "contrib/quadlet").mkdir(parents=True)
+    (root / "contrib/compose").mkdir(parents=True)
     (root / "Dockerfile").write_text(DOCKERFILE)
     (root / "contrib/quadlet/Containerfile").write_text(QUADLET)
+    (root / "contrib/compose/.env.example").write_text(COMPOSE_ENV)
     saved = (
         pins.DOCKERFILE,
         pins.crates_latest,
         pins.pypi_latest,
         pins.npm_latest,
         pins.base_digest_latest,
+        pins.caddy_alpine_latest,
     )
     pins.DOCKERFILE = root / "Dockerfile"
     pins.crates_latest = boom
     pins.pypi_latest = lambda package: LATEST[package]
     pins.npm_latest = lambda package: LATEST[package]
     pins.base_digest_latest = lambda image, tag: LATEST["digest"]
+    pins.caddy_alpine_latest = lambda: LATEST["caddy"]
     try:
         rc = pins.main(["--fix"])
     finally:
@@ -148,6 +179,7 @@ with tempfile.TemporaryDirectory() as tmp:
             pins.pypi_latest,
             pins.npm_latest,
             pins.base_digest_latest,
+            pins.caddy_alpine_latest,
         ) = saved
     check("lookup failure rc", rc == 1, f"rc={rc}")
     check(
@@ -159,20 +191,24 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root / "contrib/quadlet").mkdir(parents=True)
+    (root / "contrib/compose").mkdir(parents=True)
     (root / "Dockerfile").write_text(DOCKERFILE)
     (root / "contrib/quadlet/Containerfile").write_text(QUADLET)
+    (root / "contrib/compose/.env.example").write_text(COMPOSE_ENV)
     saved = (
         pins.DOCKERFILE,
         pins.crates_latest,
         pins.pypi_latest,
         pins.npm_latest,
         pins.base_digest_latest,
+        pins.caddy_alpine_latest,
     )
     pins.DOCKERFILE = root / "Dockerfile"
     pins.crates_latest = lambda crate: LATEST[crate]
     pins.pypi_latest = lambda package: LATEST[package]
     pins.npm_latest = lambda package: LATEST[package]
     pins.base_digest_latest = lambda image, tag: LATEST["digest"]
+    pins.caddy_alpine_latest = lambda: LATEST["caddy"]
     try:
         rc = pins.main([])
     finally:
@@ -182,6 +218,7 @@ with tempfile.TemporaryDirectory() as tmp:
             pins.pypi_latest,
             pins.npm_latest,
             pins.base_digest_latest,
+            pins.caddy_alpine_latest,
         ) = saved
     check("check mode ahead fails", rc == 1, f"rc={rc}")
 
@@ -189,26 +226,26 @@ with tempfile.TemporaryDirectory() as tmp:
 # verbatim into a FROM line, and writes nothing.
 for malformed in ("garbage", "", "sha256:" + "b" * 64 + " AS evil", None):
     bad_digest = dict(LATEST, digest=malformed)
-    rc, docker, quad = run_fix(bad_digest)
+    rc, docker, quad, compose = run_fix(bad_digest)
     check(f"malformed digest {malformed!r} fails", rc == 1, f"rc={rc}")
     check(
         f"malformed digest {malformed!r} write-free",
-        docker == DOCKERFILE and quad == QUADLET,
+        docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV,
     )
 
 # A registry returning no latest version (null) is a named hard
 # failure, not a crash, and writes nothing.
 null_latest = dict(LATEST, geectl=None)
-rc, docker, quad = run_fix(null_latest)
+rc, docker, quad, compose = run_fix(null_latest)
 check("null latest fails", rc == 1, f"rc={rc}")
-check("null latest write-free", docker == DOCKERFILE and quad == QUADLET)
+check("null latest write-free", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
 
 # An absurd digit count from a registry is an unorderable version,
 # not a crash.
 huge = dict(LATEST, geectl="9" * 5000 + ".0")
-rc, docker, quad = run_fix(huge)
+rc, docker, quad, compose = run_fix(huge)
 check("huge-digit latest fails", rc == 1, f"rc={rc}")
-check("huge-digit write-free", docker == DOCKERFILE and quad == QUADLET)
+check("huge-digit write-free", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
 
 check("bad argv", pins.main(["--bogus"]) == 2)
 

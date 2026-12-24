@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Check Dockerfile worker-tool pins against their registries.
 
-Exact version ARGs (crates.io/PyPI/npm) and fixed-release base
+Exact version ARGs (crates.io/PyPI/npm), the compose example's
+image pins (contrib/compose/.env.example) and fixed-release base
 digests (quadlet bookworm) must match registry/upstream latest;
 the rolling Tumbleweed base must carry no digest. Dependabot
-cannot see the ARGs, so this is their freshness signal. A pin
-ahead of its registry also fails check mode.
+cannot see the ARGs or the env-example pins, so this is their
+freshness signal. A pin ahead of its registry also fails check
+mode.
 
 `--fix` rewrites pins behind their registry to latest, printing
 one `bumped:` line per change; ahead pins are skipped, never
@@ -45,6 +47,23 @@ def npm_latest(package):
     encoded = package.replace("/", "%2f")
     data = fetch_json(f"https://registry.npmjs.org/{encoded}")
     return data["dist-tags"]["latest"]
+
+
+def caddy_alpine_latest():
+    # Docker Hub tags for library/caddy: the newest plain
+    # X.Y.Z-alpine release tag (builder/rolling tags excluded).
+    data = fetch_json(
+        "https://hub.docker.com/v2/repositories/library/caddy/tags"
+        "?page_size=100&name=alpine"
+    )
+    versions = []
+    for tag in data.get("results", []):
+        match = re.fullmatch(r"(\d+\.\d+\.\d+)-alpine", tag.get("name", ""))
+        if match:
+            versions.append(match.group(1))
+    if not versions:
+        raise ValueError("no X.Y.Z-alpine caddy tag in Docker Hub response")
+    return max(versions, key=version_key)
 
 
 def base_digest_latest(image, tag):
@@ -109,6 +128,12 @@ def pin_action(pinned, current):
     return "bump" if pinned_key < current_key else "ahead"
 
 
+def rewrite_env(text, var, new_value):
+    """Rewrite the anchored `<var>=...` line in the env example."""
+    pattern = re.compile(rf"(?m)^({re.escape(var)}=)\S+(\s*)$")
+    return pattern.subn(rf"\g<1>{new_value}\g<2>", text)
+
+
 def rewrite_arg(text, arg, new_value):
     """Rewrite the anchored `ARG <arg>=...` line; return (text, count)."""
     pattern = re.compile(rf"(?im)^(\s*ARG\s+{re.escape(arg)}\s*=\s*)\S+(\s*)$")
@@ -133,6 +158,44 @@ def main(argv=None):
     text = DOCKERFILE.read_text()
     quadlet = DOCKERFILE.parent / "contrib/quadlet/Containerfile"
     quadlet_text = quadlet.read_text()
+    compose_env = DOCKERFILE.parent / "contrib/compose/.env.example"
+    compose_text = compose_env.read_text()
+    compose_pins = dict(
+        re.findall(r"(?m)^([A-Z][A-Z0-9_]*_VERSION)=(\S+)\s*$", compose_text)
+    )
+    # (var, label, latest, pinned->bare, bare->pinned): the env
+    # example spells freshcrab with a v prefix and caddy with an
+    # -alpine suffix; registries report the bare version.
+    compose_checks = [
+        (
+            "FRESHCRAB_VERSION",
+            "freshcrab compose image (crates.io)",
+            lambda: crates_latest("freshcrab"),
+            lambda v: v.removeprefix("v"),
+            lambda v: f"v{v}",
+        ),
+        (
+            "BUGWARDEN_VERSION",
+            "bugwarden compose image (crates.io)",
+            lambda: crates_latest("bugwarden"),
+            lambda v: v.removeprefix("v"),
+            lambda v: v,
+        ),
+        (
+            "RUPROGRESS_VERSION",
+            "ruprogress-mcp compose image (crates.io)",
+            lambda: crates_latest("ruprogress-mcp"),
+            lambda v: v.removeprefix("v"),
+            lambda v: v,
+        ),
+        (
+            "CADDY_VERSION",
+            "caddy compose image (Docker Hub)",
+            caddy_alpine_latest,
+            lambda v: v.removesuffix("-alpine"),
+            lambda v: f"{v}-alpine",
+        ),
+    ]
     arg_re = r"(?im)^\s*ARG\s+([A-Za-z0-9_]+_VERSION)\s*=\s*(\S+)\s*$"
     pins = dict(re.findall(arg_re, text))
     quadlet_pins = dict(re.findall(arg_re, quadlet_text))
@@ -228,6 +291,61 @@ def main(argv=None):
                 " bump the pin in a PR or publish the declared version"
             )
 
+    compose_checked = {var for var, _, _, _, _ in compose_checks}
+    for var in sorted(set(compose_pins) - compose_checked):
+        failures.append(
+            f"compose {var} has no registry check in this script; add one"
+        )
+    for var, label, latest, bare, spelled in compose_checks:
+        pinned = compose_pins.get(var)
+        if pinned is None:
+            failures.append(f"{label}: {var} missing from compose .env.example")
+            continue
+        try:
+            current = latest()
+        except Exception as error:
+            failures.append(f"{label}: registry lookup failed: {error}")
+            continue
+        if not isinstance(current, str) or not current:
+            failures.append(
+                f"{label}: registry returned no latest version ({current!r})"
+            )
+            continue
+        action = pin_action(bare(pinned), current)
+        if action == "ok":
+            print(f"ok: {label} pinned {pinned}, registry latest {current}")
+        elif action == "ahead":
+            print(
+                f"ahead: {label} pinned {pinned}, registry latest {current}"
+                " (declared, awaiting publication)"
+            )
+            if not fix:
+                failures.append(
+                    f"{label}: pinned {pinned} != registry latest {current};"
+                    " bump the pin in a PR or publish the declared version"
+                )
+        elif action == "unknown":
+            print(f"STALE: {label} pinned {pinned}, registry latest {current}")
+            failures.append(
+                f"{label}: cannot order pinned {pinned} against registry"
+                f" latest {current}; bump the pin manually"
+            )
+        elif fix:
+            compose_text, count = rewrite_env(compose_text, var, spelled(current))
+            if count != 1:
+                failures.append(
+                    f"{label}: expected one {var} line in compose"
+                    f" .env.example, rewrote {count}"
+                )
+                continue
+            bumps.append((label, pinned, spelled(current)))
+        else:
+            print(f"STALE: {label} pinned {pinned}, registry latest {current}")
+            failures.append(
+                f"{label}: pinned {pinned} != registry latest {current};"
+                " bump the pin in a PR or publish the declared version"
+            )
+
     # Rolling bases float on their tag; fixed-release bases must
     # carry a digest pin.
     def is_rolling(image):
@@ -304,12 +422,16 @@ def main(argv=None):
         # No partial bump reaches disk.
         return 1
     if fix and bumps:
-        # Stage both files beside their targets, then rename both
+        # Stage every file beside its target, then rename all
         # into place; bumped: lines print only after the write.
         staged = []
         originals = {}
         try:
-            for path, content in ((DOCKERFILE, text), (quadlet, quadlet_text)):
+            for path, content in (
+                (DOCKERFILE, text),
+                (quadlet, quadlet_text),
+                (compose_env, compose_text),
+            ):
                 tmp = path.with_name(path.name + ".pin-bump-tmp")
                 # Record before writing: a staging write that fails
                 # partway still leaves its tmp file for cleanup.
@@ -322,7 +444,7 @@ def main(argv=None):
             for tmp, _ in staged:
                 tmp.unlink(missing_ok=True)
             # Roll back any rename that already landed: the tree
-            # must never hold a half-bumped pair of pin files.
+            # must never hold a half-bumped set of pin files.
             for path, content in originals.items():
                 try:
                     if path.read_text() != content:
