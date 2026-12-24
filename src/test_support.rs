@@ -3426,6 +3426,7 @@ impl ObsGateway for FakeObsGateway {
             };
         Ok(Some(vec![crate::installcheck::RepoCell {
             project: target_project.to_string(),
+            source_package: package.to_string(),
             repository,
             arch: "x86_64".to_string(),
             complete: true,

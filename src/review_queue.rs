@@ -2469,6 +2469,45 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Whether a registry version-downgrade error message
+/// names exactly an authorized spec and version pair:
+/// the suppression matches the whole message the
+/// registry writes for that spec, so an unrelated
+/// sibling's error — another spec, or the same spec at
+/// another version pair — is preserved.
+fn registry_downgrade_error_authorized(
+    message: &str,
+    authorized_specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
+) -> bool {
+    authorized_specs.iter().any(|spec| {
+        message
+            == format!(
+                "{}: filed version {} is older than {} in the target — a downgrade",
+                spec.file, spec.filed_version, spec.target_version
+            )
+    })
+}
+
+/// The source-policy judge under the same unwind guard as
+/// the registry and downgrade checks: a parser panic over
+/// the submitted files is contained to this review and
+/// reads unknown with the panic named, never a daemon
+/// crash. Both policy evaluations (the spec-less branch
+/// and the one beside the registry) run through here.
+fn guarded_source_policy(
+    target_package: Option<&str>,
+    names: &std::collections::BTreeSet<String>,
+    contents: &std::collections::BTreeMap<String, String>,
+) -> Result<crate::source_policy::SourcePolicyVerdict, String> {
+    crate::source_policy::judge_source_policy_guarded(
+        target_package,
+        crate::source_policy::ListingKind::Obs,
+        names,
+        contents,
+    )
+    .map_err(|message| format!("validator: source-policy run panicked: {message}"))
+}
+
 /// The validator signal for a single-submit OBS request: the
 /// registry run over the submission's file sets, read from OBS
 /// at the reviewed rev (source) and current rev (target). The
@@ -2579,9 +2618,8 @@ fn read_validator_signal(
         // kiwi/Dockerfile/mkosi submission with a server-side
         // service mode or a stray generated file is a finding,
         // never clean-with-skip.
-        let policy = crate::source_policy::judge_source_policy(
+        let policy = match guarded_source_policy(
             Some(target_package),
-            crate::source_policy::ListingKind::Obs,
             &source_view
                 .names()
                 .into_iter()
@@ -2592,7 +2630,13 @@ fn read_validator_signal(
                 .iter()
                 .cloned()
                 .collect::<std::collections::BTreeMap<_, _>>(),
-        );
+        ) {
+            Ok(policy) => policy,
+            Err(reason) => {
+                read_errors.push(reason.clone());
+                return ValidatorSignal::unknown_with_stamps(Some(reason), source_srcmd5, None);
+            }
+        };
         let findings = policy
             .findings
             .iter()
@@ -2724,15 +2768,21 @@ fn read_validator_signal(
         for allowed in &version_lower {
             skipped.push(format!("skipped: version-downgrade: {allowed}"));
         }
-        if (!downgrade.allowed.is_empty() || !version_lower.is_empty())
-            && downgrade.downgrades.is_empty()
-            && downgrade.unknowns.is_empty()
-        {
-            findings.retain(|finding| {
-                !(finding.rule == "version-downgrade"
-                    && finding.severity == geectl::validators::Severity::Error)
-            });
-        }
+        // Each suppressed registry error matches its own
+        // authorized spec and version pair exactly; an
+        // unrelated sibling's error is preserved.
+        let authorized_specs = crate::downgrade_guard::authorized_downgrade_specs(
+            source_view.files(),
+            target_view.as_ref().map(|view| view.files()),
+            Some(target_package),
+            Some(target_project),
+            downgrade_overrides,
+        );
+        findings.retain(|finding| {
+            !(finding.rule == "version-downgrade"
+                && finding.severity == geectl::validators::Severity::Error
+                && registry_downgrade_error_authorized(&finding.message, &authorized_specs))
+        });
         // Every guard finding surfaces beside the registry's:
         // a registry error on one spec must not hide a second
         // spec's downgrade or an unjudgeable comparison.
@@ -2767,9 +2817,8 @@ fn read_validator_signal(
     // the registry's recorded no-downloader skip here: review
     // grading fetches nothing, and the gate and filing legs
     // judge the download.
-    let policy = crate::source_policy::judge_source_policy(
+    let policy = match guarded_source_policy(
         Some(target_package),
-        crate::source_policy::ListingKind::Obs,
         &source_view
             .names()
             .into_iter()
@@ -2780,7 +2829,17 @@ fn read_validator_signal(
             .iter()
             .cloned()
             .collect::<std::collections::BTreeMap<_, _>>(),
-    );
+    ) {
+        Ok(policy) => policy,
+        Err(reason) => {
+            read_errors.push(reason.clone());
+            return ValidatorSignal::unknown_with_stamps(
+                Some(reason),
+                source_srcmd5.clone(),
+                target_srcmd5.clone(),
+            );
+        }
+    };
     let mut skipped = skipped;
     skipped.extend(
         policy
@@ -38951,6 +39010,65 @@ mod tests {
         assert_eq!(panic_payload_message(&from_str), "static");
         let other = std::panic::catch_unwind(|| std::panic::panic_any(42_i32)).unwrap_err();
         assert_eq!(panic_payload_message(&other), "unknown panic");
+    }
+
+    #[test]
+    fn registry_downgrade_suppression_matches_only_the_authorized_spec() {
+        // An authorized downgrade beside an unauthorized
+        // sibling: only the authorized spec's exact
+        // registry error is suppressed; the sibling's, and
+        // the same spec at another version pair, stand.
+        let authorized = vec![crate::downgrade_guard::AuthorizedDowngradeSpec {
+            file: "foo.spec".to_string(),
+            filed_version: "1.0".to_string(),
+            target_version: "2.0".to_string(),
+        }];
+        assert!(registry_downgrade_error_authorized(
+            "foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            &authorized
+        ));
+        assert!(!registry_downgrade_error_authorized(
+            "bar.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            &authorized
+        ));
+        assert!(!registry_downgrade_error_authorized(
+            "foo.spec: filed version 0.9 is older than 2.0 in the target — a downgrade",
+            &authorized
+        ));
+        assert!(!registry_downgrade_error_authorized(
+            "foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            &[]
+        ));
+        // The message the registry itself generates today
+        // for this downgrade is the one suppression
+        // matches: a geectl wording change fails here, not
+        // silently in production.
+        let spec = |version: &str| {
+            (
+                "foo.spec".to_string(),
+                format!("Name: foo\nVersion: {version}\nRelease: 0\n"),
+            )
+        };
+        use geectl::validators::SourceValidator as _;
+        let findings = geectl::validators::VersionDowngradeValidator.validate(
+            &geectl::validators::EffectivePackage::new(vec![spec("1.0")]),
+            Some(&geectl::validators::EffectivePackage::new(vec![spec(
+                "2.0",
+            )])),
+            geectl::validators::ValidationCtx {
+                target_kind: Some(geectl::validators::target_kind_for("devel:foo")),
+                ..geectl::validators::ValidationCtx::default()
+            },
+        );
+        let generated = findings
+            .iter()
+            .find(|finding| finding.rule == "version-downgrade")
+            .expect("registry generates the downgrade error on a release target");
+        assert!(
+            registry_downgrade_error_authorized(&generated.message, &authorized),
+            "suppression matches the registry-generated message: {}",
+            generated.message
+        );
     }
 
     #[test]

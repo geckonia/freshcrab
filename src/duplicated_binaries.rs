@@ -185,26 +185,32 @@ pub fn parse_rpm_file_name(file_name: &str) -> Option<CandidateBinary> {
     })
 }
 
-/// Whether two architectures collide in one repository view: the
-/// same arch, either side `noarch` (a noarch binary is
-/// installable on every arch, so it shadows and is shadowed by
-/// an arch binary of the same name), or a compat arch inside its
-/// host arch's repository view (`i586`/`i686` binaries are
-/// installable on `x86_64`, `armv6l`/`armv7l` on `aarch64`), so
-/// a compat-arch binary and a host-arch binary of the same name
-/// shadow each other there.
 /// The host arch a compat arch is installable on, when
-/// `arch` is one: `i586`/`i686` on `x86_64`,
-/// `armv6l`/`armv7l` on `aarch64`. The one compat table
-/// the duplicated-binaries and installcheck legs share.
+/// `arch` is one: the x86 32-bit spellings
+/// (`i386`/`i486`/`i586`/`i686`, as the gate arch table
+/// recognizes them) on `x86_64`, the armv6/armv7 soft-
+/// and hard-float spellings on `aarch64`. The one compat
+/// table the duplicated-binaries and installcheck legs
+/// share.
 pub(crate) fn compat_host(arch: &str) -> Option<&'static str> {
     match arch {
-        "i586" | "i686" => Some("x86_64"),
-        "armv6l" | "armv7l" => Some("aarch64"),
+        "i386" | "i486" | "i586" | "i686" => Some("x86_64"),
+        // The hard-float spellings are the same compat
+        // arches the gate's arch table recognizes
+        // (`armv7hl` as `armv7l`): a row spelled either
+        // way collides on aarch64.
+        "armv6l" | "armv6hl" | "armv7l" | "armv7hl" => Some("aarch64"),
         _ => None,
     }
 }
 
+/// Whether two architectures collide in one repository
+/// view: the same arch, either side `noarch` (a noarch
+/// binary is installable on every arch, so it shadows
+/// and is shadowed by an arch binary of the same name),
+/// or a compat arch inside its host arch's repository
+/// view, so a compat-arch binary and a host-arch binary
+/// of the same name shadow each other there.
 fn arches_collide(a: &str, b: &str) -> bool {
     a == b
         || a == "noarch"
@@ -268,17 +274,16 @@ pub fn duplicated_binaries_outcome(
     // A candidate binary with a malformed name, or an arch
     // that cannot name a binary (empty, whitespace or
     // control characters, or a source arch), cannot be
-    // judged colliding or not, however it was constructed:
-    // Unknown, never a non-colliding Pass.
-    if candidate
+    // judged colliding or not, however it was constructed.
+    // It is skipped and carried as incompleteness, never an
+    // early Unknown: a well-formed sibling can still prove
+    // a collision, and a proven duplicate dominates. With
+    // no proven duplicate the malformed row reads Unknown,
+    // never a non-colliding Pass.
+    let malformed_candidate = candidate
         .binaries
         .iter()
-        .any(|binary| malformed_binary_name(&binary.name) || malformed_binary_arch(&binary.arch))
-    {
-        return CheckOutcome::Unknown {
-            reason: "candidate binary set carries a malformed binary name or arch".to_string(),
-        };
-    }
+        .any(|binary| malformed_binary_name(&binary.name) || malformed_binary_arch(&binary.arch));
     let rows: &[PublishedBinaryRow] = match listing {
         RepoListing::Complete(rows) | RepoListing::Partial(rows) => rows,
         RepoListing::Unread => {
@@ -322,7 +327,9 @@ pub fn duplicated_binaries_outcome(
     type CollidingEntries = BTreeSet<(String, String, String)>;
     let mut colliding: BTreeMap<String, CollidingEntries> = BTreeMap::new();
     let mut unattributed = false;
-    for binary in &candidate.binaries {
+    for binary in candidate.binaries.iter().filter(|binary| {
+        !malformed_binary_name(&binary.name) && !malformed_binary_arch(&binary.arch)
+    }) {
         for row in rows {
             // A row whose name is a malformed spelling
             // collapsing to the candidate name, or to no
@@ -418,6 +425,11 @@ pub fn duplicated_binaries_outcome(
             ),
         };
     }
+    if malformed_candidate {
+        return CheckOutcome::Unknown {
+            reason: "candidate binary set carries a malformed binary name or arch".to_string(),
+        };
+    }
     if unattributed {
         return CheckOutcome::Unknown {
             reason:
@@ -491,6 +503,81 @@ mod tests {
         };
         assert!(reason.contains("libfoo1"), "{reason}");
         assert!(reason.contains("bar"), "{reason}");
+    }
+
+    #[test]
+    fn malformed_candidate_does_not_hide_a_proven_duplicate() {
+        // One malformed candidate row is incompleteness, not
+        // an early Unknown: a well-formed sibling colliding
+        // with a foreign source still proves the duplicate.
+        let cand = candidate(&[("bad name", "x86_64"), ("foo", "x86_64")], true);
+        let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some("bar"))]);
+        assert!(matches!(
+            duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+            CheckOutcome::Fail { .. }
+        ));
+        // Beside no proven duplicate the malformed row still
+        // reads Unknown, never Pass.
+        let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some("foo"))]);
+        assert!(matches!(
+            duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+            CheckOutcome::Unknown { .. }
+        ));
+        // A malformed arch arm behaves the same.
+        let cand = candidate(&[("foo", "x86 64"), ("libfoo1", "x86_64")], true);
+        let listing = RepoListing::Complete(vec![row("libfoo1", "x86_64", Some("bar"))]);
+        assert!(matches!(
+            duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn x86_compat_arches_collide_with_x86_64_both_directions() {
+        for compat in ["i386", "i486", "i586", "i686"] {
+            let cand = candidate(&[("foo", "x86_64")], true);
+            let listing = RepoListing::Complete(vec![row("foo", compat, Some("bar"))]);
+            assert!(
+                matches!(
+                    duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{compat} row against x86_64 candidate"
+            );
+            let cand = candidate(&[("foo", compat)], true);
+            let listing = RepoListing::Complete(vec![row("foo", "x86_64", Some("bar"))]);
+            assert!(
+                matches!(
+                    duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{compat} candidate against x86_64 row"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_float_compat_arches_collide_with_aarch64_both_directions() {
+        for compat in ["armv7hl", "armv6hl"] {
+            let cand = candidate(&[("foo", "aarch64")], true);
+            let listing = RepoListing::Complete(vec![row("foo", compat, Some("bar"))]);
+            assert!(
+                matches!(
+                    duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{compat} row against aarch64 candidate"
+            );
+            let cand = candidate(&[("foo", compat)], true);
+            let listing = RepoListing::Complete(vec![row("foo", "aarch64", Some("bar"))]);
+            assert!(
+                matches!(
+                    duplicated_binaries_outcome(&own(), Some(&cand), &listing),
+                    CheckOutcome::Fail { .. }
+                ),
+                "{compat} candidate against aarch64 row"
+            );
+        }
     }
 
     #[test]

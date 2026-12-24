@@ -2574,10 +2574,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 // output to pass over.
                 let mut cell_binaries = 0usize;
                 for file in files {
-                    if !file.name.ends_with(".rpm")
-                        || file.name.ends_with(".src.rpm")
-                        || file.name.ends_with(".nosrc.rpm")
-                    {
+                    if !is_installed_binary_rpm(&file.name) {
                         continue;
                     }
                     match parse_rpm_file_name(&file.name) {
