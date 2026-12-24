@@ -781,8 +781,12 @@ fn scrub_child_env_from(
 /// The socket path rides only into the podman client
 /// itself: the container environment stays spec-controlled
 /// (explicit `-e` only), so agent access never enters the
-/// worker container. Git children never see these: they
-/// select podman's own configuration, nothing else's.
+/// worker container. `SSL_CERT_FILE`/`SSL_CERT_DIR` ride
+/// the same way: Go's system cert pool honours them, so a
+/// registry trusted only through a custom CA bundle keeps
+/// working in the podman client, never in the worker.
+/// Git children never see these: they select podman's own
+/// configuration, nothing else's.
 const PODMAN_ENV_KEEP: &[&str] = &[
     "CONTAINERS_CONF",
     "CONTAINERS_CONF_OVERRIDE",
@@ -797,6 +801,8 @@ const PODMAN_ENV_KEEP: &[&str] = &[
     "STORAGE_DRIVER",
     "STORAGE_OPTS",
     "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
 
 /// A `podman` command with a scrubbed environment (see
@@ -4701,7 +4707,9 @@ mod tests {
             | "SSH_AUTH_SOCK"
             | "STORAGE_DRIVER"
             | "STORAGE_OPTS"
-            | "TMPDIR" => Some(std::ffi::OsString::from(format!("value-of-{name}"))),
+            | "TMPDIR"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR" => Some(std::ffi::OsString::from(format!("value-of-{name}"))),
             _ => None,
         };
         let env_names = |command: &std::process::Command| -> Vec<String> {
@@ -4729,6 +4737,11 @@ mod tests {
             "STORAGE_DRIVER",
             "STORAGE_OPTS",
             "TMPDIR",
+            // Go's system cert pool honours these overrides: a
+            // registry trusted only through a custom CA bundle
+            // must keep working in the podman client.
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
         ] {
             assert!(
                 podman_env.iter().any(|name| name == selector),
@@ -4752,6 +4765,8 @@ mod tests {
             "STORAGE_DRIVER",
             "STORAGE_OPTS",
             "TMPDIR",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
         ] {
             assert!(
                 git_env.iter().all(|name| name != selector),
