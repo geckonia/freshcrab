@@ -18,13 +18,16 @@
 //! control characters; a source arch on a candidate binary)
 //! is unattributed evidence where it touches a candidate
 //! name, never a non-matching or foreign spelling that
-//! proves green. An own-source spelling collapsing to
-//! nothing, or no own source at all, is unread own
-//! evidence the same way: a single colliding row is
-//! unattributed, never a proven duplicate, and only two
-//! distinct colliding sources prove one whatever the own
-//! source is. A duplicate proven on partial evidence
-//! still fails — partial
+//! proves green. Own evidence is judged as slots
+//! against the colliding sources globally, across
+//! binaries and arches: a well-formed own source covers
+//! itself, a malformed spelling covers only the source
+//! it collapses to, and each spelling collapsing to
+//! nothing (or no own source at all, as one slot) covers
+//! any one source. Colliding sources the slots cannot
+//! cover prove a duplicate; coverable ones are
+//! unattributed, never a proven duplicate. A duplicate
+//! proven on partial evidence still fails - partial
 //! evidence can prove red, it just cannot prove green.
 //!
 //! Scope stated plainly: the listing is the target project's
@@ -285,10 +288,12 @@ pub fn duplicated_binaries_outcome(
         }
     };
     // Only a well-formed own-source spelling proves a row
-    // own. A malformed own spelling collapsing to the row
-    // source proves neither own nor foreign: the row is
-    // unattributed, never a proven duplicate. A row from a
-    // plainly different source still duplicates.
+    // own. The remaining own evidence is slots judged
+    // against the colliding sources globally below: a
+    // malformed spelling covers only the source it
+    // collapses to, and each spelling collapsing to
+    // nothing (or an empty own-source list, as one slot)
+    // covers any one source.
     let own: BTreeSet<&str> = own_sources
         .iter()
         .filter(|s| well_formed_source(s))
@@ -300,19 +305,22 @@ pub fn duplicated_binaries_outcome(
         .map(|s| normalized_name(source_base(s)))
         .filter(|s| !s.is_empty())
         .collect();
-    // An own-source spelling collapsing to nothing, or an
-    // empty own-source list, is unread own evidence: it
-    // could name any one colliding source, so a single
-    // colliding well-formed row is unattributed, never a
-    // proven duplicate. Two distinct colliding sources
-    // prove a duplicate whatever it names, collected per
-    // binary below.
-    let own_unread = own_sources.is_empty()
-        || own_sources
+    let unread_slots = if own_sources.is_empty() {
+        1
+    } else {
+        own_sources
             .iter()
-            .any(|s| !well_formed_source(s) && normalized_name(source_base(s)).is_empty());
-    let mut duplicates: BTreeSet<String> = BTreeSet::new();
-    let mut unread_colliding: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+            .filter(|s| !well_formed_source(s) && normalized_name(source_base(s)).is_empty())
+            .count()
+    };
+    // Colliding well-formed sources the well-formed own
+    // sources do not cover, by source base across every
+    // candidate binary and arch: the same source on two
+    // binaries is one source for the slots to cover, and
+    // distinct sources on different binaries meet here
+    // however the own evidence is spelled.
+    type CollidingEntries = BTreeSet<(String, String, String)>;
+    let mut colliding: BTreeMap<String, CollidingEntries> = BTreeMap::new();
     let mut unattributed = false;
     for binary in &candidate.binaries {
         for row in rows {
@@ -349,40 +357,54 @@ pub fn duplicated_binaries_outcome(
             match &row.source {
                 Some(source) if well_formed_source(source) && own.contains(source_base(source)) => {
                 }
-                Some(source)
-                    if well_formed_source(source)
-                        && malformed_own.contains(&normalized_name(source_base(source))) =>
-                {
-                    unattributed = true;
-                }
-                Some(source) if well_formed_source(source) && own_unread => {
-                    unread_colliding
-                        .entry((binary.name.clone(), binary.arch.clone()))
-                        .or_default()
-                        .insert(source_base(source).to_string());
-                    unattributed = true;
-                }
                 Some(source) if well_formed_source(source) => {
-                    duplicates.insert(format!(
-                        "{} ({}) also produced by {}",
-                        strip_newlines(&binary.name),
-                        strip_newlines(&binary.arch),
-                        strip_newlines(source)
-                    ));
+                    colliding
+                        .entry(source_base(source).to_string())
+                        .or_default()
+                        .insert((binary.name.clone(), binary.arch.clone(), source.clone()));
+                    unattributed = true;
                 }
                 Some(_) | None => unattributed = true,
             }
         }
     }
-    for ((name, arch), sources) in &unread_colliding {
-        if sources.len() >= 2 {
+    // Cover the colliding sources with the own slots: a
+    // malformed spelling covers the source it collapses
+    // to, each unread slot covers any one of the rest.
+    // What cannot be covered is a proven duplicate - each
+    // source on its own when no unread slot could name
+    // it, collectively when the unread slots run out.
+    let uncovered: Vec<(&String, &CollidingEntries)> = colliding
+        .iter()
+        .filter(|(source, _)| !malformed_own.contains(source.as_str()))
+        .collect();
+    let mut duplicates: BTreeSet<String> = BTreeSet::new();
+    if uncovered.len() > unread_slots {
+        if unread_slots == 0 {
+            for (_, entries) in &uncovered {
+                for (name, arch, source) in *entries {
+                    duplicates.insert(format!(
+                        "{} ({}) also produced by {}",
+                        strip_newlines(name),
+                        strip_newlines(arch),
+                        strip_newlines(source)
+                    ));
+                }
+            }
+        } else {
+            let binaries: BTreeSet<String> = uncovered
+                .iter()
+                .flat_map(|(_, entries)| entries.iter())
+                .map(|(name, arch, _)| {
+                    format!("{} ({})", strip_newlines(name), strip_newlines(arch))
+                })
+                .collect();
             duplicates.insert(format!(
-                "{} ({}) also produced by multiple sources ({})",
-                strip_newlines(name),
-                strip_newlines(arch),
-                sources
+                "{} also produced by multiple sources ({})",
+                binaries.into_iter().collect::<Vec<_>>().join(", "),
+                uncovered
                     .iter()
-                    .map(|source| strip_newlines(source))
+                    .map(|(source, _)| strip_newlines(source))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -835,6 +857,185 @@ mod tests {
             duplicated_binaries_outcome(&own_sources, Some(&cand), &listing),
             CheckOutcome::Fail { .. }
         ));
+    }
+
+    #[test]
+    fn unread_own_source_capacity_is_global_across_binaries() {
+        // Own evidence is a set of slots judged against the
+        // colliding sources globally, across binaries and
+        // arches: a well-formed own source covers itself, a
+        // malformed spelling covers only the source it
+        // collapses to, and each empty-collapsing spelling
+        // (or an empty list as one slot) covers any one
+        // source. Colliding sources that cannot be covered
+        // prove a duplicate; coverable ones are Unknown.
+        let cand = candidate(&[("foo", "x86_64"), ("bar", "x86_64")], true);
+        let listing = RepoListing::Complete(vec![
+            row("foo", "x86_64", Some("src-a")),
+            row("bar", "x86_64", Some("src-b")),
+        ]);
+        for own_sources in [vec!["".to_string()], vec![]] {
+            let outcome = duplicated_binaries_outcome(&own_sources, Some(&cand), &listing);
+            assert!(
+                matches!(outcome, CheckOutcome::Fail { .. }),
+                "{own_sources:?}: {outcome:?}"
+            );
+        }
+        // The same source on both binaries is one source for
+        // the one unread slot to cover, flavor spellings
+        // included.
+        for rows in [
+            vec![
+                row("foo", "x86_64", Some("src-a")),
+                row("bar", "x86_64", Some("src-a")),
+            ],
+            vec![
+                row("foo", "x86_64", Some("src-a:one")),
+                row("bar", "x86_64", Some("src-a:two")),
+            ],
+        ] {
+            let outcome = duplicated_binaries_outcome(
+                &["".to_string()],
+                Some(&cand),
+                &RepoListing::Complete(rows),
+            );
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{outcome:?}"
+            );
+        }
+        // Cross-arch, and a well-formed own source beside
+        // the unread slot.
+        let cand = candidate(&[("foo", "x86_64"), ("foo", "aarch64")], true);
+        let listing = RepoListing::Complete(vec![
+            row("foo", "x86_64", Some("src-a")),
+            row("foo", "aarch64", Some("src-b")),
+        ]);
+        let outcome = duplicated_binaries_outcome(&["".to_string()], Some(&cand), &listing);
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        let cand = candidate(&[("foo", "x86_64"), ("bar", "x86_64")], true);
+        let listing = RepoListing::Complete(vec![
+            row("foo", "x86_64", Some("src-a")),
+            row("bar", "x86_64", Some("src-b")),
+        ]);
+        let outcome = duplicated_binaries_outcome(
+            &["foo".to_string(), "".to_string()],
+            Some(&cand),
+            &listing,
+        );
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        // Two unread spellings cover two sources on one
+        // binary; a third source proves the duplicate.
+        let cand = candidate(&[("foo", "x86_64")], true);
+        for own_sources in [
+            vec!["".to_string(), " ".to_string()],
+            vec!["".to_string(), "///".to_string()],
+            vec![" ".to_string(), ":foo".to_string()],
+        ] {
+            let listing = RepoListing::Complete(vec![
+                row("foo", "x86_64", Some("src-a")),
+                row("foo", "x86_64", Some("src-b")),
+            ]);
+            let outcome = duplicated_binaries_outcome(&own_sources, Some(&cand), &listing);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{own_sources:?}: {outcome:?}"
+            );
+            let listing = RepoListing::Complete(vec![
+                row("foo", "x86_64", Some("src-a")),
+                row("foo", "x86_64", Some("src-b")),
+                row("foo", "x86_64", Some("src-c")),
+            ]);
+            let outcome = duplicated_binaries_outcome(&own_sources, Some(&cand), &listing);
+            assert!(
+                matches!(outcome, CheckOutcome::Fail { .. }),
+                "{own_sources:?}: {outcome:?}"
+            );
+        }
+        // A malformed own spelling beside an unread slot
+        // covers its own collapsed source plus one more,
+        // and no other pairing.
+        let own_sources = vec!["f/oo".to_string(), "".to_string()];
+        let listing = RepoListing::Complete(vec![
+            row("foo", "x86_64", Some("foo")),
+            row("foo", "x86_64", Some("bar")),
+        ]);
+        let outcome = duplicated_binaries_outcome(&own_sources, Some(&cand), &listing);
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        for rows in [
+            vec![
+                row("foo", "x86_64", Some("foo")),
+                row("foo", "x86_64", Some("bar")),
+                row("foo", "x86_64", Some("baz")),
+            ],
+            vec![
+                row("foo", "x86_64", Some("bar")),
+                row("foo", "x86_64", Some("baz")),
+            ],
+        ] {
+            let outcome = duplicated_binaries_outcome(
+                &own_sources,
+                Some(&cand),
+                &RepoListing::Complete(rows),
+            );
+            assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        }
+        // Two malformed spellings cover the two sources they
+        // collapse to; a duplicate spelling of one target
+        // adds no capacity for another source.
+        let listing = RepoListing::Complete(vec![
+            row("foo", "x86_64", Some("foo")),
+            row("foo", "x86_64", Some("bar")),
+        ]);
+        let outcome = duplicated_binaries_outcome(
+            &["f/oo".to_string(), "b/ar".to_string()],
+            Some(&cand),
+            &listing,
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        let outcome = duplicated_binaries_outcome(
+            &["f/oo".to_string(), "f;oo".to_string()],
+            Some(&cand),
+            &listing,
+        );
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        // Only colliding rows consume capacity: a foreign
+        // arch row does not, noarch and compat rows do.
+        let listing = RepoListing::Complete(vec![
+            row("foo", "x86_64", Some("src-a")),
+            row("foo", "aarch64", Some("src-b")),
+        ]);
+        let outcome = duplicated_binaries_outcome(&["".to_string()], Some(&cand), &listing);
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        for arch in ["noarch", "i586"] {
+            let listing = RepoListing::Complete(vec![
+                row("foo", arch, Some("src-a")),
+                row("foo", "x86_64", Some("src-b")),
+            ]);
+            let outcome = duplicated_binaries_outcome(&["".to_string()], Some(&cand), &listing);
+            assert!(
+                matches!(outcome, CheckOutcome::Fail { .. }),
+                "{arch}: {outcome:?}"
+            );
+        }
+        // No colliding row passes whatever the slots are.
+        assert_eq!(
+            duplicated_binaries_outcome(
+                &["".to_string(), " ".to_string()],
+                Some(&cand),
+                &RepoListing::Complete(vec![row("bar", "x86_64", Some("bar"))]),
+            ),
+            CheckOutcome::Pass
+        );
     }
 
     #[test]
