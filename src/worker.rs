@@ -260,8 +260,13 @@ pub struct GraderStagedFiles {
 /// the rpmcrab counters and tool identity the `spec-notices`
 /// leg judges. The counters are a claim, but a bound one —
 /// the gate digests them with the tool identity over the
-/// exact tree and reads missing or dirty counters
-/// NOT-PROVEN; a bare attested boolean proves nothing.
+/// exact tree. Missing or unverifiable evidence — no
+/// counters, no tool identity, no checks run, counts that
+/// do not reconcile with the stamped listing — reads
+/// NOT-PROVEN; reconciled counters carrying parse
+/// failures, errors or warnings read Fail (RED): the run
+/// happened and found problems, which is proven, not
+/// unproven. A bare attested boolean proves nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompletedEvidence {
     pub rpmcrab_metrics: Option<crate::api_dto::RpmcrabMetricsDto>,

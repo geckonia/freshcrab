@@ -1171,10 +1171,14 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   tool/version identity, checks actually ran, parsed counts
   reconcile with the stamped listing's spec files and stay
   under a generous plausible ceiling, and counters are
-  clean, digested over the exact tree and tool identity; a
-  bare step boolean, missing counters or tool identity,
-  unreconciled or implausible counters, or dirty counters
-  leave it UNKNOWN/FAIL, never Pass. A worker could still
+  clean, digested over the exact tree and tool identity.
+  Missing or unverifiable evidence — a bare step boolean,
+  missing counters or tool identity, no checks run,
+  unreconciled or implausible counters — leaves it UNKNOWN
+  (NOT-PROVEN); reconciled counters carrying parse
+  failures, errors or warnings leave it FAIL (RED): the
+  run happened and found problems, which is proven, not
+  unproven. Never Pass on either. A worker could still
   fabricate clean counters within the bounds; the digest
   binds that claim to the tree and the provenance stays
   `attested` until the daemon holds the built RPMs and runs
