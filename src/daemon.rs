@@ -3554,7 +3554,7 @@ fn cycle_with_state(
             dry_run,
             testing.enabled(),
             metrics,
-            gate,
+            crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()),
             broker_state,
         )
         .unwrap_or_else(|e| {

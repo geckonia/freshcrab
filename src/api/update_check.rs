@@ -458,6 +458,7 @@ mod tests {
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, "dry_run: true\nreport_only: true\n").unwrap();
         let loaded = load_config(config.to_str().unwrap()).unwrap();
+        let boundary = crate::config::SharedModeBoundary::new(&loaded, None, None);
         let request = HttpRequest {
             update_check_v1: true,
             worker_protocol: false,
@@ -481,12 +482,13 @@ mod tests {
             &published,
             Some(INSTANCE),
             config.to_str().unwrap(),
-            &loaded,
             None,
             None,
             None,
             Some("127.0.0.1:1234".parse().unwrap()),
             None,
+            &crate::worker_broker::BrokerState::default(),
+            &boundary,
             || Some(INSTANCE.into()),
         );
         assert_eq!(response.status, 409, "{}", response.body);
@@ -803,6 +805,7 @@ mod tests {
             &published,
             Some(INSTANCE),
             config.to_str().unwrap(),
+            None,
             None,
             None,
             Some("127.0.0.1:1234".parse().unwrap()),

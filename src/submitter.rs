@@ -4528,9 +4528,9 @@ fn run_forward_evaluations(
                 return Ok(());
             }
             BoundaryFlip::TestingHold => {
-                    testing = true;
-                    effective_testing = true;
-                }
+                testing = true;
+                effective_testing = true;
+            }
             BoundaryFlip::None => {}
         }
     }
@@ -9613,7 +9613,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             Some(&state),
         )
@@ -9654,7 +9654,7 @@ mod tests {
                 &config(Some(10)),
                 None,
                 &dry,
-                true,
+                crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
                 None,
                 Some(&state),
             )
@@ -9687,7 +9687,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            true,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
             None,
             Some(&state),
         )
@@ -9715,7 +9715,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             Some(&state),
         )
@@ -9764,7 +9764,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             Some(&state),
         )
@@ -9821,7 +9821,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             Some(&state),
         )
@@ -9876,7 +9876,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             Some(&state),
         )
@@ -9930,7 +9930,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             Some(&state),
         )
@@ -9977,7 +9977,7 @@ mod tests {
                 &config(Some(10)),
                 Some("default"),
                 &dry,
-                false,
+                crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
                 None,
                 Some(&state),
             );
@@ -10021,7 +10021,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            true,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
             None,
             Some(&state),
         )
@@ -10153,7 +10153,7 @@ mod tests {
             &cfg,
             Some("default"),
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, false),
             None,
             Some(&state),
         )
@@ -10193,7 +10193,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            true,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
             None,
             Some(&state),
         )
@@ -10277,7 +10277,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             Some(&state),
         )
@@ -17271,7 +17271,7 @@ mod tests {
                 &config(Some(10)),
                 Some("default"),
                 &dry,
-                true,
+                crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
                 None,
                 Some(&state),
             )
@@ -17336,7 +17336,7 @@ mod tests {
             &config(Some(10)),
             Some("default"),
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             Some(&state),
         )
@@ -17411,7 +17411,7 @@ mod tests {
             &cfg,
             Some("default"),
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, false),
             None,
             Some(&state),
         )
