@@ -137,12 +137,32 @@ pub fn is_owner_repo(value: &str) -> bool {
     else {
         return false;
     };
-    [owner, repo].iter().all(|segment| {
-        segment.chars().any(|ch| ch.is_ascii_alphanumeric())
-            && segment
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
-    })
+    [owner, repo]
+        .iter()
+        .all(|segment| is_forge_segment(segment, false))
+}
+
+/// True when one forge/registry name segment is usable: it
+/// carries an alphanumeric character and only ASCII letters,
+/// digits, `-`, `_` or `.` (npm also allows `~`, hence
+/// `allow_tilde`). The one segment grammar the GitHub
+/// `owner/repo` rule, the GitLab project rule, and the Source0
+/// registry-name reader share, so a segment one of them accepts
+/// is never refused by another spelling of the same rule. A
+/// segment with no alphanumeric character (`-`, `..`, `~`)
+/// names nothing on any of them. A decoded `/` or a macro
+/// remnant (`%{name}`) fails here, so an encoded separator
+/// cannot manufacture an empty or extra component that then
+/// wins as a registry identity.
+pub fn is_forge_segment(segment: &str, allow_tilde: bool) -> bool {
+    segment.chars().any(|ch| ch.is_ascii_alphanumeric())
+        && segment.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || ch == '-'
+                || ch == '_'
+                || ch == '.'
+                || (allow_tilde && ch == '~')
+        })
 }
 
 /// True when the value is a GitLab project path:
@@ -158,12 +178,9 @@ pub fn is_gitlab_project(value: &str) -> bool {
     let (Some(_namespace), Some(_project)) = (segments.next(), segments.next()) else {
         return false;
     };
-    value.split('/').all(|segment| {
-        segment.chars().any(|ch| ch.is_ascii_alphanumeric())
-            && segment
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
-    })
+    value
+        .split('/')
+        .all(|segment| is_forge_segment(segment, false))
 }
 
 /// True when the value is a GitLab host, with an optional
@@ -295,6 +312,22 @@ mod tests {
         }
         assert!(!is_github_reserved_owner("owner"));
         assert!(is_owner_repo("owner/topics"));
+    }
+
+    #[test]
+    fn is_forge_segment_tilde_is_npm_only() {
+        assert!(is_forge_segment("foo~bar", true));
+        assert!(!is_forge_segment("foo~bar", false));
+        assert!(is_forge_segment("repo.name_v2-1", false));
+        assert!(!is_forge_segment("-", true));
+        assert!(!is_forge_segment("..", true));
+        assert!(!is_forge_segment("~", true));
+        assert!(!is_forge_segment("", true));
+        assert!(!is_forge_segment("foo/bar", true));
+        // The owner/repo and GitLab rules read the same segment
+        // grammar without tilde.
+        assert!(!is_owner_repo("owner/repo~1"));
+        assert!(!is_gitlab_project("group/project~1"));
     }
 
     #[test]

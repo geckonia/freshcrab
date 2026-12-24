@@ -1931,7 +1931,7 @@ pub fn resolve_hygiene_projects(
         // error instead of failing deep in the run at the first
         // OBS call.
         for project in cli_projects {
-            if !geectl::obs_name::valid_obs_name(project) {
+            if !crate::config::valid_project_name(project) {
                 return Err(format!(
                     "invalid --project {project:?}: expected a valid OBS project name"
                 ));
@@ -2456,7 +2456,7 @@ mod tests {
         let never_called = |_: &str| -> Result<Vec<String>, String> {
             Err("lookup must not run for a rejected CLI project".to_string())
         };
-        for bad in ["..", "."] {
+        for bad in ["..", ".", "---", "devel::foo", "devel:"] {
             let err = resolve_hygiene_projects(&cfg, &[bad.to_string()], None, &never_called)
                 .unwrap_err();
             assert!(err.contains(bad), "invalid CLI project was not rejected");

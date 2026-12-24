@@ -5,7 +5,10 @@ use crate::api_dto::{
     ScopeImpactRowDto, ScopeOverrideReasonDto, ScopePreviewDto, ScopePreviewRequest,
     ScopeReviewImpactRowDto, ScopeViewDto,
 };
-use crate::config::{load_config_text, replace_config, strip_comment};
+use crate::config::{
+    load_config_text, replace_config, strip_comment, valid_bare_package_name,
+    valid_exclusion_entry, valid_package_entry,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
@@ -130,7 +133,18 @@ fn edited(text: &str, before: &Config, edit: &ScopeEditDto) -> Option<(String, C
         | ScopeEditDto::RemovePackage(name)
         | ScopeEditDto::AddExclusion(name)
         | ScopeEditDto::RemoveExclusion(name) => {
-            if !geectl::obs_name::valid_obs_name(name) {
+            // The entry judge is config load's, per list: a
+            // qualified package entry (`devel:foo/foo`) config
+            // accepts edits here too, and an exclusion is a
+            // bare package name or a single bug component /
+            // product name (`SUSE Studio`), never a qualified
+            // entry the package and bug paths cannot match.
+            let valid_entry = if key == "packages" {
+                valid_package_entry(name)
+            } else {
+                valid_exclusion_entry(name)
+            };
+            if !valid_entry {
                 return None;
             }
             let list = if key == "packages" {
@@ -222,8 +236,10 @@ impl<'a> ForwardScope<'a> {
     fn new(config: &'a Config, other: &'a Config) -> Self {
         let packages: HashSet<_> = config.packages.iter().map(String::as_str).collect();
         let exclusions: HashSet<_> = config.exclusions.iter().map(String::as_str).collect();
-        let allowed =
-            |name: &&str| !name.is_empty() && !name.contains('/') && !exclusions.contains(*name);
+        // Alias candidates are bare package names: a spaced
+        // bug-component exclusion in the other scope names no
+        // OBS package alias.
+        let allowed = |name: &&str| valid_bare_package_name(name) && !exclusions.contains(*name);
         let explicit: BTreeSet<_> = packages.iter().copied().filter(allowed).collect();
         // A repository can admit an alias mentioned only in the other scope's exclusions.
         let mut by_repository = explicit.clone();
@@ -269,8 +285,7 @@ impl<'a> ForwardScope<'a> {
         };
         let mut in_scope = false;
         for name in destinations {
-            if !name.is_empty()
-                && !name.contains('/')
+            if valid_bare_package_name(name)
                 && !self.exclusions.contains(name)
                 && (repository || self.packages.contains(name))
             {

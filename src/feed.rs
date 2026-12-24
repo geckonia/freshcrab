@@ -201,7 +201,7 @@ pub fn read_packages_file(path: &str) -> Result<Vec<String>, String> {
         if entry.is_empty() {
             continue;
         }
-        if !geectl::obs_name::valid_obs_name(entry) {
+        if !crate::config::valid_bare_package_name(entry) {
             return Err(format!(
                 "invalid --packages-file {path:?} line {}: {entry:?}: expected a valid OBS package name",
                 index + 1
@@ -471,6 +471,16 @@ mod tests {
             err.contains("line 2") && err.contains("bar baz"),
             "bad entry error names neither the line nor the entry: {err}"
         );
+    }
+
+    #[test]
+    fn read_packages_file_refuses_project_shaped_and_punctuation_only_entries() {
+        for entry in ["devel:foo", "---", "..."] {
+            let path = packages_file_fixture("invalid-bare", &format!("foo\n{entry}\n"));
+            let err = read_packages_file(path.to_str().unwrap()).unwrap_err();
+            std::fs::remove_file(&path).unwrap();
+            assert!(err.contains("line 2"), "{entry}: {err}");
+        }
     }
 
     #[test]

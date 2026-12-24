@@ -2657,7 +2657,7 @@ fn check_packages(packages: &Option<Vec<String>>) -> Result<(), String> {
         return Ok(());
     };
     for package in list {
-        if !valid_obs_name(package) {
+        if !freshcrab::config::valid_bare_package_name(package) {
             return Err(format!(
                 "invalid --packages entry {package:?}: expected a valid OBS package name (a qualified project/package belongs in config `packages`, not `--packages`)"
             ));
@@ -3542,6 +3542,16 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[0].to_str(), Some("foo"));
         assert_eq!(rest[1].to_str(), Some("security"));
+    }
+
+    #[test]
+    fn check_packages_refuses_project_shaped_and_punctuation_only_entries() {
+        for entry in ["devel:foo", "---", "...", "devel:foo/foo"] {
+            let packages = Some(vec![entry.to_string()]);
+            assert!(check_packages(&packages).is_err(), "{entry}");
+        }
+        let packages = Some(vec!["foo".to_string(), "gcc-c++".to_string()]);
+        assert!(check_packages(&packages).is_ok());
     }
 
     #[test]

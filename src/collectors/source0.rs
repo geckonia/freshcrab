@@ -215,23 +215,6 @@ fn percent_decode(value: &str) -> String {
         .into_owned()
 }
 
-/// True when one decoded registry-name component is usable:
-/// it carries an alphanumeric character and only ASCII letters, digits,
-/// `-`, `_` or `.` (npm also allows `~`). A decoded `/` or a
-/// macro remnant (`%{name}`) fails here, so an encoded
-/// separator cannot manufacture an empty or extra component
-/// that then wins as the registry identity.
-fn valid_registry_component(component: &str, allow_tilde: bool) -> bool {
-    component.chars().any(|ch| ch.is_ascii_alphanumeric())
-        && component.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || ch == '-'
-                || ch == '_'
-                || ch == '.'
-                || (allow_tilde && ch == '~')
-        })
-}
-
 /// The npm package name in a `registry.npmjs.org/<name>` or
 /// `npmjs.com/package/<name>` URL, or None. Scoped names keep their
 /// `@scope/`; a bare `-` or `-v1` segment is a tarball path, not a
@@ -287,13 +270,13 @@ fn parse_npm_name(url: &ParsedUrl) -> Option<String> {
                 // scoped either: `@scope/-` names no package.
                 package != "-"
                     && package != "-v1"
-                    && valid_registry_component(scope, true)
-                    && valid_registry_component(package, true)
+                    && crate::validate::is_forge_segment(scope, true)
+                    && crate::validate::is_forge_segment(package, true)
                     && !package.contains('/')
             }
             None => false,
         },
-        None => name != "-" && name != "-v1" && valid_registry_component(&name, true),
+        None => name != "-" && name != "-v1" && crate::validate::is_forge_segment(&name, true),
     };
     if valid {
         return Some(name);
@@ -318,7 +301,7 @@ fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
     let end = rest.find('/').unwrap_or(rest.len());
     let name = percent_decode(&rest[..end]);
     if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-        && valid_registry_component(&name, false)
+        && crate::validate::is_forge_segment(&name, false)
     {
         return Some(name);
     }
@@ -345,7 +328,7 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
         if let Some(name) = segments.next() {
             let name = percent_decode(name);
             if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-                && valid_registry_component(&name, false)
+                && crate::validate::is_forge_segment(&name, false)
             {
                 return Some(name);
             }
@@ -356,7 +339,7 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
             let end = rest.find('/').unwrap_or(rest.len());
             let name = percent_decode(&rest[..end]);
             if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-                && valid_registry_component(&name, false)
+                && crate::validate::is_forge_segment(&name, false)
             {
                 return Some(name);
             }
