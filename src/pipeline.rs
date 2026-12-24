@@ -3066,7 +3066,7 @@ fn route_and_clear_spawn(
     metrics: Option<&Metrics>,
 ) -> Result<bool, QueueError> {
     if dry_run.live() {
-        crate::obs_build::finish(queue, entry, crate::queue::now_unix());
+        crate::obs_build::finish(queue, entry, crate::queue::now_unix(), dry_run);
     }
     let original = queue
         .find_for(&entry.package, &entry.instance)
@@ -9991,7 +9991,7 @@ mod delta_watch_tests {
     use crate::obs_gateway::ObsGateway;
     use crate::queue::HandoffDecision;
     use crate::review_queue::{ReviewBinding, ReviewRecord};
-    use crate::worker::{CompletedSteps, Execution, OcrVerdict, UpdatePlan};
+    use crate::worker::{CompletedSteps, Execution, UpdatePlan};
     use geectl::auth::Credentials;
     use std::collections::BTreeMap;
 

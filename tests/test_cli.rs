@@ -2736,7 +2736,7 @@ fn decide_held_forward_empty_and_omitted_instance_selectors() {
             let fingerprint = record
                 .testing_review_fingerprint()
                 .expect("held with a snapshot");
-            queue.reviews_mut().push(record);
+            queue.reviews_mut_for_test().push(record);
             queue.save(&dry).unwrap();
             fingerprint
         };

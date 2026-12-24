@@ -3172,7 +3172,6 @@ fn stale_string(stale: &StaleState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dry_run::DryRun;
     use crate::http::FakeHttpClient;
     use crate::queue::{DedupChecks, UpdateKind};
     use crate::review_queue::{Instance, ReviewAction, ReviewQueue, ReviewRecord};
@@ -5963,6 +5962,7 @@ mod tests {
                     },
                 ),
             ]),
+            &live(),
         );
         queue.save(&live()).unwrap();
         drop(queue);

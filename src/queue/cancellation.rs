@@ -588,7 +588,7 @@ impl Queue {
             c.reconciled_at = Some(now);
         }
         if phase == CancelPhase::Cancelled {
-            crate::obs_build::finish(self, item, now);
+            crate::obs_build::finish(self, item, now, dry);
             match self.clear_spawn_deferrable(&item.package, &item.instance, dry)? {
                 SpawnClear::Cleared(_) => {}
                 // An operation that started after the

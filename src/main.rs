@@ -2517,7 +2517,7 @@ fn main() -> ExitCode {
             // on a stale exit. A scoped pass takes no final save,
             // so its failure still fails the run.
             let final_save_succeeded = if packages.is_none() {
-                queue.record_last_cycle_dispatch(now_unix(), report.dispatch_by_forge);
+                queue.record_last_cycle_dispatch(now_unix(), report.dispatch_by_forge, &dry_run);
                 match queue.save(&dry_run) {
                     Ok(()) => true,
                     Err(e) => {
@@ -3415,6 +3415,7 @@ fn run_hygiene_enforce_cli(
                     &mut queue,
                     now_unix,
                     freshcrab::cleanup::CleanupTrigger::Manual,
+                    &dry_run,
                 );
                 if !freshcrab::daemon::save_after_cleanup(&mut queue, &dry_run, &run) {
                     eprintln!("cannot save the queue: cleanup failure backoff not persisted");
@@ -3436,7 +3437,9 @@ fn run_hygiene_enforce_cli(
     // nothing — the daemon path's fail-closed shape.
     let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
     queue.set_notifier(notifier);
-    let run = freshcrab::daemon::run_cleanup_manual(&obs, &mut queue, now_unix, may_act, &projects);
+    let run = freshcrab::daemon::run_cleanup_manual(
+        &obs, &mut queue, now_unix, may_act, &dry_run, &projects,
+    );
     let report = freshcrab::daemon::EnforcementReport::from_run(&run, !live);
     // The save runs whether or not the sweep did: a failed
     // sweep recorded the failure backoff on the queue, and
@@ -3898,7 +3901,7 @@ mod tests {
         // The daemon's own change is a queue-level field the CLI
         // never touches; its save must keep that and adopt the
         // CLI's entry, lock and journal.
-        held.set_cleanup_last_run(Some(12345));
+        held.set_cleanup_last_run(Some(12345), &dry);
         held.save(&dry).unwrap();
         drop(held);
         let reloaded = Queue::open_read(&path).unwrap();
