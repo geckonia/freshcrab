@@ -10862,6 +10862,186 @@ mod tests {
     }
 
     #[test]
+    fn malformed_gitea_head_empty_login_or_branch_is_malformed() {
+        // `login:branch` needs both legs: an empty login or an
+        // empty branch is the same malformed head as no colon.
+        let entry = stamped_entry();
+        for head in [":foo-leap-16.0", "scarabeus_iv:", ":"] {
+            let mut filing = maintenance_gitea_filing("tree".to_string());
+            filing.gitea_head = Some(head.to_string());
+            let reason = malformed_filing_reason(&entry, &filing)
+                .unwrap_or_else(|| panic!("{head:?} must be malformed"));
+            assert!(reason.contains("malformed head branch"), "{head}: {reason}");
+        }
+        let filing = maintenance_gitea_filing("tree".to_string());
+        assert_eq!(malformed_filing_reason(&entry, &filing), None);
+    }
+
+    #[test]
+    fn checked_head_pin_refuses_missing_and_malformed_pins() {
+        // The Gitea head pin proves nothing unless it is a
+        // commit SHA: missing and malformed are named apart,
+        // and neither files unpinned.
+        let mut filing = maintenance_gitea_filing("tree".to_string());
+        assert_eq!(
+            checked_head_pin(&filing, "foo").expect("valid pin"),
+            crate::test_support::TEST_GITEA_HEAD_SHA
+        );
+        filing.identity.gitea_head_sha = Some("not-a-sha".to_string());
+        let err = checked_head_pin(&filing, "foo").unwrap_err();
+        assert!(err.contains("malformed checked head pin"), "{err}");
+        filing.identity.gitea_head_sha = None;
+        let err = checked_head_pin(&filing, "foo").unwrap_err();
+        assert!(err.contains("no checked head pin"), "{err}");
+    }
+
+    #[test]
+    fn stamp_proves_tree_judges_obs_stamp_identity() {
+        // The stamp identity leg on the OBS arm: a filing pinned
+        // to a revision the stamp was not taken against drops
+        // to be rebuilt stamped, even when the live tree still
+        // matches — the gate evidence never judged that pin.
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        let entry = queue.find("foo").expect("entry").clone();
+        let mut filing = submit_filing(tree);
+        filing.identity.source_revs.insert(
+            "foo".to_string(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        );
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+            StampProof::Unproved(reason) => {
+                assert!(
+                    reason.contains("gate stamp identity for foo does not match"),
+                    "{reason}"
+                );
+            }
+            StampProof::Proved => panic!("a mismatched stamp identity must not prove"),
+            StampProof::WaitNits(reason)
+            | StampProof::NoGo(reason)
+            | StampProof::AttestedGo { reason, .. } => {
+                panic!("verdict leg answered an identity case: {reason}")
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_proves_tree_ignores_link_and_service_files() {
+        // The gate tree key drops `_link` and `_service:*`: a
+        // live listing carrying only those beside the stamped
+        // files still proves the stamped tree.
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = submit_filing(tree);
+        let mut files = gate_files();
+        files.insert(
+            "_link".to_string(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        );
+        files.insert(
+            "_service:set_version".to_string(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        );
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(files);
+        match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+            StampProof::Proved => {}
+            StampProof::Unproved(reason) => {
+                panic!("link/service files must not unprove the tree: {reason}")
+            }
+            StampProof::WaitNits(reason)
+            | StampProof::NoGo(reason)
+            | StampProof::AttestedGo { reason, .. } => {
+                panic!("verdict leg answered a tree case: {reason}")
+            }
+        }
+    }
+
+    #[test]
+    fn exact_open_submit_request_cap_boundary() {
+        // The open-request cap is exclusive: 50 open requests
+        // are judged, 51 are undecidable and defer.
+        let filing = submit_filing("tree".to_string());
+        for (count, judged) in [(50usize, true), (51, false)] {
+            let mut gateway = FakeObsGateway::new();
+            gateway.acting_login = Some("alice".to_string());
+            gateway.open_requests_for_package = Ok((1..=count).map(|id| id.to_string()).collect());
+            gateway.show_request = Ok(open_submit_request(
+                "1",
+                "home:bob:branches:devel:languages:python",
+                "devel:languages:python",
+                true,
+                "new",
+            ));
+            match super::exact_open_submit_request(&gateway, &filing, "foo") {
+                Ok(ExactOpenSr::None) => assert!(judged, "{count} must not be judged"),
+                Ok(_) => panic!("{count}: foreign requests are never exact"),
+                Err(err) => {
+                    assert!(!judged, "{count} must be judged: {err}");
+                    assert!(err.to_string().contains("too many open requests"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_package_parity_baseline_auth_stops() {
+        // Auth reading the devel baseline stops the run; it
+        // never defers as undetermined parity.
+        let entry = stamped_entry();
+        let filing = submit_filing("tree".to_string());
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_results_by_key.insert(
+            (filing.target_project.clone(), "foo".to_string()),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "401")),
+        );
+        let err = candidate_package_parity(&gateway, &entry, &filing, "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+    }
+
+    #[test]
+    fn maintenance_package_parity_baseline_transient_defers() {
+        // A transient baseline read failure is undetermined
+        // 1:1 evidence: it defers, it does not stop the run
+        // like an auth failure.
+        let entry = stamped_entry();
+        let filing = maintenance_obs_filing("tree".to_string());
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_results_by_key.insert(
+            ("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()),
+            Err(GeectlError::new(ErrorKind::NetworkError, "boom")),
+        );
+        let reason = maintenance_package_parity(
+            &gateway,
+            &entry,
+            &filing,
+            "foo.openSUSE_Leap_15.6_Update",
+            "openSUSE:Leap:15.6:Update",
+        )
+        .expect("transient baseline failure defers")
+        .expect("defer reason");
+        assert!(reason.contains("baseline build evidence"), "{reason}");
+    }
+
+    #[test]
+    fn stranded_or_landed_devel_not_found_is_a_fact() {
+        // A 404 reading the devel version means the package is
+        // not in devel yet: the landed leg passes, it does not
+        // error the filing.
+        let queue = test_queue();
+        let entry = stamped_entry();
+        let mut gateway = FakeObsGateway::new();
+        gateway.devel_version = Err(GeectlError::new(ErrorKind::NotFound, "404"));
+        assert_eq!(
+            stranded_or_landed(&queue, &gateway, &entry, None).expect("404 is a fact"),
+            None
+        );
+    }
+
+    #[test]
     fn direct_verdict_on_other_tree_refuses_as_stale() {
         // The verdict judged another tree: it never binds this
         // filing, so the filing drops as Stale.
