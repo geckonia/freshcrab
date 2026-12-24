@@ -361,7 +361,21 @@ fn redact_for_error(raw: &str, bare_label: bool) -> String {
     if trimmed.contains(['\t', '\r', '\n']) {
         return "<redacted>".to_string();
     }
-    if let Ok(parsed) = url::Url::parse(trimmed)
+    // The parser skips extra slashes after the scheme
+    // (`https:///SECRET` parses with host `secret`), so a
+    // parsed host echoes only behind a literal `scheme://`
+    // delimiter with a nonempty raw authority.
+    let literal_delimiter = ["http://", "https://"].iter().any(|delimiter| {
+        trimmed
+            .get(..delimiter.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(delimiter))
+            && trimmed[delimiter.len()..]
+                .chars()
+                .next()
+                .is_some_and(|first| !matches!(first, '/' | '?' | '#' | '\\'))
+    });
+    if literal_delimiter
+        && let Ok(parsed) = url::Url::parse(trimmed)
         && matches!(parsed.scheme(), "http" | "https")
         && let Some(host) = parsed.host_str()
         && !host.is_empty()
@@ -557,6 +571,24 @@ mod tests {
             "github:<redacted>"
         );
         assert_eq!(redact_url_for_error("github:localhost"), "github:localhost");
+        // Malformed delimiters: the parser skips extra slashes
+        // after the scheme, so `https:///SECRET` would echo the
+        // segment as a host. Only a literal `scheme://` with a
+        // nonempty raw authority echoes a parsed host.
+        for raw in [
+            "https:///SECRETmarker",
+            "https:////SECRETmarker",
+            "http:///SECRETmarker",
+            "https:/SECRETmarker",
+            "https:SECRETmarker",
+            "github:https:///SECRETmarker",
+        ] {
+            let redacted = redact_url_for_error(raw);
+            assert!(
+                !redacted.to_ascii_lowercase().contains("secretmarker"),
+                "{raw} -> {redacted}"
+            );
+        }
     }
 
     #[test]
