@@ -6958,25 +6958,26 @@ impl Queue {
         // non-blocking with a short bounded retry on WouldBlock (see
         // LOCK_RETRY_ATTEMPTS): a second writer errors out after the
         // bounded wait instead of hanging behind the first.
-        let lock_path = format!("{path}.lock");
         // The lock file holds the flock only: created `0600`,
         // opened without truncation.
-        let lock_file = crate::atomic::open_lock_file(Path::new(&lock_path))
-            .map_err(|e| QueueError(format!("cannot open queue lock file {lock_path}: {e}")))?;
-        crate::atomic::try_lock_exclusive_with_retry(
-            &lock_file,
+        crate::atomic::writer_lock(
+            Path::new(path),
+            ".lock",
             LOCK_RETRY_ATTEMPTS,
             LOCK_RETRY_DELAY,
             false,
             on_would_block,
             sleep,
         )
-        .map_err(|e| {
-            QueueError(format!(
-                "cannot lock queue file {path} (another writer holds it?): {e}"
-            ))
-        })?;
-        Ok(lock_file)
+        .map_err(|e| match e {
+            crate::atomic::WriterLockError::Open { lock_path, source } => QueueError(format!(
+                "cannot open queue lock file {}: {source}",
+                lock_path.display()
+            )),
+            crate::atomic::WriterLockError::Lock { source, .. } => QueueError(format!(
+                "cannot lock queue file {path} (another writer holds it?): {source}"
+            )),
+        })
     }
 
     /// Construct and load the store at `path` under a writer lock
