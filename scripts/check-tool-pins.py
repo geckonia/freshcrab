@@ -49,21 +49,21 @@ def npm_latest(package):
     return data["dist-tags"]["latest"]
 
 
-def caddy_alpine_latest():
-    # Docker Hub tags for library/caddy: the newest plain
-    # X.Y.Z-alpine release tag (builder/rolling tags excluded).
-    # The alpine tag count exceeds one page, so follow `next`
-    # (bounded, same host) instead of trusting page one to hold
-    # the newest release.
+def docker_hub_tag_latest(image, suffix):
+    # Docker Hub tags for an image: the newest plain
+    # X.Y.Z<suffix> release tag (builder/rolling tags excluded).
+    # Tag counts exceed one page, so follow `next` (bounded,
+    # same host) instead of trusting page one to hold the
+    # newest release.
     url = (
-        "https://hub.docker.com/v2/repositories/library/caddy/tags"
-        "?page_size=100&name=alpine"
+        f"https://hub.docker.com/v2/repositories/{image}/tags"
+        f"?page_size=100&name={suffix.lstrip('-')}"
     )
     versions = []
     for _ in range(10):
         data = fetch_json(url)
         for tag in data.get("results", []):
-            match = re.fullmatch(r"(\d+\.\d+\.\d+)-alpine", tag.get("name", ""))
+            match = re.fullmatch(rf"(\d+\.\d+\.\d+){re.escape(suffix)}", tag.get("name", ""))
             if match:
                 versions.append(match.group(1))
         url = data.get("next")
@@ -72,9 +72,9 @@ def caddy_alpine_latest():
         if not url.startswith("https://hub.docker.com/"):
             raise ValueError(f"unexpected Docker Hub next page: {url!r}")
     else:
-        raise ValueError("caddy tag pagination did not terminate")
+        raise ValueError(f"{image} tag pagination did not terminate")
     if not versions:
-        raise ValueError("no X.Y.Z-alpine caddy tag in Docker Hub response")
+        raise ValueError(f"no X.Y.Z{suffix} {image} tag in Docker Hub response")
     return max(versions, key=version_key)
 
 
@@ -214,7 +214,7 @@ def main(argv=None):
         (
             "CADDY_VERSION",
             "caddy compose image (Docker Hub)",
-            caddy_alpine_latest,
+            lambda: docker_hub_tag_latest("library/caddy", "-alpine"),
             lambda v: v.removesuffix("-alpine"),
             lambda v: f"{v}-alpine",
         ),
