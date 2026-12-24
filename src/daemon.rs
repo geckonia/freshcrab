@@ -5202,7 +5202,19 @@ mod tests {
         drop(queue);
         let mut queue = Queue::open(path).unwrap();
         crate::pipeline::tests::muse_collect(&mut queue, &live, &mut Some(&mut observer));
-        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        if throttle {
+            // The throttled budget denies the fresh grader even
+            // at a zero estimate: the leg stays NOT-PROVEN and
+            // no filing records until the budget recovers.
+            let foo = queue.find("foo").unwrap();
+            assert!(
+                foo.pending_filing.is_none(),
+                "throttled collect filed: {foo:?}"
+            );
+            assert_eq!(foo.status, "escalated");
+        } else {
+            assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        }
         let _ = std::fs::remove_dir_all(workdir);
     }
 

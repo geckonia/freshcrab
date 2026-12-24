@@ -2111,19 +2111,20 @@ impl Observer {
         Ok(tokens.cost_micros_with_carry(&price, carry))
     }
 
-    /// Check whether an action unit estimated at `estimate` tokens
-    /// (at `model`'s price, for `client`) may start, and reserve
-    /// the budget to finish or roll it back when it may. The
-    /// month's cap is checked first (exhaustion finishes the
-    /// daemon), then the day's allowance (throttle until tomorrow).
-    /// A degraded observer — a ledger that could not be saved —
-    /// refuses every check.
-    pub fn check(
+    /// Budget eligibility for an estimate at `model`'s price:
+    /// the refusal decision when the estimate may not start, or
+    /// `None` with the estimate's cost when it may. A degraded
+    /// observer refuses, the month caps are checked before the
+    /// day allowances, and already-over-cap spend refuses even
+    /// a zero estimate — the zero price waives the reservation
+    /// and the model price, never the eligibility. The one
+    /// eligibility rule `check` and the zero-estimate grader
+    /// check share, so the two cannot drift.
+    fn budget_eligibility(
         &mut self,
-        client: BudgetClient,
         model: &str,
         estimate: TokenUsage,
-    ) -> Result<BudgetDecision, BudgetError> {
+    ) -> Result<(Option<BudgetDecision>, u64), BudgetError> {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
@@ -2145,22 +2146,28 @@ impl Observer {
         if let Some(cap) = self.settings.token_cap
             && month_tokens > cap
         {
-            return Ok(BudgetDecision::BudgetExhausted {
-                reason: format!(
-                    "month token budget spent: {month_tokens} of {cap} tokens accounted for (overshoot {} tokens)",
-                    month_tokens - cap
-                ),
-            });
+            return Ok((
+                Some(BudgetDecision::BudgetExhausted {
+                    reason: format!(
+                        "month token budget spent: {month_tokens} of {cap} tokens accounted for (overshoot {} tokens)",
+                        month_tokens - cap
+                    ),
+                }),
+                estimate_micros,
+            ));
         }
         if let Some(cap) = self.settings.money_cap_micros
             && month_micros > cap
         {
-            return Ok(BudgetDecision::BudgetExhausted {
-                reason: format!(
-                    "month money budget spent: {month_micros} of {cap} micro-dollars accounted for (overshoot {} micro-dollars)",
-                    month_micros - cap
-                ),
-            });
+            return Ok((
+                Some(BudgetDecision::BudgetExhausted {
+                    reason: format!(
+                        "month money budget spent: {month_micros} of {cap} micro-dollars accounted for (overshoot {} micro-dollars)",
+                        month_micros - cap
+                    ),
+                }),
+                estimate_micros,
+            ));
         }
         let (today_tokens, today_micros) = self.spent_today_at(today);
         let (day_tokens, day_micros) = projected_spend(
@@ -2172,20 +2179,46 @@ impl Observer {
         if let Some(allowance) = self.daily_allowance_tokens_at(today)
             && day_tokens > allowance
         {
-            return Ok(BudgetDecision::Throttled {
-                reason: format!(
-                    "day token allowance spent: {day_tokens} of {allowance} tokens accounted for today"
-                ),
-            });
+            return Ok((
+                Some(BudgetDecision::Throttled {
+                    reason: format!(
+                        "day token allowance spent: {day_tokens} of {allowance} tokens accounted for today"
+                    ),
+                }),
+                estimate_micros,
+            ));
         }
         if let Some(allowance) = self.daily_allowance_micros_at(today)
             && day_micros > allowance
         {
-            return Ok(BudgetDecision::Throttled {
-                reason: format!(
-                    "day money allowance spent: {day_micros} of {allowance} micro-dollars accounted for today"
-                ),
-            });
+            return Ok((
+                Some(BudgetDecision::Throttled {
+                    reason: format!(
+                        "day money allowance spent: {day_micros} of {allowance} micro-dollars accounted for today"
+                    ),
+                }),
+                estimate_micros,
+            ));
+        }
+        Ok((None, estimate_micros))
+    }
+
+    /// Check whether an action unit estimated at `estimate` tokens
+    /// (at `model`'s price, for `client`) may start, and reserve
+    /// the budget to finish or roll it back when it may. The
+    /// month's cap is checked first (exhaustion finishes the
+    /// daemon), then the day's allowance (throttle until tomorrow).
+    /// A degraded observer — a ledger that could not be saved —
+    /// refuses every check.
+    pub fn check(
+        &mut self,
+        client: BudgetClient,
+        model: &str,
+        estimate: TokenUsage,
+    ) -> Result<BudgetDecision, BudgetError> {
+        let (refusal, estimate_micros) = self.budget_eligibility(model, estimate)?;
+        if let Some(refusal) = refusal {
+            return Ok(refusal);
         }
         let reservation = Reservation {
             id: self.next_reservation,
@@ -2671,12 +2704,17 @@ impl Observer {
     /// reconciled before settlement) and releases on a
     /// definite pre-launch failure or an unused decision
     /// (cached verdict reuse is free). A zero estimate meters
-    /// nothing, so it reserves nothing and blocks nothing:
-    /// `None`, and the grade proceeds unreserved.
+    /// nothing and needs no grader price, so it reserves
+    /// nothing — but a fresh grade still needs budget
+    /// eligibility: a degraded ledger, already-over-cap month
+    /// spend, or a spent day allowance refuses it exactly like
+    /// a nonzero estimate. Eligible, it returns `None` and the
+    /// grade proceeds unreserved.
     pub fn check_grader(&mut self, model: &str) -> Result<Option<BudgetDecision>, BudgetError> {
         let estimate = self.action_unit_estimate();
         if estimate.input == 0 && estimate.output == 0 {
-            return Ok(None);
+            let (refusal, _) = self.budget_eligibility(model, estimate)?;
+            return Ok(refusal);
         }
         self.check(BudgetClient::Obs, model, estimate).map(Some)
     }
@@ -3873,6 +3911,105 @@ mod tests {
             .unwrap();
         let decision = observer.check_action_unit().unwrap();
         assert!(matches!(decision, BudgetDecision::BudgetExhausted { .. }));
+    }
+
+    #[test]
+    fn check_grader_zero_estimate_refuses_a_degraded_ledger() {
+        // A zero estimate reserves and records nothing, but a
+        // fresh grader still needs budget eligibility: a ledger
+        // that cannot account spend refuses the grade instead of
+        // letting it run unmetered.
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        observer.degraded = Some(BudgetError("ledger unavailable".to_string()));
+        assert!(observer.check_grader("unpriced-grader").is_err());
+        assert_eq!(observer.reserved(), (0, 0));
+    }
+
+    #[test]
+    fn check_grader_zero_estimate_refuses_over_cap_spend() {
+        // Already-over-cap month spend refuses a zero-estimate
+        // fresh grader, token cap and money cap alike: the zero
+        // price waives the reservation, not the eligibility.
+        let dry = DryRun::new(false);
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(100, 1_000_000_000));
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 200,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer.check_grader("unpriced-grader").unwrap();
+        assert!(
+            matches!(decision, Some(BudgetDecision::BudgetExhausted { .. })),
+            "zero estimate over the token cap: {decision:?}"
+        );
+        assert_eq!(observer.reserved(), (0, 0));
+
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(u64::MAX / 2, 100));
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 200,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer.check_grader("unpriced-grader").unwrap();
+        assert!(
+            matches!(decision, Some(BudgetDecision::BudgetExhausted { .. })),
+            "zero estimate over the money cap: {decision:?}"
+        );
+        assert_eq!(observer.reserved(), (0, 0));
+    }
+
+    #[test]
+    fn check_grader_zero_estimate_throttles_over_the_day_allowance() {
+        // Day allowance spent past its bound throttles a
+        // zero-estimate fresh grader like any other check.
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let allowance = observer.daily_allowance_tokens().unwrap();
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: allowance + 1,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer.check_grader("unpriced-grader").unwrap();
+        assert!(
+            matches!(decision, Some(BudgetDecision::Throttled { .. })),
+            "zero estimate over the day allowance: {decision:?}"
+        );
+        assert_eq!(observer.reserved(), (0, 0));
+    }
+
+    #[test]
+    fn check_grader_zero_estimate_needs_no_price_and_holds_nothing() {
+        // Eligible zero estimate: no grader price is required,
+        // no reservation is held, and no spend is recorded.
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let decision = observer.check_grader("unpriced-grader").unwrap();
+        assert!(decision.is_none(), "eligible zero estimate: {decision:?}");
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today(), (0, 0));
     }
 
     #[test]

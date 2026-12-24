@@ -2006,7 +2006,12 @@ pub fn pool_route(input: &PoolGateInput) -> PoolRoute {
 /// route trusts no stamp the store does not hold, and the same gate
 /// stamp never yields proof for another base — each base binds
 /// under its own key. False when the entry carries no gate stamp
-/// (no proof for the tree at all). A stamp without the build or the
+/// (no proof for the tree at all), and false — binding nothing,
+/// replacing nothing — when the stamp's provenance is
+/// inconsistent: a deferred-grading stamp carries no adversarial
+/// digest, so its evidence was never judged, and an unjudged
+/// completion must not downgrade a pool stamp a graded run bound
+/// for the same tree and base. A stamp without the build or the
 /// review binds `false` for that half, so the route reads NotReady.
 /// Re-binding replaces the verdicts for the key; a red run drops
 /// the gate stamp, so a later tree binds under a new key and the
@@ -2021,6 +2026,9 @@ pub fn record_pool_stamp_from_gate(
     let Some(stamp) = entry.gate_stamp.as_ref() else {
         return false;
     };
+    if !stamp.provenance_consistent() {
+        return false;
+    }
     let build_green = stamp
         .build
         .as_ref()
@@ -2031,10 +2039,11 @@ pub fn record_pool_stamp_from_gate(
         .is_some_and(|review| review.verdict == "PASS" && review.provenance.is_known());
     // The pool bind reads the one shared derivation the
     // submitter's stored leg reads (`GateStamp::derived_provenance`):
-    // an inconsistent stamp, a missing or unattributed build or
-    // review sub-record, or an unattributed RPM sub-record binds
-    // unknown here too, so the pool gate never routes on evidence
-    // the filing leg refuses.
+    // a missing or unattributed build or review sub-record, or
+    // an unattributed RPM sub-record, binds unknown here too,
+    // so the pool gate never routes on evidence the filing leg
+    // refuses. An inconsistent stamp never reaches the bind:
+    // it returns above, binding and replacing nothing.
     let provenance = stamp.derived_provenance();
     let key = pool_stamp_key(&stamp.tree, base);
     queue
@@ -3434,13 +3443,16 @@ mod tests {
     }
 
     #[test]
-    fn pool_stamp_from_inconsistent_stamp_binds_unknown() {
+    fn pool_stamp_from_inconsistent_stamp_never_binds_or_replaces() {
         let mut queue = test_queue();
         let dry = DryRun::new(false);
         let mut entry = stamped_entry();
         // Claim proven over attested checks, with proven
         // sub-records: the stored leg proves nothing, and the
-        // pool derivation must bind unknown, never proven.
+        // pool bind must refuse outright — the deferred-grading
+        // shape (no adversarial digest) is the same class: an
+        // unjudged completion binds nothing and replaces
+        // nothing.
         entry.gate_stamp.as_mut().unwrap().provenance = EvidenceProvenance::Proven;
         let tree = stamp_tree(&entry);
         assert!(entry.record_gate_build_stamped("obs", EvidenceProvenance::Proven));
@@ -3449,12 +3461,27 @@ mod tests {
             &"e".repeat(64),
             EvidenceProvenance::Proven
         ));
-        assert!(record_pool_stamp_from_gate(
+        assert!(!record_pool_stamp_from_gate(
+            &mut queue, &entry, "slfo-1.2", &dry
+        ));
+        assert!(pool_gate_input(&queue, &entry, "slfo-1.2", false).is_none());
+        // A pool stamp a graded run bound for the same tree and
+        // base stands untouched by the inconsistent bind.
+        queue
+            .record_pool_stamp(
+                &pool_stamp_key(&tree, "slfo-1.2"),
+                true,
+                true,
+                EvidenceProvenance::Proven,
+                &dry,
+            )
+            .expect("pool stamp records");
+        assert!(!record_pool_stamp_from_gate(
             &mut queue, &entry, "slfo-1.2", &dry
         ));
         let input = pool_gate_input(&queue, &entry, "slfo-1.2", false).expect("bound stamp");
-        assert_eq!(input.provenance, EvidenceProvenance::Unknown);
-        assert!(matches!(pool_route(&input), PoolRoute::NotReady { .. }));
+        assert_eq!(input.provenance, EvidenceProvenance::Proven);
+        assert_eq!(pool_route(&input), PoolRoute::Open);
     }
 
     #[test]
