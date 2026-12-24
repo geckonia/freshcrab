@@ -3760,7 +3760,7 @@ impl<'a> ReviewQueue<'a> {
                 // promotion save is best-effort: the delivery
                 // already landed, so a failed save only risks
                 // one duplicate, never a loss.
-                if self.promote_delivered_notifications()
+                if self.promote_delivered_notifications(dry_run)
                     && let Err(e) = self.save(dry_run)
                 {
                     eprintln!(
@@ -3781,7 +3781,7 @@ impl<'a> ReviewQueue<'a> {
     /// behind it (the store also carries the updater entries, whose
     /// escalations the view never sees). Returns true when any
     /// marker moved. See `Queue::promote_delivered_notifications`.
-    pub fn promote_delivered_notifications(&mut self) -> bool {
+    pub fn promote_delivered_notifications(&mut self, dry_run: &DryRun) -> bool {
         // The notifier is Arc-shared, so cloning it is cheap
         // and the clone reads the live sent set. An owned
         // handle is required here: `self.notifier()` borrows
@@ -3811,7 +3811,7 @@ impl<'a> ReviewQueue<'a> {
                 }
             }
         }
-        if self.store.promote_delivered_notifications() {
+        if self.store.promote_delivered_notifications(dry_run) {
             promoted = true;
         }
         promoted
@@ -11928,7 +11928,7 @@ pub fn notify_expired_cooldowns(
         // notification (requeued after a restart) must persist
         // the delivery marker, or the next run re-sends it.
         queue.notifier().flush(dry_run);
-        if queue.promote_delivered_notifications()
+        if queue.promote_delivered_notifications(dry_run)
             && let Err(e) = queue.save(dry_run)
         {
             eprintln!(
@@ -11987,7 +11987,7 @@ pub fn notify_hotfix_arrivals(
         // notification (requeued after a restart) must persist
         // the delivery marker, or the next run re-sends it.
         queue.notifier().flush(dry_run);
-        if queue.promote_delivered_notifications()
+        if queue.promote_delivered_notifications(dry_run)
             && let Err(e) = queue.save(dry_run)
         {
             eprintln!(
@@ -21683,7 +21683,7 @@ mod tests {
         let pending = store.pending();
         assert_eq!(pending[0].package, "foo");
         assert_eq!(pending[1].package, "bar");
-        store.set_scan_cursor(Some("foo".to_string()));
+        store.set_scan_cursor(Some("foo".to_string()), &live);
         let config = Config::default();
         let rotated = store.pending_prioritized_rotated(&config, 0, usize::MAX);
         assert_eq!(rotated[0].package, "foo");
@@ -55848,7 +55848,7 @@ mod tests {
         // The expiry was delivered: flush and promote, so the
         // marker the rebind carries is the delivered one.
         q.notifier().flush(&live());
-        assert!(q.promote_delivered_notifications());
+        assert!(q.promote_delivered_notifications(&live()));
         // A human decision is on the record too: the rebind drops
         // it with the record — only the cooldown (and its notified
         // marker) carries across.

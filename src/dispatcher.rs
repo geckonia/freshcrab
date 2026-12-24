@@ -712,7 +712,7 @@ fn stamp_and_route_handoff(
     let outage_evidence = outage_evidence && handoff.step != OCR_REVIEW_STEP;
     if outage_evidence && handoff.kind == HandoffKind::Llm {
         outage_packages.insert(package.to_string());
-        queue.note_llm_outage_package(package);
+        queue.note_llm_outage_package(package, dry_run);
     }
     route_handoff(
         queue,
@@ -2273,7 +2273,7 @@ impl<'a> Dispatcher<'a> {
             let prev_cursor = queue.scan_cursor().map(str::to_string);
             if !dispatch_gap && !behind_routine_gap && is_routine_phase(&priority_overrides, entry)
             {
-                queue.set_scan_cursor(Some(entry.package.clone()));
+                queue.set_scan_cursor(Some(entry.package.clone()), self.dry_run);
             }
             // Fix-work entries: a Hotfix entry is
             // LLM work, not a version bump — the deterministic
@@ -2633,7 +2633,7 @@ impl<'a> Dispatcher<'a> {
                         entry.package,
                         strip_newlines(&e.to_string())
                     );
-                    queue.set_scan_cursor(prev_cursor.clone());
+                    queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
                         "OBS {} ({}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
@@ -2890,7 +2890,7 @@ impl<'a> Dispatcher<'a> {
                         strip_newlines(&entry.package),
                         strip_newlines(&e.to_string())
                     );
-                    queue.set_scan_cursor(prev_cursor.clone());
+                    queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
                         "OBS {} ({}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
@@ -3037,7 +3037,7 @@ impl<'a> Dispatcher<'a> {
                     Ok(BudgetDecision::Proceed(res)) => reservation = Some(res),
                     Ok(BudgetDecision::Throttled { reason }) => {
                         eprintln!("budget throttled: {reason}; stopping dispatch");
-                        queue.set_scan_cursor(prev_cursor.clone());
+                        queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                         budget_stopped = true;
                         // The aborted fresh entry recorded no
                         // outcome: close the Routine prefix
@@ -3051,7 +3051,7 @@ impl<'a> Dispatcher<'a> {
                     }
                     Ok(BudgetDecision::BudgetExhausted { reason }) => {
                         eprintln!("budget exhausted: {reason}; stopping dispatch");
-                        queue.set_scan_cursor(prev_cursor.clone());
+                        queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                         budget_stopped = true;
                         // The aborted fresh entry recorded no
                         // outcome: close the Routine prefix
@@ -3064,7 +3064,7 @@ impl<'a> Dispatcher<'a> {
                         continue;
                     }
                     Err(e) => {
-                        queue.set_scan_cursor(prev_cursor.clone());
+                        queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                         self.flush_on_abort(queue);
                         return Err(QueueError(format!(
                             "budget check failed ({e}); stopping dispatch"
@@ -3298,7 +3298,7 @@ impl<'a> Dispatcher<'a> {
                 ) {
                     release_reservation(&mut observer, reservation);
                     let _ = queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run);
-                    queue.set_scan_cursor(prev_cursor.clone());
+                    queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
                         "cannot record the dispatch intent for {} ({e}); stopping dispatch — no spawn without a durable intent",
@@ -3309,7 +3309,7 @@ impl<'a> Dispatcher<'a> {
                     queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, &run_id);
                     let _ = queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run);
                     release_reservation(&mut observer, reservation);
-                    queue.set_scan_cursor(prev_cursor.clone());
+                    queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
                         "cannot persist the dispatch intent for {} ({e}); stopping dispatch — no spawn without a durable intent",
@@ -3442,17 +3442,17 @@ impl<'a> Dispatcher<'a> {
                     match &outcome {
                         WorkerOutcome::Started { .. } | WorkerOutcome::Planned { .. } => {}
                         WorkerOutcome::Skipped { .. } => {
-                            queue.record_inline(&entry, dispatched_at, Run::Cancelled)
+                            queue.record_inline(&entry, dispatched_at, Run::Cancelled, self.dry_run)
                         }
                         WorkerOutcome::ReadyToFile { .. } => {
-                            queue.record_inline(&entry, dispatched_at, Run::Pending)
+                            queue.record_inline(&entry, dispatched_at, Run::Pending, self.dry_run)
                         }
                         WorkerOutcome::AuthRejected { .. }
                         | WorkerOutcome::Stuck { .. }
                         | WorkerOutcome::Escalated { .. }
                         | WorkerOutcome::NoDevelProject
                         | WorkerOutcome::NotMaintained { .. } => {
-                            queue.record_inline(&entry, dispatched_at, Run::Failed)
+                            queue.record_inline(&entry, dispatched_at, Run::Failed, self.dry_run)
                         }
                     }
                 }
@@ -3786,7 +3786,7 @@ impl<'a> Dispatcher<'a> {
                         // the shared cleanup below releases the
                         // reservation and the lock.
                         restore_dispatch_intent = false;
-                        queue.set_scan_cursor(prev_cursor.clone());
+                        queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                         self.flush_on_abort(queue);
                         return Err(QueueError(match forge {
                             AuthForge::Obs => format!(
@@ -4021,7 +4021,7 @@ impl<'a> Dispatcher<'a> {
             && !dispatch_gap
             && let Some(last) = last_evaluated
         {
-            queue.set_scan_cursor(Some(last));
+            queue.set_scan_cursor(Some(last), self.dry_run);
         }
         report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
         // Decision ledger: one record per
@@ -5700,8 +5700,8 @@ pub(crate) mod tests {
         queue.save(&live).unwrap();
         drop(queue);
 
-        let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
+        let mut queue = Queue::open_for_mode(&path, &dry).unwrap();
         let gateway = gateway_for_foo("1.9", false);
         let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
@@ -5750,8 +5750,8 @@ pub(crate) mod tests {
         queue.save(&live).unwrap();
         drop(queue);
 
-        let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
+        let mut queue = Queue::open_for_mode(&path, &dry).unwrap();
         let gateway = gateway_for_foo("1.9", false);
         let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);

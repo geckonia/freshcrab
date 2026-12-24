@@ -47,6 +47,7 @@
 //! still burned a request.
 
 use crate::http::HttpError;
+#[cfg(test)]
 use fs2::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};

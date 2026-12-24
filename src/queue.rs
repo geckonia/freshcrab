@@ -6264,7 +6264,7 @@ fn persist_delivered_markers(
     queue: &mut Queue,
 ) {
     for attempt in 1..=HEARTBEAT_SAVE_ATTEMPTS {
-        if !queue.promote_delivered_notifications() {
+        if !queue.promote_delivered_notifications(dry_run) {
             return;
         }
         match queue.save_if_unmodified(dry_run) {
@@ -8838,7 +8838,7 @@ impl Queue {
         // its delivered marker here, so this save writes the
         // delivered state instead of re-saving the pending one.
         // A promotion that finds nothing delivered changes nothing.
-        self.promote_delivered_notifications();
+        self.promote_delivered_notifications(dry_run);
         // Merge first: a change a lock-bypassing writer landed on
         // disk since this store was loaded would otherwise be
         // overwritten by the blind rename below (see
@@ -9008,7 +9008,7 @@ impl Queue {
         // Persist deliveries from earlier flushes first (see
         // `save`): the guarded save writes the delivered
         // markers, not the pending ones.
-        self.promote_delivered_notifications();
+        self.promote_delivered_notifications(dry_run);
         let comparisons = crate::filing_diff::cache_update(
             &mut self.entries,
             self.loaded_entries.values(),
@@ -9106,7 +9106,14 @@ impl Queue {
     /// the moved markers reach the file promptly; a crash between
     /// the flush and that save re-sends once (the pending marker
     /// is still in the file), never loses the notification.
-    pub fn promote_delivered_notifications(&mut self) -> bool {
+    pub fn promote_delivered_notifications(&mut self, dry_run: &DryRun) -> bool {
+        // Namespace gate only, no would-do recording: promotion
+        // runs unconditionally inside every save, and a dry
+        // preview delivered nothing (`was_told` excludes dry
+        // notes), so a mismatch simply promotes nothing.
+        if !self.namespace_matches(dry_run) {
+            return false;
+        }
         let mut promoted = false;
         for entry in self.entries.iter_mut() {
             let Some(marker) = entry.escalation_pending.clone() else {
@@ -9156,7 +9163,7 @@ impl Queue {
     /// notifier records nothing, so the markers stay durable. The
     /// notifier dedups against sent, pending, and retries, so a
     /// requeue never double-records an event already queued.
-    pub fn requeue_pending_notifications(&mut self) {
+    pub(crate) fn requeue_pending_notifications(&mut self) {
         for entry in &self.entries {
             let Some(marker) = &entry.escalation_pending else {
                 continue;
@@ -9185,7 +9192,7 @@ impl Queue {
     /// delivery already landed, so the worst case is one duplicate
     /// send on the next run.
     pub(crate) fn save_promoted_markers(&mut self, dry_run: &DryRun) {
-        if self.promote_delivered_notifications()
+        if self.promote_delivered_notifications(dry_run)
             && let Err(e) = self.save(dry_run)
         {
             eprintln!(
@@ -11239,7 +11246,17 @@ impl Queue {
 
     /// Record where a scan stopped: the next scan resumes after
     /// this package. Persisted by the next queue save.
-    pub fn set_scan_cursor(&mut self, package: Option<String>) {
+    pub fn set_scan_cursor(&mut self, package: Option<String>, dry_run: &DryRun) {
+        // Namespace gate only, no would-do recording: the
+        // dispatcher sets the cursor per routine entry plus
+        // rollbacks, so a dry preview would emit one identical
+        // plan line per entry and evict real plan lines at the
+        // retention cap. Internal bookkeeping, like
+        // `promote_delivered_notifications`; a mismatch simply
+        // records nothing.
+        if !self.namespace_matches(dry_run) {
+            return;
+        }
         self.scan_cursor = package;
     }
 
@@ -11278,13 +11295,21 @@ impl Queue {
         &mut self,
         at: u64,
         by_forge: std::collections::BTreeMap<String, crate::dispatcher::ForgeDispatchCounts>,
+        dry_run: &DryRun,
     ) -> bool {
+        // Identical-pass dedup first, before the gate records
+        // its would-do: an unchanged pass mutates nothing in
+        // either namespace, so a dry cycle repeating it adds
+        // no plan line. A changed pass still records once.
         if self
             .last_cycle_dispatch
             .as_ref()
             .map(|record| &record.by_forge)
             == Some(&by_forge)
         {
+            return false;
+        }
+        if !self.state_allowed(dry_run, "record last-cycle dispatch") {
             return false;
         }
         // The cap-stopped total is the per-forge sum, so the
@@ -11310,8 +11335,16 @@ impl Queue {
     /// outage is declared is dropped: the detector already tripped,
     /// and noting more packages only grows the set until the
     /// outage clears. In-memory only; the next queue save persists it.
-    pub fn note_llm_outage_package(&mut self, package: &str) {
-        if self.llm_backend_outage.is_some() {
+    pub fn note_llm_outage_package(&mut self, package: &str, dry_run: &DryRun) {
+        // No-op notes first, before the gate records its
+        // would-do: a package already in the set, or a note
+        // while an outage is declared, mutates nothing, so
+        // repeating it adds no plan line. A newly noted
+        // package still records once, per distinct package.
+        if self.llm_backend_outage.is_some() || self.llm_outage_packages.contains(package) {
+            return;
+        }
+        if !self.state_allowed(dry_run, &format!("note LLM outage package {package}")) {
             return;
         }
         self.llm_outage_packages.insert(package.to_string());
@@ -11345,6 +11378,11 @@ impl Queue {
     /// detection starts from fresh evidence. In dry-run, records
     /// the would-do and mutates the shadow preview.
     pub fn clear_llm_outage(&mut self, dry_run: &DryRun) {
+        // A clear with nothing declared and nothing noted
+        // mutates nothing: no plan line for the no-op.
+        if self.llm_backend_outage.is_none() && self.llm_outage_packages.is_empty() {
+            return;
+        }
         if !self.state_allowed(dry_run, "clear LLM backend outage") {
             return;
         }
@@ -11490,7 +11528,7 @@ impl Queue {
     /// The fix-work routing marks the record it found,
     /// so the (instance, reference) match lives once for both read
     /// and mark callers.
-    pub fn find_review_mut(
+    pub(crate) fn find_review_mut(
         &mut self,
         instance: &str,
         reference: &str,
@@ -11543,9 +11581,17 @@ impl Queue {
     /// caller may move or rekey records, and prepared indexes
     /// rebuild on their next refresh instead of trusting
     /// positions from before the handout.
-    pub fn reviews_mut(&mut self) -> &mut Vec<ReviewRecord> {
+    pub(crate) fn reviews_mut(&mut self) -> &mut Vec<ReviewRecord> {
         self.bump_reviews_shape();
         &mut self.reviews
+    }
+
+    /// Test-only handout of the review records for suites
+    /// outside the crate: production edits go through the
+    /// review queue view, never this raw view.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reviews_mut_for_test(&mut self) -> &mut Vec<ReviewRecord> {
+        self.reviews_mut()
     }
 
     /// Record that an SR was filed for `package`: set the SR id and
@@ -11979,7 +12025,11 @@ impl Queue {
         entry: &QueueEntry,
         at: u64,
         state: crate::outcomes::Run,
+        dry_run: &DryRun,
     ) {
+        if !self.namespace_matches(dry_run) {
+            return;
+        }
         let Some(lock) = self
             .entries
             .iter_mut()
@@ -12277,7 +12327,11 @@ impl Queue {
         &mut self,
         original: &QueueEntry,
         sample: crate::obs_build::Observation,
+        dry_run: &DryRun,
     ) {
+        if !self.namespace_matches(dry_run) {
+            return;
+        }
         if let Some(entry) = self.obs_entry_mut(original) {
             entry.obs_build = Some(sample);
         }
@@ -15882,22 +15936,6 @@ impl Queue {
         Ok(())
     }
 
-    /// Clear every dispatch-intent orphan on the entry, in
-    /// memory only: only a caller that resolved every run (or
-    /// recorded the sole intent and failed its pre-spawn
-    /// persist, so no spawn happened) may clear them all.
-    /// Silent when there is no such entry, like
-    /// `clear_action_intent_for`.
-    pub fn clear_dispatch_intent_for(&mut self, package: &str, instance: &str) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
-        {
-            entry.clear_all_dispatch_intents();
-        }
-    }
-
     /// Clear the orphan record for exactly `run_id`, in memory
     /// only: that run's resolution is confirmed, distinct runs
     /// stand. Silent when there is no such entry. Record-only:
@@ -15908,7 +15946,12 @@ impl Queue {
     /// registered either. The reclaim clear, which confirms
     /// resolution itself, goes through
     /// `clear_resolved_dispatch_intent_run_for`.
-    pub fn clear_dispatch_intent_run_for(&mut self, package: &str, instance: &str, run_id: &str) {
+    pub(crate) fn clear_dispatch_intent_run_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+    ) {
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -16005,7 +16048,7 @@ impl Queue {
     /// only (the caller saves): a wrong-run spawn whose stop
     /// failed, named by its actual identity beside any intent
     /// already standing.
-    pub fn add_dispatch_intent_for(
+    pub(crate) fn add_dispatch_intent_for(
         &mut self,
         package: &str,
         instance: &str,
@@ -16025,10 +16068,9 @@ impl Queue {
     /// was unconfirmed: the durable intent is the orphan
     /// record, and a later save must not persist the clear
     /// without the outcome that justified it. In memory only,
-    /// silent when there is no such entry, like
-    /// `clear_dispatch_intent_for`. A distinct standing intent
+    /// silent when there is no such entry. A distinct standing intent
     /// is never overwritten — the restored run rides beside it.
-    pub fn restore_dispatch_intent_for(
+    pub(crate) fn restore_dispatch_intent_for(
         &mut self,
         package: &str,
         instance: &str,
@@ -17193,7 +17235,15 @@ impl Queue {
 
     /// Record the last cleanup run time (unix seconds). The store
     /// persists it on the next save (the shadow store in dry-run).
-    pub fn set_cleanup_last_run(&mut self, now: Option<u64>) {
+    pub fn set_cleanup_last_run(&mut self, now: Option<u64>, dry_run: &DryRun) {
+        // The standing value (a rollback restoring the timer
+        // it already holds) mutates nothing: no plan line.
+        if self.cleanup_last_run_unix == now {
+            return;
+        }
+        if !self.state_allowed(dry_run, "record cleanup last run") {
+            return;
+        }
         self.cleanup_last_run_unix = now;
     }
 
@@ -17223,7 +17273,15 @@ impl Queue {
     /// count and a deadline cannot carry a zero count. The
     /// store persists it on the next save (the shadow store
     /// in dry-run).
-    pub fn set_cleanup_backoff(&mut self, backoff: CleanupBackoff) {
+    pub fn set_cleanup_backoff(&mut self, backoff: CleanupBackoff, dry_run: &DryRun) {
+        // The standing value (a rollback restoring the backoff
+        // it already holds) mutates nothing: no plan line.
+        if self.cleanup_backoff == backoff {
+            return;
+        }
+        if !self.state_allowed(dry_run, "record cleanup backoff") {
+            return;
+        }
         self.cleanup_backoff = backoff;
     }
 
@@ -17249,7 +17307,23 @@ impl Queue {
         key: String,
         now: u64,
         reason: String,
+        dry_run: &DryRun,
     ) -> Option<HygieneFirstSeen> {
+        // The standing record re-set verbatim mutates nothing:
+        // report it as replaced (rollback bookkeeping keeps
+        // it) and add no plan line. A new or changed record
+        // still records once, per key.
+        if let Some(standing) = self.cleanup_hygiene_first_seen.get(&key)
+            && standing.first_seen == now
+            && standing.notified_reason == reason
+        {
+            return Some(standing.clone());
+        }
+        if !self.state_allowed(dry_run, &format!("record hygiene first-seen for {key}")) {
+            // Gated: report the standing record as replaced so
+            // rollback bookkeeping keeps it, mutate nothing.
+            return self.cleanup_hygiene_first_seen.get(&key).cloned();
+        }
         self.cleanup_hygiene_first_seen.insert(
             key,
             HygieneFirstSeen {
@@ -17261,7 +17335,15 @@ impl Queue {
 
     /// Forget a hygiene entry's first-qualified time: it stopped
     /// qualifying, or it was enforced and is gone.
-    pub fn remove_hygiene_first_seen(&mut self, key: &str) {
+    pub fn remove_hygiene_first_seen(&mut self, key: &str, dry_run: &DryRun) {
+        // An absent key mutates nothing: no plan line for the
+        // no-op remove; a present key records once.
+        if !self.cleanup_hygiene_first_seen.contains_key(key) {
+            return;
+        }
+        if !self.state_allowed(dry_run, &format!("clear hygiene first-seen for {key}")) {
+            return;
+        }
         self.cleanup_hygiene_first_seen.remove(key);
     }
 
@@ -19265,7 +19347,7 @@ mod tests {
                 .map(|i| i.run_id.as_str()),
             Some("run-b")
         );
-        q.clear_dispatch_intent_for("foo", "");
+        q.clear_dispatch_intent_run_for("foo", "", "run-b");
         assert!(!q.find("foo").unwrap().has_dispatch_intent());
         // A standing spawn refuses a fresh intent.
         q.record_spawn_for(
@@ -20092,7 +20174,7 @@ mod tests {
             "retire cleared an unresolved intent"
         );
         assert!(q.find("foo").unwrap().has_dispatch_intent());
-        q.clear_dispatch_intent_for("foo", "");
+        q.clear_dispatch_intent_run_for("foo", "", "run-a");
         q.record_spawn_for(
             "foo",
             "",
@@ -22465,6 +22547,239 @@ mod tests {
     }
 
     #[test]
+    fn gated_mutators_refuse_dry_on_live_and_live_on_shadow() {
+        // The persisted mutators gated in #1069: a dry call on
+        // the live store mutates nothing (no in-memory adoption
+        // for a later live save), a live call on the shadow
+        // fork mutates nothing, and matching modes proceed.
+        // Every gated mutator is pinned both directions,
+        // hygiene set/remove and cleanup backoff included, and
+        // so is the namespace-only trio (promote / record_inline
+        // / publish_obs_build): removing any one gate fails here.
+        fn seed_trio(q: &mut Queue) {
+            // One promotable delivered notification, one locked
+            // entry record_inline can record against, one spawned
+            // entry publish_obs_build can publish onto.
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.escalation_pending = Some(crate::notify::EscalationMarker {
+                reason: "blocked reason".to_string(),
+                fingerprint: "blocked:foo".to_string(),
+                options: Vec::new(),
+            });
+            entry.lock = Some(ItemLock::new("worker-1", now_unix()));
+            // record_inline records only on a spawn-less lock,
+            // publish_obs_build only onto a spawned entry: the
+            // publish leg gets its own entry.
+            let mut spawned = QueueEntry::new(
+                "bar",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            spawned.spawn_record = Some(SpawnRecord::new("run1", "cid", "worker", "/tmp/work"));
+            let client = std::sync::Arc::new(
+                crate::http::FakeHttpClient::new().with_post("https://discord.example/hook", ""),
+            );
+            q.entries.push(entry);
+            q.entries.push(spawned);
+            q.set_notifier(Notifier::with_urls(
+                Some("https://discord.example/hook".to_string()),
+                None,
+                client,
+            ));
+            // Delivery the promotion reads: the pending event
+            // flushes (live flush on either namespace: delivery
+            // is the notifier's fact, promotion is the gate's).
+            q.notifier().flush(&live());
+        }
+        fn trio_sample() -> crate::obs_build::Observation {
+            serde_json::from_value(serde_json::json!({
+                "run_id": "run1",
+                "instance": "default",
+                "project": "home:alice:branches:foo",
+                "package": "foo",
+                "revision": "0123456789abcdef0123456789abcdef",
+                "observed_at": 42,
+                "rows": [],
+                "omitted": 0,
+                "incomplete": false,
+                "url": null,
+                "counts": {"pending": 0, "running": 0, "succeeded": 1, "failed": 0, "unknown": 0},
+                "checked_at": 42,
+                "submitted_at": 42
+            }))
+            .unwrap()
+        }
+        fn assert_trio_refused(q: &mut Queue, gate: &DryRun) {
+            assert!(!q.promote_delivered_notifications(gate));
+            assert!(q.entries[0].escalation_pending.is_some());
+            assert!(q.entries[0].escalation_notified.is_none());
+            let original = q.entries[0].clone();
+            q.record_inline(&original, now_unix(), crate::outcomes::Run::Failed, gate);
+            assert!(q.outcomes.runs.is_empty());
+            let spawned = q.entries[1].clone();
+            q.publish_obs_build(&spawned, trio_sample(), gate);
+            assert!(q.entries[1].obs_build.is_none());
+        }
+        fn assert_trio_proceeds(q: &mut Queue, gate: &DryRun) {
+            assert!(q.promote_delivered_notifications(gate));
+            assert!(q.entries[0].escalation_pending.is_none());
+            assert!(q.entries[0].escalation_notified.is_some());
+            let original = q.entries[0].clone();
+            q.record_inline(&original, now_unix(), crate::outcomes::Run::Failed, gate);
+            assert_eq!(q.outcomes.runs.len(), 1);
+            let spawned = q.entries[1].clone();
+            q.publish_obs_build(&spawned, trio_sample(), gate);
+            assert!(q.entries[1].obs_build.is_some());
+        }
+        let backoff = CleanupBackoff::failed(1_700_003_600, std::num::NonZeroU32::new(2).unwrap());
+        let path = tmp_path();
+        let dry = DryRun::new(true);
+        let mut q = Queue::open(&path).unwrap();
+        q.set_scan_cursor(Some("foo".to_string()), &dry);
+        assert_eq!(q.scan_cursor(), None);
+        q.set_cleanup_last_run(Some(42), &dry);
+        assert_eq!(q.cleanup_last_run(), None);
+        q.set_cleanup_backoff(backoff, &dry);
+        assert_eq!(q.cleanup_backoff(), CleanupBackoff::cleared());
+        assert!(!q.record_last_cycle_dispatch(42, std::collections::BTreeMap::new(), &dry));
+        assert!(q.last_cycle_dispatch().is_none());
+        q.note_llm_outage_package("foo", &dry);
+        assert!(q.llm_outage_packages().is_empty());
+        assert_eq!(
+            q.set_hygiene_first_seen("pkg:home:alice/foo".to_string(), 42, "r".to_string(), &dry),
+            None
+        );
+        assert!(q.hygiene_first_seen().is_empty());
+        // Matching live mode proceeds; then dry remove/backoff
+        // against the standing live values refuse.
+        q.set_scan_cursor(Some("foo".to_string()), &live());
+        assert_eq!(q.scan_cursor(), Some("foo"));
+        q.set_cleanup_backoff(backoff, &live());
+        assert_eq!(q.cleanup_backoff(), backoff);
+        q.set_hygiene_first_seen(
+            "pkg:home:alice/foo".to_string(),
+            42,
+            "r".to_string(),
+            &live(),
+        );
+        q.remove_hygiene_first_seen("pkg:home:alice/foo", &dry);
+        assert!(q.hygiene_first_seen().contains_key("pkg:home:alice/foo"));
+        q.set_cleanup_backoff(CleanupBackoff::cleared(), &dry);
+        assert_eq!(q.cleanup_backoff(), backoff);
+        seed_trio(&mut q);
+        assert_trio_refused(&mut q, &dry);
+        assert_trio_proceeds(&mut q, &live());
+        drop(q);
+        let mut shadow = Queue::open_for_mode(&path, &dry).unwrap();
+        shadow.set_scan_cursor(Some("bar".to_string()), &live());
+        assert_eq!(shadow.scan_cursor(), None);
+        shadow.set_cleanup_last_run(Some(42), &live());
+        assert_eq!(shadow.cleanup_last_run(), None);
+        shadow.set_cleanup_backoff(backoff, &live());
+        assert_eq!(shadow.cleanup_backoff(), CleanupBackoff::cleared());
+        assert!(!shadow.record_last_cycle_dispatch(42, std::collections::BTreeMap::new(), &live()));
+        assert!(shadow.last_cycle_dispatch().is_none());
+        shadow.note_llm_outage_package("foo", &live());
+        assert!(shadow.llm_outage_packages().is_empty());
+        assert_eq!(
+            shadow.set_hygiene_first_seen(
+                "pkg:home:alice/foo".to_string(),
+                42,
+                "r".to_string(),
+                &live()
+            ),
+            None
+        );
+        assert!(shadow.hygiene_first_seen().is_empty());
+        // Matching dry mode proceeds on the shadow fork; then
+        // live remove/backoff against the standing shadow
+        // values refuse.
+        shadow.set_scan_cursor(Some("bar".to_string()), &dry);
+        assert_eq!(shadow.scan_cursor(), Some("bar"));
+        shadow.set_cleanup_backoff(backoff, &dry);
+        assert_eq!(shadow.cleanup_backoff(), backoff);
+        shadow.set_hygiene_first_seen("pkg:home:alice/foo".to_string(), 42, "r".to_string(), &dry);
+        shadow.remove_hygiene_first_seen("pkg:home:alice/foo", &live());
+        assert!(
+            shadow
+                .hygiene_first_seen()
+                .contains_key("pkg:home:alice/foo")
+        );
+        shadow.set_cleanup_backoff(CleanupBackoff::cleared(), &live());
+        assert_eq!(shadow.cleanup_backoff(), backoff);
+        seed_trio(&mut shadow);
+        assert_trio_refused(&mut shadow, &live());
+        assert_trio_proceeds(&mut shadow, &dry);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.dry-run"));
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(format!("{path}.dry-run.lock"));
+    }
+
+    #[test]
+    fn bookkeeping_mutators_do_not_spam_the_dry_plan() {
+        // Dry-on-shadow bookkeeping: the scan cursor moves per
+        // routine entry plus rollbacks, so it records no
+        // would-do at all (namespace gate only, like the
+        // unconditional internal mutators); the other
+        // bookkeeping mutators record only an actual change,
+        // so repeating the standing value (identical dispatch
+        // pass, already-noted package, standing hygiene record,
+        // absent hygiene key, standing cleanup timer/backoff)
+        // adds no plan line and cannot evict real plan lines
+        // at the retention cap.
+        let path = tmp_path();
+        let dry = DryRun::new(true);
+        let mut shadow = Queue::open_for_mode(&path, &dry).unwrap();
+        for i in 0..50 {
+            shadow.set_scan_cursor(Some(format!("pkg{i}")), &dry);
+        }
+        shadow.set_scan_cursor(None, &dry);
+        for _ in 0..10 {
+            shadow.record_last_cycle_dispatch(42, std::collections::BTreeMap::new(), &dry);
+            shadow.note_llm_outage_package("foo", &dry);
+            shadow.set_hygiene_first_seen(
+                "pkg:home:alice/foo".to_string(),
+                42,
+                "r".to_string(),
+                &dry,
+            );
+            shadow.remove_hygiene_first_seen("pkg:home:alice/absent", &dry);
+            shadow.set_cleanup_last_run(Some(42), &dry);
+            shadow.set_cleanup_backoff(
+                CleanupBackoff::failed(1_700_003_600, std::num::NonZeroU32::new(2).unwrap()),
+                &dry,
+            );
+        }
+        for _ in 0..10 {
+            shadow.remove_hygiene_first_seen("pkg:home:alice/foo", &dry);
+        }
+        let plan = dry.plan();
+        assert!(
+            plan.iter().all(|line| !line.contains("scan cursor")),
+            "{plan:?}"
+        );
+        // One line per actual change: last-cycle, LLM package,
+        // hygiene set, cleanup last-run, cleanup backoff,
+        // hygiene remove. Nothing else.
+        assert_eq!(plan.len(), 6, "{plan:?}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.dry-run"));
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(format!("{path}.dry-run.lock"));
+    }
+
+    #[test]
     fn cleanup_last_run_roundtrips_through_the_store() {
         // A fresh store has no last run; a recorded one survives a
         // save and a reopen, so a daemon restart does not re-run a
@@ -22473,11 +22788,11 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         assert_eq!(q.cleanup_last_run(), None);
         assert_eq!(q.cleanup_retry_after(), None);
-        q.set_cleanup_last_run(Some(1_700_000_000));
-        q.set_cleanup_backoff(CleanupBackoff::failed(
-            1_700_003_600,
-            std::num::NonZeroU32::new(2).unwrap(),
-        ));
+        q.set_cleanup_last_run(Some(1_700_000_000), &live());
+        q.set_cleanup_backoff(
+            CleanupBackoff::failed(1_700_003_600, std::num::NonZeroU32::new(2).unwrap()),
+            &live(),
+        );
         q.save(&live()).unwrap();
         drop(q);
         let q2 = Queue::open(&path).unwrap();
@@ -22512,7 +22827,7 @@ mod tests {
                 cap_stopped: 0,
             },
         )]);
-        assert!(q.record_last_cycle_dispatch(1_700_000_000, by_forge.clone()));
+        assert!(q.record_last_cycle_dispatch(1_700_000_000, by_forge.clone(), &live()));
         q.save(&live()).unwrap();
         drop(q);
         let mut q2 = Queue::open(&path).unwrap();
@@ -22525,11 +22840,11 @@ mod tests {
         // this pass stopped nothing for the cap).
         assert_eq!(record.cap_stopped, 0);
         // Re-recording the identical pass changes nothing.
-        assert!(!q2.record_last_cycle_dispatch(1_700_000_000, by_forge.clone()));
+        assert!(!q2.record_last_cycle_dispatch(1_700_000_000, by_forge.clone(), &live()));
         // A pass with the same counts but a newer timestamp changes
         // nothing either: the timestamp alone never forces a save,
         // so identical passes do not rewrite the store every cycle.
-        assert!(!q2.record_last_cycle_dispatch(1_700_000_001, by_forge));
+        assert!(!q2.record_last_cycle_dispatch(1_700_000_001, by_forge, &live()));
         assert_eq!(
             q2.last_cycle_dispatch().expect("last-cycle record kept").at,
             "1700000000"
@@ -22572,11 +22887,13 @@ mod tests {
             "pkg:home:alice/broken".to_string(),
             1_700_000_000,
             "long-broken in openSUSE_Tumbleweed (failed)".to_string(),
+            &live(),
         );
         q.set_hygiene_first_seen(
             "repo:home:alice/openSUSE_Leap_15.6".to_string(),
             1_700_000_001,
             "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
+            &live(),
         );
         q.save(&live()).unwrap();
         drop(q);
@@ -22596,7 +22913,7 @@ mod tests {
                 notified_reason: "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
             })
         );
-        q2.remove_hygiene_first_seen("pkg:home:alice/broken");
+        q2.remove_hygiene_first_seen("pkg:home:alice/broken", &live());
         q2.save(&live()).unwrap();
         drop(q2);
         let q3 = Queue::open(&path).unwrap();
@@ -28779,17 +29096,17 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
-        q.note_llm_outage_package("foo");
-        q.note_llm_outage_package("bar");
+        q.note_llm_outage_package("foo", &live());
+        q.note_llm_outage_package("bar", &live());
         assert_eq!(q.llm_outage_packages().len(), 2);
         q.declare_llm_outage(now_iso(), 2, &live());
         assert!(q.llm_outage_packages().is_empty());
         // Notes while declared are dropped: the set stays empty
         // until the outage clears and a new detection starts.
-        q.note_llm_outage_package("baz");
+        q.note_llm_outage_package("baz", &live());
         assert!(q.llm_outage_packages().is_empty());
         q.clear_llm_outage(&live());
-        q.note_llm_outage_package("baz");
+        q.note_llm_outage_package("baz", &live());
         assert_eq!(q.llm_outage_packages().len(), 1);
         drop(q);
         let _ = fs::remove_file(&path);
@@ -29051,7 +29368,7 @@ mod tests {
                 assert!(!body.contains("sample excerpt"));
                 assert!(!body.contains("internal.spec"));
             }
-            assert!(queue.promote_delivered_notifications());
+            assert!(queue.promote_delivered_notifications(&live()));
         }
     }
 
@@ -41784,16 +42101,16 @@ third"
         // No cursor: unrotated order.
         assert_eq!(order(&q, &config), vec!["aaa", "bbb", "ccc", "ddd"]);
         // Cursor at "bbb": resume after it, wrap around.
-        q.set_scan_cursor(Some("bbb".to_string()));
+        q.set_scan_cursor(Some("bbb".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["ccc", "ddd", "aaa", "bbb"]);
         // Cursor at the last entry: the next scan starts at the top.
-        q.set_scan_cursor(Some("ddd".to_string()));
+        q.set_scan_cursor(Some("ddd".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["aaa", "bbb", "ccc", "ddd"]);
         // A cursor naming a package no longer queued starts at the top.
-        q.set_scan_cursor(Some("gone".to_string()));
+        q.set_scan_cursor(Some("gone".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["aaa", "bbb", "ccc", "ddd"]);
         // The cursor survives a save/load roundtrip.
-        q.set_scan_cursor(Some("ccc".to_string()));
+        q.set_scan_cursor(Some("ccc".to_string()), &live());
         q.save(&live()).unwrap();
         drop(q);
         let q = Queue::open(&path).unwrap();
@@ -41838,7 +42155,7 @@ third"
         assert_eq!(last.as_deref(), Some("bbb"));
         // Advancing the cursor past the evaluated prefix lets
         // the next scan reach the eligible tail.
-        q.set_scan_cursor(last);
+        q.set_scan_cursor(last, &live());
         let PendingScanResult { batch, .. } = q.pending_matching_bounded(
             &config,
             0,
@@ -41857,7 +42174,7 @@ third"
             },
         );
         assert!(batch.is_empty());
-        q.set_scan_cursor(Some("ddd".to_string()));
+        q.set_scan_cursor(Some("ddd".to_string()), &live());
         let PendingScanResult { batch, .. } = q.pending_matching_bounded(
             &config,
             0,
@@ -41883,7 +42200,7 @@ third"
         // unevaluated, so they close the prefix: no prefix
         // end saves, and the tail entry carries the gap mark
         // so evaluating it cannot jump the cursor over them.
-        q.set_scan_cursor(None);
+        q.set_scan_cursor(None, &live());
         let PendingScanResult {
             batch,
             last_routine: last,
@@ -42208,7 +42525,7 @@ third"
         );
         // The empty-batch caller saves the cursor; the next
         // scan resumes at the gap and evaluates it.
-        q.set_scan_cursor(last);
+        q.set_scan_cursor(last, &live());
         calls.borrow_mut().clear();
         let PendingScanResult {
             batch,
@@ -42217,7 +42534,7 @@ third"
         assert!(batch.is_empty());
         assert_eq!(*calls.borrow(), vec!["c", "held"]);
         assert_eq!(last.as_deref(), Some("held"));
-        q.set_scan_cursor(last);
+        q.set_scan_cursor(last, &live());
         calls.borrow_mut().clear();
         let PendingScanResult {
             batch,
@@ -42251,14 +42568,14 @@ third"
         assert_eq!(order(&q, &config), vec!["ccc", "aaa", "bbb", "ddd"]);
         // Cursor at the Hotfix entry: it stays first — the
         // rotation only re-orders the Routine tail.
-        q.set_scan_cursor(Some("ccc".to_string()));
+        q.set_scan_cursor(Some("ccc".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["ccc", "aaa", "bbb", "ddd"]);
         // Cursor at a Routine entry: the Routine tail rotates
         // around it, the Hotfix entry still leads.
-        q.set_scan_cursor(Some("bbb".to_string()));
+        q.set_scan_cursor(Some("bbb".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["ccc", "ddd", "aaa", "bbb"]);
         // Cursor at the last Routine entry: the tail wraps.
-        q.set_scan_cursor(Some("ddd".to_string()));
+        q.set_scan_cursor(Some("ddd".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["ccc", "aaa", "bbb", "ddd"]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -42286,18 +42603,18 @@ third"
         // Cursor at a Routine entry: the Routine tail rotates
         // around it, the capped Hotfix head still leads and the
         // third Hotfix entry still trails.
-        q.set_scan_cursor(Some("r1".to_string()));
+        q.set_scan_cursor(Some("r1".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["h1", "h2", "r2", "r3", "r1", "h3"]);
         // Cursor at a missing package: no rotation anywhere, the
         // capped Hotfix head still leads and the third Hotfix
         // entry still trails.
-        q.set_scan_cursor(Some("gone".to_string()));
+        q.set_scan_cursor(Some("gone".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["h1", "h2", "r1", "r2", "r3", "h3"]);
         // Cursor at an urgent entry: the cursor is looked up
         // only in the Routine tail, so an urgent entry can never
         // be rotated behind the tail — the capped head still
         // leads and the third Hotfix entry still trails.
-        q.set_scan_cursor(Some("h2".to_string()));
+        q.set_scan_cursor(Some("h2".to_string()), &live());
         assert_eq!(order(&q, &config), vec!["h1", "h2", "r1", "r2", "r3", "h3"]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -43667,8 +43984,8 @@ third"
             q.claim_entry_for("foo", "", "worker-1", Some("external"), &live())
                 .unwrap();
             let named = q.find("foo").unwrap().clone();
-            q.record_inline(&before, now, state);
-            q.record_inline(&named, now, state);
+            q.record_inline(&before, now, state, &live());
+            q.record_inline(&named, now, state, &live());
             assert_eq!(q.outcomes.runs.len(), 1);
             assert_eq!(q.outcomes.runs[0].state, Run::Pending);
             q.escalate_for("foo", "", "blocked", &live()).unwrap();
@@ -45271,7 +45588,7 @@ third"
         // promotion moves it to notified in memory — the CLI
         // supersedes on disk before the promotion save lands.
         daemon.notifier().flush(&live());
-        assert!(daemon.promote_delivered_notifications());
+        assert!(daemon.promote_delivered_notifications(&live()));
         assert!(daemon.find("foo").unwrap().escalation_pending.is_none());
         assert_eq!(daemon.find("foo").unwrap().escalation_notified, old_marker);
         // The CLI supersedes with a new ask (new fingerprint).

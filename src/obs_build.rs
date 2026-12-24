@@ -1308,7 +1308,12 @@ pub(crate) fn active(e: &QueueEntry) -> bool {
 }
 
 // A worker can finish between the daemon poll and completion collection.
-pub(crate) fn finish(queue: &mut Queue, entry: &QueueEntry, now: u64) {
+pub(crate) fn finish(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    now: u64,
+    dry_run: &crate::dry_run::DryRun,
+) {
     let Some(spawn) = &entry.spawn_record else {
         return;
     };
@@ -1323,7 +1328,7 @@ pub(crate) fn finish(queue: &mut Queue, entry: &QueueEntry, now: u64) {
                 report.accept_marker(queue, entry, true, None);
             }
         } else if let Some(sample) = report.worker_sample(target, submission, old, true) {
-            queue.publish_obs_build(entry, sample);
+            queue.publish_obs_build(entry, sample, dry_run);
         }
     } else if let Some(old) = old {
         queue.publish_obs_build(
@@ -1332,11 +1337,12 @@ pub(crate) fn finish(queue: &mut Queue, entry: &QueueEntry, now: u64) {
                 incomplete: true,
                 ..old.clone()
             },
+            dry_run,
         );
     }
 }
 
-pub(crate) fn poll(queue: &Mutex<Queue>, down: &DownSet) -> bool {
+pub(crate) fn poll(queue: &Mutex<Queue>, down: &DownSet, dry_run: &crate::dry_run::DryRun) -> bool {
     let http = geectl::http::UreqClient::new(geectl::http::Timeout {
         connect: Duration::from_secs(2),
         read: Duration::from_secs(3),
@@ -1358,6 +1364,7 @@ pub(crate) fn poll(queue: &Mutex<Queue>, down: &DownSet) -> bool {
             let client = instance_clients(http, instance).obs?;
             inspect(&instance.url, &client, target, revision, next_job)
         },
+        dry_run,
     )
 }
 
@@ -1366,6 +1373,7 @@ fn refresh_with_clock(
     clock: impl Fn() -> u64,
     down: &DownSet,
     mut inspect: impl FnMut(&QueueEntry, &Target, &str, &mut Inspection<'_>) -> Option<Vec<Row>>,
+    dry_run: &crate::dry_run::DryRun,
 ) -> bool {
     let mut active: Vec<_> = lock_queue(queue)
         .entries()
@@ -1520,7 +1528,7 @@ fn refresh_with_clock(
     let changed = marker_changed || !updates.is_empty();
     let mut queue = lock_queue(queue);
     for (entry, sample) in updates {
-        queue.publish_obs_build(&entry, sample);
+        queue.publish_obs_build(&entry, sample, dry_run);
     }
     changed
 }
@@ -1543,6 +1551,7 @@ mod tests {
             || now,
             down,
             |entry, target, revision, _| inspect(entry, target, revision),
+            &live(),
         )
     }
 
@@ -1564,6 +1573,7 @@ mod tests {
                 write(&second, 124, 'a', Some(rows(&["failed"])));
                 Some(rows(&["building"]))
             },
+            &live(),
         );
         let guard = lock_queue(&q);
         let first = guard
@@ -1813,15 +1823,22 @@ mod tests {
                         5 => 190,
                         _ => panic!(),
                     };
-                    refresh_with_clock(&q, clock, &down, |_, target, revision, inspection| {
-                        let result = inspect(base, &client, target, revision, inspection).unwrap();
-                        assert_eq!(result[failed].state, "unknown");
-                        assert_eq!(result[1 - failed].state, "succeeded");
-                        if concurrent {
-                            publish(185, failed, "failed");
-                        }
-                        Some(result)
-                    });
+                    refresh_with_clock(
+                        &q,
+                        clock,
+                        &down,
+                        |_, target, revision, inspection| {
+                            let result =
+                                inspect(base, &client, target, revision, inspection).unwrap();
+                            assert_eq!(result[failed].state, "unknown");
+                            assert_eq!(result[1 - failed].state, "succeeded");
+                            if concurrent {
+                                publish(185, failed, "failed");
+                            }
+                            Some(result)
+                        },
+                        &live(),
+                    );
                     {
                         let mut queue = lock_queue(&q);
                         queue.save(&live()).unwrap();
@@ -1839,7 +1856,7 @@ mod tests {
                         if concurrent || !completing {
                             assert_eq!(entry.obs_build.as_ref().unwrap().counts.failed, 1);
                         }
-                        finish(&mut queue, &entry, 192);
+                        finish(&mut queue, &entry, 192, &live());
                         queue.save(&live()).unwrap();
                         queue.load().unwrap();
                         let b = queue.entries()[0].obs_build.as_ref().unwrap();
@@ -1965,13 +1982,19 @@ mod tests {
                 _ => panic!("unexpected OBS read"),
             };
             let down = DownSet::default();
-            refresh_with_clock(&q, clock, &down, |_, target, revision, inspection| {
-                let result = inspect(base, &client, target, revision, inspection).unwrap();
-                assert_eq!(result[0].state, code);
-                assert_eq!(result[0].confirmed_at, Some(181));
-                write(&spawn, 185, 'a', Some(rows(&["failed"])));
-                Some(result)
-            });
+            refresh_with_clock(
+                &q,
+                clock,
+                &down,
+                |_, target, revision, inspection| {
+                    let result = inspect(base, &client, target, revision, inspection).unwrap();
+                    assert_eq!(result[0].state, code);
+                    assert_eq!(result[0].confirmed_at, Some(181));
+                    write(&spawn, 185, 'a', Some(rows(&["failed"])));
+                    Some(result)
+                },
+                &live(),
+            );
             let mut queue = lock_queue(&q);
             let b = queue.entries()[0].obs_build.clone().unwrap();
             assert_eq!(
@@ -1982,7 +2005,7 @@ mod tests {
             queue.save(&live()).unwrap();
             queue.load().unwrap();
             let entry = queue.entries()[0].clone();
-            finish(&mut queue, &entry, 191);
+            finish(&mut queue, &entry, 191, &live());
             assert_eq!(queue.entries()[0].obs_build.as_ref(), Some(&b));
         }
     }
@@ -2006,6 +2029,7 @@ mod tests {
                 clock.set(130);
                 Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
             },
+            &live(),
         );
         assert_eq!(reload_build(&q).next_job, 4);
         // A later same-revision report while the poll is cooling down.
@@ -2026,6 +2050,7 @@ mod tests {
                 inspection.next_job = 1;
                 Some(rows(&["failed"]))
             },
+            &live(),
         );
         assert_eq!(reload_build(&q).next_job, 1);
         // A revision change resets the cursor.
@@ -2058,6 +2083,7 @@ mod tests {
                     clock.set(130);
                     Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
                 },
+                &live(),
             );
             {
                 let mut queue = lock_queue(&q);
@@ -2084,6 +2110,7 @@ mod tests {
                     inspection.next_job = 1;
                     Some(rows(&["failed"]))
                 },
+                &live(),
             );
             assert_eq!(reload_build(&q).next_job, 1, "{revision}");
         }
@@ -2107,6 +2134,7 @@ mod tests {
                 clock.set(130);
                 Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
             },
+            &live(),
         );
         {
             let mut queue = lock_queue(&q);
@@ -2127,6 +2155,7 @@ mod tests {
                 inspection.next_job = 1;
                 Some(rows(&["failed"]))
             },
+            &live(),
         );
         assert_eq!(reload_build(&q).next_job, 1);
     }
@@ -2149,6 +2178,7 @@ mod tests {
                 clock.set(130);
                 Some(rows(&["unknown", "unknown"]))
             },
+            &live(),
         );
         assert_eq!(reload_build(&q).next_job, 2);
         // A newer inspection is discarded by a same-revision marker at 4.
@@ -2165,6 +2195,7 @@ mod tests {
                 clock.set(380);
                 Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
             },
+            &live(),
         );
         // The discarded cursor is newer than the published one.
         write(&spawn, 385, 'a', Some(rows(&["succeeded"])));
@@ -2186,6 +2217,7 @@ mod tests {
                 clock.set(630);
                 Some(rows(&["failed"]))
             },
+            &live(),
         );
         assert_eq!(reload_build(&q).next_job, 1);
         write(&spawn, 635, 'a', Some(rows(&["succeeded"])));
@@ -2215,6 +2247,7 @@ mod tests {
                     clock.set(130);
                     Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
                 },
+                &live(),
             );
             assert_eq!(reload_build(&q).next_job, 4);
             // A newer discarded poll, as stored before the cursor existed
@@ -2268,6 +2301,7 @@ mod tests {
                     inspection.next_job = 1;
                     Some(rows(&["failed"]))
                 },
+                &live(),
             );
             assert_eq!(reload_build(&q).next_job, 1, "{discarded:?}");
         }
@@ -2291,6 +2325,7 @@ mod tests {
                 clock.set(130);
                 Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
             },
+            &live(),
         );
         let published = reload_build(&q);
         assert_eq!(published.next_job, 4);
@@ -2307,7 +2342,7 @@ mod tests {
                 .record_spawn_for("factory-name", "public", next.clone(), &live())
                 .unwrap();
             let entry = queue.entries()[0].clone();
-            queue.publish_obs_build(&entry, published);
+            queue.publish_obs_build(&entry, published, &live());
             let entry = queue.entries()[0].clone();
             let report = Report {
                 run_id: spawn.run_id.clone(),
@@ -2350,6 +2385,7 @@ mod tests {
                 inspection.next_job = 1;
                 Some(rows(&["failed"]))
             },
+            &live(),
         );
         assert_eq!(reload_build(&q).next_job, 1);
     }
@@ -2375,6 +2411,7 @@ mod tests {
                     clock.set(190);
                     Some(rows(&["failed"]))
                 },
+                &live(),
             );
             for now in [191, 210, 249] {
                 {
@@ -2482,9 +2519,15 @@ mod tests {
                 _ => panic!("unexpected OBS read"),
             };
             let down = DownSet::default();
-            refresh_with_clock(&q, clock, &down, |_, target, revision, inspection| {
-                inspect(base, &client, target, revision, inspection)
-            });
+            refresh_with_clock(
+                &q,
+                clock,
+                &down,
+                |_, target, revision, inspection| {
+                    inspect(base, &client, target, revision, inspection)
+                },
+                &live(),
+            );
             if concurrent {
                 let queue = lock_queue(&q);
                 let b = queue.entries()[0].obs_build.as_ref().unwrap();
@@ -2508,7 +2551,7 @@ mod tests {
                 (b.observed_at, b.counts.failed, b.checked_at),
                 (expected_at, 1, 190)
             );
-            finish(&mut queue, &entry, 192);
+            finish(&mut queue, &entry, 192, &live());
             assert_eq!(queue.entries()[0].obs_build.as_ref(), Some(b));
         }
     }
@@ -2531,6 +2574,7 @@ mod tests {
                 clock.set(190);
                 Some(rows(&["failed"]))
             },
+            &live(),
         );
         {
             let mut queue = lock_queue(&q);
@@ -2752,6 +2796,7 @@ mod tests {
                     |_, target, revision, inspection| {
                         inspect(base, &client, target, revision, inspection)
                     },
+                    &live(),
                 );
                 let b = reload_build(&q);
                 assert_eq!(
@@ -2797,6 +2842,7 @@ mod tests {
                 || now,
                 &DownSet::default(),
                 |_, target, revision, next_job| inspect(base, &client, target, revision, next_job),
+                &live(),
             );
             let gets = http.authed_gets();
             assert_eq!(
@@ -2990,7 +3036,7 @@ mod tests {
         result[0].revision_bound = false;
         write(&spawn, 150, 'a', Some(result));
         let entry = q.entries()[0].clone();
-        finish(&mut q, &entry, 160);
+        finish(&mut q, &entry, 160, &live());
         let b = q.entries()[0].obs_build.as_ref().unwrap();
         assert_eq!((b.counts.succeeded, b.counts.unknown), (0, 1));
     }
@@ -3009,7 +3055,7 @@ mod tests {
         write(&spawn, 150, 'a', Some(rows(&["succeeded"])));
         assert!(!refresh(&q, 200, &DownSet::default(), |_, _, _| panic!()));
         let mut q = lock_queue(&q);
-        finish(&mut q, &original, 220);
+        finish(&mut q, &original, 220, &live());
         assert_eq!(q.entries()[0].obs_build, original.obs_build);
     }
 
@@ -3026,7 +3072,7 @@ mod tests {
         assert!(!refresh(&q, 181, &DownSet::default(), |_, _, _| panic!()));
         let mut q = lock_queue(&q);
         let entry = q.entries()[0].clone();
-        finish(&mut q, &entry, 182);
+        finish(&mut q, &entry, 182, &live());
         let b = q.entries()[0].obs_build.as_ref().unwrap();
         assert_eq!((b.counts.failed, b.counts.succeeded), (1, 0));
         assert!(b.rows[0].revision_bound);
@@ -3086,7 +3132,7 @@ mod tests {
         assert_eq!(prior.revision, "a".repeat(32));
         assert_eq!((prior.observed_at, prior.counts.succeeded), (180, 1));
         assert!(prior.incomplete && prior.stale(182));
-        finish(&mut q, &entry, 182);
+        finish(&mut q, &entry, 182, &live());
         let b = q.entries()[0].obs_build.as_ref().unwrap();
         assert_eq!(b.revision, "b".repeat(32));
         assert!(!b.incomplete && !b.stale(182));
@@ -3134,7 +3180,7 @@ mod tests {
         }
         let mut queue = lock_queue(&q);
         let entry = queue.entries()[0].clone();
-        finish(&mut queue, &entry, 202);
+        finish(&mut queue, &entry, 202, &live());
         let b = queue.entries()[0].obs_build.as_ref().unwrap();
         assert_eq!(
             (b.counts.running, b.counts.failed, b.observed_at),
@@ -3197,7 +3243,7 @@ mod tests {
         if completing {
             let mut queue = lock_queue(q);
             let entry = queue.entries()[0].clone();
-            finish(&mut queue, &entry, now);
+            finish(&mut queue, &entry, now, &live());
         } else {
             refresh(q, now, &DownSet::default(), |_, _, _| panic!());
         }
@@ -3461,7 +3507,7 @@ mod tests {
             (200, 1, 0)
         );
         write(&spawn, 196, 'a', Some(rows(&["failed"])));
-        finish(&mut queue, &entry, 202);
+        finish(&mut queue, &entry, 202, &live());
         assert_eq!(
             queue.entries()[0].obs_build.as_ref().unwrap().counts.failed,
             1
@@ -3532,7 +3578,7 @@ mod tests {
         refresh(&q, 201, &down, |_, _, _| panic!());
         let mut queue = lock_queue(&q);
         let entry = queue.entries()[0].clone();
-        finish(&mut queue, &entry, 202);
+        finish(&mut queue, &entry, 202, &live());
         let b = queue.entries()[0].obs_build.clone().unwrap();
         assert_eq!(entry.obs_build.as_ref(), Some(&b));
         b
@@ -3761,7 +3807,7 @@ mod tests {
         }
         let entry = q.find_for("factory-name", "public").unwrap().clone();
         write(&spawn, 250, 'a', Some(rows(&["failed"])));
-        finish(&mut q, &entry, 260);
+        finish(&mut q, &entry, 260, &live());
         let after = q.find_for("factory-name", "public").unwrap();
         assert_eq!(after.obs_build.as_ref().unwrap().counts.failed, 2);
         assert_eq!(after.gate_stamp, entry.gate_stamp);
@@ -3800,7 +3846,7 @@ mod tests {
         let mut q = lock_queue(&q);
         let entry = q.entries()[0].clone();
         assert_eq!(entry.obs_build.as_ref(), Some(&expected));
-        finish(&mut q, &entry, 251);
+        finish(&mut q, &entry, 251, &live());
         assert_eq!(q.entries()[0].obs_build.as_ref(), Some(&expected));
     }
 
@@ -3848,7 +3894,7 @@ mod tests {
         if completing {
             let mut queue = lock_queue(q);
             let entry = queue.find_for("factory-name", "public").unwrap().clone();
-            finish(&mut queue, &entry, 191);
+            finish(&mut queue, &entry, 191, &live());
         } else {
             refresh(q, 191, &DownSet::default(), |_, _, _| None);
         }
@@ -3882,7 +3928,7 @@ mod tests {
             if completing {
                 let mut queue = lock_queue(&q);
                 let entry = queue.entries()[0].clone();
-                finish(&mut queue, &entry, 150);
+                finish(&mut queue, &entry, 150, &live());
             } else {
                 assert!(refresh(&q, 150, &down, |_, _, _| panic!()));
                 assert!(!refresh(&q, 151, &down, |_, _, _| panic!()));
@@ -3892,7 +3938,7 @@ mod tests {
             queue.save(&live()).unwrap();
             queue.load().unwrap();
             let entry = queue.entries()[0].clone();
-            finish(&mut queue, &entry, 160);
+            finish(&mut queue, &entry, 160, &live());
             let b = queue.entries()[0].obs_build.as_ref().unwrap();
             assert_eq!(
                 (b.observed_at, b.checked_at, b.submitted_at),
@@ -3936,7 +3982,7 @@ mod tests {
             .unwrap();
         write(&spawn, 170, 'a', Some(rows(&["succeeded"])));
         let entry = queue.entries()[0].clone();
-        finish(&mut queue, &entry, 193);
+        finish(&mut queue, &entry, 193, &live());
         assert_eq!(
             queue.entries()[0].obs_build.as_ref().unwrap().run_id,
             "next"
@@ -3951,7 +3997,7 @@ mod tests {
         let q = Mutex::new(queue);
         refresh(&q, 180, &DownSet::default(), |entry, _, _| {
             write(&spawn, 180, 'b', None);
-            finish(&mut lock_queue(&q), entry, 180);
+            finish(&mut lock_queue(&q), entry, 180, &live());
             write(&spawn, 110, 'a', None);
             Some(rows(&["succeeded"]))
         });
@@ -4021,7 +4067,7 @@ mod tests {
             if completing {
                 let mut queue = lock_queue(&q);
                 let entry = queue.entries()[0].clone();
-                finish(&mut queue, &entry, 191);
+                finish(&mut queue, &entry, 191, &live());
             } else {
                 refresh(&q, 191, &down, |_, _, _| panic!());
             }
@@ -4080,6 +4126,7 @@ mod tests {
                 || 190,
                 &down,
                 |_, target, revision, next| inspect(base, &client, target, revision, next),
+                &live(),
             );
             assert!(
                 http.authed_gets()
@@ -4104,7 +4151,7 @@ mod tests {
             if completing {
                 let mut queue = lock_queue(&q);
                 let entry = queue.entries()[0].clone();
-                finish(&mut queue, &entry, 193);
+                finish(&mut queue, &entry, 193, &live());
             } else {
                 refresh(&q, 193, &down, |_, _, _| panic!());
             }
@@ -4215,7 +4262,7 @@ mod tests {
                 if completing {
                     let mut queue = lock_queue(&q);
                     let entry = queue.entries()[0].clone();
-                    finish(&mut queue, &entry, 191);
+                    finish(&mut queue, &entry, 191, &live());
                 } else {
                     refresh(&q, 191, &down, |_, _, _| panic!());
                 }
@@ -4294,6 +4341,7 @@ mod tests {
                 clock.set(190);
                 Some(rows(&["failed"]))
             },
+            &live(),
         );
         let saved = {
             let mut queue = lock_queue(&q);
@@ -4310,7 +4358,7 @@ mod tests {
             if completing {
                 let mut queue = lock_queue(&q);
                 let entry = queue.entries()[0].clone();
-                finish(&mut queue, &entry, 191);
+                finish(&mut queue, &entry, 191, &live());
             } else {
                 refresh(&q, 191, &down, |_, _, _| panic!());
             }
@@ -4375,6 +4423,7 @@ mod tests {
                     clock.set(190);
                     Some(rows(&["failed"]))
                 },
+                &live(),
             );
             {
                 let mut queue = lock_queue(&q);
@@ -4391,7 +4440,7 @@ mod tests {
             );
             assert!(b.rows[0].revision_bound && !b.incomplete);
             assert_eq!(b.next_job, 3);
-            finish(&mut queue, &entry, 192);
+            finish(&mut queue, &entry, 192, &live());
             assert_eq!(queue.entries()[0].obs_build.as_ref(), Some(b));
         }
     }
@@ -4435,7 +4484,7 @@ mod tests {
                 if completing {
                     let mut queue = lock_queue(&q);
                     let entry = queue.entries()[0].clone();
-                    finish(&mut queue, &entry, 191);
+                    finish(&mut queue, &entry, 191, &live());
                 } else {
                     refresh(&q, 191, &down, |_, _, _| panic!());
                 }
@@ -4493,7 +4542,7 @@ mod tests {
             if completing {
                 let mut queue = lock_queue(&q);
                 let entry = queue.entries()[0].clone();
-                finish(&mut queue, &entry, 193);
+                finish(&mut queue, &entry, 193, &live());
             } else {
                 refresh(&q, 193, &down, |_, _, _| panic!());
             }
@@ -4628,6 +4677,7 @@ mod tests {
                 clock.set(190);
                 Some(rows(inspected))
             },
+            &live(),
         );
         if !concurrent {
             publish();
@@ -4645,7 +4695,7 @@ mod tests {
         }
         let mut queue = lock_queue(&q);
         let entry = queue.entries()[0].clone();
-        finish(&mut queue, &entry, 192);
+        finish(&mut queue, &entry, 192, &live());
         (
             entry.obs_build.unwrap(),
             queue.entries()[0].obs_build.clone().unwrap(),
@@ -4687,6 +4737,7 @@ mod tests {
                     clock.set(190);
                     Some(rows(&[inspected]))
                 },
+                &live(),
             );
             let saved = {
                 let mut queue = lock_queue(&q);
@@ -4704,7 +4755,7 @@ mod tests {
                 if completing {
                     let mut queue = lock_queue(&q);
                     let entry = queue.entries()[0].clone();
-                    finish(&mut queue, &entry, time);
+                    finish(&mut queue, &entry, time, &live());
                 } else {
                     refresh(&q, time, &down, |_, _, _| panic!());
                 }
@@ -4828,6 +4879,7 @@ mod tests {
                         clock.set(190);
                         activity.then(|| rows(&["building"]))
                     },
+                    &live(),
                 );
                 let mut saved = {
                     let mut queue = lock_queue(&q);
@@ -4839,7 +4891,7 @@ mod tests {
                 if completing {
                     let mut queue = lock_queue(&q);
                     let entry = queue.entries()[0].clone();
-                    finish(&mut queue, &entry, 191);
+                    finish(&mut queue, &entry, 191, &live());
                 } else {
                     refresh(&q, 191, &down, |_, _, _| panic!());
                 }
@@ -4884,7 +4936,7 @@ mod tests {
             let old = entry.obs_build.as_ref().unwrap();
             assert_eq!(old.observed_at, inspected_at);
             assert_eq!(old.incomplete, inspected_at == 180);
-            finish(&mut queue, &entry, 192);
+            finish(&mut queue, &entry, 192, &live());
             let b = queue.entries()[0].obs_build.as_ref().unwrap();
             if inspected_at == 180 {
                 assert_eq!(b.revision, "b".repeat(32));
@@ -4925,7 +4977,7 @@ mod tests {
                             .unwrap();
                     } else {
                         write(&spawn, 180, 'b', Some(rows(&["failed"])));
-                        finish(&mut queue, entry, 180);
+                        finish(&mut queue, entry, 180, &live());
                     }
                     let result = state.map(|state| rows(&[state]));
                     write(&original, at, revision, result);

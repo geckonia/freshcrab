@@ -49,6 +49,7 @@ use crate::collectors::repology_limiter::utc_date_string;
 use crate::collectors::{Candidate, is_prerelease_shaped_version};
 use crate::http::{HttpClient, HttpError, StreamIdentity};
 use crate::version::{compare_versions, strip_version_prefix, versions_equal};
+#[cfg(test)]
 use fs2::FileExt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
