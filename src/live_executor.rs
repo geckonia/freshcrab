@@ -692,6 +692,133 @@ pub trait ContainerInspector {
     }
 }
 
+/// Variables a scrubbed child keeps from the daemon's
+/// environment, when set: the runtime/config locations
+/// podman and git resolve their own state through (XDG
+/// dirs, registry auth, docker config, the session bus),
+/// and the proxy variables their network reads need. Proxy
+/// values can carry credentials; they ride only into the
+/// podman/git binary itself — `podman_run_argv` sets
+/// `--http-proxy=false`, so podman does not copy them into
+/// the container, whose environment stays spec-controlled
+/// (explicit `-e` only).
+const CHILD_ENV_KEEP: &[&str] = &[
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "REGISTRY_AUTH_FILE",
+    "DOCKER_CONFIG",
+    "DBUS_SESSION_BUS_ADDRESS",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "windir",
+    #[cfg(windows)]
+    "TEMP",
+    #[cfg(windows)]
+    "TMP",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "ProgramFiles",
+    #[cfg(windows)]
+    "ProgramData",
+    #[cfg(windows)]
+    "COMSPEC",
+    #[cfg(windows)]
+    "PATHEXT",
+];
+
+/// Scrub a daemon child's environment: `env_clear` plus
+/// `PATH` (a fixed fallback when the daemon has none) and
+/// the [`CHILD_ENV_KEEP`] variables when set. Daemon
+/// credentials, provider keys and config variables never
+/// ride into a child by inheritance; a caller that must
+/// pass a value (the podman `-e NAME` passthrough) sets it
+/// explicitly after scrubbing.
+pub(crate) fn scrub_child_env(command: &mut std::process::Command) {
+    scrub_child_env_from(command, &|name| std::env::var_os(name));
+}
+
+fn scrub_child_env_from(
+    command: &mut std::process::Command,
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    command.env_clear();
+    command.env(
+        "PATH",
+        lookup("PATH").unwrap_or_else(|| std::ffi::OsString::from("/usr/local/bin:/usr/bin:/bin")),
+    );
+    for name in CHILD_ENV_KEEP {
+        if let Some(value) = lookup(name) {
+            command.env(name, value);
+        }
+    }
+}
+
+/// Podman configuration selectors kept for podman commands
+/// only, when set: the documented config-file overrides
+/// (`CONTAINERS_CONF` and friends), the storage
+/// driver/options overrides, and `SSH_AUTH_SOCK` for a
+/// remote connection (`CONTAINER_HOST`/`CONTAINER_CONNECTION`)
+/// authenticating through the operator's SSH agent.
+/// Without them a host with a custom storage root loses
+/// sight of containers created before the scrub — inspect
+/// and kill would read a different store than the one that
+/// created them — and a remote connection relying on the
+/// agent cannot authenticate for inspect, kill, or run.
+/// The socket path rides only into the podman client
+/// itself: the container environment stays spec-controlled
+/// (explicit `-e` only), so agent access never enters the
+/// worker container. Git children never see these: they
+/// select podman's own configuration, nothing else's.
+const PODMAN_ENV_KEEP: &[&str] = &[
+    "CONTAINERS_CONF",
+    "CONTAINERS_CONF_OVERRIDE",
+    "CONTAINERS_STORAGE_CONF",
+    "CONTAINERS_REGISTRIES_CONF",
+    "CONTAINERS_POLICY_JSON",
+    "PODMAN_CONNECTIONS_CONF",
+    "CONTAINER_CONNECTION",
+    "CONTAINER_HOST",
+    "CONTAINER_SSHKEY",
+    "SSH_AUTH_SOCK",
+    "STORAGE_DRIVER",
+    "STORAGE_OPTS",
+    "TMPDIR",
+];
+
+/// A `podman` command with a scrubbed environment (see
+/// [`scrub_child_env`]) plus the podman configuration
+/// selectors ([`PODMAN_ENV_KEEP`]).
+fn podman_command() -> std::process::Command {
+    podman_command_from(&|name| std::env::var_os(name))
+}
+
+fn podman_command_from(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new("podman");
+    scrub_child_env_from(&mut command, lookup);
+    for name in PODMAN_ENV_KEEP {
+        if let Some(value) = lookup(name) {
+            command.env(name, value);
+        }
+    }
+    command
+}
+
 /// Whether a podman failure means the container is gone,
 /// rather than podman itself failing. Podman reports a missing
 /// container as `no such container` (`podman kill`) or `no such
@@ -712,7 +839,7 @@ pub struct PodmanInspector;
 
 impl ContainerInspector for PodmanInspector {
     fn inspect_identity(&self, container_id: &str) -> Result<Option<ContainerIdentity>, String> {
-        let output = std::process::Command::new("podman")
+        let output = podman_command()
             .args([
                 "inspect",
                 "--format",
@@ -736,7 +863,7 @@ impl ContainerInspector for PodmanInspector {
     }
 
     fn inspect(&self, container_id: &str) -> Result<ContainerState, String> {
-        let output = std::process::Command::new("podman")
+        let output = podman_command()
             .args([
                 "inspect",
                 "--format",
@@ -768,7 +895,7 @@ impl ContainerInspector for PodmanInspector {
     }
 
     fn remove(&self, container_id: &str) -> Result<(), String> {
-        let output = std::process::Command::new("podman")
+        let output = podman_command()
             .args(["rm", "--force", container_id])
             .output()
             .map_err(|e| format!("cannot run podman rm (failed to start: {e})"))?;
@@ -793,7 +920,7 @@ fn podman_kill(container_id: &str, force: bool) -> Result<(), String> {
         args.extend(["--signal", "KILL"]);
     }
     args.push(container_id);
-    let output = std::process::Command::new("podman")
+    let output = podman_command()
         .args(&args)
         .output()
         .map_err(|e| format!("cannot run podman kill (failed to start: {e})"))?;
@@ -1442,6 +1569,12 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         // container plus the workdir sockets are the whole
         // path out, through the daemon egress proxy.
         "--network=none".to_string(),
+        // Podman copies host proxy variables into the
+        // container by default (`--http-proxy` defaults
+        // true); host proxy values can carry credentials
+        // and must never cross into the worker — its only
+        // proxy is the loopback egress forwarder.
+        "--http-proxy=false".to_string(),
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges".to_string(),
         format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
@@ -1504,6 +1637,10 @@ pub struct PodmanSpawner;
 
 impl ContainerSpawner for PodmanSpawner {
     fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, SpawnError> {
+        // Scrubbed child env: the `-e NAME` passthrough values
+        // are re-added explicitly from the daemon environment
+        // (podman reads them from its own env), beside the
+        // materialized values. Nothing else is inherited.
         // The exec itself failing is the one definite
         // pre-launch failure: podman never ran, so no
         // container exists. A nonzero `podman run` may have
@@ -1514,16 +1651,21 @@ impl ContainerSpawner for PodmanSpawner {
         // proves podman never ran. A wait/pipe error after a
         // successful spawn may sit beside a detached
         // container, so it reconciles as uncertain.
-        let child = std::process::Command::new("podman")
+        let mut command = podman_command();
+        command
             .args(podman_run_argv(spec))
             .envs(spec.env_materialized.iter().cloned())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                SpawnError::NotLaunched(format!("cannot run podman (failed to start: {e})"))
-            })?;
+            .stderr(std::process::Stdio::piped());
+        for name in &spec.env_passthrough {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let child = command.spawn().map_err(|e| {
+            SpawnError::NotLaunched(format!("cannot run podman (failed to start: {e})"))
+        })?;
         let output = child
             .wait_with_output()
             .map_err(|e| SpawnError::Uncertain(format!("cannot wait for podman run: {e}")))?;
@@ -1576,7 +1718,7 @@ impl ContainerSpawner for PodmanSpawner {
 }
 
 fn podman_kill_via_argv(argv: Vec<String>) -> Result<(), String> {
-    let output = std::process::Command::new("podman")
+    let output = podman_command()
         .args(argv)
         .output()
         .map_err(|e| format!("cannot run podman (failed to start: {e})"))?;
@@ -2945,6 +3087,7 @@ mod tests {
                 "--user",
                 "1001:1001",
                 "--network=none",
+                "--http-proxy=false",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "--pids-limit=1024",
@@ -3008,6 +3151,7 @@ mod tests {
                 "--user",
                 "1001:1001",
                 "--network=none",
+                "--http-proxy=false",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "--pids-limit=1024",
@@ -4468,6 +4612,151 @@ mod tests {
                 e.contains("failed to start"),
                 "unexpected inspect error without podman: {e}"
             ),
+        }
+    }
+
+    #[test]
+    fn scrub_child_env_clears_and_sets_only_the_explicit_vars() {
+        // Runtime/config locations and proxy variables ride;
+        // credentials and repository redirection do not.
+        let daemon_env = |name: &str| match name {
+            "PATH" => Some(std::ffi::OsString::from("/usr/bin")),
+            "HOME"
+            | "XDG_RUNTIME_DIR"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "HTTPS_PROXY"
+            | "no_proxy"
+            | "REGISTRY_AUTH_FILE"
+            | "DOCKER_CONFIG"
+            | "DBUS_SESSION_BUS_ADDRESS" => {
+                Some(std::ffi::OsString::from(format!("value-of-{name}")))
+            }
+            _ => None,
+        };
+        let mut command = std::process::Command::new("podman");
+        command.env("OBS_PASSWORD", crate::test_support::fake_password());
+        scrub_child_env_from(&mut command, &daemon_env);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter().all(|(name, _)| name != "OBS_PASSWORD"),
+            "inherited/explicit secret scrubbed: {envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|(name, value)| name == "PATH" && value.is_some()),
+            "PATH set explicitly: {envs:?}"
+        );
+        for kept in [
+            "PATH",
+            "HOME",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "HTTPS_PROXY",
+            "no_proxy",
+            "REGISTRY_AUTH_FILE",
+            "DOCKER_CONFIG",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(name, value)| name == kept && value.is_some()),
+                "{kept} rides: {envs:?}"
+            );
+        }
+        assert!(
+            envs.iter()
+                .all(|(name, _)| name == "PATH" || CHILD_ENV_KEEP.contains(&name.as_str())),
+            "only the explicit vars ride: {envs:?}"
+        );
+    }
+
+    #[test]
+    fn podman_command_keeps_config_selectors_git_scrub_drops() {
+        // The podman configuration selectors ride into podman
+        // commands (a custom storage root stays visible to
+        // inspect/kill, a remote connection keeps its SSH
+        // agent) and nowhere else: the generic child scrub
+        // git uses drops them.
+        let daemon_env = |name: &str| match name {
+            "PATH" | "HOME" => Some(std::ffi::OsString::from(format!("value-of-{name}"))),
+            "CONTAINERS_CONF"
+            | "CONTAINERS_CONF_OVERRIDE"
+            | "CONTAINERS_STORAGE_CONF"
+            | "CONTAINERS_REGISTRIES_CONF"
+            | "CONTAINERS_POLICY_JSON"
+            | "PODMAN_CONNECTIONS_CONF"
+            | "CONTAINER_CONNECTION"
+            | "CONTAINER_HOST"
+            | "CONTAINER_SSHKEY"
+            | "SSH_AUTH_SOCK"
+            | "STORAGE_DRIVER"
+            | "STORAGE_OPTS"
+            | "TMPDIR" => Some(std::ffi::OsString::from(format!("value-of-{name}"))),
+            _ => None,
+        };
+        let env_names = |command: &std::process::Command| -> Vec<String> {
+            command
+                .get_envs()
+                .filter(|(_, value)| value.is_some())
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect()
+        };
+        let podman_env = env_names(&podman_command_from(&daemon_env));
+        // The expected allowlist, spelled out: iterating
+        // PODMAN_ENV_KEEP here would keep the test green when a
+        // selector is dropped or renamed.
+        for selector in [
+            "CONTAINERS_CONF",
+            "CONTAINERS_CONF_OVERRIDE",
+            "CONTAINERS_STORAGE_CONF",
+            "CONTAINERS_REGISTRIES_CONF",
+            "CONTAINERS_POLICY_JSON",
+            "PODMAN_CONNECTIONS_CONF",
+            "CONTAINER_CONNECTION",
+            "CONTAINER_HOST",
+            "CONTAINER_SSHKEY",
+            "SSH_AUTH_SOCK",
+            "STORAGE_DRIVER",
+            "STORAGE_OPTS",
+            "TMPDIR",
+        ] {
+            assert!(
+                podman_env.iter().any(|name| name == selector),
+                "{selector} rides into podman: {podman_env:?}"
+            );
+        }
+        let mut git = std::process::Command::new("git");
+        scrub_child_env_from(&mut git, &daemon_env);
+        let git_env = env_names(&git);
+        for selector in [
+            "CONTAINERS_CONF",
+            "CONTAINERS_CONF_OVERRIDE",
+            "CONTAINERS_STORAGE_CONF",
+            "CONTAINERS_REGISTRIES_CONF",
+            "CONTAINERS_POLICY_JSON",
+            "PODMAN_CONNECTIONS_CONF",
+            "CONTAINER_CONNECTION",
+            "CONTAINER_HOST",
+            "CONTAINER_SSHKEY",
+            "SSH_AUTH_SOCK",
+            "STORAGE_DRIVER",
+            "STORAGE_OPTS",
+            "TMPDIR",
+        ] {
+            assert!(
+                git_env.iter().all(|name| name != selector),
+                "{selector} stays out of git children: {git_env:?}"
+            );
         }
     }
 

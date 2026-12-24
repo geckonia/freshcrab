@@ -206,11 +206,94 @@ impl BrokerScope {
                     .to_string(),
             );
         }
-        if !self.obs_url.is_empty()
-            && !self.obs_url.starts_with("https://")
-            && !self.obs_url.starts_with("http://")
-        {
-            return Err("worker broker scope instance URL is not an http(s) URL".to_string());
+        if !self.obs_url.is_empty() {
+            // The broker presents the daemon credential to this
+            // URL: https only, http solely for a loopback
+            // instance, and never userinfo in the URL itself.
+            // Whitespace/backslash spellings refuse before the
+            // parser normalizes them away.
+            if self
+                .obs_url
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\\' || c.is_control())
+            {
+                return Err(
+                    "worker broker scope instance URL carries whitespace or a backslash"
+                        .to_string(),
+                );
+            }
+            // The explicit `http(s)://` delimiter is required
+            // before the raw authority is read: WHATWG accepts
+            // special-scheme URLs without a literal `://`
+            // (`https:/@host` parses as https with host
+            // `host`), and `raw_authority` assumes that
+            // separator, so a single-slash spelling with empty
+            // userinfo would pass both checks.
+            let lower = self.obs_url.to_ascii_lowercase();
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                return Err("worker broker scope instance URL is not an http(s) URL".to_string());
+            }
+            let parsed = url::Url::parse(&self.obs_url).map_err(|_| {
+                "worker broker scope instance URL is not an http(s) URL".to_string()
+            })?;
+            // An empty raw authority is hostless however the
+            // parser collapses the slashes (`https:///path`
+            // parses with host `path`).
+            if crate::url::raw_authority(&self.obs_url).is_empty() {
+                return Err("worker broker scope instance URL names no host".to_string());
+            }
+            // The raw authority's `@` is the userinfo evidence:
+            // `https://@host` parses with an empty username.
+            if crate::url::raw_authority(&self.obs_url).contains('@')
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err("worker broker scope instance URL carries userinfo".to_string());
+            }
+            // The host must name an instance: hostless,
+            // dot-only and unspecified hosts refuse.
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(name)) => {
+                    let name = name.trim_end_matches('.');
+                    if name.is_empty() {
+                        return Err("worker broker scope instance URL names no host".to_string());
+                    }
+                    // Bare localhost only: a localhost
+                    // subdomain is not proof of loopback on
+                    // every resolver.
+                    name.eq_ignore_ascii_case("localhost")
+                }
+                Some(url::Host::Ipv4(ip)) => {
+                    if ip.is_unspecified() {
+                        return Err("worker broker scope instance URL names no host".to_string());
+                    }
+                    ip.is_loopback()
+                }
+                Some(url::Host::Ipv6(ip)) => {
+                    if ip.is_unspecified() {
+                        return Err("worker broker scope instance URL names no host".to_string());
+                    }
+                    ip.is_loopback()
+                }
+                None => {
+                    return Err("worker broker scope instance URL names no host".to_string());
+                }
+            };
+            match parsed.scheme() {
+                "https" => {}
+                "http" if loopback => {}
+                "http" => {
+                    return Err(
+                        "worker broker scope instance URL is http, not https (http is loopback only)"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "worker broker scope instance URL is not an http(s) URL".to_string()
+                    );
+                }
+            }
         }
         // The arm and the project fields must agree exactly: a
         // scope carrying both a devel and a release project would
@@ -488,12 +571,22 @@ pub trait BrokerOps: Send {
     fn execute(&mut self, scope: &BrokerScope, op: &BrokerOp) -> Result<serde_json::Value, String>;
 }
 
-/// One broker request on the wire.
-#[derive(Debug, Serialize, Deserialize)]
+/// One broker request on the wire. Debug redacts the token:
+/// it is the run's broker credential and must not reach a log.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrokerRequest {
     token: String,
     op: BrokerOp,
+}
+
+impl std::fmt::Debug for BrokerRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerRequest")
+            .field("token", &"[redacted]")
+            .field("op", &self.op)
+            .finish()
+    }
 }
 
 /// One broker response on the wire.
@@ -1457,6 +1550,21 @@ enum BoundedGitError {
     Exceeded,
 }
 
+/// The `safe.directory` value for one broker git read: the
+/// exact checkout being read, canonicalized. The checkout
+/// may be owned by the worker/container uid, and the
+/// scrubbed environment plus `/dev/null` global config
+/// carry no operator `safe.directory`, so without this git
+/// refuses the read as dubious ownership. Exact path only,
+/// never a wildcard: the broker allowlists the config keys
+/// it acts on and neutralizes the executable surfaces for
+/// the read, so trusting this one directory grants nothing
+/// beyond reading it.
+fn safe_directory_arg(dir: &Path) -> String {
+    let path = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    format!("safe.directory={}", path.display())
+}
+
 /// Read the checkout's local git config entries through git
 /// itself (the dedicated parser), includes not followed, with
 /// the environment scrubbed of repository redirection and the
@@ -1465,7 +1573,9 @@ enum BoundedGitError {
 /// size bound that caps the allocation.
 fn git_config_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
     let mut command = std::process::Command::new("git");
+    crate::live_executor::scrub_child_env(&mut command);
     command
+        .args(["-c", &safe_directory_arg(dir)])
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -1482,15 +1592,11 @@ fn git_config_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
             "-z",
         ])
         .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_CONFIG")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
+        // The scrubbed env carries no GIT_* redirection; the
+        // global/system config surfaces are closed too, so a
+        // daemon HOME config cannot steer the read.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0");
     let (status, stdout, stderr) =
         bounded_git_output(&mut command, 1_048_576).map_err(|e| match e {
@@ -1524,7 +1630,9 @@ fn git_config_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
 /// branch it pushes is part of the destination binding.
 fn git_current_branch(dir: &Path) -> Result<String, String> {
     let mut command = std::process::Command::new("git");
+    crate::live_executor::scrub_child_env(&mut command);
     command
+        .args(["-c", &safe_directory_arg(dir)])
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -1536,9 +1644,8 @@ fn git_current_branch(dir: &Path) -> Result<String, String> {
             "HEAD",
         ])
         .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0");
     // The branch name comes from the worker-writable checkout:
     // read it under the same allocation bound as the config.
@@ -2490,6 +2597,88 @@ mod tests {
             self.seen.lock().unwrap().push(op.name().to_string());
             Ok(serde_json::json!({"op": op.name()}))
         }
+    }
+
+    #[test]
+    fn scope_obs_url_requires_https_except_loopback() {
+        let mut s = scope();
+        s.obs_url = "http://api.opensuse.org".to_string();
+        assert!(s.validate().is_err(), "plain http refused");
+        s.obs_url = "http://127.0.0.1:8080".to_string();
+        assert!(s.validate().is_ok(), "loopback http allowed");
+        s.obs_url = "http://localhost:8080".to_string();
+        assert!(s.validate().is_ok());
+        s.obs_url = "https://user:secret@api.opensuse.org".to_string();
+        assert!(s.validate().is_err(), "userinfo refused");
+        s.obs_url = "ftp://api.opensuse.org".to_string();
+        assert!(s.validate().is_err());
+        s.obs_url = String::new();
+        assert!(s.validate().is_ok(), "empty means the default instance");
+        // Empty userinfo is still userinfo: the raw authority
+        // carries the `@` the parsed username hides.
+        s.obs_url = "https://@api.opensuse.org".to_string();
+        assert!(s.validate().is_err(), "empty userinfo refused");
+        // Hostless and unspecified hosts name no instance.
+        for url in [
+            "https:///path",
+            "https://./",
+            "https://0.0.0.0",
+            "http://0.0.0.0:8080",
+            "https://[::]",
+            "http://[::]:8080",
+        ] {
+            s.obs_url = url.to_string();
+            assert!(s.validate().is_err(), "{url} refused");
+        }
+        // Loopback spellings: bare localhost and literal
+        // loopback addresses only. A localhost subdomain is
+        // not proof of loopback on every resolver, so it
+        // requires https like any other name.
+        for url in [
+            "http://localhost.:8080",
+            "http://127.1:8080",
+            "http://[::1]:8080",
+            "https://foo.localhost:8080",
+        ] {
+            s.obs_url = url.to_string();
+            assert!(s.validate().is_ok(), "{url} allowed");
+        }
+        s.obs_url = "http://foo.localhost:8080".to_string();
+        assert!(s.validate().is_err(), "subdomain http refused");
+        // Malformed authority separators: WHATWG accepts
+        // special-scheme URLs without a literal `://`, so the
+        // raw-authority userinfo check would read the wrong
+        // segment. The explicit delimiter is required.
+        for url in [
+            "https:/@api.opensuse.org",
+            "https:api.opensuse.org",
+            "https:/api.opensuse.org",
+            "http:/@localhost:8080",
+            "https:\\/\\/@api.opensuse.org",
+        ] {
+            s.obs_url = url.to_string();
+            assert!(s.validate().is_err(), "{url} refused");
+        }
+        // Whitespace/backslash spellings the URL parser would
+        // silently normalize away.
+        for url in [
+            "https://api.opensuse.org\\@evil.example",
+            "https://api .opensuse.org",
+        ] {
+            s.obs_url = url.to_string();
+            assert!(s.validate().is_err(), "{url:?} refused");
+        }
+    }
+
+    #[test]
+    fn broker_request_debug_redacts_the_token() {
+        let request = BrokerRequest {
+            token: "SECRET-TOKEN".to_string(),
+            op: BrokerOp::Branch,
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("SECRET-TOKEN"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
     }
 
     #[test]

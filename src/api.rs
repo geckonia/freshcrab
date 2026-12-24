@@ -7123,13 +7123,14 @@ pub fn route_api(
             config,
             config_error,
             dry_run_override,
+            testing_override,
             remote,
             mutation_token,
         );
     }
     let snapshot = &dashboard.snapshot;
-    let controls_enabled =
-        config_error.is_none() && run_controls::enabled(config, panel, dry_run_override);
+    let controls_enabled = config_error.is_none()
+        && run_controls::enabled(config, panel, dry_run_override, testing_override);
     if let Some(action) = run_controls::action(&request.path, config) {
         return run_controls::handle(
             request,

@@ -277,6 +277,18 @@ pub(crate) fn service_settled(listing: &geectl::obs::DirectoryListing) -> bool {
     })
 }
 
+/// Whether a resolved view answers for `instance`: its own
+/// alias always; the empty/`default` labels only when the view
+/// IS the default (filing) instance — an unlabeled entry
+/// resolved to a named filing alias still answers, but a
+/// non-default view asked about default work (or any other
+/// alias) errors instead of silently serving it through the
+/// wrong instance's credentials.
+pub(crate) fn view_answers_label(resolved: &ResolvedInstance, instance: &str) -> bool {
+    instance == resolved.alias
+        || (resolved.is_default && (instance.is_empty() || instance == "default"))
+}
+
 /// The credential-presenting seam. The production gateway
 /// (`GeectlObsGateway`) runs every credential-presenting method
 /// under the auth guard: refused without presenting once a
@@ -310,10 +322,16 @@ pub trait ObsGateway {
     /// known); a label naming the default alias on another URL
     /// resolves to that alias with `is_default` false, so the
     /// broker resolves the alias's own variables and never the
-    /// plain pair. A view
-    /// answers with the instance it was resolved for. A label
-    /// with no client is an error, like [`for_instance`]: the
-    /// caller fails closed instead of routing through another
+    /// plain pair. On a resolved view the label is checked
+    /// against the view's own alias: the view answers with
+    /// its stamped resolution only for that alias, and the
+    /// empty/`default` labels are accepted only when the view
+    /// IS the default instance — any other label on a view is
+    /// a mismatched-view error (`no_obs_client_error`), never
+    /// the stamped resolution served for another instance's
+    /// work. A label with no client on the root gateway is
+    /// the same error, like [`for_instance`]: the caller
+    /// fails closed instead of routing through another
     /// instance's credentials.
     fn resolve_instance(&self, instance: &str) -> Result<ResolvedInstance, GeectlError>;
     /// The acting OBS login on this view's client: the Signature
@@ -1574,7 +1592,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // Any other named alias has no client here, so it errors
         // instead of silently filing through the wrong instance.
         if let Some(resolved) = &self.resolved {
-            if instance.is_empty() || instance == "default" || instance == resolved.alias {
+            if view_answers_label(resolved, instance) {
                 return Ok(self);
             }
             return Err(no_obs_client_error(instance));
@@ -1618,8 +1636,14 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // A view answers with the instance it was resolved for:
         // the worker it was resolved for selects its URL and
         // credentials from this, never from the raw entry label.
+        // Only for its own alias (plus empty/`default` when it
+        // is the default instance): any other label is a
+        // misroute and errors, never the stamped resolution.
         if let Some(resolved) = &self.resolved {
-            return Ok(resolved.clone());
+            if view_answers_label(resolved, instance) {
+                return Ok(resolved.clone());
+            }
+            return Err(no_obs_client_error(instance));
         }
         // The root gateway: the same routing as `for_instance`,
         // answered as data. The default alias is the filing
@@ -3605,20 +3629,10 @@ mod tests {
                 .unwrap(),
             "suse spec"
         );
-        assert_eq!(
-            view.for_instance("")
-                .unwrap()
-                .source_file("SUSE:SLE-15-SP6", "foo", "foo.spec", None)
-                .unwrap(),
-            "suse spec"
-        );
-        assert_eq!(
-            view.for_instance("default")
-                .unwrap()
-                .source_file("SUSE:SLE-15-SP6", "foo", "foo.spec", None)
-                .unwrap(),
-            "suse spec"
-        );
+        // The suse view is not the default instance: default
+        // work asked of it is a misroute, not an answer.
+        assert!(view.for_instance("").is_err());
+        assert!(view.for_instance("default").is_err());
         assert!(view.for_instance("missing").is_err());
     }
 
@@ -3810,31 +3824,31 @@ mod tests {
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
-        assert_eq!(
+        // A view answers only its own label: the non-default
+        // suse view refuses `default`, the default view refuses
+        // `suse` — never the stamped resolution for a misroute.
+        assert!(
             gateway
                 .for_instance("suse")
                 .unwrap()
                 .resolve_instance("default")
-                .unwrap(),
-            ResolvedInstance {
-                alias: "suse".to_string(),
-                alias_configured: true,
-                is_default: false,
-                url: "https://api.suse.example".to_string(),
-            }
+                .is_err()
         );
-        assert_eq!(
+        assert!(
             gateway
                 .for_instance("")
                 .unwrap()
                 .resolve_instance("suse")
-                .unwrap(),
-            ResolvedInstance {
-                alias: "default".to_string(),
-                alias_configured: true,
-                is_default: true,
-                url: geectl::obs::OBS_API_BASE.to_string(),
-            }
+                .is_err()
+        );
+        assert_eq!(
+            gateway
+                .for_instance("suse")
+                .unwrap()
+                .resolve_instance("suse")
+                .unwrap()
+                .alias,
+            "suse"
         );
         let err = match gateway.resolve_instance("missing") {
             Ok(resolved) => panic!("resolve_instance routed an alias with no client: {resolved:?}"),
@@ -3905,18 +3919,35 @@ mod tests {
                 url: "https://api.suse.example".to_string(),
             }
         );
-        assert_eq!(
+        // The literal `default` view is not the filing
+        // instance here: an empty label asked of it errors,
+        // its own alias answers.
+        assert!(
             gateway
                 .for_instance("default")
                 .unwrap()
                 .resolve_instance("")
-                .unwrap(),
-            ResolvedInstance {
-                alias: "default".to_string(),
-                alias_configured: true,
-                is_default: false,
-                url: geectl::obs::OBS_API_BASE.to_string(),
-            }
+                .is_err()
+        );
+        assert_eq!(
+            gateway
+                .for_instance("default")
+                .unwrap()
+                .resolve_instance("default")
+                .unwrap()
+                .alias,
+            "default"
+        );
+        // The filing-alias view answers the empty label: an
+        // unlabeled entry resolved to it.
+        assert_eq!(
+            gateway
+                .for_instance("")
+                .unwrap()
+                .resolve_instance("")
+                .unwrap()
+                .alias,
+            "suse"
         );
     }
 

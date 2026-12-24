@@ -25,7 +25,6 @@ use freshcrab::cleanup::{
     plan_cleanup,
 };
 use freshcrab::credential_policy::SshObsClient;
-use freshcrab::dry_run::DryRun;
 use freshcrab::http::FakeHttpClient;
 use freshcrab::hygiene::{
     BROKEN_DURATION_SECS, HygieneReport, LongBrokenPackage, ObsoleteRepository, ProjectHygiene,
@@ -1354,7 +1353,11 @@ fn execute_cleanup_deletes_due_packages_and_removes_due_repositories() {
         )
         .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     assert_eq!(report.deleted_packages, vec!["pkg:home:alice/broken"]);
     assert_eq!(
         report.removed_repositories,
@@ -1378,7 +1381,11 @@ fn execute_cleanup_dry_run_makes_no_obs_calls() {
     let partition = due_partition();
     let http = FakeHttpClient::new();
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(true));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::DryRun),
+    );
     assert_eq!(
         report.skipped_dry_run,
         vec![
@@ -1413,7 +1420,11 @@ fn execute_cleanup_open_request_blocks_delete_but_not_removal() {
         )
         .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     // The guard stands: no delete attempted, the failure names
     // the blocking request.
     assert!(report.deleted_packages.is_empty());
@@ -1451,7 +1462,11 @@ fn execute_cleanup_records_failures_and_continues() {
         )
         .with_delete(DELETE_URL, "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     assert_eq!(report.deleted_packages, vec!["pkg:home:alice/broken"]);
     assert!(report.removed_repositories.is_empty());
     assert_eq!(report.failures.len(), 1);
@@ -1478,7 +1493,11 @@ fn execute_cleanup_repo_project_gone_is_already_gone() {
         .with_delete(DELETE_URL, "<status code=\"ok\"/>")
         .with_status(&meta_url("home:alice"), 404, "");
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     assert!(report.deleted_packages.is_empty());
     assert_eq!(
         report.already_gone,
@@ -1498,7 +1517,11 @@ fn execute_cleanup_read_failure_blocks_delete() {
     // delete is attempted, and the meta read fails too.
     let http = FakeHttpClient::new();
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     assert_eq!(report.failures.len(), 2);
     assert!(report.deleted_packages.is_empty());
     assert!(report.removed_repositories.is_empty());
@@ -1521,7 +1544,11 @@ fn execute_cleanup_rdeps_dependent_blocks_delete_but_not_removal() {
         )
         .with_put(&meta_url("home:alice"), "<status code=\"ok\"/>");
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     assert!(report.deleted_packages.is_empty());
     assert_eq!(report.failures.len(), 1);
     assert_eq!(report.failures[0].key, "pkg:home:alice/broken");
@@ -1572,7 +1599,11 @@ fn execute_cleanup_home_standard_only_package_deletes_when_rdeps_clear() {
             "<builddepinfo/>",
         );
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     assert_eq!(report.deleted_packages, vec!["pkg:home:alice/broken"]);
     assert!(report.failures.is_empty(), "{:?}", report.failures);
 }
@@ -1611,7 +1642,11 @@ fn execute_cleanup_reuses_project_meta_across_due_packages() {
             );
     }
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     assert!(report.deleted_packages.is_empty());
     assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
     let gets = http.authed_gets();
@@ -1678,7 +1713,11 @@ fn execute_cleanup_judges_each_project_against_its_own_cells() {
             "<builddepinfo><package name=\"consumer\"><pkgdep>broken</pkgdep></package></builddepinfo>",
         );
     let obs = obs_with_creds(&http);
-    let report = execute_cleanup(&obs, &partition, &DryRun::new(false));
+    let report = execute_cleanup(
+        &obs,
+        &partition,
+        freshcrab::test_support::may_act(freshcrab::live_gate::LiveGate::Live),
+    );
     assert!(report.deleted_packages.is_empty());
     assert!(http.deletes().is_empty());
     assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
