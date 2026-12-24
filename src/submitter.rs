@@ -401,9 +401,9 @@ pub(crate) fn run_submitter_with_state(
             &mut report,
         )
     });
-    // Exit drain check, covering every leg exit: an auth
-    // error (or any early return) beside a safe flip
-    // landing during the run must not leave the
+    // Exit hold check, covering every leg exit: an auth
+    // error (or any early return) beside a safe/testing
+    // flip landing during the run must not leave the
     // remaining filings/forwards unheld — the per-filing
     // boundary checks never see another filing, and a
     // restart lifting the brake before the next cycle's
@@ -412,6 +412,16 @@ pub(crate) fn run_submitter_with_state(
     // result, since a lost hold is the worse outcome.
     if broker_state.is_some() {
         let gate_now = effective_gate(may_act, broker_state);
+        if boundary_flip(snapshot, gate_now) == BoundaryFlip::TestingHold {
+            exit_testing_hold(
+                queue,
+                config,
+                filing_instance,
+                dry_run,
+                membership,
+                &mut report,
+            )?;
+        }
         if boundary_flip(snapshot, gate_now) == BoundaryFlip::DrainHold {
             let (direct, forwards) =
                 drain_hold_and_save(queue, dry_run, filing_instance, &mut report)?;
@@ -425,6 +435,125 @@ pub(crate) fn run_submitter_with_state(
     }
     result?;
     Ok(report)
+}
+
+/// Exit testing partition: a Live -> Testing flip landing
+/// during a leg that then exits early (auth error, latch
+/// break) never reaches a boundary partition, so the
+/// remaining work is held here exactly as an initial
+/// testing run holds it — direct filings marked where the
+/// hold applies, forwards with a bound destination through
+/// the shared partition, forwards without one under the
+/// mapping hold (never binding an unresolved destination).
+/// Graduation and approved releases stand; already-withheld
+/// forwards are not re-counted. Holds persist before
+/// returning, like every other hold site.
+fn exit_testing_hold(
+    queue: &mut Queue,
+    config: &Config,
+    filing_instance: Option<&str>,
+    dry_run: &DryRun,
+    membership: Option<&std::collections::BTreeSet<String>>,
+    report: &mut SubmitterReport,
+) -> Result<(), GeectlError> {
+    if !dry_run.live() {
+        return Ok(());
+    }
+    let direct: Vec<(String, String)> = queue
+        .entries()
+        .iter()
+        .filter(|entry| {
+            entry.status == "pending"
+                && !entry.cancelling()
+                && entry.pending_filing.is_some()
+                && !entry.testing
+                && entry.testing_hold_applies(true)
+        })
+        .map(|entry| (entry.package.clone(), entry.instance.clone()))
+        .collect();
+    for (package, instance) in &direct {
+        queue
+            .mark_testing_for(package, instance, dry_run)
+            .map_err(|err| {
+                store_error(&format!("cannot mark {package} as a testing entry: {err}"))
+            })?;
+        report.direct_held += 1;
+        report.outcomes.push(SubmitterEntryOutcome {
+            package: package.clone(),
+            forge: ForgeKind::Obs.as_str().to_string(),
+            instance: instance.clone(),
+            outcome: "held".to_string(),
+            reason: "testing mode: filing held for human review".to_string(),
+            sr_id: None,
+            forward: false,
+        });
+    }
+    if !direct.is_empty() {
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save testing hold: {e}")))?;
+    }
+    let mut reviews = ReviewIndex::prepare(queue);
+    let entries = EntryIndex::prepare(queue);
+    let scope = config.prepare_scope(ForgeKind::Obs);
+    let facts = ForwardMembershipFacts::prepare(config, &scope, membership);
+    let mut resolved = Vec::new();
+    let mut mapping_held = false;
+    for mut candidate in all_forward_candidates(queue) {
+        let Some(record) = reviews.get(queue, &candidate.instance, &candidate.reference) else {
+            continue;
+        };
+        if record.forward_withheld()
+            || forward_released_by_graduation(queue, &entries, record, filing_instance)
+        {
+            continue;
+        }
+        match record.testing_factory_package.clone() {
+            Some(destination) => {
+                candidate.factory_package = destination;
+                resolved.push(candidate);
+            }
+            None => {
+                let target = format!("{}/{}", candidate.devel_project, candidate.package);
+                if let Some(record) =
+                    reviews.get_mut(queue, &candidate.instance, &candidate.reference)
+                {
+                    let was = record.testing_mapping_hold;
+                    hold_unresolved_forward(record, &scope, &facts, &target, membership);
+                    if record.testing_mapping_hold && !was {
+                        mapping_held = true;
+                        report.forwards_held += 1;
+                        report.outcomes.push(SubmitterEntryOutcome {
+                            package: candidate.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: candidate.instance.clone(),
+                            outcome: "held".to_string(),
+                            reason: "testing mode: forward held for human review".to_string(),
+                            sr_id: None,
+                            forward: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if mapping_held {
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save testing hold: {e}")))?;
+    }
+    if !resolved.is_empty() {
+        partition_testing_forwards(
+            queue,
+            &mut reviews,
+            &entries,
+            resolved,
+            filing_instance,
+            dry_run,
+            report,
+        )?;
+    }
+    Ok(())
 }
 
 /// Drain-hold every pending filing/forward and persist the
@@ -9632,6 +9761,109 @@ mod tests {
         let bar = queue.find("bar").expect("bar entry");
         assert!(bar.testing, "exit drain hold lost on reload");
         assert!(bar.pending_filing.is_some(), "held filing stands");
+    }
+
+    #[test]
+    fn auth_error_beside_testing_flip_holds_at_exit() {
+        // A Live -> Testing flip during an auth-failing
+        // filing: the exit partition marks and persists the
+        // remaining filing, like an initial testing run.
+        // Without it a flip back to Live before the next
+        // testing cycle files it unreviewed.
+        let dry = live();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap().to_string();
+        let mut queue = Queue::open(&path).unwrap();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let bar = stamped_entry_for("bar");
+        let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+        queue
+            .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
+            .expect("record bar filing");
+        record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
+        queue.save(&dry).unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip_state = state.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            flip_state.tighten_gate(crate::live_gate::LiveGate::Testing);
+        }));
+        let err = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect_err("auth stops the run");
+        assert!(err.to_string().contains("authentication"), "{err}");
+        let _ = crate::error::take_auth_rejection();
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        let bar = queue.find("bar").expect("bar entry");
+        assert!(bar.testing, "exit testing hold lost on reload");
+        assert!(bar.pending_filing.is_some(), "held filing stands");
+    }
+
+    #[test]
+    fn forward_auth_error_beside_testing_flip_holds_at_exit() {
+        // A Live -> Testing flip during an auth-failing
+        // forward: the remaining forward is held at exit,
+        // a graduated forward is not.
+        for graduated in [false, true] {
+            let dry = live();
+            let mut queue = test_queue();
+            let mut entry = stamped_entry();
+            entry.testing_graduated = graduated;
+            queue.add(entry, DedupChecks::none(), &dry).expect("add");
+            for reference in ["obs:1001", "obs:1002"] {
+                let mut record = forward_record();
+                record.reference = reference.to_string();
+                record.forward_verdict = Some("DUE".to_string());
+                record.signal_snapshot = Some(serde_json::json!({}));
+                queue.reviews_mut().push(record);
+            }
+            let mut gateway = forward_filing_gateway();
+            gateway.file_forward = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+            let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+                crate::live_gate::LiveGate::Live,
+            ));
+            let flip_state = state.clone();
+            *gateway.file_forward_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+                flip_state.tighten_gate(crate::live_gate::LiveGate::Testing);
+            }));
+            let result = run_submitter_with_state(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                Some("default"),
+                &dry,
+                false,
+                None,
+                Some(&state),
+            );
+            assert!(result.is_err(), "auth stops the run: {result:?}");
+            let _ = crate::error::take_auth_rejection();
+            for record in queue.reviews() {
+                assert_eq!(
+                    record.forward_withheld(),
+                    !graduated,
+                    "graduated={graduated} record {record:?}"
+                );
+            }
+        }
     }
 
     #[test]
