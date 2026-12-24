@@ -6,8 +6,9 @@
 #   - any `cargo deny check` failure (licenses, advisories, sources),
 #   - any unused dependency (`cargo machete`),
 #   - a stale `Cargo.lock` (not up to date with Cargo.toml),
-#   - a Dockerfile tool pin differing from its registry's latest
-#     release, a fixed-release base digest behind upstream, or a
+#   - a Dockerfile tool pin or compose .env.example image pin
+#     differing from its registry's latest release, a
+#     fixed-release base digest behind upstream, or a
 #     digest on the rolling Tumbleweed base
 #     (scripts/check-tool-pins.py, run last so a pin failure does
 #     not skip the audit checks above).
