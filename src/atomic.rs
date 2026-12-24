@@ -699,7 +699,7 @@ pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// sleep before. Any other error returns at once. The one
 /// flock retry loop for the guard, queue and ledger locks;
 /// callers keep their own error wording.
-pub(crate) fn try_lock_exclusive_with_retry(
+fn try_lock_exclusive_with_retry(
     file: &std::fs::File,
     retries: u32,
     delay: std::time::Duration,
@@ -725,22 +725,96 @@ pub(crate) fn try_lock_exclusive_with_retry(
     }
 }
 
-/// The sidecar lock serializing compare-and-replace across writers of
-/// `path`: `{path}.guard.lock`. Built as a `PathBuf`, never through
-/// `display()`, so a non-UTF8 target keeps its exact bytes in the lock
-/// name instead of a lossy replacement. It is a sidecar, not the queue
-/// `{path}.lock`: the daemon holds the queue lock while it owns the
-/// queue, and a CLI guarded save must serialize against the daemon's
-/// merge-plus-write without taking the queue lock itself.
-fn guard_lock_path(path: &Path) -> PathBuf {
-    let mut lock = path.to_path_buf();
-    let mut name = lock
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(".guard.lock");
-    lock.set_file_name(name);
-    lock
+/// `path` with `suffix` appended to the whole path (never through
+/// `display()`, so non-UTF8 bytes survive): the one lock-path
+/// derivation for queue (`{path}.lock`), ledger shadow and guard
+/// (`{path}.guard.lock`) sidecars.
+pub(crate) fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = path.as_os_str().to_os_string();
+    out.push(suffix);
+    PathBuf::from(out)
+}
+
+/// Why [`writer_lock`] failed: opening the sidecar vs taking the
+/// flock. Callers keep their own error wording per phase.
+#[derive(Debug)]
+pub(crate) enum WriterLockError {
+    Open {
+        lock_path: PathBuf,
+        source: std::io::Error,
+    },
+    Lock {
+        lock_path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for WriterLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Phase and lock path, not just the OS error: callers
+        // that format this directly (the Repology limiter)
+        // would otherwise drop both.
+        match self {
+            WriterLockError::Open { lock_path, source } => {
+                write!(f, "cannot open lock file {}: {source}", lock_path.display())
+            }
+            WriterLockError::Lock { lock_path, source } => {
+                write!(f, "cannot lock lock file {}: {source}", lock_path.display())
+            }
+        }
+    }
+}
+
+/// Take the writer lock for `path`: open `suffixed_path(path, suffix)`
+/// and flock it, retrying `WouldBlock` up to `attempts` times
+/// `delay` apart through `hook`/`sleep` (see
+/// `try_lock_exclusive_with_retry` for hook-on-terminal semantics).
+/// The one open+retry sequence for queue, ledger-shadow and guard
+/// locks; budgets differ per caller (queue/ledger 50, guard six
+/// 50-windows) and stay parameters.
+pub(crate) fn writer_lock(
+    path: &Path,
+    suffix: &str,
+    attempts: u32,
+    delay: std::time::Duration,
+    hook_on_terminal: bool,
+    hook: &mut dyn FnMut(),
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<std::fs::File, WriterLockError> {
+    let lock_path = suffixed_path(path, suffix);
+    let file = open_lock_file(&lock_path).map_err(|source| WriterLockError::Open {
+        lock_path: lock_path.clone(),
+        source,
+    })?;
+    try_lock_exclusive_with_retry(&file, attempts, delay, hook_on_terminal, hook, sleep)
+        .map_err(|source| WriterLockError::Lock { lock_path, source })?;
+    Ok(file)
+}
+
+/// Open the lock file at `path` and take it exclusively, waiting
+/// indefinitely: try first, run `on_wait` once if contended, then
+/// block. Any other try-lock error falls through to the blocking
+/// lock, which surfaces a real failure itself. The Repology
+/// blocking-lock policy, spelled once.
+pub(crate) fn blocking_lock(
+    path: &Path,
+    on_wait: &mut dyn FnMut(),
+) -> Result<std::fs::File, WriterLockError> {
+    let file = open_lock_file(path).map_err(|source| WriterLockError::Open {
+        lock_path: path.to_path_buf(),
+        source,
+    })?;
+    match file.try_lock_exclusive() {
+        Ok(()) => return Ok(file),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => on_wait(),
+        Err(_) => {}
+    }
+    file.lock_exclusive()
+        .map_err(|source| WriterLockError::Lock {
+            lock_path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(file)
 }
 
 /// Take the exclusive compare-and-replace lock for `path`, holding it
@@ -767,37 +841,41 @@ fn guard_lock_with_retry_hook(
     on_would_block: &mut dyn FnMut(),
     sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<std::fs::File, String> {
-    let lock_path = guard_lock_path(path);
-    let file = open_lock_file(&lock_path).map_err(|e| {
-        format!(
-            "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
-            path.display()
-        )
-    })?;
     // A timeout is transient, not a failure: a scheduling delay
     // under load can hold the lock for a whole window, so the
     // acquisition retries across further windows on the same lock
     // file. Only a lock held for the whole budget errors. The
     // budget is GUARD_LOCK_TOTAL_ATTEMPTS tries; the hook runs
-    // on every WouldBlock, the terminal one included.
-    match try_lock_exclusive_with_retry(
-        &file,
+    // on every WouldBlock, the terminal one included. The guard
+    // sidecar is `{path}.guard.lock`, distinct from the queue
+    // `{path}.lock` the daemon holds while it owns the queue.
+    writer_lock(
+        path,
+        ".guard.lock",
         (GUARD_LOCK_TOTAL_ATTEMPTS - 1) as u32,
         GUARD_LOCK_RETRY_DELAY,
         true,
         on_would_block,
         sleep,
-    ) {
-        Ok(()) => Ok(file),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(format!(
-            "cannot write {}: guard lock {lock_path:?} still held after {GUARD_LOCK_TOTAL_ATTEMPTS} attempts",
+    )
+    .map_err(|e| match e {
+        WriterLockError::Open { lock_path, source } => format!(
+            "cannot write {}: cannot open guard lock {lock_path:?}: {source}",
             path.display()
-        )),
-        Err(e) => Err(format!(
-            "cannot write {}: cannot lock guard lock {lock_path:?}: {e}",
+        ),
+        WriterLockError::Lock { lock_path, source }
+            if source.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            format!(
+                "cannot write {}: guard lock {lock_path:?} still held after {GUARD_LOCK_TOTAL_ATTEMPTS} attempts",
+                path.display()
+            )
+        }
+        WriterLockError::Lock { lock_path, source } => format!(
+            "cannot write {}: cannot lock guard lock {lock_path:?}: {source}",
             path.display()
-        )),
-    }
+        ),
+    })
 }
 
 /// The guarded atomic write for state: lands `0600` (see
@@ -1105,7 +1183,7 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("state");
         let _holder = guard_lock(&path).unwrap();
-        let file = open_lock_file(&guard_lock_path(&path)).unwrap();
+        let file = open_lock_file(&suffixed_path(&path, ".guard.lock")).unwrap();
         let mut hooks = 0;
         let mut sleeps = 0;
         let result = try_lock_exclusive_with_retry(
@@ -1992,6 +2070,74 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    fn writer_lock_pins_attempt_counts_and_suffixed_path() {
+        // suffixed_path appends to the whole path, bytes intact.
+        assert_eq!(
+            suffixed_path(Path::new("/tmp/state"), ".lock"),
+            PathBuf::from("/tmp/state.lock")
+        );
+        assert_eq!(
+            suffixed_path(Path::new("/tmp/state"), ".guard.lock"),
+            PathBuf::from("/tmp/state.guard.lock")
+        );
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("state");
+        let _holder = writer_lock(
+            &path,
+            ".lock",
+            0,
+            std::time::Duration::from_millis(10),
+            false,
+            &mut || {},
+            &mut |_| {},
+        )
+        .unwrap();
+        // attempts=3, hook not on terminal: 3 hooks, 3 sleeps, Lock error.
+        let mut hooks = 0;
+        let mut sleeps = 0;
+        let err = writer_lock(
+            &path,
+            ".lock",
+            3,
+            std::time::Duration::from_millis(10),
+            false,
+            &mut || hooks += 1,
+            &mut |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriterLockError::Lock { .. }));
+        // Display names the phase and the lock path: callers
+        // that format the error directly (the Repology
+        // limiter) must not drop either.
+        let shown = err.to_string();
+        assert!(shown.contains("cannot lock"), "{shown}");
+        assert!(shown.contains("state.lock"), "{shown}");
+        assert_eq!(hooks, 3);
+        assert_eq!(sleeps, 3);
+        // An open failure names its phase and path too.
+        let missing = dir.path().join("no-such-dir").join("state");
+        let err = writer_lock(
+            &missing,
+            ".lock",
+            0,
+            std::time::Duration::from_millis(10),
+            false,
+            &mut || {},
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriterLockError::Open { .. }));
+        let shown = err.to_string();
+        assert!(shown.contains("cannot open"), "{shown}");
+        assert!(shown.contains("state.lock"), "{shown}");
+        // blocking_lock on a free path acquires; on_wait not run.
+        let other = dir.path().join("other.lock");
+        let mut waits = 0;
+        let _f = blocking_lock(&other, &mut || waits += 1).unwrap();
+        assert_eq!(waits, 0);
     }
 
     #[cfg(unix)]

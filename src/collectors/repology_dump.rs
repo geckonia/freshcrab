@@ -996,26 +996,11 @@ fn dump_identity(path: &Path) -> Option<DumpIdentity> {
 /// corruption cleanup (`invalidate_dump_with_hook`): both hold it while
 /// they decide what the dump paths belong to.
 fn lock_dump(dir: &Path) -> Result<std::fs::File, HttpError> {
-    // The lock file is never written, only locked, and is
-    // created `0600`.
-    let lock_file = crate::atomic::open_lock_file(&dir.join(DUMP_LOCK_FILE))
-        .map_err(|e| HttpError::Other(format!("repology dump lock failed: {e}")))?;
-    // Try first so a contended wait is named before blocking;
-    // any other try-lock error falls through to the blocking
-    // lock, which surfaces a real failure itself — a platform
-    // whose contention error is not `WouldBlock` still waits
-    // correctly, just without the line.
-    match lock_file.try_lock_exclusive() {
-        Ok(()) => return Ok(lock_file),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            eprintln!("{DUMP_LOCK_WAIT_LOG_LINE}");
-        }
-        Err(_) => {}
-    }
-    lock_file
-        .lock_exclusive()
-        .map_err(|e| HttpError::Other(format!("repology dump lock failed: {e}")))?;
-    Ok(lock_file)
+    // Try first so a contended wait is named before blocking.
+    crate::atomic::blocking_lock(&dir.join(DUMP_LOCK_FILE), &mut || {
+        eprintln!("{DUMP_LOCK_WAIT_LOG_LINE}");
+    })
+    .map_err(|e| HttpError::Other(format!("repology dump lock failed: {e}")))
 }
 
 /// Drop a corrupt dump, but only when the file on

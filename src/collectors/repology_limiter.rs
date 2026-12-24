@@ -253,12 +253,10 @@ impl LimiterState {
         }
         // The lock file is never written, only locked, and is
         // created `0600`.
-        let lock_file = crate::atomic::open_lock_file(&dir.join(LOCK_FILE)).map_err(|e| {
-            HttpError::RateLimited(format!("repology daily count could not be reserved: {e}"))
-        })?;
-        lock_file.lock_exclusive().map_err(|e| {
-            HttpError::RateLimited(format!("repology daily count could not be reserved: {e}"))
-        })?;
+        let _lock_file =
+            crate::atomic::blocking_lock(&dir.join(LOCK_FILE), &mut || {}).map_err(|e| {
+                HttpError::RateLimited(format!("repology daily count could not be reserved: {e}"))
+            })?;
         // Unreadable state is rejected, not reset: only a missing
         // file starts at zero. A malformed counter fails the
         // reservation closed instead of granting a fresh day.
@@ -295,7 +293,7 @@ impl LimiterState {
         write_counter(&dir, &counter)?;
         self.count = counter.count;
         Ok(())
-        // `lock_file` drops here, releasing the flock.
+        // `_lock_file` drops here, releasing the flock.
     }
 
     /// Pass the gate, then count the request: block, cap, spacing.
@@ -330,12 +328,9 @@ impl LimiterState {
         // A write failure leaves the in-memory block in place for
         // this process; the request already failed with the 429,
         // so there is nothing to fail closed here.
-        let Ok(lock_file) = crate::atomic::open_lock_file(&dir.join(LOCK_FILE)) else {
+        let Ok(_lock_file) = crate::atomic::blocking_lock(&dir.join(LOCK_FILE), &mut || {}) else {
             return;
         };
-        if lock_file.lock_exclusive().is_err() {
-            return;
-        }
         // Unreadable state is rejected, not reset: writing a
         // zeroed counter over a malformed file would clobber
         // another process's reservations. A missing file starts
@@ -414,11 +409,15 @@ impl RepologyLimiter {
         // silently skipped.
         let seed = |live_dir: &Path, shadow_dir: &Path| -> Result<(), String> {
             crate::dry_run::ensure_shadow_dir(shadow_dir)?;
-            let lock_file = crate::atomic::open_lock_file(&shadow_dir.join(LOCK_FILE))
-                .map_err(|e| format!("cannot open shadow counter lock: {e}"))?;
-            lock_file
-                .lock_exclusive()
-                .map_err(|e| format!("cannot lock shadow counter: {e}"))?;
+            let _lock_file = crate::atomic::blocking_lock(&shadow_dir.join(LOCK_FILE), &mut || {})
+                .map_err(|e| match e {
+                    crate::atomic::WriterLockError::Open { source, .. } => {
+                        format!("cannot open shadow counter lock: {source}")
+                    }
+                    crate::atomic::WriterLockError::Lock { source, .. } => {
+                        format!("cannot lock shadow counter: {source}")
+                    }
+                })?;
             let today = utc_today();
             // A malformed counter on either side fails closed:
             // seed the shadow blocked for today rather than
@@ -454,7 +453,7 @@ impl RepologyLimiter {
             if let Some(counter) = merged {
                 write_counter(shadow_dir, &counter).map_err(|e| e.to_string())?;
             }
-            // `lock_file` drops here, releasing the flock.
+            // `_lock_file` drops here, releasing the flock.
             Ok(())
         };
         let limiter = Self::new(MIN_INTERVAL, DAILY_CAP, Some(shadow_dir.clone()));

@@ -80,6 +80,8 @@ pub const BUDGET_LEDGER_VERSION: u32 = 1;
 pub const OBSERVER_SAVE_ATTEMPTS: u32 = 10;
 
 // Abandoned queues cannot acknowledge their charges; never evict a replay key.
+const SHADOW_LOCK_RETRY_ATTEMPTS: u32 = 50;
+const SHADOW_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 const MAX_PENDING_CHARGES: usize = 4096;
 
 /// Error raised when the budget cannot be read, enforced, or saved.
@@ -1489,30 +1491,25 @@ impl Observer {
     }
 
     fn acquire_shadow_writer_lock(shadow: &Path) -> Result<std::fs::File, BudgetError> {
-        let mut lock_path = shadow.as_os_str().to_os_string();
-        lock_path.push(".lock");
-        let lock_path = PathBuf::from(lock_path);
-        let lock_file = crate::atomic::open_lock_file(&lock_path).map_err(|e| {
-            BudgetError(format!(
-                "cannot open dry-run shadow budget ledger lock {}: {e}",
-                lock_path.display()
-            ))
-        })?;
-        crate::atomic::try_lock_exclusive_with_retry(
-            &lock_file,
-            50,
-            std::time::Duration::from_millis(10),
+        crate::atomic::writer_lock(
+            shadow,
+            ".lock",
+            SHADOW_LOCK_RETRY_ATTEMPTS,
+            SHADOW_LOCK_RETRY_DELAY,
             false,
             &mut || {},
             &mut std::thread::sleep,
         )
-        .map_err(|e| {
-            BudgetError(format!(
-                "cannot lock dry-run shadow budget ledger {} (another dry writer holds it?): {e}",
+        .map_err(|e| match e {
+            crate::atomic::WriterLockError::Open { lock_path, source } => BudgetError(format!(
+                "cannot open dry-run shadow budget ledger lock {}: {source}",
+                lock_path.display()
+            )),
+            crate::atomic::WriterLockError::Lock { source, .. } => BudgetError(format!(
+                "cannot lock dry-run shadow budget ledger {} (another dry writer holds it?): {source}",
                 shadow.display()
-            ))
-        })?;
-        Ok(lock_file)
+            )),
+        })
     }
 
     fn initialize_inner(
