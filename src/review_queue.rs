@@ -56173,8 +56173,7 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: Some("def456".to_string()),
-            gate_stamp_source_revs: Default::default(),
-            gate_stamp_gitea_head_sha: None,
+            identity: Default::default(),
             pending_filing: true,
         };
         assert!(q.heartbeat_record(
@@ -56220,8 +56219,7 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: Some("def456".to_string()),
-            gate_stamp_source_revs: Default::default(),
-            gate_stamp_gitea_head_sha: None,
+            identity: Default::default(),
             pending_filing: true,
         };
         assert!(hb.heartbeat_record(
@@ -56270,8 +56268,7 @@ mod tests {
             HandoffProgress {
                 branch_project: Some("home:fluff:branches:obs:123".to_string()),
                 gate_stamp_tree: Some("def456".to_string()),
-                gate_stamp_source_revs: Default::default(),
-                gate_stamp_gitea_head_sha: None,
+                identity: Default::default(),
                 pending_filing: false,
             },
             1000,
@@ -56324,8 +56321,7 @@ mod tests {
             HandoffProgress {
                 branch_project: Some("home:fluff:branches:obs:123".to_string()),
                 gate_stamp_tree: Some("def456".to_string()),
-                gate_stamp_source_revs: Default::default(),
-                gate_stamp_gitea_head_sha: None,
+                identity: Default::default(),
                 pending_filing: false,
             },
             1000,
@@ -56481,8 +56477,7 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: Some("def456".to_string()),
-            gate_stamp_source_revs: Default::default(),
-            gate_stamp_gitea_head_sha: None,
+            identity: Default::default(),
             pending_filing: false,
         };
         assert!(q.heartbeat_record(
@@ -56531,8 +56526,7 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: None,
-            gate_stamp_source_revs: Default::default(),
-            gate_stamp_gitea_head_sha: None,
+            identity: Default::default(),
             pending_filing: false,
         };
         assert!(
@@ -56627,8 +56621,7 @@ mod tests {
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
             gate_stamp_tree: None,
-            gate_stamp_source_revs: Default::default(),
-            gate_stamp_gitea_head_sha: None,
+            identity: Default::default(),
             pending_filing: false,
         };
         assert!(q.heartbeat_record(

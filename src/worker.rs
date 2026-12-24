@@ -3063,15 +3063,9 @@ impl<'a> Worker<'a> {
         // identity proves nothing either way — the completion
         // identity is judged against the daemon capture below.
         if let Some(lock) = &entry.lock {
-            let reported = StampIdentity {
-                source_revs: lock.progress.gate_stamp_source_revs.clone(),
-                gitea_head_sha: lock.progress.gate_stamp_gitea_head_sha.clone(),
-            };
-            let carried = StampIdentity {
-                source_revs: completion.gate_stamp_source_revs.clone(),
-                gitea_head_sha: completion.gate_stamp_gitea_head_sha.clone(),
-            };
-            if !reported.is_empty() && !reported.agrees_with(&carried) {
+            let reported = &lock.progress.identity.0;
+            let carried = &completion.identity.0;
+            if !reported.is_empty() && !reported.agrees_with(carried) {
                 return self.escalate(
                     entry,
                     "collect",
@@ -3548,7 +3542,7 @@ impl<'a> Worker<'a> {
                 .as_ref()
                 .map(|(project, package)| (project.as_str(), package.as_str())),
             None,
-            completion.map(stamp_identity_of),
+            completion.map(|c| c.identity.0.clone()),
         ) {
             Ok(recorded) => recorded,
             Err(GateRecordFailure::DaemonNoGo(verdict)) => {
@@ -3798,7 +3792,7 @@ impl<'a> Worker<'a> {
             &verdict,
             changelog_target,
             Some(&target),
-            completion.map(stamp_identity_of),
+            completion.map(|c| c.identity.0.clone()),
         ) {
             Ok(recorded) => recorded,
             Err(GateRecordFailure::DaemonNoGo(verdict)) => {
@@ -6348,16 +6342,6 @@ fn maintenance_incident_payload_from_plan(
     Ok(payload)
 }
 
-/// The gate stamp identity a completion carries: the expanded
-/// identity its gate evidence judged, read from the stamp at
-/// gate time and carried unchanged to collect.
-fn stamp_identity_of(completion: &CompletionFile) -> StampIdentity {
-    StampIdentity {
-        source_revs: completion.gate_stamp_source_revs.clone(),
-        gitea_head_sha: completion.gate_stamp_gitea_head_sha.clone(),
-    }
-}
-
 /// The first field where a completion's pending filing differs
 /// from the filing the daemon rebuilt from the plan, or `None`
 /// when they agree field for field.
@@ -6435,9 +6419,10 @@ fn pending_filing_mismatch(
     // too — an agent carrying an uppercase pin agrees with
     // the daemon capture instead of escalating on spelling.
     // The package keys still compare exactly.
-    let pins_agree = expected.source_revs.len() == actual.source_revs.len()
-        && expected.source_revs.iter().all(|(package, pin)| {
+    let pins_agree = expected.identity.source_revs.len() == actual.identity.source_revs.len()
+        && expected.identity.source_revs.iter().all(|(package, pin)| {
             actual
+                .identity
                 .source_revs
                 .get(package)
                 .is_some_and(|actual_pin| pin.eq_ignore_ascii_case(actual_pin))
@@ -6445,7 +6430,10 @@ fn pending_filing_mismatch(
     if !pins_agree {
         return Some("source_revs");
     }
-    let head_agrees = match (&expected.gitea_head_sha, &actual.gitea_head_sha) {
+    let head_agrees = match (
+        &expected.identity.gitea_head_sha,
+        &actual.identity.gitea_head_sha,
+    ) {
         (Some(expected_sha), Some(actual_sha)) => expected_sha.eq_ignore_ascii_case(actual_sha),
         (None, None) => true,
         _ => false,
@@ -6515,8 +6503,10 @@ fn filing_for_submit(
         changes_entry: plan.changes_entry.clone(),
         cves: plan.cves.iter().map(|c| c.as_str().to_string()).collect(),
         tree,
-        source_revs,
-        gitea_head_sha: None,
+        identity: crate::queue::StampIdentity {
+            source_revs,
+            gitea_head_sha: None,
+        },
         gitea_owner: None,
         gitea_repo: None,
         gitea_head: None,
@@ -6553,8 +6543,10 @@ fn filing_for_maintenance_obs(
         changes_entry: String::new(),
         cves: Vec::new(),
         tree,
-        source_revs,
-        gitea_head_sha: None,
+        identity: crate::queue::StampIdentity {
+            source_revs,
+            gitea_head_sha: None,
+        },
         gitea_owner: None,
         gitea_repo: None,
         gitea_head: None,
@@ -6591,8 +6583,10 @@ fn filing_for_maintenance_gitea(
         changes_entry: String::new(),
         cves: Vec::new(),
         tree,
-        source_revs: Default::default(),
-        gitea_head_sha,
+        identity: crate::queue::StampIdentity {
+            source_revs: Default::default(),
+            gitea_head_sha,
+        },
         gitea_owner: Some(owner.to_string()),
         gitea_repo: Some(repo.to_string()),
         gitea_head: Some(options.head.clone()),
@@ -10056,7 +10050,11 @@ mod tests {
         );
         assert_eq!(filing.source_packages, vec!["foo-renamed".to_string()]);
         assert_eq!(
-            filing.source_revs.get("foo-renamed").map(String::as_str),
+            filing
+                .identity
+                .source_revs
+                .get("foo-renamed")
+                .map(String::as_str),
             Some("0123456789abcdef0123456789abcdef")
         );
         assert_eq!(filing.target_project, "devel:languages:python");
@@ -10091,13 +10089,14 @@ mod tests {
         );
         assert_eq!(
             filing
+                .identity
                 .source_revs
                 .get("foo.openSUSE_Leap_15.6_Update")
                 .map(String::as_str),
             Some("0123456789abcdef0123456789abcdef")
         );
-        assert_eq!(filing.source_revs.len(), 1);
-        assert!(filing.gitea_head_sha.is_none());
+        assert_eq!(filing.identity.source_revs.len(), 1);
+        assert!(filing.identity.gitea_head_sha.is_none());
 
         let options = PrCreateOptions::new(
             "scarabeus_iv:foo-leap-16.0",
@@ -10114,10 +10113,10 @@ mod tests {
             "0123456789abcdef0123456789abcdef01234567",
         );
         assert_eq!(
-            filing.gitea_head_sha.as_deref(),
+            filing.identity.gitea_head_sha.as_deref(),
             Some("0123456789abcdef0123456789abcdef01234567")
         );
-        assert!(filing.source_revs.is_empty());
+        assert!(filing.identity.source_revs.is_empty());
     }
 
     #[test]
@@ -13464,8 +13463,11 @@ mod tests {
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: tree,
-            gate_stamp_source_revs: filing.source_revs.clone(),
-            gate_stamp_gitea_head_sha: filing.gitea_head_sha.clone(),
+            identity: crate::queue::StampIdentity {
+                source_revs: filing.identity.source_revs.clone(),
+                gitea_head_sha: filing.identity.gitea_head_sha.clone(),
+            }
+            .into(),
             branch_project,
             pending_filing: Some(filing),
             verdict: Some(verdict),
@@ -13499,8 +13501,7 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
-                source_revs: Default::default(),
-                gitea_head_sha: None,
+                identity: Default::default(),
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -13550,8 +13551,7 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
-                source_revs: Default::default(),
-                gitea_head_sha: None,
+                identity: Default::default(),
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -13594,8 +13594,7 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
-                source_revs: Default::default(),
-                gitea_head_sha: None,
+                identity: Default::default(),
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -13638,8 +13637,7 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
-                source_revs: Default::default(),
-                gitea_head_sha: None,
+                identity: Default::default(),
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -13694,8 +13692,7 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
-                source_revs: Default::default(),
-                gitea_head_sha: None,
+                identity: Default::default(),
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -13926,7 +13923,7 @@ mod tests {
             panic!("expected run() to reach ReadyToFile");
         };
         assert!(
-            !filing.source_revs.is_empty(),
+            !filing.identity.source_revs.is_empty(),
             "the run filing carries the captured pin"
         );
         let verdict = OcrVerdict::go(
@@ -13940,7 +13937,7 @@ mod tests {
         // the daemon captures now: the expansion moved in the
         // window, the tree key did not.
         let mut checked = (*filing).clone();
-        for pin in checked.source_revs.values_mut() {
+        for pin in checked.identity.source_revs.values_mut() {
             *pin = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
         }
         let mut completion = collect_completion(
@@ -13952,7 +13949,7 @@ mod tests {
         // The gate stamp judged the identity the daemon still
         // captures; only the freeze pin moved, so the pin leg
         // is the one that escalates.
-        completion.gate_stamp_source_revs = filing.source_revs.clone();
+        completion.identity.source_revs = filing.identity.source_revs.clone();
         match worker.collect(&entry, &mut queue, &completion) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
@@ -14008,7 +14005,7 @@ mod tests {
             filing.tree.clone(),
             filing.source_project.clone(),
         );
-        for pin in completion.gate_stamp_source_revs.values_mut() {
+        for pin in completion.identity.source_revs.values_mut() {
             *pin = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
         }
         match worker.collect(&entry, &mut queue, &completion) {
@@ -14063,7 +14060,7 @@ mod tests {
             filing.tree.clone(),
             filing.source_project.clone(),
         );
-        completion.gate_stamp_source_revs.clear();
+        completion.identity.source_revs.clear();
         match worker.collect(&entry, &mut queue, &completion) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
@@ -14357,8 +14354,7 @@ mod tests {
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: "abc123".to_string(),
-            gate_stamp_source_revs: Default::default(),
-            gate_stamp_gitea_head_sha: None,
+            identity: Default::default(),
             branch_project: "home:scarabeus_iv".to_string(),
             pending_filing: None,
             verdict: None,
@@ -16800,8 +16796,7 @@ mod tests {
             changes_entry: changes_entry.to_string(),
             cves: vec![],
             tree: "abc123".to_string(),
-            source_revs: Default::default(),
-            gitea_head_sha: None,
+            identity: Default::default(),
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -16843,12 +16838,12 @@ mod tests {
         // carrying no pin binds nothing.
         let entry = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n";
         let mut expected = test_filing(entry);
-        expected.source_revs.insert(
+        expected.identity.source_revs.insert(
             "foo".to_string(),
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
         );
         let mut moved = test_filing(entry);
-        moved.source_revs.insert(
+        moved.identity.source_revs.insert(
             "foo".to_string(),
             "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
         );
@@ -16862,9 +16857,11 @@ mod tests {
             "a completion with no pin binds nothing"
         );
         let mut expected = test_filing(entry);
-        expected.gitea_head_sha = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
+        expected.identity.gitea_head_sha =
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
         let mut moved = test_filing(entry);
-        moved.gitea_head_sha = Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string());
+        moved.identity.gitea_head_sha =
+            Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string());
         assert_eq!(
             pending_filing_mismatch(&expected, &moved),
             Some("gitea_head_sha")
@@ -16878,20 +16875,22 @@ mod tests {
         // uppercase pin agrees with the daemon capture instead
         // of escalating on spelling.
         let mut expected = test_filing(entry);
-        expected.source_revs.insert(
+        expected.identity.source_revs.insert(
             "foo".to_string(),
             "abcdefabcdefabcdefabcdefabcdefab".to_string(),
         );
         let mut upper = test_filing(entry);
-        upper.source_revs.insert(
+        upper.identity.source_revs.insert(
             "foo".to_string(),
             "ABCDEFABCDEFABCDEFABCDEFABCDEFAB".to_string(),
         );
         assert_eq!(pending_filing_mismatch(&expected, &upper), None);
         let mut expected = test_filing(entry);
-        expected.gitea_head_sha = Some("abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_string());
+        expected.identity.gitea_head_sha =
+            Some("abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_string());
         let mut upper = test_filing(entry);
-        upper.gitea_head_sha = Some("ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD".to_string());
+        upper.identity.gitea_head_sha =
+            Some("ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD".to_string());
         assert_eq!(pending_filing_mismatch(&expected, &upper), None);
     }
 

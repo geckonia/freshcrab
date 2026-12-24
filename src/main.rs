@@ -2047,8 +2047,11 @@ fn main() -> ExitCode {
         let progress = HandoffProgress {
             branch_project,
             gate_stamp_tree,
-            gate_stamp_source_revs: gate_stamp_source_rev_map,
-            gate_stamp_gitea_head_sha,
+            identity: freshcrab::queue::StampIdentity {
+                source_revs: gate_stamp_source_rev_map,
+                gitea_head_sha: gate_stamp_gitea_head_sha,
+            }
+            .into(),
             pending_filing,
         };
         match Queue::open_read_for_mode(&queue_path, &dry_run) {
@@ -3967,8 +3970,8 @@ mod tests {
         assert_eq!(outcome.exit_code(), 0);
         match outcome {
             GateStampIdentityOutcome::Capture(capture) => {
-                assert_eq!(capture.gitea_head_sha.as_deref(), Some(head));
-                assert!(capture.source_revs.is_empty());
+                assert_eq!(capture.identity.gitea_head_sha.as_deref(), Some(head));
+                assert!(capture.identity.source_revs.is_empty());
                 assert_eq!(capture.reason, None);
                 assert!(capture.to_json().contains(head));
             }
@@ -4015,7 +4018,7 @@ mod tests {
         assert_eq!(outcome.exit_code(), 0);
         match outcome {
             GateStampIdentityOutcome::Capture(capture) => {
-                assert_eq!(capture.gitea_head_sha.as_deref(), Some(head));
+                assert_eq!(capture.identity.gitea_head_sha.as_deref(), Some(head));
             }
             GateStampIdentityOutcome::Usage(message) => panic!("usage: {message}"),
         }
@@ -4086,10 +4089,10 @@ mod tests {
         match outcome {
             GateStampIdentityOutcome::Capture(capture) => {
                 assert_eq!(
-                    capture.source_revs.get("foo").map(String::as_str),
+                    capture.identity.source_revs.get("foo").map(String::as_str),
                     Some(plain)
                 );
-                assert_eq!(capture.gitea_head_sha, None);
+                assert_eq!(capture.identity.gitea_head_sha, None);
             }
             GateStampIdentityOutcome::Usage(message) => panic!("usage: {message}"),
         }

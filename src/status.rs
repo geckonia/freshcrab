@@ -4684,13 +4684,15 @@ mod tests {
             changes_entry: "- Update to 2.0".to_string(),
             cves: Vec::new(),
             tree,
-            source_revs: [(
-                "foo".to_string(),
-                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-            )]
-            .into_iter()
-            .collect(),
-            gitea_head_sha: None,
+            identity: crate::queue::StampIdentity {
+                source_revs: [(
+                    "foo".to_string(),
+                    crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                )]
+                .into_iter()
+                .collect(),
+                gitea_head_sha: None,
+            },
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -4773,8 +4775,7 @@ mod tests {
                 crate::queue::HandoffProgress {
                     branch_project: Some("home:foo:branches:bar".to_string()),
                     gate_stamp_tree: Some("deadbeef".to_string()),
-                    gate_stamp_source_revs: Default::default(),
-                    gate_stamp_gitea_head_sha: None,
+                    identity: Default::default(),
                     pending_filing: false,
                 },
                 1000,
@@ -4943,8 +4944,7 @@ mod tests {
             crate::queue::HandoffProgress {
                 branch_project: Some("home:fluff:branches:obs:123".to_string()),
                 gate_stamp_tree: Some("def456".to_string()),
-                gate_stamp_source_revs: Default::default(),
-                gate_stamp_gitea_head_sha: None,
+                identity: Default::default(),
                 pending_filing: false,
             },
             1000,
@@ -5056,8 +5056,7 @@ mod tests {
                 crate::queue::HandoffProgress {
                     branch_project: Some("home:foo:branches:bar".to_string()),
                     gate_stamp_tree: Some("deadbeefcafebabe".to_string()),
-                    gate_stamp_source_revs: Default::default(),
-                    gate_stamp_gitea_head_sha: None,
+                    identity: Default::default(),
                     pending_filing: true,
                 },
                 1000,
@@ -5083,8 +5082,7 @@ mod tests {
             crate::queue::HandoffProgress {
                 branch_project: None,
                 gate_stamp_tree: Some("0123456789abcdef".to_string()),
-                gate_stamp_source_revs: Default::default(),
-                gate_stamp_gitea_head_sha: None,
+                identity: Default::default(),
                 pending_filing: false,
             },
             1000,
@@ -6540,7 +6538,7 @@ mod tests {
         );
         let mut nits_filing = submit_filing(nits_tree);
         nits_filing.source_packages = vec!["bar".to_string()];
-        nits_filing.source_revs = [(
+        nits_filing.identity.source_revs = [(
             "bar".to_string(),
             crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
         )]
@@ -6615,7 +6613,7 @@ mod tests {
         unbound_entry.ocr_verdict = Some(unbound_verdict);
         let mut unbound_filing = submit_filing(unbound_tree);
         unbound_filing.source_packages = vec!["bar".to_string()];
-        unbound_filing.source_revs = [(
+        unbound_filing.identity.source_revs = [(
             "bar".to_string(),
             crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
         )]
@@ -6788,8 +6786,7 @@ mod tests {
             changes_entry: String::new(),
             cves: Vec::new(),
             tree,
-            source_revs: Default::default(),
-            gitea_head_sha: None,
+            identity: Default::default(),
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -6833,8 +6830,7 @@ mod tests {
             changes_entry: String::new(),
             cves: Vec::new(),
             tree,
-            source_revs: Default::default(),
-            gitea_head_sha: None,
+            identity: Default::default(),
             gitea_owner: Some("openSUSE".to_string()),
             gitea_repo: Some("pool-leap-16.0".to_string()),
             gitea_head: Some("scarabeus_iv:foo-leap-16.0".to_string()),
@@ -7551,8 +7547,7 @@ mod tests {
                         changes_entry: String::new(),
                         cves: Vec::new(),
                         tree: "a".repeat(64),
-                        source_revs: Default::default(),
-                        gitea_head_sha: None,
+                        identity: Default::default(),
                         gitea_owner: None,
                         gitea_repo: None,
                         gitea_head: None,

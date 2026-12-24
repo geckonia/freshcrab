@@ -70,13 +70,15 @@ fn stamped_entry() -> QueueEntry {
     );
     entry.pending_filing = Some(PendingFiling {
         tree: entry.gate_stamp.as_ref().unwrap().tree.clone(),
-        source_revs: [(
-            "delta".to_string(),
-            crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-        )]
-        .into_iter()
-        .collect(),
-        gitea_head_sha: None,
+        identity: crate::queue::StampIdentity {
+            source_revs: [(
+                "delta".to_string(),
+                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            gitea_head_sha: None,
+        },
         ..test_filing()
     });
     entry

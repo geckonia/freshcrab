@@ -37,19 +37,18 @@ use serde::Serialize;
 
 use crate::digest::is_gate_tree_key;
 use crate::obs_gateway::{is_commit_sha, is_srcmd5_digest, service_settled};
-use crate::queue::QueueEntry;
+use crate::queue::{QueueEntry, StampIdentity};
 
 /// One stamp identity capture: the identity, or `{}` / `null`
 /// plus why no identity could be proven. Serializes as the
 /// `gate-stamp-identity` leaf's JSON document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StampIdentityCapture {
-    /// `{<package>: <expanded srcmd5>}` on the OBS arms when
-    /// proven, `{}` otherwise and on `maintenance-gitea`.
-    pub source_revs: BTreeMap<String, String>,
-    /// The fork head commit on `maintenance-gitea` when proven,
-    /// `null` otherwise and on the OBS arms.
-    pub gitea_head_sha: Option<String>,
+    /// The proven identity: `{<package>: <expanded srcmd5>}`
+    /// on the OBS arms, the fork head commit on
+    /// `maintenance-gitea`; empty when unproven.
+    #[serde(flatten)]
+    pub identity: StampIdentity,
     /// Why no identity could be proven; `null` when one was.
     pub reason: Option<String>,
 }
@@ -58,8 +57,7 @@ impl StampIdentityCapture {
     /// A capture that proved no identity: `{}` / `null` plus why.
     pub fn unproven(reason: String) -> Self {
         StampIdentityCapture {
-            source_revs: BTreeMap::new(),
-            gitea_head_sha: None,
+            identity: Default::default(),
             reason: Some(reason),
         }
     }
@@ -262,10 +260,7 @@ pub fn capture_obs_stamp_identity(
         ));
     }
     StampIdentityCapture {
-        source_revs: [(package.to_string(), expanded_src.clone())]
-            .into_iter()
-            .collect(),
-        gitea_head_sha: None,
+        identity: crate::queue::StampIdentity::obs(package, expanded_src),
         reason: None,
     }
 }
@@ -281,8 +276,7 @@ pub fn capture_gitea_stamp_identity(
 ) -> StampIdentityCapture {
     match read_head() {
         Ok(head) if is_commit_sha(&head) => StampIdentityCapture {
-            source_revs: BTreeMap::new(),
-            gitea_head_sha: Some(head.to_ascii_lowercase()),
+            identity: crate::queue::StampIdentity::gitea(&head.to_ascii_lowercase()),
             reason: None,
         },
         Ok(head) => StampIdentityCapture::unproven(format!(
@@ -378,8 +372,8 @@ mod tests {
     }
 
     fn assert_unproven(capture: &StampIdentityCapture) {
-        assert!(capture.source_revs.is_empty(), "{capture:?}");
-        assert!(capture.gitea_head_sha.is_none(), "{capture:?}");
+        assert!(capture.identity.source_revs.is_empty(), "{capture:?}");
+        assert!(capture.identity.gitea_head_sha.is_none(), "{capture:?}");
         assert!(capture.reason.is_some(), "{capture:?}");
         assert!(!capture.proven());
     }
@@ -397,7 +391,7 @@ mod tests {
         assert_eq!(order, vec![false, true, false, true]);
         assert!(capture.proven(), "{capture:?}");
         assert_eq!(
-            capture.source_revs,
+            capture.identity.source_revs,
             BTreeMap::from([("foo".to_string(), PLAIN.to_string())])
         );
         assert_eq!(
@@ -419,7 +413,7 @@ mod tests {
             listing(PLAIN, files),
         );
         assert_eq!(
-            capture.source_revs,
+            capture.identity.source_revs,
             BTreeMap::from([("foo.bar".to_string(), PLAIN.to_string())])
         );
     }
@@ -451,7 +445,7 @@ mod tests {
         let (plain, expanded, tree) = link_listings();
         let (capture, _) = run_capture("foo", &tree, plain, expanded);
         assert!(capture.proven(), "{capture:?}");
-        assert_eq!(capture.source_revs["foo"], EXPANDED);
+        assert_eq!(capture.identity.source_revs["foo"], EXPANDED);
     }
 
     #[test]
@@ -502,7 +496,7 @@ mod tests {
         let (plain, expanded, tree) = service_listings();
         let (capture, _) = run_capture("foo", &tree, plain, expanded);
         assert!(capture.proven(), "{capture:?}");
-        assert_eq!(capture.source_revs["foo"], EXPANDED);
+        assert_eq!(capture.identity.source_revs["foo"], EXPANDED);
     }
 
     #[test]
@@ -684,8 +678,8 @@ mod tests {
         let capture =
             capture_gitea_stamp_identity("user", "foo", "fix", &mut || Ok(head.to_string()));
         assert!(capture.proven(), "{capture:?}");
-        assert!(capture.source_revs.is_empty());
-        assert_eq!(capture.gitea_head_sha.as_deref(), Some(head));
+        assert!(capture.identity.source_revs.is_empty());
+        assert_eq!(capture.identity.gitea_head_sha.as_deref(), Some(head));
     }
 
     #[test]

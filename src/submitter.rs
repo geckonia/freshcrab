@@ -1972,13 +1972,13 @@ fn pin_shape_refusal(entry: &QueueEntry, filing: &PendingFiling) -> Option<Strin
         ));
     }
     if filing.kind == "maintenance-gitea" {
-        if !filing.source_revs.is_empty() {
+        if !filing.identity.source_revs.is_empty() {
             return Some(format!(
                 "the maintenance-gitea filing for {} carries OBS revision pins: dropping it to be rebuilt pinned",
                 entry.package
             ));
         }
-        return match filing.gitea_head_sha.as_deref() {
+        return match filing.identity.gitea_head_sha.as_deref() {
             Some(pin) if crate::obs_gateway::is_commit_sha(pin) => None,
             Some(pin) => Some(format!(
                 "the filing for {} carries a malformed checked head pin {pin:?}: dropping it to be rebuilt pinned",
@@ -1987,7 +1987,7 @@ fn pin_shape_refusal(entry: &QueueEntry, filing: &PendingFiling) -> Option<Strin
             None => None,
         };
     }
-    if filing.gitea_head_sha.is_some() {
+    if filing.identity.gitea_head_sha.is_some() {
         return Some(format!(
             "the filing for {} carries a Gitea head pin on an OBS filing: dropping it to be rebuilt pinned",
             entry.package
@@ -2002,7 +2002,7 @@ fn pin_shape_refusal(entry: &QueueEntry, filing: &PendingFiling) -> Option<Strin
             ));
         }
     }
-    for (package, pin) in &filing.source_revs {
+    for (package, pin) in &filing.identity.source_revs {
         if !filing
             .source_packages
             .iter()
@@ -2056,7 +2056,7 @@ fn checked_pin_live_files(
             let Some(repo) = filing.gitea_repo.as_deref() else {
                 return Ok(Err(unproved_reason()));
             };
-            let Some(pin) = filing.gitea_head_sha.as_deref() else {
+            let Some(pin) = filing.identity.gitea_head_sha.as_deref() else {
                 return Ok(Err(format!(
                     "the filing for {} carries no checked head pin: dropping it to be rebuilt pinned",
                     entry.package
@@ -2078,7 +2078,7 @@ fn checked_pin_live_files(
             // unchecked tree in the filing.
             let mut first_files: Option<BTreeMap<String, String>> = None;
             for source_package in &filing.source_packages {
-                let Some(pin) = filing.source_revs.get(source_package) else {
+                let Some(pin) = filing.identity.source_revs.get(source_package) else {
                     return Ok(Err(format!(
                         "the filing for {} carries no checked revision pin for {source_package}: dropping it to be rebuilt pinned",
                         entry.package
@@ -2166,19 +2166,19 @@ fn stamp_proves_tree(
     // never files. A filing carrying no pin falls through to
     // the live pin leg, which names the missing pin.
     let filing_pinned = if filing.kind == "maintenance-gitea" {
-        filing.gitea_head_sha.is_some()
+        filing.identity.gitea_head_sha.is_some()
     } else {
         !filing.source_packages.is_empty()
             && filing
                 .source_packages
                 .iter()
-                .all(|package| filing.source_revs.contains_key(package))
+                .all(|package| filing.identity.source_revs.contains_key(package))
     };
     if filing_pinned
         && !entry
             .gate_stamp
             .as_ref()
-            .is_some_and(|stamp| stamp.identity().matches_filing(filing))
+            .is_some_and(|stamp| stamp.identity.matches_filing(filing))
     {
         return Ok(StampProof::Unproved(format!(
             "the gate stamp identity for {} does not match the filing's checked pin: dropping it to be rebuilt stamped",
@@ -2904,7 +2904,7 @@ fn exact_submit_source_rev<'a>(
     // The pinned revision must be the filing's checked
     // revision: a request pinned elsewhere froze a tree the
     // gate did not stamp, however exact its other legs are.
-    let pin = filing.source_revs.get(package)?;
+    let pin = filing.identity.source_revs.get(package)?;
     source_rev
         .as_deref()
         .filter(|rev| rev.eq_ignore_ascii_case(pin))
@@ -2921,7 +2921,7 @@ fn checked_source_pin<'a>(
     package: &str,
     filing_kind: &str,
 ) -> Result<&'a str, String> {
-    match filing.source_revs.get(package) {
+    match filing.identity.source_revs.get(package) {
         None => Err(format!(
             "{filing_kind} filing for {package} carries no checked revision pin: refusing to file unpinned"
         )),
@@ -2936,7 +2936,7 @@ fn checked_source_pin<'a>(
 /// head commit SHA, or why it proves nothing — missing and
 /// malformed named apart, like [`checked_source_pin`].
 fn checked_head_pin<'a>(filing: &'a PendingFiling, package: &str) -> Result<&'a str, String> {
-    match filing.gitea_head_sha.as_deref() {
+    match filing.identity.gitea_head_sha.as_deref() {
         None => Err(format!(
             "maintenance-gitea filing for {package} carries no checked head pin: refusing to file unpinned"
         )),
@@ -7502,13 +7502,15 @@ mod tests {
             changes_entry: "- Update to 2.0".to_string(),
             cves: Vec::new(),
             tree,
-            source_revs: [(
-                package.to_string(),
-                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-            )]
-            .into_iter()
-            .collect(),
-            gitea_head_sha: None,
+            identity: crate::queue::StampIdentity {
+                source_revs: [(
+                    package.to_string(),
+                    crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                )]
+                .into_iter()
+                .collect(),
+                gitea_head_sha: None,
+            },
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -7531,13 +7533,15 @@ mod tests {
             changes_entry: "- Update to 2.0".to_string(),
             cves: vec!["CVE-2026-12345".to_string()],
             tree,
-            source_revs: [(
-                "foo.openSUSE_Leap_15.6_Update".to_string(),
-                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-            )]
-            .into_iter()
-            .collect(),
-            gitea_head_sha: None,
+            identity: crate::queue::StampIdentity {
+                source_revs: [(
+                    "foo.openSUSE_Leap_15.6_Update".to_string(),
+                    crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                )]
+                .into_iter()
+                .collect(),
+                gitea_head_sha: None,
+            },
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -7736,8 +7740,10 @@ mod tests {
             changes_entry: "- Update to 2.0".to_string(),
             cves: vec!["CVE-2026-12345".to_string()],
             tree,
-            source_revs: Default::default(),
-            gitea_head_sha: Some(crate::test_support::TEST_GITEA_HEAD_SHA.to_string()),
+            identity: crate::queue::StampIdentity {
+                source_revs: Default::default(),
+                gitea_head_sha: Some(crate::test_support::TEST_GITEA_HEAD_SHA.to_string()),
+            },
             gitea_owner: Some("pool".to_string()),
             gitea_repo: Some("foo".to_string()),
             gitea_head: Some("scarabeus_iv:foo-leap-16.0".to_string()),
@@ -9199,7 +9205,7 @@ mod tests {
         filing
             .source_packages
             .push("bar.openSUSE_Leap_15.6_Update".to_string());
-        filing.source_revs.insert(
+        filing.identity.source_revs.insert(
             "bar.openSUSE_Leap_15.6_Update".to_string(),
             crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
         );
@@ -10539,7 +10545,7 @@ mod tests {
         let mut queue = test_queue();
         let tree = add_stamped_entry(&mut queue);
         let mut filing = submit_filing(tree);
-        filing.source_revs.clear();
+        filing.identity.source_revs.clear();
         queue
             .record_pending_filing("foo", filing, &dry)
             .expect("record filing");
@@ -10620,18 +10626,19 @@ mod tests {
             match mutate {
                 0 => {
                     filing
+                        .identity
                         .source_revs
                         .insert("foo".to_string(), "not-a-digest".to_string());
                     gateway.source_srcmd5 = Some("not-a-digest".to_string());
                 }
                 1 => {
-                    filing.source_revs.insert(
+                    filing.identity.source_revs.insert(
                         "bar".to_string(),
                         crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
                     );
                 }
                 2 => {
-                    filing.gitea_head_sha =
+                    filing.identity.gitea_head_sha =
                         Some(crate::test_support::TEST_GITEA_HEAD_SHA.to_string());
                 }
                 _ => {
@@ -10639,7 +10646,7 @@ mod tests {
                     // a second named package would be silently
                     // ignored by the payload builder.
                     filing.source_packages.push("bar".to_string());
-                    filing.source_revs.insert(
+                    filing.identity.source_revs.insert(
                         "bar".to_string(),
                         crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
                     );
@@ -10684,11 +10691,11 @@ mod tests {
             .as_slice()
         );
         let mut filing = maintenance_obs_filing("tree".to_string());
-        filing.source_revs.clear();
+        filing.identity.source_revs.clear();
         let err = build_maintenance_payload(&entry, &filing).unwrap_err();
         assert!(err.contains("no checked revision pin"), "{err}");
         let mut filing = submit_filing("tree".to_string());
-        filing.source_revs.clear();
+        filing.identity.source_revs.clear();
         let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
         assert!(err.contains("no checked revision pin"), "{err}");
         // A malformed pin is not a missing pin: the refusal
@@ -10696,13 +10703,14 @@ mod tests {
         // which record needs repair.
         let mut filing = submit_filing("tree".to_string());
         filing
+            .identity
             .source_revs
             .insert("foo".to_string(), "not-a-digest".to_string());
         let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
         assert!(err.contains("malformed checked revision pin"), "{err}");
         assert!(!err.contains("no checked revision pin"), "{err}");
         let mut filing = maintenance_obs_filing("tree".to_string());
-        filing.source_revs.insert(
+        filing.identity.source_revs.insert(
             "foo.openSUSE_Leap_15.6_Update".to_string(),
             "not-a-digest".to_string(),
         );
@@ -10735,10 +10743,10 @@ mod tests {
             gateway.gitea_branch_files = Ok(gate_files());
             match mutate {
                 0 => {}
-                1 => filing.gitea_head_sha = None,
-                2 => filing.gitea_head_sha = Some("not-a-sha".to_string()),
+                1 => filing.identity.gitea_head_sha = None,
+                2 => filing.identity.gitea_head_sha = Some("not-a-sha".to_string()),
                 3 => {
-                    filing.source_revs.insert(
+                    filing.identity.source_revs.insert(
                         "foo".to_string(),
                         crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
                     );
@@ -10799,7 +10807,7 @@ mod tests {
             filing
                 .source_packages
                 .push("bar.openSUSE_Leap_15.6_Update".to_string());
-            filing.source_revs.insert(
+            filing.identity.source_revs.insert(
                 "bar.openSUSE_Leap_15.6_Update".to_string(),
                 crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
             );
@@ -10818,12 +10826,15 @@ mod tests {
             match mutate {
                 0 => {}
                 1 => {
-                    for pin in filing.source_revs.values_mut() {
+                    for pin in filing.identity.source_revs.values_mut() {
                         *pin = pin.to_uppercase();
                     }
                 }
                 2 => {
-                    filing.source_revs.remove("bar.openSUSE_Leap_15.6_Update");
+                    filing
+                        .identity
+                        .source_revs
+                        .remove("bar.openSUSE_Leap_15.6_Update");
                 }
                 3 => filing
                     .source_packages
@@ -11568,10 +11579,13 @@ mod tests {
         // checked one is foreign, however exact its other legs
         // are, and a filing carrying no pin adopts nothing.
         let mut moved = submit_filing("tree".to_string());
-        moved.source_revs.insert("foo".to_string(), "f".repeat(32));
+        moved
+            .identity
+            .source_revs
+            .insert("foo".to_string(), "f".repeat(32));
         assert!(exact_submit_source_rev(&exact, &moved, "foo", "alice").is_none());
         let mut unpinned = submit_filing("tree".to_string());
-        unpinned.source_revs.clear();
+        unpinned.identity.source_revs.clear();
         assert!(exact_submit_source_rev(&exact, &unpinned, "foo", "alice").is_none());
     }
 

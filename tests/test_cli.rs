@@ -1687,7 +1687,10 @@ fn heartbeat_watcher_with_per_item_flag_exits_two() {
     for extra in [
         vec!["--step", "build"],
         vec!["--branch-project", "home:alice:branches:foo"],
-        vec!["--gate-stamp-tree", "abc123"],
+        vec![
+            "--gate-stamp-tree",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
         vec!["--pending-filing"],
         vec!["--instance", "default"],
     ] {
@@ -2071,8 +2074,7 @@ fn clear_backoff_clears_a_corrupt_wait_through_the_cli() {
         changes_entry: String::new(),
         cves: Vec::new(),
         tree: "a".repeat(64),
-        source_revs: Default::default(),
-        gitea_head_sha: None,
+        identity: Default::default(),
         gitea_owner: None,
         gitea_repo: None,
         gitea_head: None,
@@ -2203,7 +2205,7 @@ fn testing_before_record_verdict_is_rejected() {
             "PASS",
             "alice",
             "--stamp-key",
-            "k",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2233,7 +2235,7 @@ fn no_testing_before_record_verdict_is_rejected() {
             "PASS",
             "alice",
             "--stamp-key",
-            "k",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2433,7 +2435,7 @@ fn record_verdict_invalid_role_exits_one() {
             "PASS",
             "grader",
             "--stamp-key",
-            "test-stamp",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2540,13 +2542,15 @@ fn held_foo_store(
                 changes_entry: "- Update to 2.0".to_string(),
                 cves: Vec::new(),
                 tree: tree.clone(),
-                source_revs: [(
-                    "foo".to_string(),
-                    freshcrab::test_support::TEST_SOURCE_SRCMD5.to_string(),
-                )]
-                .into_iter()
-                .collect(),
-                gitea_head_sha: None,
+                identity: freshcrab::queue::StampIdentity {
+                    source_revs: [(
+                        "foo".to_string(),
+                        freshcrab::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    gitea_head_sha: None,
+                },
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
