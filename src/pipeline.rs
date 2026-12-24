@@ -1498,6 +1498,32 @@ fn collect_runs(
                 Some(format!("container exited with code {exit_code}"))
             }
         };
+        // A crash disposition proved this collect persists
+        // on the spawn before any deferral below: broker
+        // quiescence can park routing, and by the next
+        // collect the container reads Gone beside whatever
+        // completion file stands — the stored disposition
+        // still routes the crash, never the completion. A
+        // completed cancellation's validated completion wins
+        // the race, like the derived reason above.
+        let cancellation_completed = cancellation_run
+            && queue
+                .find_for(&entry.package, &entry.instance)
+                .and_then(|e| e.cancellation.as_ref())
+                .is_some_and(|c| c.phase == CancelPhase::Completed);
+        let crash_reason = if cancellation_completed {
+            None
+        } else {
+            crash_reason.or_else(|| spawn.crash_reason.clone())
+        };
+        if let Some(reason) = &crash_reason {
+            cleared_any |= queue.record_spawn_crash_reason(
+                &entry.package,
+                &entry.instance,
+                &spawn.run_id,
+                reason,
+            );
+        }
         // Filing can stay cap-held after Podman has confirmed the worker stopped.
         if dry_run.live() && !queue.is_shadow() {
             let broker_quiesced = crate::worker_broker::abandon(&spawn.run_id);
@@ -5421,16 +5447,23 @@ pub fn run_pipeline_once_with_state(
     // through a kill-switch clone (gated skips preserve
     // intents; the submitter drain-holds), never the stale
     // live snapshot.
+    // The original cycle snapshot: every later boundary
+    // evaluates the flip against it, never against the
+    // kill-switch clone dispatch may shadow `config` with —
+    // the clone no longer may act, so `flipped_safe` on it
+    // cannot detect the transition and the submitter
+    // boundary diagnostic is lost.
+    let cycle_config = config;
     let dispatch_config;
-    let config = if flipped_safe(config) {
+    let config = if flipped_safe(cycle_config) {
         eprintln!(
             "mode flipped safe mid-cycle ({}): dispatch and filing held this cycle",
             broker_state.gate().as_str()
         );
-        dispatch_config = drain_config(config, true).into_owned();
+        dispatch_config = drain_config(cycle_config, true).into_owned();
         &dispatch_config
     } else {
-        if flipped_testing(config) {
+        if flipped_testing(cycle_config) {
             eprintln!(
                 "mode flipped to testing mid-cycle: dispatch stamps testing and filing is held; broker mutations stand"
             );
@@ -5511,7 +5544,7 @@ pub fn run_pipeline_once_with_state(
         &worker,
         config,
         dry_run,
-        testing.enabled() || flipped_testing(config),
+        testing.enabled() || flipped_testing(cycle_config),
         &gate_source,
     )
     .with_membership(maintained, &gateway)
@@ -5539,15 +5572,15 @@ pub fn run_pipeline_once_with_state(
     // a failed queue save: a partial report must not fold into an
     // Ok pipeline report with a green exit.
     let submitter_config;
-    let submitter_config_ref = if flipped_safe(config) {
+    let submitter_config_ref = if flipped_safe(cycle_config) {
         eprintln!(
             "mode flipped safe mid-cycle ({}): filing held this cycle",
             broker_state.gate().as_str()
         );
-        submitter_config = drain_config(config, true).into_owned();
+        submitter_config = drain_config(cycle_config, true).into_owned();
         &submitter_config
     } else {
-        if flipped_testing(config) {
+        if flipped_testing(cycle_config) {
             eprintln!(
                 "mode flipped to testing mid-cycle: filing held this cycle; broker mutations stand"
             );
@@ -5561,9 +5594,9 @@ pub fn run_pipeline_once_with_state(
         submitter_filing_instance.as_deref(),
         dry_run,
         crate::live_gate::MayAct::resolve(
-            config,
+            cycle_config,
             dry_run,
-            testing.enabled() || flipped_testing(config),
+            testing.enabled() || flipped_testing(cycle_config),
         ),
         maintained,
         Some(broker_state),
@@ -25596,6 +25629,97 @@ pub(crate) mod tests {
             egress.stop();
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn collect_busy_broker_preserves_nonzero_exit_crash() {
+        // Nonzero exit beside a completion file, broker
+        // quiescence failing: routing defers, and the crash
+        // disposition persists on the spawn. The next collect
+        // reads the container Gone — without the persisted
+        // disposition it would route the completion the
+        // crash should have rejected.
+        let tag = "busy-crash-exit";
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup(tag);
+        completion.run_id = tag.to_string();
+        write_completion(&workdir, &completion);
+        let mut spawn = queue.find("foo").unwrap().spawn_record.clone().unwrap();
+        spawn.run_id = tag.to_string();
+        queue.clear_spawn_for("foo", "", &dry).unwrap();
+        queue.record_spawn_for("foo", "", spawn, &dry).unwrap();
+        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let (handle, socket, token, started, release) =
+            crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), tag);
+        let caller = std::thread::spawn(move || {
+            crate::worker_broker::call_at(&socket, token, &crate::worker_broker::BrokerOp::Branch)
+        });
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "slow broker operation never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 3 });
+        let config = Config {
+            report_only: false,
+            ..test_config()
+        };
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &config,
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::Live,
+        )
+        .expect("busy broker collect");
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some(), "spawn stands");
+        assert!(stored.pending_filing.is_none(), "routed beside busy broker");
+        assert_eq!(
+            stored
+                .spawn_record
+                .as_ref()
+                .unwrap()
+                .crash_reason
+                .as_deref(),
+            Some("container exited with code 3"),
+            "crash disposition not persisted"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(caller.join().unwrap().is_ok());
+        inspector.state("c1", ContainerState::Gone);
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &config,
+            &dry,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::Live,
+        )
+        .expect("collect after quiescence");
+        let stored = queue.find("foo").unwrap();
+        assert!(
+            stored.pending_filing.is_none(),
+            "completion routed past the recorded crash"
+        );
+        assert!(
+            stored.spawn_record.is_none()
+                || stored.spawn_record.as_ref().unwrap().crash_reason.is_some(),
+            "crash routing cleared the disposition without routing"
+        );
+        assert!(crate::worker_broker::abandon(tag));
+        handle.stop();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
