@@ -52,15 +52,27 @@ def npm_latest(package):
 def caddy_alpine_latest():
     # Docker Hub tags for library/caddy: the newest plain
     # X.Y.Z-alpine release tag (builder/rolling tags excluded).
-    data = fetch_json(
+    # The alpine tag count exceeds one page, so follow `next`
+    # (bounded, same host) instead of trusting page one to hold
+    # the newest release.
+    url = (
         "https://hub.docker.com/v2/repositories/library/caddy/tags"
         "?page_size=100&name=alpine"
     )
     versions = []
-    for tag in data.get("results", []):
-        match = re.fullmatch(r"(\d+\.\d+\.\d+)-alpine", tag.get("name", ""))
-        if match:
-            versions.append(match.group(1))
+    for _ in range(10):
+        data = fetch_json(url)
+        for tag in data.get("results", []):
+            match = re.fullmatch(r"(\d+\.\d+\.\d+)-alpine", tag.get("name", ""))
+            if match:
+                versions.append(match.group(1))
+        url = data.get("next")
+        if not url:
+            break
+        if not url.startswith("https://hub.docker.com/"):
+            raise ValueError(f"unexpected Docker Hub next page: {url!r}")
+    else:
+        raise ValueError("caddy tag pagination did not terminate")
     if not versions:
         raise ValueError("no X.Y.Z-alpine caddy tag in Docker Hub response")
     return max(versions, key=version_key)
@@ -130,7 +142,7 @@ def pin_action(pinned, current):
 
 def rewrite_env(text, var, new_value):
     """Rewrite the anchored `<var>=...` line in the env example."""
-    pattern = re.compile(rf"(?m)^({re.escape(var)}=)\S+(\s*)$")
+    pattern = re.compile(rf"(?m)^({re.escape(var)}=)\S+(\s*(?:#.*)?)$")
     return pattern.subn(rf"\g<1>{new_value}\g<2>", text)
 
 
@@ -160,8 +172,19 @@ def main(argv=None):
     quadlet_text = quadlet.read_text()
     compose_env = DOCKERFILE.parent / "contrib/compose/.env.example"
     compose_text = compose_env.read_text()
-    compose_pins = dict(
-        re.findall(r"(?m)^([A-Z][A-Z0-9_]*_VERSION)=(\S+)\s*$", compose_text)
+    compose_pin_list = re.findall(
+        r"(?m)^([A-Z][A-Z0-9_]*_VERSION)=(\S+)(?:\s+#.*)?\s*$", compose_text
+    )
+    compose_pins = dict(compose_pin_list)
+    # Every assignment-shaped *_VERSION line must be one of the
+    # canonical pins above: a spaced/exported/indented spelling
+    # or a duplicate line would otherwise escape the check (or
+    # hide behind the last duplicate) while compose still reads
+    # it. Counted per variable, judged where failures collect.
+    compose_assignments = re.findall(
+        r"(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*_VERSION)"
+        r"[ \t]*=.*$",
+        compose_text,
     )
     # (var, label, latest, pinned->bare, bare->pinned): the env
     # example spells freshcrab with a v prefix and caddy with an
@@ -292,6 +315,15 @@ def main(argv=None):
             )
 
     compose_checked = {var for var, _, _, _, _ in compose_checks}
+    for var in sorted(set(compose_assignments)):
+        assigned = compose_assignments.count(var)
+        canonical = sum(1 for name, _ in compose_pin_list if name == var)
+        if assigned != 1 or canonical != 1:
+            failures.append(
+                f"compose {var}: expected exactly one canonical"
+                f" {var}=<version> line in .env.example, found"
+                f" {assigned} assignment(s), {canonical} canonical"
+            )
     for var in sorted(set(compose_pins) - compose_checked):
         failures.append(
             f"compose {var} has no registry check in this script; add one"

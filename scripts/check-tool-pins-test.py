@@ -247,6 +247,52 @@ rc, docker, quad, compose = run_fix(huge)
 check("huge-digit latest fails", rc == 1, f"rc={rc}")
 check("huge-digit write-free", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
 
+# An unchecked compose pin escapes nothing: a trailing comment,
+# spaces around `=` or an `export` prefix still counts as a pin
+# assignment and fails closed, write-free.
+for label, extra in (
+    ("unchecked trailing-comment", "NEWTOOL_VERSION=1.0.0 # pinned\n"),
+    ("unchecked spaced", "NEWTOOL_VERSION =1.0.0\n"),
+    ("unchecked exported", "export NEWTOOL_VERSION=1.0.0\n"),
+    ("duplicate checked", "FRESHCRAB_VERSION=v0.2.1\n"),
+):
+    rc, docker, quad, compose = run_fix(LATEST, compose=COMPOSE_ENV + extra)
+    check(f"{label} compose pin fails", rc == 1, f"rc={rc}")
+    check(
+        f"{label} compose pin write-free",
+        docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV + extra,
+    )
+
+# A checked pin with a trailing comment still bumps, comment kept.
+commented = COMPOSE_ENV.replace(
+    "CADDY_VERSION=2.10.2-alpine", "CADDY_VERSION=2.10.2-alpine # reverse proxy"
+)
+rc, docker, quad, compose = run_fix(LATEST, compose=commented)
+check("commented caddy rc", rc == 0, f"rc={rc}")
+check(
+    "commented caddy bumped, comment kept",
+    "CADDY_VERSION=2.11.9-alpine # reverse proxy" in compose,
+)
+
+# Caddy latest follows Docker Hub pagination past page one.
+pages = {
+    "https://hub.docker.com/v2/repositories/library/caddy/tags"
+    "?page_size=100&name=alpine": {
+        "results": [{"name": "2.10.2-alpine"}, {"name": "2-alpine"}],
+        "next": "https://hub.docker.com/v2/repositories/library/caddy/tags?page=2",
+    },
+    "https://hub.docker.com/v2/repositories/library/caddy/tags?page=2": {
+        "results": [{"name": "2.11.9-alpine"}],
+        "next": None,
+    },
+}
+saved_fetch = pins.fetch_json
+pins.fetch_json = lambda url: pages[url]
+try:
+    check("caddy pagination", pins.caddy_alpine_latest() == "2.11.9")
+finally:
+    pins.fetch_json = saved_fetch
+
 check("bad argv", pins.main(["--bogus"]) == 2)
 
 if FAILURES:
