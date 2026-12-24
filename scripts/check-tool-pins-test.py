@@ -78,14 +78,14 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET, compose=COMPOSE_ENV)
             pins.pypi_latest,
             pins.npm_latest,
             pins.base_digest_latest,
-            pins.caddy_alpine_latest,
+            pins.docker_hub_tag_latest,
         )
         pins.DOCKERFILE = docker_path
         pins.crates_latest = lambda crate: latest[crate]
         pins.pypi_latest = lambda package: latest[package]
         pins.npm_latest = lambda package: latest[package]
         pins.base_digest_latest = lambda image, tag: latest["digest"]
-        pins.caddy_alpine_latest = lambda: latest["caddy"]
+        pins.docker_hub_tag_latest = lambda image, suffix: latest["caddy"]
         try:
             rc = pins.main(["--fix"])
         finally:
@@ -95,7 +95,7 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET, compose=COMPOSE_ENV)
                 pins.pypi_latest,
                 pins.npm_latest,
                 pins.base_digest_latest,
-                pins.caddy_alpine_latest,
+                pins.docker_hub_tag_latest,
             ) = saved
         return rc, docker_path.read_text(), quadlet_path.read_text(), compose_path.read_text()
 
@@ -162,14 +162,14 @@ with tempfile.TemporaryDirectory() as tmp:
         pins.pypi_latest,
         pins.npm_latest,
         pins.base_digest_latest,
-        pins.caddy_alpine_latest,
+        pins.docker_hub_tag_latest,
     )
     pins.DOCKERFILE = root / "Dockerfile"
     pins.crates_latest = boom
     pins.pypi_latest = lambda package: LATEST[package]
     pins.npm_latest = lambda package: LATEST[package]
     pins.base_digest_latest = lambda image, tag: LATEST["digest"]
-    pins.caddy_alpine_latest = lambda: LATEST["caddy"]
+    pins.docker_hub_tag_latest = lambda image, suffix: LATEST["caddy"]
     try:
         rc = pins.main(["--fix"])
     finally:
@@ -179,7 +179,7 @@ with tempfile.TemporaryDirectory() as tmp:
             pins.pypi_latest,
             pins.npm_latest,
             pins.base_digest_latest,
-            pins.caddy_alpine_latest,
+            pins.docker_hub_tag_latest,
         ) = saved
     check("lookup failure rc", rc == 1, f"rc={rc}")
     check(
@@ -201,14 +201,14 @@ with tempfile.TemporaryDirectory() as tmp:
         pins.pypi_latest,
         pins.npm_latest,
         pins.base_digest_latest,
-        pins.caddy_alpine_latest,
+        pins.docker_hub_tag_latest,
     )
     pins.DOCKERFILE = root / "Dockerfile"
     pins.crates_latest = lambda crate: LATEST[crate]
     pins.pypi_latest = lambda package: LATEST[package]
     pins.npm_latest = lambda package: LATEST[package]
     pins.base_digest_latest = lambda image, tag: LATEST["digest"]
-    pins.caddy_alpine_latest = lambda: LATEST["caddy"]
+    pins.docker_hub_tag_latest = lambda image, suffix: LATEST["caddy"]
     try:
         rc = pins.main([])
     finally:
@@ -218,7 +218,7 @@ with tempfile.TemporaryDirectory() as tmp:
             pins.pypi_latest,
             pins.npm_latest,
             pins.base_digest_latest,
-            pins.caddy_alpine_latest,
+            pins.docker_hub_tag_latest,
         ) = saved
     check("check mode ahead fails", rc == 1, f"rc={rc}")
 
@@ -274,7 +274,7 @@ check(
     "CADDY_VERSION=2.11.9-alpine # reverse proxy" in compose,
 )
 
-# Caddy latest follows Docker Hub pagination past page one.
+# Docker Hub latest follows pagination past page one.
 pages = {
     "https://hub.docker.com/v2/repositories/library/caddy/tags"
     "?page_size=100&name=alpine": {
@@ -289,7 +289,10 @@ pages = {
 saved_fetch = pins.fetch_json
 pins.fetch_json = lambda url: pages[url]
 try:
-    check("caddy pagination", pins.caddy_alpine_latest() == "2.11.9")
+    check(
+        "docker hub pagination",
+        pins.docker_hub_tag_latest("library/caddy", "-alpine") == "2.11.9",
+    )
 finally:
     pins.fetch_json = saved_fetch
 
