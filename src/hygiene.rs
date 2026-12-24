@@ -56,6 +56,24 @@ pub const BROKEN_DURATION_DAYS: u64 = 90;
 /// The same threshold in seconds, for comparing unix timestamps.
 pub const BROKEN_DURATION_SECS: u64 = BROKEN_DURATION_DAYS * 24 * 60 * 60;
 
+/// Fail when the sweep deadline has passed: the bounded
+/// stage check the sweep loops share (between projects,
+/// between candidate packages, and inside every fan-out —
+/// obsolete path targets, Tumbleweed indirection hops,
+/// job-history reads), so a sweep cannot hold its caller
+/// inline unbounded. The error is a plain failure — the
+/// cleanup layer backs off and retries later, it never
+/// enforces on a partial sweep.
+fn check_sweep_deadline(deadline: Option<std::time::Instant>) -> Result<(), GeectlError> {
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "hygiene sweep deadline exceeded: sweep aborted, no partial report".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The static error a failed maintained-projects lookup resolves
 /// to: the lookup's own error can name the login (the OBS search
 /// URL carries it) and the error is logged, so the lookup never
@@ -195,12 +213,16 @@ fn repo_is_tumbleweed_resolved(
     project: &str,
     repo: &Repository,
     cache: &mut HashMap<String, Option<ProjectMeta>>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<bool, GeectlError> {
     let mut current_project = project.to_string();
     let mut current_name = repo.name.clone();
     let mut current_paths = repo.paths.clone();
     let mut visited: HashSet<(String, String)> = HashSet::new();
     loop {
+        // The indirection walk fetches a meta per hop: the
+        // sweep deadline bounds it like every other fan-out.
+        check_sweep_deadline(deadline)?;
         // A repo with no paths ends the walk as non-Tumbleweed,
         // consistent with the direct check; a pathless repo yields
         // neutral (not failed) build results in practice, so it
@@ -434,7 +456,7 @@ pub fn sweep_obsolete_repositories(
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
     require_credentials(obs)?;
     let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
-    sweep_obsolete_repositories_with_meta(obs, project, &meta)
+    sweep_obsolete_repositories_with_meta(obs, project, &meta, None)
 }
 
 /// The obsolete sweep over an already-fetched meta. The caller
@@ -444,6 +466,7 @@ fn sweep_obsolete_repositories_with_meta(
     obs: &SshObsClient,
     project: &str,
     meta: &ProjectMeta,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
     let mut target_metas: HashMap<String, Option<ProjectMeta>> = HashMap::new();
     // Seeded with the swept project's own meta, so a repo pathing to
@@ -452,6 +475,11 @@ fn sweep_obsolete_repositories_with_meta(
     let mut findings: Vec<ObsoleteRepository> = Vec::new();
     for repo in &meta.repositories {
         for (path_project, path_repository) in &repo.paths {
+            // One target-meta fetch per distinct path target:
+            // the deadline is checked between fetches, so a
+            // project with many targets cannot hold the sweep
+            // past it.
+            check_sweep_deadline(deadline)?;
             if !target_metas.contains_key(path_project) {
                 match crate::error::guarded_geectl(|| obs.project_meta(path_project)) {
                     Ok(target) => {
@@ -550,7 +578,7 @@ pub fn sweep_long_broken(
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     require_credentials(obs)?;
     let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
-    sweep_long_broken_with_meta(obs, project, factory_packages, now_unix, &meta)
+    sweep_long_broken_with_meta(obs, project, factory_packages, now_unix, &meta, None)
 }
 
 /// The long-broken sweep over an already-fetched meta. The caller
@@ -562,7 +590,9 @@ fn sweep_long_broken_with_meta(
     factory_packages: &HashSet<String>,
     now_unix: u64,
     meta: &ProjectMeta,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
+    check_sweep_deadline(deadline)?;
     let packages = crate::error::guarded_geectl(|| obs.list_packages(project))?;
     // Multibuild flavors are separate entries in the listing
     // (`pkg:flavor`), but the matrix below is keyed by base package:
@@ -587,6 +617,7 @@ fn sweep_long_broken_with_meta(
     // Multibuild flavors are expanded into their own statuses, so
     // a flavor's failure is visible per flavor (`pkg:flavor`) and
     // its history can be checked like the base package's.
+    check_sweep_deadline(deadline)?;
     let results = crate::error::guarded_geectl(|| {
         obs.results(
             project,
@@ -609,7 +640,8 @@ fn sweep_long_broken_with_meta(
     meta_cache.insert(project.to_string(), Some(meta.clone()));
     let mut is_tumbleweed: HashMap<String, bool> = HashMap::new();
     for repo in &meta.repositories {
-        let tw = repo_is_tumbleweed_resolved(obs, project, repo, &mut meta_cache)?;
+        check_sweep_deadline(deadline)?;
+        let tw = repo_is_tumbleweed_resolved(obs, project, repo, &mut meta_cache, deadline)?;
         is_tumbleweed.insert(repo.name.clone(), tw);
     }
 
@@ -644,6 +676,7 @@ fn sweep_long_broken_with_meta(
 
     let mut broken: Vec<LongBrokenPackage> = Vec::new();
     for package in &packages {
+        check_sweep_deadline(deadline)?;
         let in_factory = factory_packages.contains(package);
         // Settled failure evidence in every repository that counts
         // for this package, excluding Tumbleweed for a devel-only
@@ -676,6 +709,7 @@ fn sweep_long_broken_with_meta(
         // flavor) job-history reads below. A package that was
         // integrated once is never long-broken, and most candidates
         // in a devel project were.
+        check_sweep_deadline(deadline)?;
         if ever_integrated(obs, project, package)? {
             continue;
         }
@@ -688,6 +722,7 @@ fn sweep_long_broken_with_meta(
         // qualify either.
         let mut sustained = true;
         for failure in &mut failures {
+            check_sweep_deadline(deadline)?;
             let failing: Vec<(String, String)> = by_repo_package
                 .get(&(failure.repository.clone(), package.clone()))
                 .map(|entries| {
@@ -700,6 +735,11 @@ fn sweep_long_broken_with_meta(
                 .unwrap_or_default();
             let mut last_success: Option<u64> = None;
             for (arch, flavor_package) in failing {
+                // One job-history read per failing
+                // (architecture, flavor): checked between
+                // reads, so one package with many cells
+                // cannot hold the sweep past the deadline.
+                check_sweep_deadline(deadline)?;
                 let history = obs.job_history(
                     project,
                     &failure.repository,
@@ -747,17 +787,32 @@ pub fn sweep_project(
     factory_packages: &HashSet<String>,
     now_unix: u64,
 ) -> Result<ProjectHygiene, GeectlError> {
+    sweep_project_with_deadline(obs, project, factory_packages, now_unix, None)
+}
+
+fn sweep_project_with_deadline(
+    obs: &SshObsClient,
+    project: &str,
+    factory_packages: &HashSet<String>,
+    now_unix: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<ProjectHygiene, GeectlError> {
     require_credentials(obs)?;
+    check_sweep_deadline(deadline)?;
     let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
+    let obsolete_repositories =
+        sweep_obsolete_repositories_with_meta(obs, project, &meta, deadline)?;
+    check_sweep_deadline(deadline)?;
     Ok(ProjectHygiene {
         project: project.to_string(),
-        obsolete_repositories: sweep_obsolete_repositories_with_meta(obs, project, &meta)?,
+        obsolete_repositories,
         long_broken_packages: sweep_long_broken_with_meta(
             obs,
             project,
             factory_packages,
             now_unix,
             &meta,
+            deadline,
         )?,
     })
 }
@@ -770,7 +825,30 @@ pub fn run_hygiene(
     projects: &[String],
     now_unix: u64,
 ) -> Result<HygieneReport, GeectlError> {
+    run_hygiene_with_deadline(obs, projects, now_unix, None)
+}
+
+/// [`run_hygiene`] with a sweep deadline: checked between
+/// projects, between candidate packages, and inside the
+/// per-project fan-outs; past it the sweep fails whole (no
+/// partial report to enforce on).
+/// An empty project list is the zero-candidate path: it
+/// returns an empty report without fetching the Factory
+/// package list the full scan starts with.
+pub fn run_hygiene_with_deadline(
+    obs: &SshObsClient,
+    projects: &[String],
+    now_unix: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<HygieneReport, GeectlError> {
     require_credentials(obs)?;
+    if projects.is_empty() {
+        return Ok(HygieneReport {
+            generated_unix: now_unix,
+            projects: Vec::new(),
+        });
+    }
+    check_sweep_deadline(deadline)?;
     let factory_packages: HashSet<String> =
         crate::error::guarded_geectl(|| obs.list_packages(FACTORY_PROJECT))?
             .into_iter()
@@ -787,9 +865,14 @@ pub fn run_hygiene(
         if !seen.insert(project.as_str()) {
             continue;
         }
-        report
-            .projects
-            .push(sweep_project(obs, project, &factory_packages, now_unix)?);
+        check_sweep_deadline(deadline)?;
+        report.projects.push(sweep_project_with_deadline(
+            obs,
+            project,
+            &factory_packages,
+            now_unix,
+            deadline,
+        )?);
     }
     Ok(report)
 }
@@ -1901,6 +1984,24 @@ fn resolve_git_repo_groups(
     })
 }
 
+/// Validate explicit `--project` values: CLI values are user
+/// input like the config entries, so each one is checked here
+/// and `--project ..` fails fast with a clear error instead of
+/// failing deep in the run at the first OBS call. The manual
+/// CLI starter runs this before opening the queue, so an input
+/// error never arms the cleanup failure backoff the automatic
+/// triggers read; resolution runs it again on the same values.
+pub fn validate_explicit_hygiene_projects(cli_projects: &[String]) -> Result<(), String> {
+    for project in cli_projects {
+        if !crate::config::valid_project_name(project) {
+            return Err(format!(
+                "invalid --project {project:?}: expected a valid OBS project name"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the projects a hygiene run sweeps: the
 /// `--project` flags first, then the authenticated user's
 /// project-level maintainerships from OBS, minus the
@@ -1926,17 +2027,7 @@ pub fn resolve_hygiene_projects(
     maintained_projects: &dyn Fn(&str) -> Result<Vec<String>, String>,
 ) -> Result<Vec<String>, String> {
     if !cli_projects.is_empty() {
-        // CLI values are user input like the config entries: validate
-        // each one here, so `--project ..` fails fast with a clear
-        // error instead of failing deep in the run at the first
-        // OBS call.
-        for project in cli_projects {
-            if !crate::config::valid_project_name(project) {
-                return Err(format!(
-                    "invalid --project {project:?}: expected a valid OBS project name"
-                ));
-            }
-        }
+        validate_explicit_hygiene_projects(cli_projects)?;
         return Ok(cli_projects.to_vec());
     }
     let Some(login) = login.filter(|v| !v.trim().is_empty()) else {
@@ -4476,6 +4567,7 @@ mod tests {
                 project,
                 &repo_named("tw", vec![mut_path("openSUSE:Tumbleweed", "standard")]),
                 &mut cache,
+                None,
             )
             .unwrap()
         );
@@ -4485,12 +4577,19 @@ mod tests {
                 project,
                 &repo_named("leap", vec![mut_path("openSUSE:Leap:15.6", "standard")]),
                 &mut cache,
+                None,
             )
             .unwrap()
         );
         assert!(
-            !repo_is_tumbleweed_resolved(&obs, project, &repo_named("bare", vec![]), &mut cache)
-                .unwrap()
+            !repo_is_tumbleweed_resolved(
+                &obs,
+                project,
+                &repo_named("bare", vec![]),
+                &mut cache,
+                None
+            )
+            .unwrap()
         );
         // Indirection through a subproject resolves transitively:
         // the referenced repo is `py315`, not the first repo in
@@ -4501,6 +4600,7 @@ mod tests {
                 project,
                 &repo_named("py315", vec![mut_path("devel:foo:backports", "py315")]),
                 &mut cache,
+                None,
             )
             .unwrap()
         );
@@ -4513,6 +4613,7 @@ mod tests {
                 project,
                 &repo_named("py315", vec![mut_path("devel:foo:backports", "py315")]),
                 &mut cache,
+                None,
             )
             .unwrap()
         );
@@ -4538,6 +4639,7 @@ mod tests {
                 project,
                 &repo_named("a", vec![mut_path(project, "b")]),
                 &mut cache,
+                None,
             )
             .unwrap()
         );
@@ -4560,6 +4662,7 @@ mod tests {
                 project,
                 &repo_named("gone", vec![mut_path("devel:foo:backports", "py315")]),
                 &mut cache,
+                None,
             )
             .unwrap()
         );
@@ -4588,6 +4691,7 @@ mod tests {
                 project,
                 &repo_named("loop", vec![mut_path("devel:foo:backports", "loop")]),
                 &mut cache,
+                None,
             )
             .unwrap()
         );
@@ -4606,7 +4710,7 @@ mod tests {
         );
         let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let mut cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
-        assert!(!repo_is_tumbleweed_resolved(&obs, project, &repo, &mut cache).unwrap());
+        assert!(!repo_is_tumbleweed_resolved(&obs, project, &repo, &mut cache, None).unwrap());
         assert_eq!(cache.get("devel:foo:backports"), Some(&None));
         // Any other read failure fails loudly, never as a
         // silently counted repo.
@@ -4617,7 +4721,7 @@ mod tests {
         );
         let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let mut cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
-        assert!(repo_is_tumbleweed_resolved(&obs, project, &repo, &mut cache).is_err());
+        assert!(repo_is_tumbleweed_resolved(&obs, project, &repo, &mut cache, None).is_err());
     }
 
     fn mut_submit(source_project: &str, source_package: &str) -> RequestAction {
@@ -4776,7 +4880,7 @@ mod tests {
                 &mut_meta_xml("SUSE:SLE-15-SP5:Update", &[("update", &[])]),
             );
         let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let findings = sweep_obsolete_repositories_with_meta(&obs, project, &meta).unwrap();
+        let findings = sweep_obsolete_repositories_with_meta(&obs, project, &meta, None).unwrap();
         assert_eq!(
             findings,
             vec![
@@ -4830,7 +4934,7 @@ mod tests {
             "boom",
         );
         let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        assert!(sweep_obsolete_repositories_with_meta(&obs, project, &meta).is_err());
+        assert!(sweep_obsolete_repositories_with_meta(&obs, project, &meta, None).is_err());
         // The public sweep fetches the project meta itself and
         // reports the same finding.
         let http = crate::http::FakeHttpClient::new()
@@ -4948,6 +5052,7 @@ mod tests {
             &factory,
             MUT_NOW,
             &mut_long_broken_meta(),
+            None,
         )
         .unwrap();
         assert_eq!(broken.len(), 2, "{broken:?}");
@@ -5011,12 +5116,131 @@ mod tests {
             &factory,
             MUT_NOW,
             &mut_long_broken_meta(),
+            None,
         )
         .unwrap();
         assert!(broken.is_empty(), "{broken:?}");
         // The Leap history already vetoes bar, so its
         // Tumbleweed history is never read.
         assert_eq!(get_count(&http, &mut_jobhist_url("tw", "bar")), 0);
+    }
+
+    #[test]
+    fn run_hygiene_empty_projects_skips_the_factory_scan() {
+        // Zero candidates: no Factory package list fetch, no
+        // OBS call at all.
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let report = run_hygiene(&obs, &[], MUT_NOW).unwrap();
+        assert!(report.projects.is_empty());
+        assert!(http.gets().is_empty(), "empty sweep presented to OBS");
+    }
+
+    #[test]
+    fn run_hygiene_deadline_aborts_without_a_partial_report() {
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let err = run_hygiene_with_deadline(
+            &obs,
+            &["devel:foo".to_string()],
+            MUT_NOW,
+            Some(std::time::Instant::now()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{err}");
+        assert!(http.gets().is_empty(), "deadline sweep presented to OBS");
+    }
+
+    #[test]
+    fn sweep_deadline_bounds_the_obsolete_target_fan_out() {
+        // The deadline passes during the first target-meta
+        // fetch: the second target is never fetched, however
+        // many path targets the project carries.
+        let project = "devel:foo";
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                "<directory></directory>",
+            )
+            .with(
+                &mut_meta_url(project),
+                &mut_meta_xml(
+                    project,
+                    &[
+                        ("leap", &[("target:a", "standard")]),
+                        ("tw", &[("target:b", "standard")]),
+                    ],
+                ),
+            )
+            .with(
+                &mut_meta_url("target:a"),
+                &mut_meta_xml("target:a", &[("standard", &[])]),
+            )
+            .with(
+                &mut_meta_url("target:b"),
+                &mut_meta_xml("target:b", &[("standard", &[])]),
+            )
+            .with_delay(
+                &mut_meta_url("target:a"),
+                std::time::Duration::from_millis(80),
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let err = run_hygiene_with_deadline(
+            &obs,
+            &[project.to_string()],
+            MUT_NOW,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{err}");
+        assert_eq!(
+            get_count(&http, &mut_meta_url("target:b")),
+            0,
+            "fan-out continued past the deadline"
+        );
+    }
+
+    #[test]
+    fn sweep_deadline_bounds_the_job_history_fan_out() {
+        // The deadline passes during the first repository's
+        // job-history read: the second repository's history
+        // is never read for that package.
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}</resultlist>",
+            mut_cell_xml(
+                "leap",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "failed")],
+            ),
+            mut_cell_xml(
+                "tw",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "failed")],
+            ),
+        );
+        let http = mut_long_broken_http(&results).with_delay(
+            &mut_jobhist_url("leap", "foo"),
+            std::time::Duration::from_millis(80),
+        );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let factory: HashSet<String> = ["foo".to_string(), "bar".to_string()].into_iter().collect();
+        let err = sweep_long_broken_with_meta(
+            &obs,
+            "devel:foo",
+            &factory,
+            MUT_NOW,
+            &mut_long_broken_meta(),
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{err}");
+        assert_eq!(
+            get_count(&http, &mut_jobhist_url("tw", "foo")),
+            0,
+            "fan-out continued past the deadline"
+        );
     }
 
     #[test]

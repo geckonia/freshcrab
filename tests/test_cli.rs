@@ -3126,3 +3126,86 @@ fn gate_stamp_identity_refuses_unused_flags_and_bad_package() {
         assert_eq!(out.status.code(), Some(2), "args: {args:?}");
     }
 }
+
+#[test]
+fn hygiene_enforce_testing_env_suppresses_live() {
+    // FRESHCRAB_TESTING=true with testing off in config and
+    // --live: manual enforcement resolves the effective testing
+    // mode like the daemon, so the kill-switch paused report
+    // reads dry and the diagnostic names testing.
+    let dir =
+        freshcrab::test_support::test_tmp_fixture_dir("freshcrab-test-cli-hygiene-testing-env")
+            .unwrap();
+    std::fs::write(
+        dir.join("config.yaml"),
+        "kill_switch: true\nreport_only: false\n",
+    )
+    .unwrap();
+    let out = freshcrab()
+        .args(["--live", "hygiene", "--enforce"])
+        .env("FRESHCRAB_TESTING", "true")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["dry_run"], serde_json::json!(true), "{stdout}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("testing is on: enforcement stays dry despite --live"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn hygiene_enforce_invalid_testing_env_is_rejected() {
+    // An invalid FRESHCRAB_TESTING value fails the manual run
+    // before anything is swept, like the daemon startup.
+    let dir =
+        freshcrab::test_support::test_tmp_fixture_dir("freshcrab-test-cli-hygiene-testing-bad")
+            .unwrap();
+    std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
+    let out = freshcrab()
+        .args(["--live", "hygiene", "--enforce"])
+        .env("FRESHCRAB_TESTING", "banana")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("invalid FRESHCRAB_TESTING"), "{stderr}");
+}
+
+#[test]
+fn hygiene_enforce_invalid_project_arms_no_backoff() {
+    // An invalid explicit --project is a CLI input error: it
+    // fails before the queue opens, so no cleanup failure
+    // backoff is recorded for the automatic triggers.
+    let dir =
+        freshcrab::test_support::test_tmp_fixture_dir("freshcrab-test-cli-hygiene-bad-project")
+            .unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    let queue = dir.join("queue.json");
+    let out = freshcrab()
+        .args(["--queue"])
+        .arg(&queue)
+        .args(["hygiene", "--enforce", "--project", ".."])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let queue_exists = queue.exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("invalid --project"), "{stderr}");
+    assert!(!queue_exists, "queue opened for an input error");
+}

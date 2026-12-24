@@ -33,6 +33,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::url::redact_url_for_error;
+
 /// The egress proxy socket file name inside the per-run
 /// workdir. The workdir mounts at `/work` in the container, so
 /// the forwarder reaches the socket at `/work/.egress-proxy`.
@@ -111,9 +113,13 @@ impl EgressAllowEntry {
     /// non-public IP literal: an entry that can only ever name
     /// a denied target fails at config load, not at first use.
     pub fn parse(raw: &str) -> Result<Self, String> {
+        // Deferred: the redacted spelling is only needed
+        // when an error is constructed, never on success.
+        let shown = || shown_entry(raw);
         if raw.is_empty() || raw.trim() != raw || raw.chars().any(|c| c.is_control() || c == ' ') {
             return Err(format!(
-                "egress allowlist entry {raw:?} is not a plain host"
+                "egress allowlist entry {shown:?} is not a plain host",
+                shown = shown()
             ));
         }
         let (wildcard, rest) = match raw.strip_prefix("*.") {
@@ -122,28 +128,35 @@ impl EgressAllowEntry {
         };
         if rest.contains('*') {
             return Err(format!(
-                "egress allowlist entry {raw:?}: only a leading *. wildcard is allowed"
+                "egress allowlist entry {shown:?}: only a leading *. wildcard is allowed",
+                shown = shown()
             ));
         }
         // Bracketed IPv6 literal, with an optional port.
         if let Some(rest) = rest.strip_prefix('[') {
             if wildcard {
                 return Err(format!(
-                    "egress allowlist entry {raw:?}: an IP literal cannot be a wildcard"
+                    "egress allowlist entry {shown:?}: an IP literal cannot be a wildcard",
+                    shown = shown()
                 ));
             }
             let Some((inside, tail)) = rest.split_once(']') else {
                 return Err(format!(
-                    "egress allowlist entry {raw:?} is not a plain host"
+                    "egress allowlist entry {shown:?} is not a plain host",
+                    shown = shown()
                 ));
             };
             let port = parse_port_tail(raw, tail)?;
-            let ip: IpAddr = inside
-                .parse()
-                .map_err(|_| format!("egress allowlist entry {raw:?} is not a plain host"))?;
+            let ip: IpAddr = inside.parse().map_err(|_| {
+                format!(
+                    "egress allowlist entry {shown:?} is not a plain host",
+                    shown = shown()
+                )
+            })?;
             if !matches!(ip, IpAddr::V6(_)) || !is_public_ip(ip) {
                 return Err(format!(
-                    "egress allowlist entry {raw:?}: only a public IP literal may be listed"
+                    "egress allowlist entry {shown:?}: only a public IP literal may be listed",
+                    shown = shown()
                 ));
             }
             return Ok(Self {
@@ -153,14 +166,16 @@ impl EgressAllowEntry {
         }
         if rest.contains(['[', ']']) {
             return Err(format!(
-                "egress allowlist entry {raw:?} is not a plain host"
+                "egress allowlist entry {shown:?} is not a plain host",
+                shown = shown()
             ));
         }
         let (host, port) = match rest.split_once(':') {
             Some((host, port)) => {
                 if port.contains(':') {
                     return Err(format!(
-                        "egress allowlist entry {raw:?}: an IPv6 literal needs brackets"
+                        "egress allowlist entry {shown:?}: an IPv6 literal needs brackets",
+                        shown = shown()
                     ));
                 }
                 (host, parse_port(raw, port)?)
@@ -170,12 +185,14 @@ impl EgressAllowEntry {
         if let Ok(ip) = host.parse::<IpAddr>() {
             if wildcard {
                 return Err(format!(
-                    "egress allowlist entry {raw:?}: an IP literal cannot be a wildcard"
+                    "egress allowlist entry {shown:?}: an IP literal cannot be a wildcard",
+                    shown = shown()
                 ));
             }
             if !is_public_ip(ip) {
                 return Err(format!(
-                    "egress allowlist entry {raw:?}: only a public IP literal may be listed"
+                    "egress allowlist entry {shown:?}: only a public IP literal may be listed",
+                    shown = shown()
                 ));
             }
             return Ok(Self {
@@ -183,16 +200,22 @@ impl EgressAllowEntry {
                 port,
             });
         }
-        let name = normalize_hostname(host)
-            .map_err(|_| format!("egress allowlist entry {raw:?} is not a plain host"))?;
+        let name = normalize_hostname(host).map_err(|_| {
+            format!(
+                "egress allowlist entry {shown:?} is not a plain host",
+                shown = shown()
+            )
+        })?;
         if special_use_name(&name) {
             return Err(format!(
-                "egress allowlist entry {raw:?}: localhost and special-use names are never allowed"
+                "egress allowlist entry {shown:?}: localhost and special-use names are never allowed",
+                shown = shown()
             ));
         }
         if name.split('.').count() < 2 {
             return Err(format!(
-                "egress allowlist entry {raw:?}: a host needs at least two labels"
+                "egress allowlist entry {shown:?}: a host needs at least two labels",
+                shown = shown()
             ));
         }
         Ok(Self {
@@ -246,6 +269,35 @@ impl std::fmt::Display for EgressAllowEntry {
     }
 }
 
+/// An allowlist entry safe to echo in an error: the URL
+/// redactor's reading (a schemeless host-shaped value is
+/// ambiguous with a dotted credential and redacts; the
+/// `localhost` literal echoes), with a validated bracketed
+/// IPv6 hostport kept — structural, never secret.
+fn shown_entry(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("*.") {
+        let shown = redact_url_for_error(rest);
+        return if shown == "<redacted>" {
+            shown
+        } else {
+            format!("*.{shown}")
+        };
+    }
+    if let Some(rest) = raw.strip_prefix('[')
+        && let Some((inside, tail)) = rest.split_once(']')
+        && inside
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| matches!(ip, IpAddr::V6(_)))
+        && (tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return raw.to_string();
+    }
+    redact_url_for_error(raw)
+}
+
 /// Parse the configured allowlist: every entry validated,
 /// duplicates after normalization dropped first-seen, like the
 /// other config lists. Entries are not trimmed: surrounding
@@ -263,29 +315,34 @@ pub fn parse_allowlist(entries: &[String]) -> Result<Vec<EgressAllowEntry>, Stri
 }
 
 fn parse_port(raw: &str, text: &str) -> Result<u16, String> {
+    let shown = || shown_entry(raw);
     if text.is_empty()
         || !text.bytes().all(|b| b.is_ascii_digit())
         || (text.len() > 1 && text.starts_with('0'))
     {
         return Err(format!(
-            "egress allowlist entry {raw:?} has an invalid port"
+            "egress allowlist entry {shown:?} has an invalid port",
+            shown = shown()
         ));
     }
     match text.parse::<u16>() {
         Ok(0) | Err(_) => Err(format!(
-            "egress allowlist entry {raw:?} has an invalid port"
+            "egress allowlist entry {shown:?} has an invalid port",
+            shown = shown()
         )),
         Ok(port) => Ok(port),
     }
 }
 
 fn parse_port_tail(raw: &str, tail: &str) -> Result<u16, String> {
+    let shown = || shown_entry(raw);
     if tail.is_empty() {
         return Ok(443);
     }
     let Some(port) = tail.strip_prefix(':') else {
         return Err(format!(
-            "egress allowlist entry {raw:?} is not a plain host"
+            "egress allowlist entry {shown:?} is not a plain host",
+            shown = shown()
         ));
     };
     parse_port(raw, port)
@@ -305,9 +362,16 @@ enum NormalizedHost {
 /// label or a `0x` label is an IP literal in disguise and is
 /// refused rather than resolved.
 fn normalize_hostname(raw: &str) -> Result<String, String> {
+    // Deferred: redaction parses and allocates, and the
+    // spelling is only needed when an error is constructed
+    // — never on the successful connection path.
+    let shown = || redact_url_for_error(raw);
     let name = raw.strip_suffix('.').unwrap_or(raw).to_ascii_lowercase();
     if name.is_empty() || name.len() > 253 || !name.is_ascii() {
-        return Err(format!("host {raw:?} is not a plain hostname"));
+        return Err(format!(
+            "host {shown:?} is not a plain hostname",
+            shown = shown()
+        ));
     }
     let labels: Vec<&str> = name.split('.').collect();
     for label in &labels {
@@ -320,14 +384,20 @@ fn normalize_hostname(raw: &str) -> Result<String, String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
-            return Err(format!("host {raw:?} is not a plain hostname"));
+            return Err(format!(
+                "host {shown:?} is not a plain hostname",
+                shown = shown()
+            ));
         }
     }
     if labels
         .last()
         .is_some_and(|label| label.bytes().all(|b| b.is_ascii_digit()))
     {
-        return Err(format!("host {raw:?} is not a plain hostname"));
+        return Err(format!(
+            "host {shown:?} is not a plain hostname",
+            shown = shown()
+        ));
     }
     Ok(name)
 }

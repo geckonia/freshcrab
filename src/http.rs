@@ -358,6 +358,9 @@ fn classify_ureq_error(e: &ureq::Error, credentialed: bool) -> Option<HttpError>
         ureq::Error::StatusCode(403) => HttpError::Forbidden(text),
         ureq::Error::StatusCode(404) => HttpError::NotFound(text),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(text),
+        // BadUri's display embeds the whole URL, which can
+        // carry a credential: fixed message, never the URL.
+        ureq::Error::BadUri(_) => HttpError::Other("bad uri".to_string()),
         ureq::Error::Timeout(_) => HttpError::Timeout(text),
         ureq::Error::HostNotFound
         | ureq::Error::ConnectionFailed
@@ -951,10 +954,15 @@ pub trait HttpClient {
     /// an auth rejection and a 403 a forbidden, like the other
     /// credentialed calls — never the unauthenticated read's
     /// plain failure, which would hide a rejected key as a down
-    /// forge. The default delegates to `get` (fakes without an
-    /// auth model); real clients map the status typed.
+    /// forge. The default refuses, like `get_auth` /
+    /// `get_bearer`: delegating to `get` would send the
+    /// credential but downgrade the status mapping, hiding
+    /// the rejection. Real clients map the status typed.
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
-        self.get(url)
+        let _ = url;
+        Err(HttpError::Other(
+            "keyed reads are not supported by this client".to_string(),
+        ))
     }
 
     /// Stream a GET body without loading it into memory: the
@@ -974,22 +982,28 @@ pub trait HttpClient {
         ))
     }
 
-    /// A GET with HTTP Basic auth. The default implementation ignores
-    /// the credentials and calls `get` (for fakes without an auth model);
-    /// real clients apply the `Authorization` header.
+    /// A GET with HTTP Basic auth. The default refuses, like
+    /// `get_header`: a client that cannot send the credential
+    /// must say so instead of reading unauthenticated — an
+    /// anonymous read of a credentialed endpoint is never the
+    /// fallback. Fakes that model auth override it.
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
-        let _ = (username, password);
-        self.get(url)
+        let _ = (url, username, password);
+        Err(HttpError::Other(
+            "basic-auth reads are not supported by this client".to_string(),
+        ))
     }
 
     /// A GET with a bearer token (`Authorization: Bearer <token>`).
-    /// The default implementation ignores the token and calls `get`
-    /// (for fakes without an auth model); real clients apply the
-    /// `Authorization` header. The token is never logged and never
-    /// appears in an error.
+    /// The default refuses, like `get_header`: ignoring the
+    /// token and reading anonymously is never the fallback.
+    /// Fakes that model auth override it. The token is never
+    /// logged and never appears in an error.
     fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
-        let _ = token;
-        self.get(url)
+        let _ = (url, token);
+        Err(HttpError::Other(
+            "bearer reads are not supported by this client".to_string(),
+        ))
     }
 
     /// A GET with one caller-named credential header (Redmine's
@@ -1010,13 +1024,16 @@ pub trait HttpClient {
     /// Returns the response body as a string.
     fn post(&self, url: &str, body: &str, auth: Option<(&str, &str)>) -> Result<String, HttpError>;
 
-    /// A POST with a JSON body (no auth). The default implementation
-    /// delegates to `post` (fakes record it like any POST); the real
-    /// client sends `Content-Type: application/json` — `post` sends
-    /// `application/xml` for the OBS filing path, which webhooks
-    /// reject.
+    /// A POST with a JSON body (no auth). The default refuses:
+    /// delegating to `post` would send `application/xml` (the
+    /// OBS filing path's content type), which webhooks reject
+    /// — a silently wrong send. The real client and the fake
+    /// send/record `Content-Type: application/json`.
     fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
-        self.post(url, body, None)
+        let _ = (url, body);
+        Err(HttpError::Other(
+            "json posts are not supported by this client".to_string(),
+        ))
     }
 }
 
@@ -1579,6 +1596,10 @@ pub struct FakeHttpClient {
     /// answering, modelling a forge whose response read never
     /// returns inside the deadline.
     stalled: Mutex<HashSet<String>>,
+    /// URLs whose GET waits the scripted duration before
+    /// answering: a slow-but-answering forge, for deadline
+    /// checks that must fire between fan-out reads.
+    delays: Mutex<HashMap<String, std::time::Duration>>,
     /// Fired once when a stalled GET starts sleeping, if a test
     /// registered a signal: the handshake that proves the
     /// stalled thread entered the stall, so a test timing another
@@ -1775,6 +1796,18 @@ impl FakeHttpClient {
             }
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
+        let delay = self.delays.lock().unwrap().get(url).copied();
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+    }
+
+    /// Mark `url` as slow: a GET to it waits `delay` before
+    /// answering, modelling a forge read that returns after
+    /// a caller's deadline has passed.
+    pub fn with_delay(self, url: &str, delay: std::time::Duration) -> Self {
+        self.delays.lock().unwrap().insert(url.to_string(), delay);
+        self
     }
 
     /// Reject a read of a bearer-required URL that does not
@@ -5724,6 +5757,62 @@ mod tests {
             ureq::Error::BadUri("https://discord.example/hook/SECRET-TOKEN".to_string()),
         );
         assert_eq!(err.to_string(), "http error: bad webhook uri");
+    }
+
+    #[test]
+    fn credentialed_defaults_refuse_instead_of_downgrading() {
+        // A double without an auth model must not serve a
+        // credentialed read anonymously.
+        let client = DefaultCappedHttpClient::new("body".to_string());
+        assert!(client.get("https://api.example/x").is_ok());
+        // The shared fake-password helper supplies the credential
+        // value: no literal password at a credential sink.
+        let password = crate::test_support::fake_password();
+        let err = client
+            .get_auth("https://api.example/x", "user", &password)
+            .unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
+        assert!(!err.to_string().contains(&password));
+        let err = client
+            .get_bearer("https://api.example/x", &password)
+            .unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
+        assert!(!err.to_string().contains(&password));
+        // A keyed read downgraded to `get` hides a rejected
+        // key as a plain failure; a JSON post downgraded to
+        // `post` sends the XML content type. Both refuse.
+        let err = client
+            .get_keyed("https://api.example/x?api_key=SECRET")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("keyed reads are not supported"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("SECRET"));
+        let err = client
+            .post_json("https://api.example/hook/SECRET", "{}")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("json posts are not supported"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn shared_classifier_bad_uri_is_a_fixed_message() {
+        // Every mapper through the shared classifier (plain,
+        // credentialed, body-read) gets the fixed message: the
+        // URL in a BadUri display can carry a credential.
+        let secret = "https://user:SECRET@api.example/path";
+        for err in [
+            map_ureq_error(ureq::Error::BadUri(secret.to_string())),
+            map_ureq_auth_error(ureq::Error::BadUri(secret.to_string())),
+            map_body_read_error(ureq::Error::BadUri(secret.to_string())),
+        ] {
+            assert_eq!(err.to_string(), "http error: bad uri");
+            assert!(!err.to_string().contains("SECRET"));
+        }
     }
 
     #[test]

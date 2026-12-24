@@ -688,6 +688,43 @@ pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Take an exclusive flock on `file`, retrying `WouldBlock`
+/// up to `retries` times `delay` apart: `on_would_block` runs
+/// on every `WouldBlock` the budget counts, and `sleep` runs
+/// only before a retry. The terminal `WouldBlock` (budget
+/// exhausted) errors without the hook unless
+/// `hook_on_terminal` — the guard lock's budget test counts
+/// every observed `WouldBlock`, the writer locks count only
+/// retried ones — and never sleeps: there is no retry to
+/// sleep before. Any other error returns at once. The one
+/// flock retry loop for the guard, queue and ledger locks;
+/// callers keep their own error wording.
+pub(crate) fn try_lock_exclusive_with_retry(
+    file: &std::fs::File,
+    retries: u32,
+    delay: std::time::Duration,
+    hook_on_terminal: bool,
+    on_would_block: &mut dyn FnMut(),
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < retries => {
+                attempt += 1;
+                on_would_block();
+                sleep(delay);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && hook_on_terminal => {
+                on_would_block();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The sidecar lock serializing compare-and-replace across writers of
 /// `path`: `{path}.guard.lock`. Built as a `PathBuf`, never through
 /// `display()`, so a non-UTF8 target keeps its exact bytes in the lock
@@ -740,28 +777,27 @@ fn guard_lock_with_retry_hook(
     // A timeout is transient, not a failure: a scheduling delay
     // under load can hold the lock for a whole window, so the
     // acquisition retries across further windows on the same lock
-    // file. Only a lock held for the whole budget errors.
-    for _ in 0..=GUARD_TIMEOUT_RETRY_ATTEMPTS {
-        for _ in 0..GUARD_LOCK_RETRY_ATTEMPTS {
-            match file.try_lock_exclusive() {
-                Ok(()) => return Ok(file),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    on_would_block();
-                    sleep(GUARD_LOCK_RETRY_DELAY);
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "cannot write {}: cannot lock guard lock {lock_path:?}: {e}",
-                        path.display()
-                    ));
-                }
-            }
-        }
+    // file. Only a lock held for the whole budget errors. The
+    // budget is GUARD_LOCK_TOTAL_ATTEMPTS tries; the hook runs
+    // on every WouldBlock, the terminal one included.
+    match try_lock_exclusive_with_retry(
+        &file,
+        (GUARD_LOCK_TOTAL_ATTEMPTS - 1) as u32,
+        GUARD_LOCK_RETRY_DELAY,
+        true,
+        on_would_block,
+        sleep,
+    ) {
+        Ok(()) => Ok(file),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(format!(
+            "cannot write {}: guard lock {lock_path:?} still held after {GUARD_LOCK_TOTAL_ATTEMPTS} attempts",
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "cannot write {}: cannot lock guard lock {lock_path:?}: {e}",
+            path.display()
+        )),
     }
-    Err(format!(
-        "cannot write {}: guard lock {lock_path:?} still held after {GUARD_LOCK_TOTAL_ATTEMPTS} attempts",
-        path.display()
-    ))
 }
 
 /// The guarded atomic write for state: lands `0600` (see
@@ -1059,6 +1095,45 @@ mod tests {
             acquired.is_ok(),
             "waiter must acquire the lock once the holder releases on the first WouldBlock"
         );
+    }
+
+    #[test]
+    fn flock_retry_terminal_hook_does_not_sleep() {
+        // Zero retries: the terminal WouldBlock still runs the
+        // hook (contention accounting) but must not sleep --
+        // there is no retry to sleep before.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("state");
+        let _holder = guard_lock(&path).unwrap();
+        let file = open_lock_file(&guard_lock_path(&path)).unwrap();
+        let mut hooks = 0;
+        let mut sleeps = 0;
+        let result = try_lock_exclusive_with_retry(
+            &file,
+            0,
+            std::time::Duration::from_millis(10),
+            true,
+            &mut || hooks += 1,
+            &mut |_| sleeps += 1,
+        );
+        assert!(result.is_err());
+        assert_eq!(hooks, 1);
+        assert_eq!(sleeps, 0);
+        // Exhausted retries sleep once per retry, never after
+        // the terminal attempt.
+        let mut hooks = 0;
+        let mut sleeps = 0;
+        let result = try_lock_exclusive_with_retry(
+            &file,
+            2,
+            std::time::Duration::from_millis(10),
+            true,
+            &mut || hooks += 1,
+            &mut |_| sleeps += 1,
+        );
+        assert!(result.is_err());
+        assert_eq!(hooks, 3);
+        assert_eq!(sleeps, 2);
     }
 
     #[cfg(unix)]
