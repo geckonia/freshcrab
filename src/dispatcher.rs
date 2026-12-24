@@ -1533,10 +1533,12 @@ impl<'a> Dispatcher<'a> {
         stop_record.container_name = container_name.map(str::to_string);
         stop_record.extra_container_targets = extra_container_targets.to_vec();
         stop_record.extra_handover_paths = extra_handover_paths.to_vec();
+        let mut record_bearing = false;
         if let Some(entry) = queue.find_for(package, instance) {
             if let Some(spawn) = &entry.spawn_record
                 && spawn.run_id == run_id
             {
+                record_bearing |= spawn.container_bearing();
                 stop_record.union_spawn_identity(spawn);
             }
             if let Some(intent) = entry
@@ -1544,6 +1546,7 @@ impl<'a> Dispatcher<'a> {
                 .into_iter()
                 .find(|intent| intent.run_id == run_id)
             {
+                record_bearing |= intent.container_bearing();
                 stop_record.union_intent_identity(&intent);
             }
         }
@@ -1558,16 +1561,7 @@ impl<'a> Dispatcher<'a> {
             || container_id.is_some_and(|id| !id.is_empty())
             || container_name.is_some_and(|name| !name.is_empty())
             || !extra_container_targets.is_empty()
-            || queue.find_for(package, instance).is_some_and(|entry| {
-                entry
-                    .spawn_record
-                    .as_ref()
-                    .is_some_and(|spawn| spawn.run_id == run_id && spawn.container_bearing())
-                    || entry
-                        .dispatch_intents()
-                        .iter()
-                        .any(|intent| intent.run_id == run_id && intent.container_bearing())
-            });
+            || record_bearing;
         let stopped = !container_bearing || self.worker.stop_spawn(&stop_record);
         // Every path the run may hold its request at:
         // recorded (entry records plus the caller's refused

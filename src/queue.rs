@@ -3784,6 +3784,52 @@ impl QueueEntry {
         seen.len()
     }
 
+    /// The first distinct orphan run id (primary-then-orphans
+    /// order, as `distinct_orphan_intents` lists them),
+    /// without cloning any intent: the refusal/reason form,
+    /// where only the run id is read.
+    pub fn first_distinct_orphan_run_id(&self) -> Option<&str> {
+        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
+        self.dispatch_intent
+            .iter()
+            .chain(self.dispatch_orphans.iter())
+            .find(|intent| Some(intent.run_id.as_str()) != spawn_run)
+            .map(|intent| intent.run_id.as_str())
+    }
+
+    /// The first orphan run id other than `run` and other
+    /// than the spawn record's run (see
+    /// `orphan_intents_except`), without cloning any intent.
+    pub fn first_orphan_run_id_except(&self, run: Option<&str>) -> Option<&str> {
+        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
+        self.dispatch_intent
+            .iter()
+            .chain(self.dispatch_orphans.iter())
+            .find(|intent| {
+                Some(intent.run_id.as_str()) != spawn_run && Some(intent.run_id.as_str()) != run
+            })
+            .map(|intent| intent.run_id.as_str())
+    }
+
+    /// The first recorded dispatch-intent run id, without
+    /// cloning any intent.
+    pub fn first_dispatch_intent_run_id(&self) -> Option<&str> {
+        self.dispatch_intent
+            .iter()
+            .chain(self.dispatch_orphans.iter())
+            .next()
+            .map(|intent| intent.run_id.as_str())
+    }
+
+    /// Whether a dispatch intent naming `run_id` stands,
+    /// without cloning any intent.
+    pub fn has_dispatch_intent_run(&self, run_id: &str) -> bool {
+        self.dispatch_intent
+            .iter()
+            .chain(self.dispatch_orphans.iter())
+            .any(|intent| intent.run_id == run_id)
+    }
+
     /// The orphan runs that are not the spawn record's run:
     /// a matching intent is the spawn's duplicate, every other
     /// run is a distinct possible orphan beside it.
@@ -9295,10 +9341,8 @@ impl Queue {
                     // is that worker itself, preserved live and
                     // unclaimed, claiming its own intent.
                     entry
-                        .orphan_intents_except(continuing)
-                        .into_iter()
-                        .next()
-                        .map(|intent| intent.run_id),
+                        .first_orphan_run_id_except(continuing)
+                        .map(str::to_string),
                     entry
                         .spawn_record
                         .as_ref()
@@ -9658,10 +9702,9 @@ impl Queue {
         // beside a possible orphan. The dispatch guard stops
         // it first; a claim naming the intent run is that
         // worker continuing and proceeds.
-        if let Some(intent) = entry.orphan_intents_except(run).into_iter().next() {
+        if let Some(run_id) = entry.first_orphan_run_id_except(run) {
             return Err(QueueError(format!(
-                "cannot start work on {package}: unreconciled dispatch intent (run {}); the dispatch guard resolves it on the next dispatch",
-                intent.run_id
+                "cannot start work on {package}: unreconciled dispatch intent (run {run_id}); the dispatch guard resolves it on the next dispatch"
             )));
         }
         // A container-bearing spawn other than the claimant's
@@ -10268,10 +10311,9 @@ impl Queue {
             // spawn kept, never clear it and move on — the
             // queue owns no container kill, so clearing would
             // orphan a live agent with no record.
-            if let Some(intent) = self.entries[at]
-                .distinct_orphan_intents()
-                .into_iter()
-                .next()
+            if let Some(run_id) = self.entries[at]
+                .first_distinct_orphan_run_id()
+                .map(str::to_string)
             {
                 // A dispatch intent naming a run other than the
                 // spawn record's is crash residue: a worker may
@@ -10284,8 +10326,7 @@ impl Queue {
                 let package = self.entries[at].package.clone();
                 let instance = self.entries[at].instance.clone();
                 let reason = format!(
-                    "superseded by a newer upstream version, but a dispatch intent (run {}) stands unresolved and its worker may still be running; unpark it so the dispatch guard can stop the orphan before the refresh can retire it",
-                    intent.run_id,
+                    "superseded by a newer upstream version, but a dispatch intent (run {run_id}) stands unresolved and its worker may still be running; unpark it so the dispatch guard can stop the orphan before the refresh can retire it"
                 );
                 self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
                 return Ok(None);
@@ -12862,11 +12903,7 @@ impl Queue {
         }
         let spawn_run = entry.spawn_record.as_ref().map(|s| s.run_id.as_str());
         if spawn_run == Some(run_id)
-            || (spawn_run.is_none()
-                && !entry
-                    .dispatch_intents()
-                    .iter()
-                    .any(|intent| intent.run_id == run_id))
+            || (spawn_run.is_none() && !entry.has_dispatch_intent_run(run_id))
         {
             return entry
                 .revoked_at
@@ -15786,10 +15823,9 @@ impl Queue {
                 "cannot record dispatch intent for {package}: entry is not locked"
             )));
         }
-        if let Some(existing) = entry.dispatch_intents().into_iter().next() {
+        if let Some(existing) = entry.first_dispatch_intent_run_id() {
             return Err(QueueError(format!(
-                "cannot record dispatch intent for {package}: dispatch intent already recorded (run {}); a worker may already be running uncollected",
-                existing.run_id
+                "cannot record dispatch intent for {package}: dispatch intent already recorded (run {existing}); a worker may already be running uncollected"
             )));
         }
         if let Some(spawn) = &entry.spawn_record {
@@ -15899,10 +15935,7 @@ impl Queue {
                 .spawn_record
                 .as_ref()
                 .is_some_and(|spawn| spawn.run_id == run_id)
-                || entry
-                    .dispatch_intents()
-                    .iter()
-                    .any(|intent| intent.run_id == run_id)
+                || entry.has_dispatch_intent_run(run_id)
         });
         // The broker/log abandon is a live external action: a
         // shadow clear updates only the preview record.
@@ -19331,6 +19364,11 @@ mod tests {
         entry.dispatch_intent = Some(DispatchIntent::new("run-a", "1000"));
         assert!(!entry.has_distinct_orphan_intent());
         assert_eq!(entry.distinct_orphan_intent_count(), 0);
+        assert_eq!(entry.first_distinct_orphan_run_id(), None);
+        assert_eq!(entry.first_orphan_run_id_except(None), None);
+        assert_eq!(entry.first_dispatch_intent_run_id(), Some("run-a"));
+        assert!(entry.has_dispatch_intent_run("run-a"));
+        assert!(!entry.has_dispatch_intent_run("run-b"));
         entry.dispatch_orphans = vec![
             DispatchIntent::new("run-b", "1000"),
             DispatchIntent::new("run-b", "1001"),
@@ -19342,6 +19380,15 @@ mod tests {
             entry.distinct_orphan_intents().len()
         );
         assert_eq!(entry.distinct_orphan_intent_count(), 2);
+        assert_eq!(entry.first_distinct_orphan_run_id(), Some("run-b"));
+        assert_eq!(
+            entry.first_orphan_run_id_except(Some("run-b")),
+            Some("run-c")
+        );
+        assert_eq!(
+            entry.first_orphan_run_id_except(Some("run-a")),
+            Some("run-b")
+        );
         entry.spawn_record = None;
         assert_eq!(
             entry.distinct_orphan_intent_count(),
