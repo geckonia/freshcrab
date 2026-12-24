@@ -90,7 +90,15 @@
 //!   candidate-obsoleted name, or hides co-installability
 //!   with the candidate or a requirer of a replaced
 //!   capability; on a well-formed foreign or source arch
-//!   it is not this cell's evidence at all.
+//!   it is not this cell's evidence at all. A capability
+//!   name outside the RPM charset - not an absolute valid
+//!   path, and not alphanumerics and `-._+~` outside
+//!   parentheses with `::` the only parenthesised
+//!   separator (`perl(Foo::Bar)`, `pkgconfig(foo)`,
+//!   `libfoo.so.1()(64bit)`) - is unparsable text the
+//!   same way, never a distinct capability collapsing to
+//!   the identity it lexically names (`oth/er`,
+//!   `usr/bin/foo`).
 //!
 //! Touch matrix, capability kinds against roles: every
 //! pair whose satisfaction, replacement or
@@ -136,8 +144,7 @@
 //! or defaulted Pass.
 
 use crate::duplicated_binaries::{
-    compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, malformed_name,
-    normalized_name,
+    compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, normalized_name,
 };
 use crate::gates::CheckOutcome;
 use crate::version::compare_evr;
@@ -167,15 +174,15 @@ pub enum CapOp {
 
 impl Capability {
     /// Parse one capability string. `None` is unparsable:
-    /// empty, a rich (boolean) dependency, an operator
-    /// with no EVR, an EVR with no operator, or a
-    /// malformed EVR. Parenthesised names are ordinary
-    /// RPM capabilities (`pkgconfig(foo)`, `cmake(Foo)`,
-    /// `perl(Module)`, `libfoo.so.1()(64bit)`,
-    /// `foo(x86-64)`) and parse; a rich dependency is
-    /// recognised by its boolean shape - a leading
-    /// parenthesis or a boolean keyword - never by the
-    /// mere presence of parentheses.
+    /// empty, a rich (boolean) dependency, a name outside
+    /// the RPM capability charset, an operator with no
+    /// EVR, an EVR with no operator, or a malformed EVR.
+    /// Parenthesised names are ordinary RPM capabilities
+    /// (`pkgconfig(foo)`, `cmake(Foo)`, `perl(Module)`,
+    /// `libfoo.so.1()(64bit)`, `foo(x86-64)`) and parse; a
+    /// rich dependency is recognised by its boolean shape
+    /// (a leading parenthesis or a boolean keyword),
+    /// never by the mere presence of parentheses.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         if text.is_empty() || text.starts_with('(') {
@@ -183,10 +190,7 @@ impl Capability {
         }
         let mut parts = text.split_whitespace();
         let name = parts.next()?;
-        if malformed_name(name)
-            || name.contains(['<', '>', '=', '!', '&', '|'])
-            || (name.starts_with('/') && !valid_path(name))
-            || !balanced_parens(name)
+        if !valid_capability_name(name)
             || matches!(
                 name,
                 "and" | "or" | "with" | "without" | "if" | "else" | "unless" | "not"
@@ -243,6 +247,56 @@ impl Capability {
             _ => false,
         }
     }
+}
+
+/// Whether a capability name is in the RPM charset: an
+/// absolute valid path, or alphanumerics and `-._+~`
+/// outside parentheses and inside them, with `::` the
+/// only parenthesised separator (`perl(Foo::Bar)`,
+/// `cmake(Foo::Bar)`) and no nested parentheses. A name
+/// carrying any other character (`oth/er`, `oth;er`,
+/// `oth[er]`, a relative path `usr/bin/foo`, a single
+/// parenthesised colon) is not a distinct capability; it
+/// is malformed evidence collapsing to the identity it
+/// lexically names, so it reads as unparsable text the
+/// touch arms judge, never an exact-match miss that
+/// proves green.
+fn valid_capability_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('(') {
+        return false;
+    }
+    if name.starts_with('/') {
+        return valid_path(name) && balanced_parens(name);
+    }
+    fn charset(c: char) -> bool {
+        c.is_ascii_alphanumeric() || "-._+~".contains(c)
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let mut inside = false;
+    for (index, c) in chars.iter().enumerate() {
+        match c {
+            '(' if !inside => inside = true,
+            ')' if inside => inside = false,
+            '(' | ')' => return false,
+            ':' if inside => {
+                let previous = index.checked_sub(1).map(|i| chars[i]);
+                let next = chars.get(index + 1).copied();
+                let paired = matches!(
+                    (previous, next),
+                    (Some(':'), Some(next)) if charset(next)
+                ) || matches!(
+                    (previous, next),
+                    (Some(previous), Some(':')) if charset(previous)
+                );
+                if !paired {
+                    return false;
+                }
+            }
+            c if charset(*c) => {}
+            _ => return false,
+        }
+    }
+    !inside
 }
 
 /// Parentheses in a capability name balance and never
@@ -2730,6 +2784,254 @@ mod tests {
         user.conflicts = vec!["libb".to_string()];
         assert_eq!(
             outcome(vec![pkg("foo", "2.0-1")], vec![old, user]),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn capability_name_charset_collapsing_spellings_are_unparsable() {
+        // A capability name outside the RPM charset is not a
+        // distinct capability: it is malformed evidence
+        // collapsing to the identity it lexically names, so
+        // it parses as unparsable text and every touch arm
+        // judges it Unknown. The recorded forms - absolute
+        // paths, sonames, pkgconfig/cmake/perl names - parse.
+        for bad in [
+            "oth/er",
+            "oth;er",
+            "oth,er",
+            "oth[er]",
+            "oth:er",
+            "oth@er",
+            "oth%er",
+            "oth#er",
+            "oth*er",
+            "oth?er",
+            "oth{er}",
+            "oth^er",
+            "oth`er",
+            "oth'er",
+            "oth\"er",
+            "oth$er",
+            "oth\\er",
+            "usr/bin/foo",
+            "lib/foo.so.1()(64bit)",
+            "perl(Foo:Bar)",
+            "perl(Foo:::Bar)",
+            "perl(::Foo)",
+            "perl(Foo::)",
+            "pkgconfig(foo/bar)",
+            "foo((bar))",
+            "foo(bar(baz))",
+            "foo(bar)baz/qux",
+        ] {
+            assert!(Capability::parse(bad).is_none(), "{bad:?}");
+        }
+        for good in [
+            "other",
+            "libfoo.so.1()(64bit)",
+            "libfoo.so.1(GLIBC_2.2.5)(64bit)",
+            "libstdc++.so.6()(64bit)",
+            "pkgconfig(gtk+-3.0)",
+            "cmake(Foo::Bar)",
+            "perl(Foo::Bar::Baz)",
+            "perl(Foo::Bar) >= 1.0",
+            "python3dist(qux)",
+            "foo(x86-64)",
+            "/usr/bin/foo",
+            "foo~bar",
+            "foo_bar",
+            "libstdc++6",
+        ] {
+            assert!(Capability::parse(good).is_some(), "{good:?}");
+        }
+        // Requirer x surviving provider: a charset spelling
+        // of the provider name or its owned path in the
+        // requirer's conflicts, and of the requirer name or
+        // path in the provider's conflicts, hides
+        // co-installability.
+        let mut old_lib = pkg("libfoo1", "1.0-1");
+        old_lib.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+        let mut new_lib = pkg("libfoo2", "2.0-1");
+        new_lib.obsoletes = vec!["libfoo1".to_string()];
+        for conflict in [
+            "oth/er",
+            "oth;er",
+            "oth,er",
+            "oth[er]",
+            "oth:er",
+            "usr/bin/foo",
+        ] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+            user.conflicts = vec![conflict.to_string()];
+            let mut other = pkg("other", "1.0-1");
+            other.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+            other.files = vec![file("/usr/bin/foo")];
+            let result = outcome(vec![new_lib.clone()], vec![old_lib.clone(), user, other]);
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{conflict:?}: {result:?}"
+            );
+        }
+        for conflict in ["us/er", "usr/bin/user"] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+            let mut other = pkg("other", "1.0-1");
+            other.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+            other.conflicts = vec![conflict.to_string()];
+            let result = outcome(vec![new_lib.clone()], vec![old_lib.clone(), user, other]);
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{conflict:?}: {result:?}"
+            );
+        }
+        // Provides against conflicts, both directions of the
+        // requirer/provider pair.
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+        user.provides = vec!["vi/rt".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+        other.conflicts = vec!["virt".to_string()];
+        let result = outcome(
+            vec![new_lib.clone()],
+            vec![old_lib.clone(), user.clone(), other.clone()],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+        user.conflicts = vec!["virt".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.provides = vec!["libfoo.so.1()(64bit)".to_string(), "vi/rt".to_string()];
+        let result = outcome(vec![new_lib.clone()], vec![old_lib.clone(), user, other]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        // Survivor provides against candidate conflicts,
+        // candidate requirements and the candidate identity,
+        // and survivor requires/obsoletes against
+        // candidate-obsoleted and candidate names.
+        let mut cand = new_lib.clone();
+        cand.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+        cand.conflicts = vec!["virt".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.provides = vec!["libfoo.so.1()(64bit)".to_string(), "vi/rt".to_string()];
+        let result = outcome(vec![cand], vec![old_lib.clone(), other]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut cand = pkg("foo2", "2.0-1");
+        cand.requires = vec!["virt".to_string()];
+        cand.obsoletes = vec!["foo".to_string()];
+        let mut provider = pkg("provider", "1.0-1");
+        provider.provides = vec!["virt".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.provides = vec!["vi/rt".to_string()];
+        let result = outcome(vec![cand], vec![pkg("foo", "1.0-1"), provider, other]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut cand = pkg("foo2", "2.0-1");
+        cand.provides = vec!["virt".to_string()];
+        cand.obsoletes = vec!["foo".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.conflicts = vec!["vi/rt".to_string()];
+        let result = outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut other = pkg("other", "1.0-1");
+        other.obsoletes = vec!["lib/foo2".to_string()];
+        let result = outcome(vec![new_lib.clone()], vec![old_lib.clone(), other]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["lib/foo1".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+        let result = outcome(vec![new_lib.clone()], vec![old_lib.clone(), user, other]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        // Requirement arm: a charset spelling of the dropped
+        // soname or path with no surviving provider is
+        // unparsable text touching the replacement, never a
+        // requirement the recheck never sees.
+        for requirement in ["lib/foo.so.1()(64bit)", "lib;foo.so.1()(64bit)"] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec![requirement.to_string()];
+            let result = outcome(vec![new_lib.clone()], vec![old_lib.clone(), user]);
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{requirement:?}: {result:?}"
+            );
+        }
+        let mut cand = pkg("foo2", "2.0-1");
+        cand.obsoletes = vec!["foo".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["usr/bin/foo".to_string()];
+        let result = outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), user]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["/usr/bin/foo".to_string()];
+        let result = outcome(vec![cand], vec![pkg("foo", "1.0-1"), user]);
+        assert!(matches!(result, CheckOutcome::Fail { .. }), "{result:?}");
+        // A replaced charset provide against a survivor
+        // requirement on the capability it lexically names.
+        let mut old_lib = pkg("libfoo1", "1.0-1");
+        old_lib.provides = vec!["lib/foo.so.1()(64bit)".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+        let result = outcome(vec![new_lib.clone()], vec![old_lib, user]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        // Candidate capabilities are strict in every kind.
+        for kind in ["requires", "provides", "conflicts", "obsoletes"] {
+            let mut cand = pkg("foo2", "2.0-1");
+            match kind {
+                "requires" => cand.requires = vec!["vi/rt".to_string()],
+                "provides" => cand.provides = vec!["vi/rt".to_string()],
+                "conflicts" => cand.conflicts = vec!["vi/rt".to_string()],
+                _ => cand.obsoletes = vec!["oth/er".to_string()],
+            }
+            let result = outcome(vec![cand], vec![pkg("foo", "1.0-1")]);
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{kind}: {result:?}"
+            );
+        }
+        // Controls: charset text naming a third party, and
+        // charset text on a well-formed foreign arch, poison
+        // nothing; the recorded forms resolve.
+        let mut old_lib = pkg("libfoo1", "1.0-1");
+        old_lib.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+        user.conflicts = vec!["zzz/yyy".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.provides = vec!["libfoo.so.1()(64bit)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![new_lib.clone()],
+                vec![old_lib.clone(), user, other.clone()]
+            ),
+            CheckOutcome::Pass
+        );
+        let mut user = pkg("user", "1.0-1");
+        user.arch = "aarch64".to_string();
+        user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
+        user.conflicts = vec!["oth/er".to_string()];
+        assert_eq!(
+            outcome(vec![new_lib.clone()], vec![old_lib, user, other]),
+            CheckOutcome::Pass
+        );
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec![
+            "pkgconfig(gtk+-3.0)".to_string(),
+            "cmake(Foo::Bar)".to_string(),
+            "perl(Foo::Bar::Baz)".to_string(),
+            "libfoo.so.1(GLIBC_2.2.5)(64bit)".to_string(),
+            "/usr/bin/foo".to_string(),
+        ];
+        let mut lib = pkg("libbar", "1.0-1");
+        lib.provides = vec![
+            "pkgconfig(gtk+-3.0)".to_string(),
+            "cmake(Foo::Bar)".to_string(),
+            "perl(Foo::Bar::Baz)".to_string(),
+            "libfoo.so.1(GLIBC_2.2.5)(64bit)".to_string(),
+        ];
+        lib.files = vec![file("/usr/bin/foo")];
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), lib]),
             CheckOutcome::Pass
         );
     }
