@@ -4,7 +4,15 @@
 # Budget: 8 shards at max-parallel 2, at most 12 mutants a shard
 # and a 45-minute shard budget inside the 60-minute job timeout:
 # at most 96 mutants a week, holding two of the organisation's
-# 20 hosted runners. The files input names a pool over that
+# 20 hosted runners. The shard size is measured, not copied from
+# a sibling repository: on the 2026-12-23 scheduled run every
+# shard finished its 12 mutants in 1474-1867s of the 2700s
+# budget, after a 184-232s unmutated baseline, with a survivor
+# (slowest completing kind, full suite) at 116-150s; even the
+# slowest baseline plus twelve slowest survivors is 2026s, and
+# the 674s margin absorbs timeout mutants (none in that run), so 12
+# fits with margin and is kept. That run failed on survivors,
+# not on budget. The files input names a pool over that
 # budget; rotate-slice runs a rotating window of it, keyed
 # on the workflow run number, so the pool is covered over
 # successive weeks. The cap still refuses a listed share
