@@ -298,28 +298,38 @@ pub fn run_submitter(
         config,
         filing_instance,
         dry_run,
-        testing,
+        crate::live_gate::MayAct::resolve(config, dry_run, testing),
         None,
     )
 }
 
+// One argument per submitter input. The MayAct token is
+// the one mode decision: kill/report-only drain, dry-run
+// plans, and effective Testing (the resolved gate, never
+// the raw flag) judges the per-entry holds alongside the
+// sticky entry/record marks. No raw testing flag rides
+// beside it, so the loops cannot reconstruct a second,
+// divergent Testing decision.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_submitter_in_scope(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
     config: &Config,
     filing_instance: Option<&str>,
     dry_run: &DryRun,
-    testing: bool,
+    may_act: crate::live_gate::MayAct,
     membership: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<SubmitterReport, GeectlError> {
     let mut report = SubmitterReport::default();
-    // The one filing gate: kill switch / report-only file
-    // nothing, whatever surface reached the submitter. Held
-    // filings stay pending (collect already marked drained
-    // runs testing-held); a flip back does not file them
-    // without the testing review.
-    let gate = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
-    if gate.drains() {
+    // The one filing gate, carried in as a token by the
+    // caller: kill switch / report-only file nothing,
+    // whatever surface reached the submitter. Held filings
+    // stay pending (collect already marked drained runs
+    // testing-held); a flip back does not file them without
+    // the testing review. Per-entry testing holds (and
+    // graduation) are judged inside, below.
+    let gate = may_act.gate();
+    if may_act.drains() {
         // Already-recorded filings/forwards get the hold now:
         // the spawn stamp is gone once collected, so without
         // this a flip back would file them unreviewed.
@@ -343,7 +353,7 @@ pub(crate) fn run_submitter_in_scope(
         config,
         filing_instance,
         dry_run,
-        testing,
+        may_act,
         membership,
         &mut report,
     )?;
@@ -353,7 +363,7 @@ pub(crate) fn run_submitter_in_scope(
         config,
         filing_instance,
         dry_run,
-        testing,
+        may_act,
         membership,
         &mut report,
     )?;
@@ -546,10 +556,13 @@ fn run_direct_filings(
     config: &Config,
     filing_instance: Option<&str>,
     dry_run: &DryRun,
-    testing: bool,
+    may_act: crate::live_gate::MayAct,
     membership: Option<&std::collections::BTreeSet<String>>,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
+    // Effective Testing from the resolved token: under
+    // dry-run the gate is DryRun and testing has no effect.
+    let effective_testing = may_act.effective_testing();
     // Collect the pending filings first: filing mutates the queue,
     // so the iteration cannot borrow it. Only pending entries
     // carry a filing: a filing that survives a terminal transition
@@ -689,7 +702,7 @@ fn run_direct_filings(
         // package (a declined tree that files
         // anyway was never reviewed). The stamp re-check is not a
         // substitute: a clean-GO declined tree passes it.
-        if dry_run.live() && entry.testing_hold_applies(testing) {
+        if dry_run.live() && entry.testing_hold_applies(effective_testing) {
             queue
                 .mark_testing_for(&package, &instance, dry_run)
                 .map_err(|err| {
@@ -1072,7 +1085,7 @@ fn run_direct_filings(
                 let error = auth_error(forge);
                 crate::error::note_geectl_auth_rejection(&error);
                 // The forward pass won't run, and rejected credentials cannot resolve aliases.
-                if testing && dry_run.live() {
+                if effective_testing {
                     let mut reviews = ReviewIndex::prepare(queue);
                     let scope = config.prepare_scope(ForgeKind::Obs);
                     let facts = ForwardMembershipFacts::prepare(config, &scope, membership);
@@ -4012,10 +4025,15 @@ fn run_forward_evaluations(
     config: &Config,
     filing_instance: Option<&str>,
     dry_run: &DryRun,
-    testing: bool,
+    may_act: crate::live_gate::MayAct,
     membership: Option<&std::collections::BTreeSet<String>>,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
+    // Effective Testing from the resolved token, shared by
+    // the WrongDevel preview exclusion and every hold path
+    // below: under dry-run the gate is DryRun and testing
+    // has no effect, so the preview survives toggling it.
+    let effective_testing = may_act.effective_testing();
     // No top-level login guard: each candidate judges through
     // its own gateway view, and a view with no login abstains
     // per candidate in `evaluate_forward_for_record` — one
@@ -4047,7 +4065,7 @@ fn run_forward_evaluations(
         };
         // A missing client or failed lookup cannot rule out an in-scope alias.
         let hold_unresolved = |record: &mut ReviewRecord| {
-            if testing && dry_run.live() {
+            if effective_testing {
                 hold_unresolved_forward(record, &scope, &facts, &target, membership);
             }
         };
@@ -4128,8 +4146,11 @@ fn run_forward_evaluations(
         };
         let reason = match resolution {
             // An unrestricted pass can diagnose a stale source, never file it.
+            // Only effective Testing excludes the diagnosis for
+            // the hold path: under dry-run testing has no
+            // effect, so the preview survives toggling it.
             Ok(ForwardMapping::WrongDevel)
-                if !testing
+                if !effective_testing
                     && membership.is_none()
                     && config.packages.is_empty()
                     && config.exclusions.is_empty()
@@ -4161,7 +4182,7 @@ fn run_forward_evaluations(
                     && is_auth_error(err)
                 {
                     crate::error::note_geectl_auth_rejection(err);
-                    if !testing || !dry_run.live() {
+                    if !effective_testing {
                         return Err(auth_error("OBS"));
                     }
                     // Stop lookups now, but commit testing holds before returning.
@@ -4203,7 +4224,7 @@ fn run_forward_evaluations(
             else {
                 continue;
             };
-            if testing
+            if effective_testing
                 || record.forward_withheld()
                 || record.has_saved_refusal(&candidate.factory_package)
             {
@@ -4211,7 +4232,7 @@ fn run_forward_evaluations(
             }
         }
         // Testing commits the destination and its hold together in save_reviews below.
-        if changed && !testing {
+        if changed && !effective_testing {
             queue
                 .save(dry_run)
                 .map_err(|e| store_error(&format!("cannot save the forward destination: {e}")))?;
@@ -4225,7 +4246,7 @@ fn run_forward_evaluations(
     // reported per record instead of vanishing into a silent
     // return. Dry-run plans, never holds: in dry-run nothing
     // files, so the hold has nothing to withhold.
-    if dry_run.live() && testing {
+    if effective_testing {
         // Graduation releases the hold, like the direct
         // leg: a graduated package files live in a testing run,
         // unless this forward was declined for its own tree. The
@@ -7327,7 +7348,7 @@ mod tests {
                 cfg,
                 Some("default"),
                 &live(),
-                false,
+                crate::live_gate::MayAct::resolve(cfg, &live(), false),
                 names.as_ref(),
                 &mut report,
             )
@@ -7377,7 +7398,7 @@ mod tests {
             &cfg,
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, false),
             Some(&Default::default()),
         )
         .unwrap();
@@ -14326,6 +14347,62 @@ mod tests {
     }
 
     #[test]
+    fn submitter_loops_judge_testing_by_the_token_alone() {
+        // No raw testing flag rides beside the MayAct token:
+        // a Testing token holds the direct filing and takes
+        // the WrongDevel forward down the hold path, while a
+        // DryRun token (raw testing collapsed by precedence)
+        // keeps the WrongDevel diagnosis preview.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let cfg = config(Some(10));
+        let report = run_submitter_in_scope(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.direct_held, 1, "{report:?}");
+        assert_eq!(report.direct_filed, 0);
+
+        for (dry_run, testing, skipped, evaluated) in
+            [(live(), true, 1, 0), (DryRun::new(true), true, 0, 1)]
+        {
+            let mut queue = test_queue();
+            let mut record = forward_record();
+            record.signal_snapshot = Some(serde_json::json!({}));
+            queue.reviews_mut().push(record);
+            let mut gateway = forward_filing_gateway();
+            gateway.devel_project = Ok(Some(("devel:languages:python".into(), "bar".into())));
+            let cfg = config(Some(10));
+            let report = run_submitter_in_scope(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &dry_run,
+                crate::live_gate::MayAct::resolve(&cfg, &dry_run, testing),
+                None,
+            )
+            .unwrap();
+            assert_eq!(report.forwards_skipped, skipped, "{report:?}");
+            assert_eq!(report.forwards_evaluated, evaluated, "{report:?}");
+            assert!(gateway.file_forward_payloads().is_empty());
+        }
+    }
+
+    #[test]
     fn testing_run_holds_the_filing_and_files_nothing() {
         let dry = live();
         let mut queue = test_queue();
@@ -14939,7 +15016,7 @@ mod tests {
                 &cfg,
                 Some("default"),
                 &live(),
-                false,
+                crate::live_gate::MayAct::resolve(&cfg, &live(), false),
                 membership,
             )
             .unwrap();
@@ -14956,7 +15033,7 @@ mod tests {
             &cfg,
             Some("default"),
             &live(),
-            false,
+            crate::live_gate::MayAct::resolve(&cfg, &live(), false),
             Some(&names),
         )
         .unwrap();
@@ -15048,7 +15125,7 @@ mod tests {
                 &cfg,
                 Some("default"),
                 &live(),
-                false,
+                crate::live_gate::MayAct::resolve(&cfg, &live(), false),
                 Some(&names),
             )
             .unwrap();
@@ -15453,7 +15530,7 @@ mod tests {
             &config(Some(10)),
             Some("default"),
             &live(),
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &live(), false),
             Some(&names),
         )
         .unwrap();
@@ -15499,7 +15576,7 @@ mod tests {
                     &cfg,
                     Some("default"),
                     &live(),
-                    false,
+                    crate::live_gate::MayAct::resolve(&cfg, &live(), false),
                     membership,
                 )
                 .unwrap();
@@ -15561,7 +15638,7 @@ mod tests {
                 &cfg,
                 Some("default"),
                 &live(),
-                false,
+                crate::live_gate::MayAct::resolve(&cfg, &live(), false),
                 (!configured).then_some(&names),
             )
             .unwrap();
@@ -15794,7 +15871,7 @@ mod tests {
                     &cfg,
                     Some("default"),
                     &dry,
-                    true,
+                    crate::live_gate::MayAct::resolve(&cfg, &dry, true),
                     membership.as_ref(),
                 )
                 .unwrap();
@@ -19131,7 +19208,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             &mut report,
         )
@@ -19158,7 +19235,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             &mut report,
         )
@@ -19187,7 +19264,7 @@ mod tests {
             &config(Some(10)),
             None,
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
             None,
             &mut report,
         )
@@ -19544,6 +19621,51 @@ mod tests {
             Some("WRONG-DEVEL")
         );
         assert!(gateway.file_forward_payloads().is_empty());
+    }
+
+    #[test]
+    fn dry_testing_diagnoses_wrong_devel_like_dry() {
+        // Under dry-run the effective gate is DryRun and
+        // testing has no effect, so toggling testing must not
+        // drop the WrongDevel diagnosis preview: the stale
+        // candidate is scoped and evaluated exactly as in a
+        // dry run without testing, and nothing files. Only
+        // effective Testing (live + testing) excludes it for
+        // the hold path.
+        for testing in [false, true] {
+            let mut queue = test_queue();
+            queue.reviews_mut().push(forward_record());
+            let mut gateway = forward_filing_gateway();
+            gateway.devel_project = Ok(Some((
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+            )));
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                Some("default"),
+                &DryRun::new(true),
+                testing,
+            )
+            .expect("submitter run");
+            assert_eq!(
+                report.forwards_evaluated, 1,
+                "testing={testing}: {report:?}"
+            );
+            assert_eq!(report.forwards_filed, 0);
+            assert!(gateway.file_forward_payloads().is_empty());
+            let record = queue
+                .reviews()
+                .iter()
+                .find(|record| record.reference == "obs:1001")
+                .expect("record");
+            assert_eq!(
+                record.forward_verdict.as_deref(),
+                Some("WRONG-DEVEL"),
+                "testing={testing}"
+            );
+        }
     }
 
     #[test]
@@ -20502,7 +20624,7 @@ Update foo to 2.0</description>
             &cfg,
             Some("default"),
             &live(),
-            true,
+            crate::live_gate::MayAct::resolve(&cfg, &live(), true),
             Some(&excluded),
         )
         .unwrap();
@@ -20604,7 +20726,7 @@ Update foo to 2.0</description>
                 &cfg,
                 Some("default"),
                 &live(),
-                false,
+                crate::live_gate::MayAct::resolve(&cfg, &live(), false),
                 Some(&names),
             )
             .unwrap();
@@ -21574,7 +21696,7 @@ Update foo to 2.0</description>
             &cfg,
             Some("default"),
             &dry,
-            false,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, false),
             Some(&names),
         )
         .expect("submitter run");

@@ -59,13 +59,14 @@ pub(super) fn enabled(
     config: &Config,
     panel: &BudgetPanel,
     dry_run_override: Option<bool>,
+    testing_override: Option<bool>,
 ) -> bool {
-    crate::live_gate::LiveGate::resolve(
+    crate::live_gate::MayAct::resolve(
         config,
-        &DryRun::new(effective_dry_run(dry_run_override, config.dry_run)),
-        false,
+        &crate::dry_run::DryRun::new(effective_dry_run(dry_run_override, config.dry_run)),
+        effective_testing(testing_override, config.testing),
     )
-    .may_act()
+    .live_run()
         && panel.config_warning.is_none()
 }
 

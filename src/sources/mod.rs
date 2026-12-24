@@ -268,7 +268,8 @@ impl FromStr for ForgeKind {
             "jira" => Ok(ForgeKind::Jira),
             "redmine" => Ok(ForgeKind::Redmine),
             _ => Err(format!(
-                "unknown forge {input:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira, redmine"
+                "unknown forge {input:?}: expected one of {}",
+                Self::ALL.map(|kind| kind.as_str()).join(", ")
             )),
         }
     }

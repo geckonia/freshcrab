@@ -38,11 +38,11 @@
 
 use crate::config::Config;
 use crate::credential_policy::SshObsClient;
-use crate::dry_run::DryRun;
 use crate::hygiene::{
     AMBIGUOUS_TARGET_PROJECT_REASON, BROKEN_DURATION_DAYS, HygieneReport, ObsoleteRepository,
-    run_hygiene,
+    run_hygiene_with_deadline,
 };
+use crate::live_gate::MayAct;
 use crate::queue::HygieneFirstSeen;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::DeletePackageOptions;
@@ -77,6 +77,11 @@ pub struct CleanupState {
     /// When the last cleanup ran (unix time), or None when no
     /// cleanup has run yet.
     pub last_run_unix: Option<u64>,
+    /// When a failed sweep may retry (unix time), or None
+    /// when no failure is backing off: the timer/threshold
+    /// triggers stay not-due until it passes, so a failing
+    /// full sweep does not re-run inline every cycle.
+    pub retry_after_unix: Option<u64>,
     /// Now (unix time).
     pub now_unix: u64,
     /// The queue-store item count.
@@ -95,6 +100,18 @@ pub struct CleanupState {
 ///   its configured threshold; a threshold of 0 disables that leg.
 /// - Manual: always due.
 pub fn should_run(trigger: CleanupTrigger, config: &Config, state: &CleanupState) -> bool {
+    // A failed sweep backs off: the automatic triggers wait
+    // out the retry-after instead of re-running the full
+    // sweep every cycle. A manual run is a human asking, so
+    // it always runs (and its outcome re-arms or clears the
+    // backoff for the automatic triggers).
+    if trigger != CleanupTrigger::Manual
+        && state
+            .retry_after_unix
+            .is_some_and(|retry_after| state.now_unix < retry_after)
+    {
+        return false;
+    }
     match trigger {
         CleanupTrigger::Timer => {
             let interval = u64::from(config.cleanup_interval_hours) * 3600;
@@ -115,6 +132,35 @@ pub fn should_run(trigger: CleanupTrigger, config: &Config, state: &CleanupState
         CleanupTrigger::Manual => true,
     }
 }
+
+/// The first failure backoff: a failed sweep retries after
+/// an hour, doubling per consecutive failure to a day. The
+/// sweep is a full scan (tens of seconds with zero
+/// candidates), so retrying it every daemon cycle on a
+/// persistent failure is the cost this bounds.
+pub const CLEANUP_FAILURE_BACKOFF_BASE_SECS: u64 = 3600;
+/// The failure backoff ceiling: a day, the timer's own
+/// granularity — a sweep failing for a day is an operator
+/// problem, and daily retries still notice the fix.
+pub const CLEANUP_FAILURE_BACKOFF_MAX_SECS: u64 = 86_400;
+
+/// The retry-after for the `failure_count`-th consecutive
+/// failure (1-based): base doubling to the ceiling.
+pub fn cleanup_retry_after(now_unix: u64, failure_count: u32) -> u64 {
+    let shift = failure_count.saturating_sub(1).min(16);
+    let backoff = CLEANUP_FAILURE_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(CLEANUP_FAILURE_BACKOFF_MAX_SECS);
+    now_unix.saturating_add(backoff)
+}
+
+/// The sweep deadline budget: a sweep that has not finished
+/// within it fails (and backs off) instead of holding the
+/// daemon cycle inline unbounded. Checked between projects,
+/// between candidate packages, and inside the sweep
+/// fan-outs, so one in-flight OBS read can overrun it by
+/// that read's own timeout, never by another full scan.
+pub const CLEANUP_SWEEP_DEADLINE_SECS: u64 = 900;
 
 /// One queue-store item as the usage exploration sees it. The
 /// daemon core supplies these from the store; this module only
@@ -689,7 +735,7 @@ fn delete_message() -> String {
 
 /// Execute the due entries through the geectl leaves: delete the
 /// due stale packages, remove the due obsolete repositories.
-/// Deletions are external: in dry-run none is executed — the
+/// Deletions are external: unless the token is live none is executed — the
 /// due entries are listed under
 /// `skipped_dry_run` instead, and no OBS call is made (the geectl
 /// leaves would only record plans, so the executor does not even
@@ -702,10 +748,15 @@ fn delete_message() -> String {
 pub fn execute_cleanup(
     obs: &SshObsClient,
     partition: &HygienePartition,
-    dry_run: &DryRun,
+    may_act: MayAct,
 ) -> ExecutionReport {
     let mut report = ExecutionReport::default();
-    if !dry_run.live() {
+    // The token is the enforcement authority: only a live
+    // gate deletes. Dry-run, report-only, testing and the
+    // kill switch all list the due entries as skipped —
+    // checking `DryRun` alone let report-only/testing
+    // callers delete by passing a live dry-run flag.
+    if !may_act.may_enforce_cleanup() {
         for stale in &partition.due_packages {
             report
                 .skipped_dry_run
@@ -721,7 +772,7 @@ pub fn execute_cleanup(
     }
     // The geectl leaves take geectl's DryRun: convert at the seam,
     // like obs_gateway.rs does.
-    let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+    let geectl_dry = geectl::obs::DryRun::new(false);
     // Resolved delete-rdeps cells per project, for this sweep
     // only: due packages in one project share the one meta
     // read and cell set, while the dependency reads stay per
@@ -838,7 +889,9 @@ pub fn run_sweeps(
     projects: &[String],
     now_unix: u64,
 ) -> Result<HygieneReport, GeectlError> {
-    run_hygiene(obs, projects, now_unix)
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(CLEANUP_SWEEP_DEADLINE_SECS);
+    run_hygiene_with_deadline(obs, projects, now_unix, Some(deadline))
 }
 
 #[cfg(test)]
@@ -869,7 +922,7 @@ mod tests {
             newly_qualified: Vec::new(),
             stale_keys: Vec::new(),
         };
-        let report = execute_cleanup(&obs, &partition, &crate::dry_run::DryRun::new(false));
+        let report = execute_cleanup(&obs, &partition, crate::live_gate::LiveGate::Live.may_act());
         assert!(report.deleted_packages.is_empty());
         assert!(report.removed_repositories.is_empty());
         assert!(report.failures.is_empty());
@@ -902,7 +955,7 @@ mod tests {
             newly_qualified: Vec::new(),
             stale_keys: Vec::new(),
         };
-        let report = execute_cleanup(&obs, &partition, &crate::dry_run::DryRun::new(false));
+        let report = execute_cleanup(&obs, &partition, crate::live_gate::LiveGate::Live.may_act());
         assert!(report.deleted_packages.is_empty());
         assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
         assert_eq!(report.failures[0].key, "pkg:home:test/foo");
@@ -941,7 +994,7 @@ mod tests {
             newly_qualified: Vec::new(),
             stale_keys: Vec::new(),
         };
-        let report = execute_cleanup(&obs, &partition, &crate::dry_run::DryRun::new(false));
+        let report = execute_cleanup(&obs, &partition, crate::live_gate::LiveGate::Live.may_act());
         assert!(report.deleted_packages.is_empty());
         assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
         assert_eq!(report.failures[0].key, "pkg:home:test/foo");
@@ -962,6 +1015,7 @@ mod tests {
     fn state(last_run: Option<u64>, now: u64, items: u64, bytes: u64) -> CleanupState {
         CleanupState {
             last_run_unix: last_run,
+            retry_after_unix: None,
             now_unix: now,
             item_count: items,
             store_bytes: bytes,
@@ -1026,6 +1080,52 @@ mod tests {
             &config,
             &state(None, 0, u64::MAX, u64::MAX)
         ));
+    }
+
+    #[test]
+    fn failure_backoff_gates_automatic_triggers_not_manual() {
+        let config =
+            load_config_text("cleanup_interval_hours: 1\ncleanup_usage_items_threshold: 1\n")
+                .unwrap();
+        let mut backed_off = state(None, 1000, 100, 0);
+        backed_off.retry_after_unix = Some(2000);
+        assert!(!should_run(CleanupTrigger::Timer, &config, &backed_off));
+        assert!(!should_run(CleanupTrigger::Threshold, &config, &backed_off));
+        assert!(should_run(CleanupTrigger::Manual, &config, &backed_off));
+        // At the retry-after the automatic triggers are due again.
+        backed_off.now_unix = 2000;
+        assert!(should_run(CleanupTrigger::Timer, &config, &backed_off));
+        // Backoff doubles from an hour to a day and stops there.
+        assert_eq!(cleanup_retry_after(0, 1), 3600);
+        assert_eq!(cleanup_retry_after(0, 2), 7200);
+        assert_eq!(cleanup_retry_after(0, 30), CLEANUP_FAILURE_BACKOFF_MAX_SECS);
+    }
+
+    #[test]
+    fn execute_cleanup_testing_token_deletes_nothing() {
+        // The testing token lists due entries as skipped and
+        // makes no OBS call, however live the dry-run flag is.
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let partition = HygienePartition {
+            due_packages: vec![QualifiedStale {
+                project: "home:test".to_string(),
+                package: "foo".to_string(),
+                in_factory: false,
+                failures: Vec::new(),
+            }],
+            due_repositories: Vec::new(),
+            newly_qualified: Vec::new(),
+            stale_keys: Vec::new(),
+        };
+        let report = execute_cleanup(
+            &obs,
+            &partition,
+            crate::live_gate::LiveGate::Testing.may_act(),
+        );
+        assert_eq!(report.skipped_dry_run.len(), 1);
+        assert!(report.deleted_packages.is_empty());
+        assert!(http.gets().is_empty(), "testing cleanup presented to OBS");
     }
 
     #[test]

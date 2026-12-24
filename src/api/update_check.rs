@@ -26,6 +26,7 @@ pub(super) fn handle(
     config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
+    testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
 ) -> Response {
@@ -39,6 +40,7 @@ pub(super) fn handle(
         config,
         config_error,
         dry_run_override,
+        testing_override,
         remote,
         mutation_token,
         checks::current_instance,
@@ -56,6 +58,7 @@ fn handle_with(
     config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
+    testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
     resolve: impl FnMut() -> Option<String>,
@@ -70,6 +73,7 @@ fn handle_with(
         config,
         config_error,
         dry_run_override,
+        testing_override,
         remote,
         mutation_token,
         resolve,
@@ -114,6 +118,7 @@ fn post(
     config: &Config,
     config_error: Option<&str>,
     dry_run_override: Option<bool>,
+    testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
     mut resolve: impl FnMut() -> Option<String>,
@@ -158,7 +163,7 @@ fn post(
     if config_error.is_some() {
         return Response::service_unavailable(true, "Cannot verify the current configuration");
     }
-    let mut boundary = crate::config::ModeBoundary::new(config, dry_run_override, None);
+    let mut boundary = crate::config::ModeBoundary::new(config, dry_run_override, testing_override);
     // During a cycle the live queue is held: the check lands on
     // the coordinated disk queue instead of refusing for the
     // cycle's whole length, and the scheduled cycle picks the
@@ -204,7 +209,17 @@ fn post(
         {
             return reply(409, "Conflict", None, "Blocked: refresh the Factory target");
         }
-        if config.kill_switch || config.report_only {
+        // Admission refuses on the exact inputs, not the
+        // collapsed gate: dry+report resolves to dry-run,
+        // but report-only never allowed the shadow queueing
+        // a dry-only check gets.
+        if crate::live_gate::MayAct::resolve(
+            &config,
+            &dry_run,
+            effective_testing(testing_override, config.testing),
+        )
+        .paused_or_report_only()
+        {
             return reply(409, "Conflict", None, "Blocked: paused or report-only mode");
         }
         // A namespace mismatch (config flipped without restart)
@@ -373,6 +388,7 @@ mod tests {
                 &loaded,
                 None,
                 None,
+                None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
                 || Some(INSTANCE.into()),
@@ -400,12 +416,69 @@ mod tests {
             &loaded,
             None,
             None,
+            None,
             Some("127.0.0.1:1234".parse().unwrap()),
             None,
             || Some("obs/https/other.example".into()),
         );
         crate::api::audit_request_end();
         assert_eq!(response.status, 409);
+    }
+
+    #[test]
+    fn update_check_dry_plus_report_refuses_admission() {
+        // Dry+report resolves to the dry-run gate, whose
+        // shadow queueing a dry-only check gets — but
+        // report-only admission always refused, so the
+        // exact inputs judge here, not the collapsed gate.
+        // The shadow queue matches the dry namespace, so
+        // only the paused/report-only branch can refuse.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let dry = crate::dry_run::DryRun::new(true);
+        let queue = Mutex::new(Queue::open_for_mode(path.to_str().unwrap(), &dry).unwrap());
+        queue.lock().unwrap().check_instance = Some(INSTANCE.into());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, "dry_run: true\nreport_only: true\n").unwrap();
+        let loaded = load_config(config.to_str().unwrap()).unwrap();
+        let request = HttpRequest {
+            update_check_v1: true,
+            worker_protocol: false,
+            authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
+            path: PATH.into(),
+            method: "POST".into(),
+            query: vec![],
+            content_type: Some("application/json".into()),
+            body: BODY.as_bytes().to_vec(),
+            loopback_trusted: false,
+            forwarded_present: false,
+            origin_null: false,
+        };
+        let response = handle_with(
+            &request,
+            &queue,
+            path.to_str().unwrap(),
+            &published,
+            Some(INSTANCE),
+            config.to_str().unwrap(),
+            &loaded,
+            None,
+            None,
+            None,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            None,
+            || Some(INSTANCE.into()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        assert!(
+            response.body.contains("paused or report-only"),
+            "{}",
+            response.body
+        );
     }
 
     #[test]
@@ -505,6 +578,7 @@ mod tests {
                 &load_config(config.to_str().unwrap()).unwrap(),
                 None,
                 None,
+                None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
                 || Some(INSTANCE.to_string()),
@@ -598,6 +672,7 @@ mod tests {
                 Some(INSTANCE),
                 config.to_str().unwrap(),
                 &load_config(config.to_str().unwrap()).unwrap(),
+                None,
                 None,
                 None,
                 Some("127.0.0.1:1234".parse().unwrap()),
@@ -705,6 +780,7 @@ mod tests {
                 config.to_str().unwrap(),
                 &current.borrow(),
                 config_error.as_deref(),
+                None,
                 None,
                 Some(peer.parse().unwrap()),
                 token,
@@ -1007,6 +1083,7 @@ mod attestation_tests {
                 config_path.to_str().unwrap(),
                 config,
                 config_error,
+                None,
                 None,
                 Some(remote),
                 Some(token),

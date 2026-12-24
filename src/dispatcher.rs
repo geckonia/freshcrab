@@ -928,12 +928,6 @@ impl<'a> CollectRouter<'a> {
         }
     }
 
-    /// The resolved gate, threaded from the collect caller
-    /// so routing judges by the same decision.
-    pub(crate) fn gate(&self) -> crate::live_gate::LiveGate {
-        self.gate
-    }
-
     /// Route one collected outcome. `observer` is the cycle's
     /// observer, for the handoff token remainders. A `Stuck` or
     /// `Escalated`-with-handoff outcome routes as outage
@@ -2256,10 +2250,14 @@ impl<'a> Dispatcher<'a> {
             // files live in a testing run, so the cap stops it like
             // any other filing: `testing_hold_applies` is the one
             // spelling of "will this filing be held", shared with
-            // the submitter's hold and the handoff reserve.
+            // the submitter's hold and the handoff reserve. Only
+            // effective Testing withholds: under dry-run the gate
+            // is DryRun and testing has no effect, so the cap
+            // stops the entry exactly as in a dry run without
+            // testing.
             if queue.no_sr_slot_left(self.config.daily_sr_cap)
                 && Queue::sr_bound(entry)
-                && !entry.testing_hold_applies(self.testing)
+                && !entry.testing_hold_applies(gate.is_testing())
             {
                 report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
@@ -13425,6 +13423,55 @@ pub(crate) mod tests {
         assert_eq!(report.outcomes[0].outcome, "cap-stopped");
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_dry_testing_stops_past_spent_cap() {
+        // Under dry-run the effective gate is DryRun and
+        // testing has no effect, so toggling testing must not
+        // change the dry-run preview: with the cap spent, the
+        // entry is cap-stopped exactly as in a dry run without
+        // testing. Only effective Testing (live + testing)
+        // runs past the spent cap to hand over a held filing.
+        let _clock = crate::observer::PinnedToday::pin();
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("filed-pkg", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.mark_filed("filed-pkg", "1400001", &live).unwrap();
+        assert_eq!(queue.srs_filed_today(), 1);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let cfg = config(4, Some(1));
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, true, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "cap-stopped");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
