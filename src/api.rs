@@ -18887,6 +18887,7 @@ mod tests {
             dispatch_charge: None,
             settlement_deferred: false,
             finished: false,
+            crash_reason: None,
             run_id: "run-1".to_string(),
             backend: crate::config::AgentBackend::Opencode,
             container_id: Some("cid".to_string()),
