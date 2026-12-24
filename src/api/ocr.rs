@@ -208,20 +208,19 @@ impl View {
         } else {
             ("Unverifiable · last review, no pending filing", None)
         };
-        // A bound GO carries its provenance: attested evidence
-        // never reads as a proven GO on the operator surface.
+        // A bound GO carries the verdict's own provenance: a
+        // daemon-grader GO reads proven even when another leg
+        // (spec-notices) keeps the stamp attested, and an
+        // attested claim never reads as a proven GO.
         let verdict: String = match bound_proof {
             Some(VerdictProof::CleanGo) => {
-                format!("GO · {}", entry.evidence_provenance().label())
+                format!("GO · {}", source.provenance().label())
             }
             Some(VerdictProof::GoWithNits) if filing.is_some_and(|f| entry.ocr_nits_waived(f)) => {
-                format!("GO · {} · nits waived", entry.evidence_provenance().label())
+                format!("GO · {} · nits waived", source.provenance().label())
             }
             Some(VerdictProof::GoWithNits) => {
-                format!(
-                    "GO · {} · outstanding nits",
-                    entry.evidence_provenance().label()
-                )
+                format!("GO · {} · outstanding nits", source.provenance().label())
             }
             Some(VerdictProof::AttestedGo { .. }) => {
                 "GO · attested · daemon grader required".to_string()

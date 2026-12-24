@@ -681,10 +681,14 @@ pub trait ContainerInspector {
     }
     /// Remove a container that persists past exit (the daemon
     /// grader's: no `--rm`, so its exit code stays readable
-    /// until the daemon removes it). The default is a no-op
-    /// for inspectors whose containers remove themselves.
-    fn remove(&self, _container_id: &str) -> Result<(), String> {
-        Ok(())
+    /// until the daemon removes it). Never defaulted to a
+    /// no-op success: cleanup must not report a container
+    /// removed while it still stands, so an inspector that
+    /// cannot remove fails closed like `inspect_identity`.
+    fn remove(&self, container_id: &str) -> Result<(), String> {
+        Err(format!(
+            "container {container_id} removal unsupported by this inspector"
+        ))
     }
 }
 
@@ -1330,7 +1334,7 @@ pub(crate) fn reconcile_spawn_error(
         },
         Err(e) => {
             let note = format!(
-                "container {container_name} state unknown ({e}); it may still run, remove it manually (podman rm --force {container_name})"
+                "container {container_name} state unknown ({e}); it may still run and may be a pre-existing container this spawn did not create — verify before removing it manually (podman rm --force {container_name})"
             );
             eprintln!("{note}");
             ReconciledSpawn {
