@@ -377,6 +377,12 @@ pub(crate) fn run_submitter_with_state(
         return Ok(report);
     }
     let snapshot = gate;
+    // Eligibility decisions the legs already made, carried to
+    // the exit sweep: a filing/forward decided ineligible
+    // (outside scope, backoff, unresolved prior, resolved
+    // excluded destination) is skipped once, never also held
+    // by the sweep recomputing eligibility it cannot see.
+    let mut decisions = ExitDecisions::default();
     let result = run_direct_filings(
         queue,
         gateway,
@@ -387,6 +393,7 @@ pub(crate) fn run_submitter_with_state(
         membership,
         broker_state,
         &mut report,
+        &mut decisions,
     )
     .and_then(|()| {
         run_forward_evaluations(
@@ -399,6 +406,7 @@ pub(crate) fn run_submitter_with_state(
             membership,
             broker_state,
             &mut report,
+            &mut decisions,
         )
     });
     // Exit hold check, covering every leg exit: an auth
@@ -429,6 +437,7 @@ pub(crate) fn run_submitter_with_state(
                 dry_run,
                 membership,
                 &mut report,
+                &decisions,
             )?;
         }
         if boundary_flip(snapshot, gate_now) == BoundaryFlip::DrainHold {
@@ -444,6 +453,20 @@ pub(crate) fn run_submitter_with_state(
     }
     result?;
     Ok(report)
+}
+
+/// Eligibility decisions one submitter run already made,
+/// carried to the exit sweep so decided-ineligible work is
+/// not re-decided (and double-counted) there. Work the legs
+/// never reached — early break, auth error, latch — is
+/// absent and the sweep holds it fail-closed.
+#[derive(Default)]
+struct ExitDecisions {
+    /// Direct filings skipped as ineligible: (package, instance).
+    direct_ineligible: std::collections::HashSet<(String, String)>,
+    /// Forwards resolved to an excluded destination:
+    /// (instance, reference).
+    forward_ineligible: std::collections::HashSet<(String, String)>,
 }
 
 /// Exit testing partition: a Live -> Testing flip landing
@@ -464,6 +487,7 @@ fn exit_testing_hold(
     dry_run: &DryRun,
     membership: Option<&std::collections::BTreeSet<String>>,
     report: &mut SubmitterReport,
+    decisions: &ExitDecisions,
 ) -> Result<(), GeectlError> {
     if !dry_run.live() {
         return Ok(());
@@ -477,10 +501,18 @@ fn exit_testing_hold(
                 && entry.pending_filing.is_some()
                 && !entry.testing
                 && entry.testing_hold_applies(true)
+                && !decisions
+                    .direct_ineligible
+                    .contains(&(entry.package.clone(), entry.instance.clone()))
         })
         .map(|entry| (entry.package.clone(), entry.instance.clone()))
         .collect();
     for (package, instance) in &direct {
+        // A held filing spends none of the daily cap: release
+        // its reserved slot like the direct loop's hold does,
+        // or an early exit leaves the slot reserved and the
+        // reported remaining cap shrinks for the run.
+        queue.release_sr_slot_for(package, instance);
         queue
             .mark_testing_for(package, instance, dry_run)
             .map_err(|err| {
@@ -509,6 +541,16 @@ fn exit_testing_hold(
     let mut resolved = Vec::new();
     let mut mapping_held = false;
     for mut candidate in all_forward_candidates(queue) {
+        // A forward the leg resolved to an excluded
+        // destination was already skipped outside scope; its
+        // unbound testing destination is that decision, not
+        // an unresolved mapping to hold.
+        if decisions
+            .forward_ineligible
+            .contains(&(candidate.instance.clone(), candidate.reference.clone()))
+        {
+            continue;
+        }
         let Some(record) = reviews.get(queue, &candidate.instance, &candidate.reference) else {
             continue;
         };
@@ -820,6 +862,7 @@ fn run_direct_filings(
     membership: Option<&std::collections::BTreeSet<String>>,
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
     report: &mut SubmitterReport,
+    decisions: &mut ExitDecisions,
 ) -> Result<(), GeectlError> {
     // Effective Testing from the resolved token: under
     // dry-run the gate is DryRun and testing has no effect.
@@ -904,6 +947,9 @@ fn run_direct_filings(
         };
         // A deferred filing can outlive the scope that admitted its worker.
         if !entry_scope.watches(queue, &entry, membership, Some(gateway)) {
+            decisions
+                .direct_ineligible
+                .insert((package.clone(), instance.clone()));
             queue.release_sr_slot(&entry);
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
@@ -940,6 +986,9 @@ fn run_direct_filings(
             // file. The filing keeps its backoff (see
             // `record_pending_filing_for`): the release frees the
             // slot, never the wait.
+            decisions
+                .direct_ineligible
+                .insert((package.clone(), instance.clone()));
             queue.release_sr_slot(&entry);
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
@@ -969,6 +1018,9 @@ fn run_direct_filings(
                 .submission_baseline()
                 .is_some_and(|baseline| baseline.filing_unresolved(&filed.instance, &filed.sr_id));
             if unresolved {
+                decisions
+                    .direct_ineligible
+                    .insert((package.clone(), instance.clone()));
                 queue.release_sr_slot(&entry);
                 report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
                 report.outcomes.push(SubmitterEntryOutcome {
@@ -4436,6 +4488,7 @@ fn run_forward_evaluations(
     membership: Option<&std::collections::BTreeSet<String>>,
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
     report: &mut SubmitterReport,
+    decisions: &mut ExitDecisions,
 ) -> Result<(), GeectlError> {
     // Effective Testing from the resolved token, shared by
     // the WrongDevel preview exclusion and every hold path
@@ -4584,6 +4637,7 @@ fn run_forward_evaluations(
                 continue;
             }
         };
+        let mut resolved_outside_scope = false;
         let reason = match resolution {
             // An unrestricted pass can diagnose a stale source, never file it.
             // Only effective Testing excludes the diagnosis for
@@ -4611,7 +4665,10 @@ fn run_forward_evaluations(
                 scoped.push(candidate);
                 continue;
             }
-            Ok(ForwardMapping::Resolved) => "outside updater scope".to_string(),
+            Ok(ForwardMapping::Resolved) => {
+                resolved_outside_scope = true;
+                "outside updater scope".to_string()
+            }
             unresolved => {
                 if let Some(record) =
                     reviews.get_mut(queue, &candidate.instance, &candidate.reference)
@@ -4645,6 +4702,11 @@ fn run_forward_evaluations(
                 }
             }
         };
+        if resolved_outside_scope {
+            decisions
+                .forward_ineligible
+                .insert((candidate.instance.clone(), candidate.reference.clone()));
+        }
         report.count_forward_skipped(ForgeKind::Obs.as_str(), &candidate.instance);
         report.outcomes.push(SubmitterEntryOutcome {
             package: candidate.package.clone(),
@@ -7763,6 +7825,7 @@ mod tests {
                 names.as_ref(),
                 None,
                 &mut report,
+                &mut ExitDecisions::default(),
             )
             .unwrap();
             report.outcomes[0].reason.starts_with("retry backoff")
@@ -9913,6 +9976,109 @@ mod tests {
         let foo = queue.find("foo").expect("foo entry");
         assert!(foo.testing, "start-testing exit hold lost on reload");
         assert!(foo.pending_filing.is_some(), "held filing stands");
+    }
+
+    #[test]
+    fn testing_exit_sweep_skips_decided_ineligible_filings() {
+        // A normal Testing pass already decided these filings:
+        // foo outside updater scope, bar still waiting out its
+        // backoff. The exit sweep must not mark either held or
+        // add a held outcome beside the skipped one.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record foo filing");
+        let bar = stamped_entry_for("bar");
+        let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+        let mut filing = submit_filing_for("bar", bar_tree);
+        filing.retry_after = Some((crate::queue::now_unix() + 3600).to_string());
+        queue
+            .record_pending_filing("bar", filing, &dry)
+            .expect("record bar filing");
+        let mut cfg = config(Some(10));
+        cfg.exclusions.push("foo".to_string());
+        let gateway = FakeObsGateway::new();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, true).expect("submitter run");
+        assert_eq!(report.direct_held, 0, "{:?}", report.outcomes);
+        assert_eq!(report.direct_skipped, 2, "{:?}", report.outcomes);
+        assert!(
+            report.outcomes.iter().all(|o| o.outcome == "skipped"),
+            "skipped filing also held: {:?}",
+            report.outcomes
+        );
+        assert!(!queue.find("foo").unwrap().testing);
+        assert!(!queue.find("bar").unwrap().testing);
+    }
+
+    #[test]
+    fn testing_exit_sweep_skips_resolved_excluded_forward() {
+        // The forward resolves to foo, but the package list
+        // names only bar: outside updater scope, skipped, and
+        // no testing destination bound. The exit sweep must
+        // preserve that eligibility decision instead of
+        // treating the unbound destination as an unresolved
+        // mapping and holding it.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+        let mut cfg = config(Some(10));
+        cfg.packages.push("bar".to_string());
+        let gateway = forward_filing_gateway();
+        let report = run_submitter(&mut queue, &gateway, &cfg, Some("default"), &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.forwards_skipped, 1, "{:?}", report.outcomes);
+        assert_eq!(report.forwards_held, 0, "{:?}", report.outcomes);
+        assert!(
+            !queue.reviews()[0].forward_withheld(),
+            "resolved excluded forward held at exit: {:?}",
+            queue.reviews()[0]
+        );
+    }
+
+    #[test]
+    fn exit_testing_hold_releases_reserved_slot() {
+        // Testing at entry with the auth latch tripped: the
+        // direct loop breaks before deciding the filing, the
+        // exit hold marks it, and its reserved SR slot is
+        // released so reported remaining cap is whole again.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let entry = queue.find("foo").expect("entry").clone();
+        assert!(queue.reserve_sr_slot(Some(10), &entry));
+        assert_eq!(queue.sr_slots_remaining(Some(10)), Some(9));
+        let gateway = FakeObsGateway::new();
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Testing,
+        ));
+        state.trip_auth_latch();
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            true,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_held, 1, "{:?}", report.outcomes);
+        assert!(queue.find("foo").unwrap().testing);
+        assert_eq!(
+            queue.sr_slots_remaining(Some(10)),
+            Some(10),
+            "exit-held filing still spends a cap slot"
+        );
     }
 
     #[test]
@@ -20363,6 +20529,7 @@ mod tests {
             None,
             None,
             &mut report,
+            &mut ExitDecisions::default(),
         )
         .unwrap();
         assert_eq!(
@@ -20391,6 +20558,7 @@ mod tests {
             None,
             None,
             &mut report,
+            &mut ExitDecisions::default(),
         )
         .unwrap();
         assert_eq!(
@@ -20421,6 +20589,7 @@ mod tests {
             None,
             None,
             &mut report,
+            &mut ExitDecisions::default(),
         )
         .unwrap();
         assert_eq!(report.forwards_evaluated, 0);
