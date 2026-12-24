@@ -5324,10 +5324,10 @@ impl<'a> Worker<'a> {
             },
         };
         // The merged-repo installcheck leg: the gateway
-        // snapshot judged by the typed judge. No snapshot
-        // (no geectl merged-repo leaf yet), a failed read,
-        // or no candidate project reads Unknown and the
-        // run stays NOT-PROVEN — never a defaulted Pass.
+        // snapshot judged by the typed judge. No judged
+        // cell, a failed read, or no candidate project
+        // reads Unknown and the run stays NOT-PROVEN —
+        // never a defaulted Pass.
         // An auth failure propagates, like the build read.
         // The repository the candidate lands in, derived
         // from the plan target itself - the maintenance
@@ -5343,12 +5343,13 @@ impl<'a> Worker<'a> {
             Some(candidate_project) => {
                 let target_project = installcheck_target.as_str();
                 match gateway.merged_repo_cells(candidate_project, build_package, target_project) {
-                    Ok(Some(cells))
-                        if !crate::installcheck::snapshot_bound(
-                            &cells,
-                            target_project,
-                            build_package,
-                        ) =>
+                    Ok(cells)
+                        if !cells.is_empty()
+                            && !crate::installcheck::snapshot_bound(
+                                &cells,
+                                target_project,
+                                build_package,
+                            ) =>
                     {
                         CheckOutcome::Unknown {
                             reason: format!(
@@ -5357,7 +5358,7 @@ impl<'a> Worker<'a> {
                             ),
                         }
                     }
-                    Ok(cells) => crate::installcheck::installcheck_outcome(cells.as_deref()),
+                    Ok(cells) => crate::installcheck::installcheck_outcome(Some(&cells)),
                     Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e.into()),
                     Err(e) => CheckOutcome::Unknown {
                         reason: format!("daemon merged-repo read failed for {}: {e}", plan.package),

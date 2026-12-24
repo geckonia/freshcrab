@@ -2190,10 +2190,10 @@ mod tests {
         for credentials in [
             geectl::auth::Credentials::Basic {
                 username: "alice".to_string(),
-                password: "probe-secret".to_string(),
+                password: "probe-secret".into(),
             },
             geectl::auth::Credentials::Bearer {
-                token: "probe-secret".to_string(),
+                token: "probe-secret".into(),
             },
             geectl::auth::Credentials::Signature {
                 username: "  ".to_string(),

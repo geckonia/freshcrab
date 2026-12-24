@@ -620,7 +620,7 @@ mod tests {
                 http,
                 base,
                 geectl::auth::Credentials::Bearer {
-                    token: "token".to_string(),
+                    token: "token".into(),
                 },
             )
             .unwrap()

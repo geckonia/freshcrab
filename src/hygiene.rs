@@ -2859,7 +2859,7 @@ mod tests {
             &http,
             "https://api.opensuse.org",
             Credentials::Bearer {
-                token: "probe-secret".to_string(),
+                token: "probe-secret".into(),
             },
         ) {
             Ok(_) => panic!("Bearer client built"),
@@ -3210,9 +3210,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let scope = lookup_git_maintained_packages(
@@ -3283,9 +3281,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let scope = lookup_git_maintained_packages(
@@ -3358,9 +3354,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let scope = lookup_git_maintained_packages(
@@ -3430,9 +3424,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let scope = lookup_git_maintained_packages(
@@ -3501,9 +3493,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let scope = lookup_git_maintained_packages(
@@ -3549,9 +3539,7 @@ mod tests {
         let wrong = GiteaClient::with_base(
             &http,
             "https://host.example:9443",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let mut caches = GitPassCaches {
@@ -3582,9 +3570,7 @@ mod tests {
         let right = GiteaClient::with_base(
             &http,
             "https://host.example:8443",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let mut caches = GitPassCaches {
@@ -3642,9 +3628,7 @@ mod tests {
         let client = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let mut caches = GitPassCaches {
@@ -3736,9 +3720,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://host.example",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let group = GitRepoGroup {
@@ -3805,9 +3787,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://host.example",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let scope =
@@ -3853,9 +3833,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://host.example:443",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let scope =
@@ -3904,7 +3882,7 @@ mod tests {
             &http,
             "https://host.example:0443",
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -3954,9 +3932,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://host.example",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let group = GitRepoGroup {
@@ -4022,9 +3998,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://host.example",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let group = GitRepoGroup {
@@ -4098,9 +4072,7 @@ mod tests {
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
+            Credentials::Bearer { token: "t".into() },
         )
         .unwrap();
         let scope = lookup_git_maintained_packages(
@@ -4132,7 +4104,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .unwrap();
@@ -4179,7 +4151,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .unwrap();
@@ -4229,7 +4201,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .unwrap();
@@ -4428,10 +4400,10 @@ mod tests {
         for credentials in [
             Credentials::Basic {
                 username: "alice".to_string(),
-                password: "probe-secret".to_string(),
+                password: "probe-secret".into(),
             },
             Credentials::Bearer {
-                token: "probe-secret".to_string(),
+                token: "probe-secret".into(),
             },
             Credentials::Signature {
                 username: "  ".to_string(),
@@ -4481,10 +4453,10 @@ mod tests {
         for credentials in [
             Credentials::Basic {
                 username: "bob".to_string(),
-                password: "probe-secret".to_string(),
+                password: "probe-secret".into(),
             },
             Credentials::Bearer {
-                token: "probe-secret".to_string(),
+                token: "probe-secret".into(),
             },
             Credentials::Signature {
                 username: "  ".to_string(),
@@ -5337,7 +5309,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .unwrap();
@@ -5386,7 +5358,7 @@ mod tests {
             http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .unwrap()

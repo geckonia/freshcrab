@@ -3686,6 +3686,7 @@ mod tests {
             team_id,
             group: group.map(|g| g.to_string()),
             event_id: None,
+            commit_id: None,
             state: OpinionState::Asked,
             comment: String::new(),
             when: None,

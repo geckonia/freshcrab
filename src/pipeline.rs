@@ -15349,12 +15349,12 @@ mod discovery_tests {
                 key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             }),
             gitea_credentials: devel_token.map(|token| Credentials::Bearer {
-                token: token.to_string(),
+                token: token.into(),
             }),
             obs_descriptor: None,
             gitea_descriptor: None,
             devel_gitea_credentials: devel_token.map(|token| Credentials::Bearer {
-                token: token.to_string(),
+                token: token.into(),
             }),
             obs_error: None,
             gitea_error: None,
@@ -16373,7 +16373,7 @@ mod discovery_tests {
             url: url.to_string(),
             obs_credentials: None,
             gitea_credentials: Some(Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             }),
             obs_descriptor: None,
             gitea_descriptor: None,
@@ -16853,7 +16853,7 @@ mod discovery_tests {
                     url: "https://src.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
-                        token: "test-token".to_string(),
+                        token: "test-token".into(),
                     }),
                     obs_descriptor: None,
                     gitea_descriptor: None,
@@ -16970,7 +16970,7 @@ mod discovery_tests {
                     url: "https://src.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
-                        token: "token".to_string(),
+                        token: "token".into(),
                     }),
                     obs_descriptor: None,
                     gitea_descriptor: None,
@@ -17065,7 +17065,7 @@ mod discovery_tests {
                     url: "https://src.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
-                        token: "token".to_string(),
+                        token: "token".into(),
                     }),
                     obs_descriptor: None,
                     gitea_descriptor: None,
@@ -18383,7 +18383,7 @@ mod discovery_tests {
                     url: "https://src.opensuse.org".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
-                        token: "token".to_string(),
+                        token: "token".into(),
                     }),
                     obs_descriptor: None,
                     gitea_descriptor: None,
@@ -18397,7 +18397,7 @@ mod discovery_tests {
                     url: "https://gitea.example.com".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
-                        token: "token".to_string(),
+                        token: "token".into(),
                     }),
                     obs_descriptor: None,
                     gitea_descriptor: None,
@@ -35971,7 +35971,7 @@ pub(crate) mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();

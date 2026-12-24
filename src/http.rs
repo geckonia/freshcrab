@@ -2453,7 +2453,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
                 // a bearer-required fixture, exactly as the
                 // production path presents the token; the 403
                 // mapping is geectl's, not freshcrab's.
-                self.get_bearer_canned(url, token, false)
+                self.get_bearer_canned(url, token.expose(), false)
                     .map_err(|e| crate::error::http_to_geectl(&e))
             }
             // No credentials: a plain unauthenticated read,
@@ -4451,7 +4451,7 @@ mod tests {
                 &http,
                 url,
                 &geectl::auth::Credentials::Bearer {
-                    token: "tok".to_string()
+                    token: "tok".into()
                 },
             )
             .unwrap(),
@@ -5125,7 +5125,7 @@ mod tests {
             .with_delete_status("https://example.invalid/delete", 403, body);
         let creds = Credentials::Basic {
             username: "u".to_string(),
-            password: crate::test_support::fake_password(),
+            password: crate::test_support::fake_password().into(),
         };
         for err in [
             GeectlHttpClient::get_with(&http, "https://example.invalid/get", &creds).unwrap_err(),
@@ -5873,7 +5873,7 @@ mod tests {
             "https://example.invalid/denied",
             &Credentials::Basic {
                 username: "u".to_string(),
-                password: "p".to_string(),
+                password: "p".into(),
             },
         )
         .unwrap_err();
@@ -5917,7 +5917,7 @@ mod tests {
             .with_status("https://example.invalid/denied", 401, "unauthorized");
         let creds = Credentials::Basic {
             username: "u".to_string(),
-            password: "p".to_string(),
+            password: "p".into(),
         };
         assert_eq!(
             GeectlHttpClient::get_bytes(&http, "https://example.invalid/ok", &creds).unwrap(),
@@ -5962,7 +5962,7 @@ mod tests {
                 url,
                 &Credentials::Basic {
                     username: "u".to_string(),
-                    password: crate::test_support::fake_password(),
+                    password: crate::test_support::fake_password().into(),
                 },
             )
             .unwrap_err()
@@ -5982,7 +5982,7 @@ mod tests {
             Err(HttpError::Other(_))
         ));
         let bearer = |token: &str| Credentials::Bearer {
-            token: token.to_string(),
+            token: token.into(),
         };
         assert_eq!(
             GeectlHttpClient::get_with(&http, url, &bearer("instance-token")).unwrap(),
@@ -6032,7 +6032,7 @@ mod tests {
             .with_put_status(url, 401, "unauthorized")
             .with_delete_status(url, 401, "unauthorized");
         let bearer = Credentials::Bearer {
-            token: "instance-token".to_string(),
+            token: "instance-token".into(),
         };
         assert_eq!(
             GeectlHttpClient::post(&http, url, "<x/>", &bearer)

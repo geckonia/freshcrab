@@ -2124,7 +2124,7 @@ fn server_scmsync(
 /// stays daemon-side; git receives it through geectl's scoped
 /// header environment, never through the worker.
 struct GiteaTransport {
-    token: Option<String>,
+    token: Option<geectl::auth::SecretValue>,
     url: String,
     ssh_key: Option<PathBuf>,
 }
@@ -2863,7 +2863,7 @@ impl GeectlBrokerOps {
                     execution.config.gitea_url.as_deref(),
                 )?;
                 let auth = transport.as_ref().map(|t| geectl::working_copy::GiteaAuth {
-                    token: t.token.as_deref(),
+                    token: t.token.as_ref(),
                     url: t.url.as_str(),
                     ssh_key: t.ssh_key.as_deref(),
                 });
@@ -2986,7 +2986,7 @@ impl GeectlBrokerOps {
                     execution.config.gitea_url.as_deref(),
                 )?;
                 let auth = transport.as_ref().map(|t| geectl::working_copy::GiteaAuth {
-                    token: t.token.as_deref(),
+                    token: t.token.as_ref(),
                     url: t.url.as_str(),
                     ssh_key: t.ssh_key.as_deref(),
                 });
@@ -3748,10 +3748,10 @@ mod tests {
         for credentials in [
             geectl::auth::Credentials::Basic {
                 username: "alice".to_string(),
-                password: "secret".to_string(),
+                password: "secret".into(),
             },
             geectl::auth::Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
             geectl::auth::Credentials::SshKey {
                 path: "id_ed25519".into(),
@@ -4519,7 +4519,7 @@ mod tests {
     fn transport_carries_token_and_ssh_key_and_drops_out_of_scope_token() {
         let transport = transport_from_credentials(
             Some(geectl::auth::Credentials::Bearer {
-                token: "tok".to_string(),
+                token: "tok".into(),
             }),
             geectl::auth::Credentials::SshKey {
                 path: PathBuf::from("/keys/id"),
@@ -4527,7 +4527,7 @@ mod tests {
             "https://src.opensuse.org".to_string(),
         )
         .unwrap();
-        assert_eq!(transport.token.as_deref(), Some("tok"));
+        assert!(transport.token.as_ref().is_some_and(|t| *t == "tok"));
         assert_eq!(transport.ssh_key.as_deref(), Some(Path::new("/keys/id")));
         // Key-only is a transport: an SSH origin authenticates
         // with the key where no token is configured.

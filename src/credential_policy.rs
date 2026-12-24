@@ -704,10 +704,10 @@ mod tests {
             },
             Credentials::Basic {
                 username: "alice".to_string(),
-                password: "secret".to_string(),
+                password: "secret".into(),
             },
             Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
             Credentials::SshKey {
                 path: "id_ed25519".into(),
@@ -737,10 +737,10 @@ mod tests {
         for credentials in [
             Credentials::Basic {
                 username: "alice".to_string(),
-                password: "probe-secret".to_string(),
+                password: "probe-secret".into(),
             },
             Credentials::Bearer {
-                token: "probe-secret".to_string(),
+                token: "probe-secret".into(),
             },
             Credentials::Signature {
                 username: "  ".to_string(),
@@ -790,7 +790,7 @@ mod tests {
             &http,
             Credentials::Basic {
                 username: "alice".to_string(),
-                password: "probe-secret".to_string(),
+                password: "probe-secret".into(),
             },
         )
         .unwrap();
@@ -813,10 +813,10 @@ mod tests {
         for credentials in [
             Credentials::Basic {
                 username: "alice".to_string(),
-                password: "probe-secret".to_string(),
+                password: "probe-secret".into(),
             },
             Credentials::Bearer {
-                token: "probe-secret".to_string(),
+                token: "probe-secret".into(),
             },
             Credentials::Signature {
                 username: "  ".to_string(),
@@ -837,7 +837,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "probe-secret".to_string(),
+                token: "probe-secret".into(),
             },
         )
         .unwrap();

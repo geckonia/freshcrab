@@ -56,16 +56,16 @@ fn test_instance() -> Instance {
         url: "https://api.opensuse.org".to_string(),
         obs_credentials: Some(Credentials::Basic {
             username: "freshcrab".to_string(),
-            password: "test".to_string(),
+            password: "test".into(),
         }),
         gitea_credentials: Some(Credentials::Bearer {
-            token: "test".to_string(),
+            token: "test".into(),
         }),
         obs_descriptor: None,
         gitea_descriptor: None,
         obs_error: None,
         devel_gitea_credentials: Some(Credentials::Bearer {
-            token: "test".to_string(),
+            token: "test".into(),
         }),
         gitea_error: None,
     }
@@ -479,6 +479,7 @@ fn request_changes_stage_posts_once_across_runs() {
         team_id: None,
         group: None,
         event_id: None,
+        commit_id: None,
         state: geectl::pull_request::OpinionState::Asked,
         comment: String::new(),
         when: None,

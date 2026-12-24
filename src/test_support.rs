@@ -283,7 +283,7 @@ fn test_obs_client_with_base_as<'a>(
     )
     .expect("test credentials are a Signature credential")
     .with_gitea_credentials(geectl::auth::Credentials::Bearer {
-        token: "test".to_string(),
+        token: "test".into(),
     })
     .expect("test Gitea credentials are a Bearer token")
 }
@@ -2502,12 +2502,11 @@ pub struct FakeObsGateway {
     /// both fields.
     pub candidate_binaries: Result<crate::duplicated_binaries::CandidateBinaries, GeectlError>,
     /// The canned published-binary rows, returned for every
-    /// searched name. Default mirrors the pinned production
-    /// adapter: no rows and completeness unproven (`false`), so
-    /// the leg reads Unknown by default and a green gate in a
-    /// test is always an explicit complete fixture
-    /// (`complete_gate_listings` or a pinned `true`), never the
-    /// fake masking the geectl completeness dependency.
+    /// searched name. Default: no rows and completeness
+    /// unproven (`false`), so the leg reads Unknown by
+    /// default and a green gate in a test is always an
+    /// explicit complete fixture (`complete_gate_listings`
+    /// or a pinned `true`).
     pub published_binary_rows:
         Result<(Vec<crate::duplicated_binaries::PublishedBinaryRow>, bool), GeectlError>,
     /// (project, repository, binary) triples
@@ -2518,19 +2517,17 @@ pub struct FakeObsGateway {
     /// `candidate_binaries` was called with, in call order.
     pub candidate_binaries_calls: std::cell::RefCell<Vec<CandidateBinariesCall>>,
     /// Pinned merged-repo installcheck snapshot. `None`
-    /// (default) mirrors the production adapter: unread
-    /// (`Ok(None)`), so the installcheck leg reads Unknown
-    /// until a test explicitly opts into the clean judged
-    /// cell (`merged_repo_clean_default` via
-    /// `complete_gate_listings`) or pins `Some(..)` here. A
-    /// green gate is never the fake masking the missing
-    /// geectl merged-repo leaf.
-    pub merged_repo_cells: Option<Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError>>,
+    /// (default) reads as no judged cell, so the
+    /// installcheck leg reads Unknown until a test
+    /// explicitly opts into the clean judged cell
+    /// (`merged_repo_clean_default` via
+    /// `complete_gate_listings`) or pins `Some(..)` here.
+    pub merged_repo_cells: Option<Result<Vec<crate::installcheck::RepoCell>, GeectlError>>,
     /// Opt-in clean merged-repo cell for an unpinned
     /// `merged_repo_cells`: one clean judged cell carrying
     /// the queried package as candidate over its previous
-    /// target binary. Default false (production-shaped
-    /// unread); set only through `complete_gate_listings`.
+    /// target binary. Default false; set only through
+    /// `complete_gate_listings`.
     pub merged_repo_clean_default: bool,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
@@ -2798,15 +2795,12 @@ pub struct FakeObsGateway {
 }
 
 impl FakeObsGateway {
-    /// Explicit complete-listing fixture for the two gate legs
-    /// whose production adapters cannot yet prove their
-    /// evidence (duplicated-binaries completeness pending the
-    /// geectl checked search leaf, merged-repo installcheck
-    /// pending the geectl merged-repo leaf): a complete empty
-    /// published listing and the clean merged-repo cell. A test
-    /// whose gate must go green calls this so the green is a
-    /// stated fixture, never the default fake masking either
-    /// dependency blocker.
+    /// Explicit complete-listing fixture for the
+    /// duplicated-binaries and merged-repo installcheck
+    /// legs: a complete empty published listing and the
+    /// clean merged-repo cell. A test whose gate must go
+    /// green calls this so the green is a stated fixture,
+    /// never the default fake passing either leg.
     pub fn complete_gate_listings(&mut self) {
         self.published_binary_rows = Ok((Vec::new(), true));
         self.merged_repo_clean_default = true;
@@ -3383,15 +3377,13 @@ impl ObsGateway for FakeObsGateway {
         _candidate_project: &str,
         package: &str,
         target_project: &str,
-    ) -> Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError> {
+    ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
         if let Some(pinned) = &self.merged_repo_cells {
             return pinned.clone();
         }
         if !self.merged_repo_clean_default {
-            // Production-shaped default: no geectl leaf reads
-            // merged repository metadata yet, so the leg is
-            // unread and Unknown.
-            return Ok(None);
+            // No judged cell pinned: the leg reads Unknown.
+            return Ok(Vec::new());
         }
         let binary = |evr: &str| crate::installcheck::BinaryPackage {
             name: package.to_string(),
@@ -3424,7 +3416,7 @@ impl ObsGateway for FakeObsGateway {
             } else {
                 "openSUSE_Factory".to_string()
             };
-        Ok(Some(vec![crate::installcheck::RepoCell {
+        Ok(vec![crate::installcheck::RepoCell {
             project: target_project.to_string(),
             source_package: package.to_string(),
             repository,
@@ -3433,7 +3425,7 @@ impl ObsGateway for FakeObsGateway {
             judged: true,
             candidate: vec![binary("2.0-1")],
             target: vec![binary("1.0-1")],
-        }]))
+        }])
     }
 
     fn devel_version(&self, _package: &str) -> Result<Option<String>, GeectlError> {
@@ -4687,6 +4679,7 @@ impl PullRequestSource for FakeSource {
             team_id: None,
             group: None,
             event_id: None,
+            commit_id: commit.map(str::to_string),
             state: OpinionState::ChangesRequested,
             comment: message.unwrap_or_default().to_string(),
             when: None,

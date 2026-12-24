@@ -4021,7 +4021,7 @@ mod tests {
                 key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             }),
             gitea_credentials: gitea.then(|| Credentials::Bearer {
-                token: "dummy".to_string(),
+                token: "dummy".into(),
             }),
             obs_descriptor: None,
             gitea_descriptor: None,
@@ -4298,7 +4298,7 @@ mod tests {
                     url: "http://127.0.0.1:9".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
-                        token: "token".to_string(),
+                        token: "token".into(),
                     }),
                     obs_descriptor: None,
                     gitea_descriptor: None,
@@ -4359,13 +4359,13 @@ mod tests {
             url: "https://api.opensuse.org".to_string(),
             obs_credentials: Some(credentials.clone()),
             gitea_credentials: Some(Credentials::Bearer {
-                token: "alias-token".to_string(),
+                token: "alias-token".into(),
             }),
             obs_descriptor: None,
             gitea_descriptor: None,
             obs_error: None,
             devel_gitea_credentials: Some(Credentials::Bearer {
-                token: "alias-token".to_string(),
+                token: "alias-token".into(),
             }),
             gitea_error: None,
         };
@@ -4443,7 +4443,7 @@ mod tests {
                     url: "http://127.0.0.1:9".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
-                        token: "token".to_string(),
+                        token: "token".into(),
                     }),
                     obs_descriptor: None,
                     gitea_descriptor: None,
@@ -4457,7 +4457,7 @@ mod tests {
                     url: "http://127.0.0.1:8".to_string(),
                     obs_credentials: None,
                     gitea_credentials: Some(Credentials::Bearer {
-                        token: "token".to_string(),
+                        token: "token".into(),
                     }),
                     obs_descriptor: None,
                     gitea_descriptor: None,

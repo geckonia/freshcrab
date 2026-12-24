@@ -20042,13 +20042,13 @@ mod tests {
                 key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             }),
             gitea_credentials: Some(Credentials::Bearer {
-                token: "test".to_string(),
+                token: "test".into(),
             }),
             obs_descriptor: Some(obs_signature_descriptor()),
             gitea_descriptor: Some(gitea_bearer_descriptor()),
             obs_error: None,
             devel_gitea_credentials: Some(Credentials::Bearer {
-                token: "test".to_string(),
+                token: "test".into(),
             }),
             gitea_error: None,
         }
@@ -29104,9 +29104,7 @@ mod tests {
             &|url| {
                 if url == "https://src.opensuse.org" {
                     Ok(Some((
-                        Credentials::Bearer {
-                            token: "t".to_string(),
-                        },
+                        Credentials::Bearer { token: "t".into() },
                         gitea_bearer_descriptor(),
                     )))
                 } else {
@@ -29149,14 +29147,12 @@ mod tests {
             (
                 Credentials::Basic {
                     username: "u".to_string(),
-                    password: "p".to_string(),
+                    password: "p".into(),
                 },
                 obs_basic_descriptor(),
             ),
             (
-                Credentials::Bearer {
-                    token: "t".to_string(),
-                },
+                Credentials::Bearer { token: "t".into() },
                 test_descriptor(CredentialForm::ObsBearer, "GEECTL_OBS_APIKEY", None),
             ),
         ] {
@@ -29245,7 +29241,7 @@ mod tests {
                     if url == alias_url {
                         Ok(Some((
                             Credentials::Bearer {
-                                token: "alias-token".to_string(),
+                                token: "alias-token".into(),
                             },
                             gitea_bearer_descriptor(),
                         )))
@@ -29293,9 +29289,7 @@ mod tests {
             &|url| {
                 if url == "https://src.opensuse.org" {
                     Ok(Some((
-                        Credentials::Bearer {
-                            token: "t".to_string(),
-                        },
+                        Credentials::Bearer { token: "t".into() },
                         gitea_bearer_descriptor(),
                     )))
                 } else {
@@ -29348,9 +29342,7 @@ mod tests {
             &|url| {
                 if url == "https://src.opensuse.org" {
                     Ok(Some((
-                        Credentials::Bearer {
-                            token: "t".to_string(),
-                        },
+                        Credentials::Bearer { token: "t".into() },
                         gitea_bearer_descriptor(),
                     )))
                 } else {
@@ -29512,9 +29504,7 @@ mod tests {
             &|url| {
                 if url == "https://src.opensuse.org" {
                     Ok(Some((
-                        Credentials::Bearer {
-                            token: "t".to_string(),
-                        },
+                        Credentials::Bearer { token: "t".into() },
                         gitea_bearer_descriptor(),
                     )))
                 } else {
@@ -29648,9 +29638,7 @@ mod tests {
             &|url| {
                 if url == "https://src.opensuse.org" {
                     Ok(Some((
-                        Credentials::Bearer {
-                            token: "t".to_string(),
-                        },
+                        Credentials::Bearer { token: "t".into() },
                         gitea_bearer_descriptor(),
                     )))
                 } else {
@@ -32782,7 +32770,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .unwrap();
@@ -33395,6 +33383,7 @@ mod tests {
             team_id: None,
             group: None,
             event_id: None,
+            commit_id: None,
             state,
             comment: String::new(),
             when: None,
@@ -53501,6 +53490,7 @@ mod tests {
             team_id: None,
             group: None,
             event_id: None,
+            commit_id: None,
             state: OpinionState::ChangesRequested,
             comment: body,
             when: None,
@@ -53810,6 +53800,7 @@ mod tests {
             team_id: None,
             group: None,
             event_id: None,
+            commit_id: None,
             state: OpinionState::ChangesRequested,
             comment: body,
             when: None,
