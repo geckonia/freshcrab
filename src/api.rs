@@ -6907,11 +6907,7 @@ pub(crate) fn scrub_entry_identity(entry: &mut QueueEntry) {
         spawn.container_name = None;
         spawn.extra_container_targets.clear();
     }
-    for intent in entry
-        .dispatch_intent
-        .iter_mut()
-        .chain(entry.dispatch_orphans.iter_mut())
-    {
+    for intent in entry.dispatch_intents_mut() {
         intent.handover_path = None;
         intent.extra_handover_paths.clear();
         intent.container_id = None;

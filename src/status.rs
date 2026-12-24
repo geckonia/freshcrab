@@ -1481,10 +1481,7 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
         // lock is dead work, the unfinished spawn is not. A
         // live lock already counted the assignment, so the
         // spawn row only fills in when no live lock did.
-        if !assignment_counted
-            && let Some(spawn) = &entry.spawn_record
-            && !spawn.finished
-        {
+        if !assignment_counted && let Some(spawn) = entry.unfinished_spawn() {
             out.push(InFlightEntry {
                 package: entry.package.clone(),
                 instance: entry.instance.clone(),
