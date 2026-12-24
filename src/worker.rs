@@ -7733,8 +7733,8 @@ mod tests {
     use crate::obs_gateway::FakeObsGateway;
     use crate::queue::DedupChecks;
     use crate::test_support::{
-        build_matrix, gateway_for_foo, gateway_for_leap_16_foo, gateway_for_leap_foo,
-        leap_15_5_instance, leap_15_6_instance,
+        build_matrix, factory_plan_with_instance, gateway_for_foo, gateway_for_leap_16_foo,
+        gateway_for_leap_foo, leap_15_5_instance, leap_15_6_instance,
     };
     use geectl::obs::SourceUpdate;
 
@@ -8514,12 +8514,12 @@ mod tests {
         // still pass. Maintenance introduces nothing either.
         let gateway = FakeObsGateway::new();
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
             CheckOutcome::Pass
         );
         let gateway = new_package_gateway();
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), true).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), true).unwrap(),
             CheckOutcome::Pass
         );
     }
@@ -8535,13 +8535,13 @@ mod tests {
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
             CheckOutcome::Pass
         );
 
         // No holders at all: proven-empty, refuse.
         let gateway = new_package_gateway();
-        match ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap() {
+        match ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap() {
             CheckOutcome::Fail { reason } => assert!(reason.contains("bugowner"), "{reason}"),
             other => panic!("expected Fail, got {other:?}"),
         }
@@ -8556,7 +8556,7 @@ mod tests {
         gateway
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
-        match ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap() {
+        match ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap() {
             CheckOutcome::Fail { reason } => assert!(reason.contains("ghost"), "{reason}"),
             other => panic!("expected Fail, got {other:?}"),
         }
@@ -8573,7 +8573,7 @@ mod tests {
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         gateway.group_members = Ok(vec!["ghost".to_string()]);
-        match ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap() {
+        match ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap() {
             CheckOutcome::Fail { reason } => {
                 assert!(reason.contains("team"), "{reason}");
                 assert!(reason.contains("active"), "{reason}");
@@ -8584,7 +8584,7 @@ mod tests {
             .persons
             .insert("ghost".to_string(), Ok(confirmed_person("ghost")));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
             CheckOutcome::Pass
         );
     }
@@ -8605,7 +8605,7 @@ mod tests {
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
             CheckOutcome::Pass
         );
         // Only the other package's entry: proven-empty here.
@@ -8618,7 +8618,7 @@ mod tests {
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         assert!(matches!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
             CheckOutcome::Fail { .. }
         ));
     }
@@ -8632,7 +8632,7 @@ mod tests {
             .source_files_err_by_key
             .insert(("openSUSE:Factory".to_string(), "foo".to_string()), auth());
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false)
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false)
                 .unwrap_err()
                 .kind(),
             ErrorKind::AuthFailed
@@ -8645,14 +8645,14 @@ mod tests {
             GeectlError::new(ErrorKind::ServerError, "boom"),
         );
         assert!(matches!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
             CheckOutcome::Unknown { .. }
         ));
         // Owner-search auth failure aborts.
         let mut gateway = new_package_gateway();
         gateway.owners = Err(auth());
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false)
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false)
                 .unwrap_err()
                 .kind(),
             ErrorKind::AuthFailed
@@ -8668,7 +8668,7 @@ mod tests {
         )]);
         gateway.persons.insert("alice".to_string(), Err(auth()));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false)
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false)
                 .unwrap_err()
                 .kind(),
             ErrorKind::AuthFailed
@@ -8684,7 +8684,7 @@ mod tests {
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         gateway.group_members = Err(auth());
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false)
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false)
                 .unwrap_err()
                 .kind(),
             ErrorKind::AuthFailed
@@ -8720,7 +8720,7 @@ mod tests {
         );
         gateway.group_members = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
             CheckOutcome::Pass
         );
     }
@@ -8730,7 +8730,7 @@ mod tests {
         let mut gateway = new_package_gateway();
         gateway.owners = Err(GeectlError::new(ErrorKind::ServerError, "boom"));
         assert!(matches!(
-            ownership_gate_outcome(&gateway, &factory_plan(), false).unwrap(),
+            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
             CheckOutcome::Unknown { .. }
         ));
     }
@@ -18838,10 +18838,6 @@ mod tests {
         }
     }
 
-    /// A Factory plan for `foo` 1.9 -> 2.0, for the executor
-    /// reporting tests.
-    use crate::test_support::factory_plan_with_instance;
-
     fn cycle_pkg(name: &str, deps: &[&str]) -> geectl::obs::PackageDeps {
         geectl::obs::PackageDeps {
             name: name.to_string(),
@@ -19384,7 +19380,7 @@ mod tests {
     fn duplicated_binaries_leg_judges_candidate_against_published_rows() {
         use crate::duplicated_binaries::{CandidateBinaries, CandidateBinary, PublishedBinaryRow};
         use crate::test_support::FakeObsGateway;
-        let plan = factory_plan();
+        let plan = factory_plan_with_instance("");
         let mut gateway = FakeObsGateway::new();
         gateway.candidate_binaries = Ok(CandidateBinaries {
             binaries: vec![CandidateBinary {
@@ -19502,7 +19498,7 @@ mod tests {
         );
         // A renamed devel name in the target repository is a
         // foreign source, not own: the duplicate is proven.
-        let mut renamed = factory_plan();
+        let mut renamed = factory_plan_with_instance("");
         renamed.devel_package = Some("foo-renamed".to_string());
         gateway.published_binary_rows = Ok((
             vec![PublishedBinaryRow {
@@ -19528,7 +19524,7 @@ mod tests {
         // Maintenance wiring: a Leap 15.6 incident judges the
         // Update project in its specified repository; a Factory
         // submission judges Factory in the devel subset.
-        let mut leap = factory_plan();
+        let mut leap = factory_plan_with_instance("");
         leap.target = Target::Leap {
             version: "15.6".to_string(),
         };
