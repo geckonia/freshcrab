@@ -1494,12 +1494,9 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   incomplete candidate set, or an unattributed colliding row
   reads UNKNOWN, never Pass. There is no allowlist: a proven
   duplicate surfaces for a human decision instead of filing
-  silently. Until the checked published-binary search leaf
-  (geectl #1372, merged but unreleased; freshcrab pins geectl
-  0.4.7) reaches a release freshcrab consumes, the pinned
-  production adapter always reports the listing incomplete,
-  so absence reads UNKNOWN and the gate cannot go GREEN on
-  this leg yet.
+  silently. The production adapter reads geectl's checked
+  published-binary search leaf, whose completeness verdict
+  decides whether absence is proven.
   The spec-cleaner exec runs only the pinned image symlink
   (off-image, with the symlink absent, the leg reads UNKNOWN,
   never an unpinned tool resolved through PATH) with a
@@ -1528,9 +1525,10 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   singlespec-rename false block), obsoletes never satisfy
   requirements, and a ghost file still owns its path (no
   ghost-symlink miss). Empty, partial or unparsable
-  merged-repo evidence reads UNKNOWN, never Pass; until a
-  merged-repo metadata read exists the leg reads UNKNOWN
-  and the run stays NOT-PROVEN.
+  merged-repo evidence reads UNKNOWN, never Pass; the
+  snapshot is read through geectl's merged-repo leaf
+  (candidate succeeded cells beside the whole published
+  target repository, checksum-verified).
   The Leap 16.0 arm validates against the pool base branch it files
   against, so its target-dependent rules are judged instead of
   skipped. A check that ends UNKNOWN (host

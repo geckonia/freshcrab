@@ -142,10 +142,10 @@
 //!
 //! The judge is pure over a supplied snapshot. Reading the
 //! merged repository metadata (candidate build plus target
-//! repository, per judged cell) is the caller's evidence;
-//! until that read exists the gate leg reads Unknown (see
-//! `DaemonGateEvidence::installcheck`), never an attested
-//! or defaulted Pass.
+//! repository, per judged cell) is the caller's evidence,
+//! through geectl's merged-repo leaf; a snapshot with no
+//! judged cell reads Unknown, never an attested or
+//! defaulted Pass.
 
 use crate::duplicated_binaries::{
     compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, normalized_name,
@@ -427,9 +427,9 @@ pub struct RepoCell {
 }
 
 /// The `installcheck` outcome over every judged cell in
-/// the snapshot. No snapshot at all (`None`) is the
-/// unread case and reads Unknown, exactly like an empty
-/// or unparsable solver result: never Pass.
+/// the snapshot. No snapshot at all (`None`, no candidate
+/// project named one) reads Unknown, exactly like an
+/// empty or unparsable solver result: never Pass.
 pub fn installcheck_outcome(cells: Option<&[RepoCell]>) -> CheckOutcome {
     let Some(cells) = cells else {
         return CheckOutcome::Unknown {

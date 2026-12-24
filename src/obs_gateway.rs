@@ -723,14 +723,15 @@ pub trait ObsGateway {
     /// repository (geectl's published-binary search): name, arch
     /// and the source package each row was built from, when the
     /// row carries it — plus whether the listing is proven
-    /// complete. The pinned geectl leaf judges incompleteness
-    /// only for the "any installable binary" question and
-    /// returns rows from an incomplete response when one is
-    /// confirmed, so it cannot prove the absence of a foreign
-    /// source row: completeness reads false until the checked
-    /// leaf (geectl #1372) releases and this read consumes it,
-    /// and the leg stays Unknown rather than passing on a
-    /// listing that may have been truncated.
+    /// complete. The checked geectl leaf
+    /// (`search_published_binaries_checked`) reports whether
+    /// the response was incomplete — a malformed row skipped,
+    /// the result set truncated, or the advertised match
+    /// count contradicting the parsed rows — and completeness
+    /// is exactly its negation: an incomplete listing cannot
+    /// prove the absence of a foreign source row, so the leg
+    /// stays Unknown rather than passing on a listing that
+    /// may have been truncated.
     fn published_binary_sources(
         &self,
         project: &str,
@@ -742,17 +743,20 @@ pub trait ObsGateway {
     /// built in `candidate_project` and the target
     /// repository binaries in `target_project` they land
     /// among, with provides/requires/conflicts/obsoletes
-    /// and owned files ([`crate::installcheck::RepoCell`]).
-    /// `Ok(None)` is the unread case — no typed geectl leaf
-    /// carries merged repository metadata yet — and the
-    /// gate leg reads Unknown, never Pass. A failed read
-    /// is an error; the caller fails closed the same way.
+    /// and owned files ([`crate::installcheck::RepoCell`]),
+    /// read through geectl's merged-repo leaf: candidate
+    /// succeeded cells only, the target side the whole
+    /// published repository, checksum-verified. A cell that
+    /// cannot be fully read is an error, never a partial
+    /// cell; no succeeded candidate cell is an empty list,
+    /// which the judge reads Unknown. A failed read is an
+    /// error; the caller fails closed the same way.
     fn merged_repo_cells(
         &self,
         candidate_project: &str,
         package: &str,
         target_project: &str,
-    ) -> Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError>;
+    ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -2236,6 +2240,55 @@ fn candidate_cells(
     (cells, complete)
 }
 
+/// One geectl merged-repo cell as the installcheck judge's
+/// snapshot cell: the source identity is the package the
+/// candidate cells were read for, bound independently of
+/// binary names; completeness and judged scope are geectl's
+/// own verdicts on the read, carried whole.
+fn repo_cell(
+    cell: geectl::obs::MergedRepoCell,
+    source_package: &str,
+) -> crate::installcheck::RepoCell {
+    crate::installcheck::RepoCell {
+        project: cell.target_project,
+        source_package: source_package.to_string(),
+        repository: cell.repository,
+        arch: cell.arch,
+        complete: cell.complete,
+        judged: cell.judged,
+        candidate: cell.candidate.into_iter().map(binary_package).collect(),
+        target: cell.target.into_iter().map(binary_package).collect(),
+    }
+}
+
+fn binary_package(binary: geectl::obs::RepoBinary) -> crate::installcheck::BinaryPackage {
+    crate::installcheck::BinaryPackage {
+        name: binary.name,
+        arch: binary.arch,
+        evr: binary.evr,
+        provides: binary.provides,
+        requires: binary.requires,
+        conflicts: binary.conflicts,
+        obsoletes: binary.obsoletes,
+        files: binary.files.into_iter().map(package_file).collect(),
+    }
+}
+
+fn package_file(file: geectl::obs::RepoFile) -> crate::installcheck::PackageFile {
+    crate::installcheck::PackageFile {
+        path: file.path,
+        // Kind metadata the source does not report reads as
+        // a regular owned file: an unknown kind never earns
+        // the shared-directory exemption.
+        is_dir: file.is_dir.unwrap_or(false),
+        ghost: file.ghost.unwrap_or(false),
+        digest: file.digest,
+        link_target: file.link_target,
+        mode: file.mode,
+        owner: file.owner,
+    }
+}
+
 impl ObsGateway for GeectlObsGateway<'_> {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
         // A view answers for the instance it was resolved for:
@@ -2603,9 +2656,12 @@ impl ObsGateway for GeectlObsGateway<'_> {
         binary: &str,
     ) -> Result<(Vec<PublishedBinaryRow>, bool), GeectlError> {
         crate::error::guarded_geectl(|| {
+            let search = self
+                .obs
+                .search_published_binaries_checked(project, repository, binary)?;
             Ok((
-                self.obs
-                    .search_published_binaries(project, repository, binary)?
+                search
+                    .binaries
                     .into_iter()
                     .map(|row| PublishedBinaryRow {
                         name: row.name,
@@ -2613,10 +2669,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                         source: row.package,
                     })
                     .collect(),
-                // The pinned geectl leaf cannot prove listing
-                // completeness (see the trait documentation):
-                // false until the checked leaf releases.
-                false,
+                !search.incomplete,
             ))
         })
     }
@@ -2632,18 +2685,18 @@ impl ObsGateway for GeectlObsGateway<'_> {
 
     fn merged_repo_cells(
         &self,
-        _candidate_project: &str,
-        _package: &str,
-        _target_project: &str,
-    ) -> Result<Option<Vec<crate::installcheck::RepoCell>>, GeectlError> {
-        // No geectl typed leaf reads merged repository
-        // metadata (candidate + target binaries with
-        // provides/requires/files) yet, and freshcrab does
-        // not fetch repository metadata raw. The unread
-        // case is explicit: the installcheck leg reads
-        // Unknown and the gate stays NOT-PROVEN until the
-        // geectl leaf lands and this delegates to it.
-        Ok(None)
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            Ok(self
+                .obs
+                .merged_repo_cells(candidate_project, package, target_project)?
+                .into_iter()
+                .map(|cell| repo_cell(cell, package))
+                .collect())
+        })
     }
 
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
@@ -3552,7 +3605,7 @@ mod tests {
         let obs = super::with_devel_gitea_credentials(
             obs,
             Some(&Credentials::Bearer {
-                token: "instance-token".to_string(),
+                token: "instance-token".into(),
             }),
         )
         .unwrap();
@@ -3576,7 +3629,7 @@ mod tests {
             None,
             Some(Credentials::Basic {
                 username: "bob".to_string(),
-                password: "secret".to_string(),
+                password: "secret".into(),
             }),
             Some(Credentials::None),
         ] {
@@ -4707,7 +4760,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("gitea client");
@@ -4728,7 +4781,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("gitea client");
@@ -4896,7 +4949,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("gitea client");
@@ -4928,7 +4981,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "tok".to_string(),
+                token: "tok".into(),
             },
         )
         .expect("gitea client");
@@ -4974,7 +5027,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "token".to_string(),
+                token: "token".into(),
             },
         )
         .expect("gitea client");
@@ -5485,7 +5538,7 @@ mod tests {
             &http,
             "https://api.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "secret".to_string(),
+                token: "secret".into(),
             },
         ) {
             Ok(_) => panic!("Bearer client built"),
@@ -6200,7 +6253,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("gitea client");
@@ -6229,7 +6282,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("gitea client");
@@ -6263,7 +6316,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("gitea client");
@@ -6307,7 +6360,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("gitea client");
@@ -6348,7 +6401,7 @@ mod tests {
             &http,
             "https://src.opensuse.org",
             geectl::auth::Credentials::Bearer {
-                token: "test-token".to_string(),
+                token: "test-token".into(),
             },
         )
         .expect("gitea client");
@@ -6550,8 +6603,8 @@ mod workflow_reviewers_tests {
         // installable binaries complete; a source-only cell and
         // a malformed RPM name are incomplete evidence, never a
         // silently smaller candidate set. The published search
-        // preserves package attribution and reports completeness
-        // unproven until the checked geectl leaf is pinned.
+        // preserves package attribution and reports the
+        // checked leaf's completeness verdict.
         let results = "<resultlist state=\"abc\"><result project=\"home:alice:branches:foo\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>";
         let read = |binaries: &str| {
             let http = FakeHttpClient::new()
@@ -6601,10 +6654,26 @@ mod workflow_reviewers_tests {
         let (rows, complete) = gateway
             .published_binary_sources("openSUSE:Factory", "standard", "libfoo1")
             .unwrap();
-        assert!(!complete, "pinned leaf cannot prove completeness");
+        assert!(complete, "checked leaf proves the listing complete");
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0].source.as_deref(), Some("bar"));
         assert_eq!(rows[1].source.as_deref(), Some("foo:bootstrap"));
+
+        // An advertised match count past the parsed rows is a
+        // truncated listing: rows still read, completeness
+        // does not — absence of a foreign source row is
+        // unproven on it.
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27libfoo1%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"3\"><binary name=\"libfoo1\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\" package=\"bar\"/><binary name=\"libfoo1\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"aarch64\" package=\"foo:bootstrap\"/></collection>",
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let (rows, complete) = gateway
+            .published_binary_sources("openSUSE:Factory", "standard", "libfoo1")
+            .unwrap();
+        assert!(!complete, "truncated listing proves no absence");
+        assert_eq!(rows.len(), 2, "{rows:?}");
     }
 
     #[test]
