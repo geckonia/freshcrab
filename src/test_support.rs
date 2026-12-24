@@ -27,6 +27,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::discovery::{GroupMembershipCache, ProjectMetaRead};
+
+/// The empty-config watch scope (nothing excluded): the
+/// tracked-leg evidence for worker tests that construct a
+/// `Worker` directly instead of through the pipeline, which
+/// attaches the loaded config's scope.
+pub fn broad_watch_scope() -> crate::config::PreparedWatchScope {
+    crate::config::Config::default().prepare_scope(crate::sources::ForgeKind::Obs)
+}
 use crate::review_queue::PullRequestSource;
 use geectl::gitea::GiteaUser;
 use geectl::obs::{BuildResults, DirectoryListing, NamedRole};
@@ -53,6 +61,16 @@ pub fn live() -> DryRun {
 /// A dry run for tests.
 pub fn dry() -> DryRun {
     DryRun::new(true)
+}
+
+/// A gate token naming `gate`, for tests: the production
+/// mint is `MayAct::resolve` from config + dry-run +
+/// testing and the gate's own mint is crate-only, so a
+/// suite outside the crate that drives an acting entry
+/// point (cleanup enforcement) names its gate here. Test
+/// support only — no shipped binary carries it.
+pub fn may_act(gate: crate::live_gate::LiveGate) -> crate::live_gate::MayAct {
+    gate.may_act()
 }
 
 /// An executor wrapper for tests that drive a production
@@ -2816,12 +2834,12 @@ impl ObsGateway for FakeObsGateway {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
         // A view answers for the instance it was resolved for,
         // from the same stamped resolution `resolve_instance`
-        // answers with: its own alias, an empty label, or the
-        // default label answer itself; any other named alias has
-        // no client here, so it errors instead of silently
-        // routing through the wrong instance.
+        // answers with: its own alias, plus the empty/default
+        // labels only when it is the default instance; any
+        // other label has no client here, so it errors instead
+        // of silently routing through the wrong instance.
         if let Some(resolved) = &self.resolved {
-            if instance.is_empty() || instance == "default" || instance == resolved.alias {
+            if crate::obs_gateway::view_answers_label(resolved, instance) {
                 return Ok(self);
             }
             return Err(crate::obs_gateway::no_obs_client_error(instance));
@@ -2862,9 +2880,13 @@ impl ObsGateway for FakeObsGateway {
         instance: &str,
     ) -> Result<crate::obs_gateway::ResolvedInstance, GeectlError> {
         use crate::obs_gateway::ResolvedInstance;
-        // A view answers with the instance it was resolved for.
+        // A view answers with the instance it was resolved for,
+        // only for its own label (empty/default when default).
         if let Some(resolved) = &self.resolved {
-            return Ok(resolved.clone());
+            if crate::obs_gateway::view_answers_label(resolved, instance) {
+                return Ok(resolved.clone());
+            }
+            return Err(crate::obs_gateway::no_obs_client_error(instance));
         }
         // Mirrors `for_instance`'s routing, answered as data.
         let default_alias = self
@@ -6387,17 +6409,9 @@ mod tests {
             view.for_instance("suse").unwrap().acting_login().as_deref(),
             Some("suse-user")
         );
-        assert_eq!(
-            view.for_instance("").unwrap().acting_login().as_deref(),
-            Some("suse-user")
-        );
-        assert_eq!(
-            view.for_instance("default")
-                .unwrap()
-                .acting_login()
-                .as_deref(),
-            Some("suse-user")
-        );
+        // Not the default instance: default work is a misroute.
+        assert!(view.for_instance("").is_err());
+        assert!(view.for_instance("default").is_err());
         assert!(view.for_instance("missing").is_err());
     }
 
@@ -6443,8 +6457,8 @@ mod tests {
             }
         );
         assert!(gateway.resolve_instance("missing").is_err());
-        // A stamped view answers with its own resolution,
-        // whatever label it is asked about — mirroring the
+        // A stamped default view answers the empty/default
+        // labels with its own resolution — mirroring the
         // resolution `from_instance_clients` stamps on real views.
         let mut view = FakeObsGateway::new();
         view.resolved = Some(ResolvedInstance {

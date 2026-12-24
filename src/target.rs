@@ -38,7 +38,10 @@ impl Target {
                 Some(version) if is_leap_version(version) => Ok(Target::Leap {
                     version: version.to_string(),
                 }),
-                _ => Err(format!("unknown distribution target: {s:?}")),
+                _ => Err(format!(
+                    "unknown distribution target: {shown:?}",
+                    shown = crate::url::redact_label_for_error(s)
+                )),
             },
         }
     }

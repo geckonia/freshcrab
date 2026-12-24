@@ -48,7 +48,6 @@ pub(crate) mod checks;
 pub use crate::waits::{BuildWaitVerdict, WaitState};
 use crate::worker::{OcrSummary, OcrVerdict, OcrVerdictKind};
 use checks::{Check, Outcome};
-use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs_name::valid_obs_name;
 use percent_encoding::{AsciiSet, utf8_percent_encode};
@@ -4654,6 +4653,82 @@ pub struct LlmBackendOutage {
     pub packages: usize,
 }
 
+/// The cleanup failure backoff as one validated value: a
+/// cleared backoff has no retry deadline and a zero failure
+/// count, a failed sweep has a deadline and a positive
+/// count. The pair cannot diverge — snapshot, update and
+/// rollback all carry this value, never the two fields
+/// separately. The store file keeps the two wire fields;
+/// loading repairs an inconsistent pair through
+/// `from_persisted` instead of adopting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CleanupBackoff {
+    retry_after_unix: Option<u64>,
+    failure_count: u32,
+}
+
+impl CleanupBackoff {
+    /// No failure is backing off: a successful sweep (or a
+    /// fresh store) clears the deadline and the count
+    /// together.
+    pub const fn cleared() -> Self {
+        CleanupBackoff {
+            retry_after_unix: None,
+            failure_count: 0,
+        }
+    }
+
+    /// A failed sweep backing off until `retry_after_unix`:
+    /// the count is positive by construction.
+    pub fn failed(retry_after_unix: u64, failure_count: std::num::NonZeroU32) -> Self {
+        CleanupBackoff {
+            retry_after_unix: Some(retry_after_unix),
+            failure_count: failure_count.get(),
+        }
+    }
+
+    /// The backoff a persisted wire pair names. A consistent
+    /// pair reads as itself; an inconsistent pair (hand edit,
+    /// corruption) is repaired, never adopted: a deadline
+    /// with a zero count keeps its wait at the minimum
+    /// positive count, and a count with no deadline names no
+    /// wait to preserve, so it clears.
+    pub(crate) fn from_persisted(retry_after_unix: Option<u64>, failure_count: u32) -> Self {
+        match (retry_after_unix, failure_count) {
+            (Some(retry_after), 0) => {
+                CleanupBackoff::failed(retry_after, std::num::NonZeroU32::MIN)
+            }
+            (Some(retry_after), count) => CleanupBackoff::failed(
+                retry_after,
+                std::num::NonZeroU32::new(count).unwrap_or(std::num::NonZeroU32::MIN),
+            ),
+            (None, _) => CleanupBackoff::cleared(),
+        }
+    }
+
+    /// When a failed cleanup sweep may retry (unix
+    /// seconds), or None when no failure is backing off.
+    pub fn retry_after(self) -> Option<u64> {
+        self.retry_after_unix
+    }
+
+    /// Consecutive failed cleanup sweeps: the backoff
+    /// growth input, zero exactly when cleared.
+    pub fn failure_count(self) -> u32 {
+        self.failure_count
+    }
+
+    /// The backoff after one more failed sweep: the count
+    /// grows by one (saturating) and `retry_after` computes
+    /// the deadline for that new count, so the deadline and
+    /// the count it was computed from cannot diverge.
+    pub fn next_failure(self, retry_after: impl FnOnce(std::num::NonZeroU32) -> u64) -> Self {
+        let count = std::num::NonZeroU32::new(self.failure_count.saturating_add(1).max(1))
+            .unwrap_or(std::num::NonZeroU32::MIN);
+        CleanupBackoff::failed(retry_after(count), count)
+    }
+}
+
 /// The queue store schema version this build writes and the
 /// newest it reads. A store stamped with a newer version was
 /// written by a newer build and may carry state this build
@@ -4672,6 +4747,8 @@ const STORE_FIELDS: &[&str] = &[
     "reviews",
     "pool_stamps",
     "cleanup_last_run_unix",
+    "cleanup_retry_after_unix",
+    "cleanup_failure_count",
     "reviewer_discovery",
     "unknown_items",
     "submission_baseline",
@@ -4766,6 +4843,18 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     /// load with none (no sweep has run).
     #[serde(default)]
     cleanup_last_run_unix: Option<u64>,
+    /// When a failed cleanup sweep may retry (unix seconds,
+    /// see `Queue::cleanup_retry_after`): the failure backoff
+    /// the timer/threshold triggers read, persisted so a
+    /// restart does not re-run a failing full sweep on the
+    /// first cycle. Queue files without the field load with
+    /// none (no failure is backing off).
+    #[serde(default)]
+    cleanup_retry_after_unix: Option<u64>,
+    /// Consecutive failed cleanup sweeps, for the backoff
+    /// growth. Queue files without the field load with zero.
+    #[serde(default)]
+    cleanup_failure_count: u32,
     /// The latest reviewer-discovery run. Queue files
     /// without the field load with none (no run has recorded yet).
     #[serde(default)]
@@ -5059,6 +5148,10 @@ pub struct Queue {
     /// sweep has run since the store was created. Persisted with
     /// the store (see `QueueStoreFile`).
     cleanup_last_run_unix: Option<u64>,
+    /// The cleanup failure backoff as one validated value
+    /// (see `CleanupBackoff`). Persisted with the store as
+    /// the two wire fields (see `QueueStoreFile`).
+    cleanup_backoff: CleanupBackoff,
     /// The latest reviewer-discovery run, or None
     /// before the first run. Persisted with the store (see
     /// `QueueStoreFile`).
@@ -6226,25 +6319,19 @@ impl Queue {
         // opened without truncation.
         let lock_file = crate::atomic::open_lock_file(Path::new(&lock_path))
             .map_err(|e| QueueError(format!("cannot open queue lock file {lock_path}: {e}")))?;
-        let mut attempt = 0;
-        loop {
-            match lock_file.try_lock_exclusive() {
-                Ok(()) => break,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        && attempt < LOCK_RETRY_ATTEMPTS =>
-                {
-                    attempt += 1;
-                    on_would_block();
-                    sleep(LOCK_RETRY_DELAY);
-                }
-                Err(e) => {
-                    return Err(QueueError(format!(
-                        "cannot lock queue file {path} (another writer holds it?): {e}"
-                    )));
-                }
-            }
-        }
+        crate::atomic::try_lock_exclusive_with_retry(
+            &lock_file,
+            LOCK_RETRY_ATTEMPTS,
+            LOCK_RETRY_DELAY,
+            false,
+            on_would_block,
+            sleep,
+        )
+        .map_err(|e| {
+            QueueError(format!(
+                "cannot lock queue file {path} (another writer holds it?): {e}"
+            ))
+        })?;
         Ok(lock_file)
     }
 
@@ -6435,6 +6522,7 @@ impl Queue {
             reviews_shape: 0,
             pool_stamps: Vec::new(),
             cleanup_last_run_unix: None,
+            cleanup_backoff: CleanupBackoff::cleared(),
             reviewer_discovery: None,
             unknown_items: Vec::new(),
             submission_baseline: None,
@@ -6555,6 +6643,8 @@ impl Queue {
                 reviews: Vec::new(),
                 pool_stamps: Vec::new(),
                 cleanup_last_run_unix: None,
+                cleanup_retry_after_unix: None,
+                cleanup_failure_count: 0,
                 reviewer_discovery: None,
                 unknown_items: Vec::new(),
                 submission_baseline: None,
@@ -6645,6 +6735,10 @@ impl Queue {
         self.reviews = repair_review_records(compact_review_records(store.reviews));
         self.pool_stamps = store.pool_stamps;
         self.cleanup_last_run_unix = store.cleanup_last_run_unix;
+        self.cleanup_backoff = CleanupBackoff::from_persisted(
+            store.cleanup_retry_after_unix,
+            store.cleanup_failure_count,
+        );
         self.reviewer_discovery = store.reviewer_discovery;
         self.unknown_items = store.unknown_items;
         self.submission_baseline = store.submission_baseline;
@@ -8181,6 +8275,8 @@ impl Queue {
             reviews,
             pool_stamps: self.pool_stamps.clone(),
             cleanup_last_run_unix: self.cleanup_last_run_unix,
+            cleanup_retry_after_unix: self.cleanup_backoff.retry_after(),
+            cleanup_failure_count: self.cleanup_backoff.failure_count(),
             reviewer_discovery: self.reviewer_discovery.clone(),
             unknown_items: self.unknown_items.clone(),
             submission_baseline: self.submission_baseline.clone(),
@@ -16126,6 +16222,36 @@ impl Queue {
         self.cleanup_last_run_unix = now;
     }
 
+    /// When a failed cleanup sweep may retry (unix seconds),
+    /// or None when no failure is backing off. The
+    /// timer/threshold triggers read it; a restart reads it
+    /// back instead of re-running a failing sweep at once.
+    pub fn cleanup_retry_after(&self) -> Option<u64> {
+        self.cleanup_backoff.retry_after()
+    }
+
+    /// The cleanup failure backoff as one validated value:
+    /// snapshot and rollback carry this, never the deadline
+    /// and the count separately.
+    pub fn cleanup_backoff(&self) -> CleanupBackoff {
+        self.cleanup_backoff
+    }
+
+    /// Consecutive failed cleanup sweeps: the backoff growth
+    /// input, reset by a successful sweep.
+    pub fn cleanup_failure_count(&self) -> u32 {
+        self.cleanup_backoff.failure_count()
+    }
+
+    /// Record the cleanup failure backoff state: one
+    /// validated value, so a cleared deadline cannot keep a
+    /// count and a deadline cannot carry a zero count. The
+    /// store persists it on the next save (the shadow store
+    /// in dry-run).
+    pub fn set_cleanup_backoff(&mut self, backoff: CleanupBackoff) {
+        self.cleanup_backoff = backoff;
+    }
+
     /// When each hygiene entry first qualified and the reason it
     /// was notified with, keyed `pkg:<project>/<package>` or
     /// `repo:<project>/<repository>`. The enforcement grace period
@@ -20679,6 +20805,51 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_backoff_pair_cannot_diverge() {
+        // The validated value has no spelling for (None, 3)
+        // or (Some(deadline), 0): cleared resets both fields,
+        // failed carries a positive count, and the next
+        // failure grows the count the deadline is computed
+        // from.
+        assert_eq!(CleanupBackoff::cleared().retry_after(), None);
+        assert_eq!(CleanupBackoff::cleared().failure_count(), 0);
+        let first = CleanupBackoff::cleared().next_failure(|count| 1000 + u64::from(count.get()));
+        assert_eq!(first.retry_after(), Some(1001));
+        assert_eq!(first.failure_count(), 1);
+        let second = first.next_failure(|count| 1000 + u64::from(count.get()));
+        assert_eq!(second.retry_after(), Some(1002));
+        assert_eq!(second.failure_count(), 2);
+        // A persisted inconsistent pair is repaired on load,
+        // never adopted: a count with no deadline clears, a
+        // deadline with a zero count keeps its wait at the
+        // minimum positive count.
+        for (wire, retry_after, failure_count) in [
+            (
+                r#"{"cleanup_retry_after_unix":null,"cleanup_failure_count":3}"#,
+                None,
+                0,
+            ),
+            (
+                r#"{"cleanup_retry_after_unix":5000,"cleanup_failure_count":0}"#,
+                Some(5000),
+                1,
+            ),
+            (
+                r#"{"cleanup_retry_after_unix":5000,"cleanup_failure_count":3}"#,
+                Some(5000),
+                3,
+            ),
+        ] {
+            let path = tmp_path();
+            fs::write(&path, wire).unwrap();
+            let q = Queue::open(&path).unwrap();
+            assert_eq!(q.cleanup_retry_after(), retry_after, "{wire}");
+            assert_eq!(q.cleanup_failure_count(), failure_count, "{wire}");
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
     fn cleanup_last_run_roundtrips_through_the_store() {
         // A fresh store has no last run; a recorded one survives a
         // save and a reopen, so a daemon restart does not re-run a
@@ -20686,11 +20857,18 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert_eq!(q.cleanup_last_run(), None);
+        assert_eq!(q.cleanup_retry_after(), None);
         q.set_cleanup_last_run(Some(1_700_000_000));
+        q.set_cleanup_backoff(CleanupBackoff::failed(
+            1_700_003_600,
+            std::num::NonZeroU32::new(2).unwrap(),
+        ));
         q.save(&live()).unwrap();
         drop(q);
         let q2 = Queue::open(&path).unwrap();
         assert_eq!(q2.cleanup_last_run(), Some(1_700_000_000));
+        assert_eq!(q2.cleanup_retry_after(), Some(1_700_003_600));
+        assert_eq!(q2.cleanup_failure_count(), 2);
         let _ = fs::remove_file(&path);
         // A store file without the field (and a legacy bare array)
         // loads with none, never a default timestamp.

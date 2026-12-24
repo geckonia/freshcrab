@@ -1489,7 +1489,6 @@ impl Observer {
     }
 
     fn acquire_shadow_writer_lock(shadow: &Path) -> Result<std::fs::File, BudgetError> {
-        use fs2::FileExt as _;
         let mut lock_path = shadow.as_os_str().to_os_string();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
@@ -1499,22 +1498,21 @@ impl Observer {
                 lock_path.display()
             ))
         })?;
-        let mut attempt = 0;
-        loop {
-            match lock_file.try_lock_exclusive() {
-                Ok(()) => return Ok(lock_file),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < 50 => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => {
-                    return Err(BudgetError(format!(
-                        "cannot lock dry-run shadow budget ledger {} (another dry writer holds it?): {e}",
-                        shadow.display()
-                    )));
-                }
-            }
-        }
+        crate::atomic::try_lock_exclusive_with_retry(
+            &lock_file,
+            50,
+            std::time::Duration::from_millis(10),
+            false,
+            &mut || {},
+            &mut std::thread::sleep,
+        )
+        .map_err(|e| {
+            BudgetError(format!(
+                "cannot lock dry-run shadow budget ledger {} (another dry writer holds it?): {e}",
+                shadow.display()
+            ))
+        })?;
+        Ok(lock_file)
     }
 
     fn initialize_inner(

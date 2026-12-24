@@ -95,13 +95,6 @@ impl LiveGate {
         matches!(self, LiveGate::DryRun | LiveGate::Testing | LiveGate::Live)
     }
 
-    /// Work may act and spend: testing and live. The one
-    /// derivation callers previously spelled as
-    /// `live && !kill && !report_only` (sometimes omitting kill).
-    pub fn may_act(self) -> bool {
-        matches!(self, LiveGate::Testing | LiveGate::Live)
-    }
-
     /// A filing may reach the forge.
     pub fn may_file(self) -> bool {
         self == LiveGate::Live
@@ -114,6 +107,35 @@ impl LiveGate {
         matches!(self, LiveGate::KillSwitch | LiveGate::ReportOnly)
     }
 
+    /// The capability token for this gate, minted inside the
+    /// crate only: a public `LiveGate::Live.may_act()` would
+    /// let any caller forge a live token from a bare enum
+    /// variant, so external callers mint through
+    /// [`MayAct::resolve`] (config + dry-run + testing) and
+    /// tests through the test-support helper. The inputs
+    /// recorded here are the gate-consistent defaults (the
+    /// one input the gate names); production tokens come
+    /// from `MayAct::resolve`, which records the exact
+    /// inputs, so predicates that judge combinations the
+    /// gate precedence collapses (kill+dry, dry+report)
+    /// stay exact there.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn may_act(self) -> MayAct {
+        MayAct {
+            gate: self,
+            kill_switch: self == LiveGate::KillSwitch,
+            report_only: self == LiveGate::ReportOnly,
+        }
+    }
+
+    /// Effective Testing: the resolved gate is Testing, so
+    /// the raw testing flag survived kill/dry-run/report-only
+    /// precedence. Under dry-run (or a drain mode) testing
+    /// has no effect, whatever the flag says.
+    pub fn is_testing(self) -> bool {
+        self == LiveGate::Testing
+    }
+
     /// The testing hold applies to a filing judged by this gate:
     /// testing holds by design, drain modes hold because the
     /// operator pulled the brake mid-flight.
@@ -122,6 +144,97 @@ impl LiveGate {
             self,
             LiveGate::KillSwitch | LiveGate::ReportOnly | LiveGate::Testing
         )
+    }
+}
+
+/// The gate capability token threaded to the acting entry
+/// points (submitter, cleanup enforcement): it carries the
+/// resolved [`LiveGate`] plus the exact inputs it resolved
+/// from, and answers every act predicate from that one
+/// resolution, so callers cannot re-derive a live boolean
+/// from scattered `dry_run.live() && !report_only` formulas
+/// that drift (the testing-mode cleanup deletion was
+/// exactly that drift). The fields are private and the only
+/// public constructor resolves from config + dry-run +
+/// testing, so a token naming `Live` cannot be forged from
+/// a bare bool or a bare gate variant; it is
+/// unforgeable-ish, not a signature — in-process code that
+/// can resolve a gate can still resolve the wrong one,
+/// which is why entry points take the token instead of
+/// resolving again. The exact kill/report inputs ride
+/// along because the gate precedence collapses
+/// combinations the manual-check admission judges
+/// differently (kill+dry, dry+report).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MayAct {
+    gate: LiveGate,
+    kill_switch: bool,
+    report_only: bool,
+}
+
+impl MayAct {
+    /// Resolve the token from the operating-mode inputs: the
+    /// one predicate every acting entry point shares.
+    pub fn resolve(config: &Config, dry_run: &DryRun, testing: bool) -> Self {
+        MayAct {
+            gate: LiveGate::resolve(config, dry_run, testing),
+            kill_switch: config.kill_switch,
+            report_only: config.report_only,
+        }
+    }
+
+    /// The resolved gate this token carries.
+    pub fn gate(self) -> LiveGate {
+        self.gate
+    }
+
+    /// A filing may reach the forge without a per-entry hold
+    /// decision (see [`LiveGate::may_file`]). The submitter
+    /// still judges testing holds per entry: a graduated
+    /// package files in a testing run, so this predicate is
+    /// the unheld case, not the submitter's whole decision.
+    pub fn may_file(self) -> bool {
+        self.gate.may_file()
+    }
+
+    /// Cleanup enforcement (package deletes, repository
+    /// removals) may execute: live only. Testing, report-only,
+    /// dry-run and the kill switch all suppress deletions —
+    /// testing work is real but nothing irreversible lands.
+    pub fn may_enforce_cleanup(self) -> bool {
+        self.gate.may_file()
+    }
+
+    /// The drain modes: collect routes outcomes but withholds
+    /// filing (see [`LiveGate::drains`]).
+    pub fn drains(self) -> bool {
+        self.gate.drains()
+    }
+
+    /// A live run for dispatch/collect purposes: dry-run
+    /// off, kill switch off, report-only off. Testing counts
+    /// (work is real); filing and cleanup enforcement have
+    /// their own stricter predicates above.
+    pub fn live_run(self) -> bool {
+        matches!(self.gate, LiveGate::Testing | LiveGate::Live)
+    }
+
+    /// Effective Testing, from the one resolution: the
+    /// submitter filing loops judge their holds and the
+    /// WrongDevel preview by this, never by reconstructing
+    /// Testing from the raw flag and the dry-run state.
+    pub fn effective_testing(self) -> bool {
+        self.gate.is_testing()
+    }
+
+    /// The operator paused the daemon or put it in
+    /// report-only, judged on the exact inputs: the
+    /// manual-check admission refuses on either, including
+    /// dry+report (the gate collapses that to dry-run,
+    /// whose shadow queueing the admission never allowed
+    /// under report-only) and kill+dry.
+    pub fn paused_or_report_only(self) -> bool {
+        self.kill_switch || self.report_only
     }
 }
 
@@ -188,17 +301,54 @@ mod tests {
     }
 
     #[test]
+    fn may_act_token_answers_from_the_resolved_gate() {
+        let live = DryRun::new(false);
+        let dry = DryRun::new(true);
+        // Testing suppresses cleanup enforcement and unheld
+        // filing, but stays live for the budget gate.
+        let testing = MayAct::resolve(&config(false, false), &live, true);
+        assert_eq!(testing.gate(), LiveGate::Testing);
+        assert!(!testing.may_enforce_cleanup() && !testing.may_file());
+        assert!(testing.live_run() && !testing.drains());
+        assert!(testing.effective_testing());
+        // Effective Testing is the resolved gate, not the raw
+        // flag: dry-run, report-only and the kill switch each
+        // collapse it away.
+        assert!(!MayAct::resolve(&config(false, false), &dry, true).effective_testing());
+        assert!(!MayAct::resolve(&config(false, true), &live, true).effective_testing());
+        assert!(!MayAct::resolve(&config(true, false), &live, true).effective_testing());
+        assert!(!MayAct::resolve(&config(false, false), &live, false).effective_testing());
+        // Every brake, kill included, is not budget-live:
+        // an unlimited budget stays valid while paused.
+        assert!(!MayAct::resolve(&config(false, true), &live, false).live_run());
+        assert!(!MayAct::resolve(&config(false, false), &dry, false).live_run());
+        assert!(!MayAct::resolve(&config(true, false), &live, false).live_run());
+        assert!(MayAct::resolve(&config(true, false), &live, false).drains());
+        // Exact combinations the gate precedence collapses:
+        // kill+dry and kill+report are not budget-live, and
+        // dry+report still refuses manual-check admission.
+        assert!(!MayAct::resolve(&config(true, false), &dry, false).live_run());
+        assert!(!MayAct::resolve(&config(true, true), &live, false).live_run());
+        assert!(MayAct::resolve(&config(false, true), &dry, false).paused_or_report_only());
+        assert!(MayAct::resolve(&config(true, false), &dry, false).paused_or_report_only());
+        assert!(!MayAct::resolve(&config(false, false), &dry, false).paused_or_report_only());
+        assert!(!MayAct::resolve(&config(false, false), &live, true).paused_or_report_only());
+        let live_token = MayAct::resolve(&config(false, false), &live, false);
+        assert!(live_token.may_enforce_cleanup() && live_token.may_file());
+    }
+
+    #[test]
     fn gate_capabilities() {
         assert!(!LiveGate::KillSwitch.may_dispatch());
         assert!(!LiveGate::ReportOnly.may_dispatch());
         assert!(LiveGate::Testing.may_dispatch() && !LiveGate::Testing.may_file());
         assert!(LiveGate::Live.may_file() && !LiveGate::Live.holds_filing());
         assert!(LiveGate::KillSwitch.drains() && LiveGate::ReportOnly.drains());
-        // may_act: testing and live act/spend; every brake does not.
-        assert!(LiveGate::Testing.may_act() && LiveGate::Live.may_act());
-        assert!(!LiveGate::KillSwitch.may_act());
-        assert!(!LiveGate::DryRun.may_act());
-        assert!(!LiveGate::ReportOnly.may_act());
+        // may_act().live_run(): testing and live act/spend; brakes do not.
+        assert!(LiveGate::Testing.may_act().live_run() && LiveGate::Live.may_act().live_run());
+        assert!(!LiveGate::KillSwitch.may_act().live_run());
+        assert!(!LiveGate::DryRun.may_act().live_run());
+        assert!(!LiveGate::ReportOnly.may_act().live_run());
     }
 
     #[test]

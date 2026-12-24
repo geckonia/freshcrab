@@ -44,8 +44,8 @@ use crate::api::{
 };
 use crate::cleanup::{
     CleanupState, CleanupTrigger, ExecutionFailure, ExecutionReport, HygienePartition,
-    execute_cleanup, obsolete_notify_reason, obsolete_repository_key, partition_qualified,
-    plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason,
+    cleanup_retry_after, execute_cleanup, obsolete_notify_reason, obsolete_repository_key,
+    partition_qualified, plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason,
 };
 use crate::config::{Config, ForgeScope, SharedModeBoundary, load_config};
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
@@ -54,13 +54,14 @@ use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
 use crate::ident::identity_reference;
 use crate::live_executor::PodmanInspector;
+use crate::live_gate::MayAct;
 use crate::metrics::{
     Metrics, STAGE_CLEANUP, STAGE_CYCLE, STAGE_PIPELINE, STAGE_POLL, STAGE_RECLAIM, STAGE_SAVE,
 };
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::{reclaim_for_cycle, run_pipeline_once};
-use crate::queue::{HygieneFirstSeen, Queue, ReclaimSummary, now_unix};
+use crate::queue::{CleanupBackoff, HygieneFirstSeen, Queue, ReclaimSummary, now_unix};
 use crate::review_queue::{
     CheckEntry, Instance, ReviewEntry, ReviewQueue, ReviewQueueError, ReviewRecord,
     credential_ref_for, enumerate_instances,
@@ -2327,12 +2328,7 @@ fn rollback_hygiene_first_seen(queue: &mut Queue, recorded: &[(String, Option<Hy
 /// out the interval. Shared by the daemon cycle and the one-shot
 /// `freshcrab hygiene --enforce` starter, which has no cycle to
 /// end. Returns whether the queue is clean after this save.
-pub fn save_after_cleanup(
-    queue: &mut Queue,
-    dry_run: &DryRun,
-    newly_recorded: &[(String, Option<HygieneFirstSeen>)],
-    prev_last_run: Option<u64>,
-) -> bool {
+pub fn save_after_cleanup(queue: &mut Queue, dry_run: &DryRun, run: &CleanupRun) -> bool {
     match queue.save_and_flush(dry_run) {
         Ok(()) => true,
         Err(e) => {
@@ -2340,10 +2336,12 @@ pub fn save_after_cleanup(
             // cleanup just set never landed: roll them back, or a
             // later save would persist records for notifications
             // that were discarded with the pending events. The
-            // last-run time the run set goes back too: the run
-            // did not land, so the timer stays due.
-            rollback_hygiene_first_seen(queue, newly_recorded);
-            queue.set_cleanup_last_run(prev_last_run);
+            // last-run time and the failure backoff the run set
+            // go back too: the run did not land, so the timer
+            // stays due and no backoff arms on an unsaved failure.
+            rollback_hygiene_first_seen(queue, &run.newly_recorded);
+            queue.set_cleanup_last_run(run.prev_last_run);
+            queue.set_cleanup_backoff(run.prev_backoff);
             eprintln!("cannot save the queue ({e}): the next cycle retries the save");
             false
         }
@@ -2427,6 +2425,10 @@ fn hold_undelivered_due(
 pub struct CleanupRun {
     pub newly_recorded: Vec<(String, Option<HygieneFirstSeen>)>,
     pub prev_last_run: Option<u64>,
+    /// The failure backoff the run replaced, as one
+    /// validated value (the caller restores it when the save
+    /// fails, like `prev_last_run`).
+    pub prev_backoff: CleanupBackoff,
     /// The trigger that ran, or None when no trigger fired.
     pub trigger: Option<CleanupTrigger>,
     /// Whether the sweep ran. False when the run stopped before
@@ -2451,10 +2453,11 @@ pub struct CleanupRun {
 impl CleanupRun {
     /// A run that swept nothing: no trigger fired, or the run
     /// stopped before sweeping.
-    fn not_run(trigger: Option<CleanupTrigger>, prev_last_run: Option<u64>) -> Self {
+    fn not_run(queue: &Queue, trigger: Option<CleanupTrigger>) -> Self {
         CleanupRun {
             newly_recorded: Vec::new(),
-            prev_last_run,
+            prev_last_run: queue.cleanup_last_run(),
+            prev_backoff: queue.cleanup_backoff(),
             trigger,
             swept: false,
             auth_rejected: None,
@@ -2536,10 +2539,10 @@ impl EnforcementReport {
 /// Run the cleanup sweeps for one trigger: sweep, plan,
 /// partition by grace, notify the newly qualified entries, and
 /// enforce the due entries when live. The sweeps are report-only
-/// reads; enforcement is the only mutation, and it runs only when
-/// the run is live (`dry_run` live and `report_only` off — the
-/// caller computes `live`, see `cycle`). A newly qualified entry
-/// is notified once and its first-seen time recorded, starting
+/// reads; enforcement is the only mutation, and it runs only
+/// when the caller's [`MayAct`] token is live (testing,
+/// report-only, dry-run and the kill switch suppress it).
+/// A newly qualified entry is notified once and its first-seen time recorded, starting
 /// the grace period — and only when the notification was recorded:
 /// a disabled notifier records nothing, so with no notification
 /// channel configured nothing becomes due and nothing is enforced.
@@ -2568,8 +2571,7 @@ fn run_cleanup_triggered(
     obs: &SshObsClient,
     queue: &mut Queue,
     now: u64,
-    dry_run: &DryRun,
-    live: bool,
+    may_act: MayAct,
     trigger: CleanupTrigger,
     projects: &[String],
 ) -> CleanupRun {
@@ -2579,6 +2581,7 @@ fn run_cleanup_triggered(
     // with empty overrides would silently enforce in the config's
     // projects while the log line names the CLI's.
     let prev_last_run = queue.cleanup_last_run();
+    let prev_backoff = queue.cleanup_backoff();
     let mut auth_rejected: Option<String> = None;
     let mut newly_recorded = Vec::new();
     let mut swept = false;
@@ -2634,8 +2637,6 @@ fn run_cleanup_triggered(
             // the queue, so the snapshot taken for the partition
             // cannot span it.
             let first_seen = queue.hygiene_first_seen();
-            let dry = DryRun::new(true);
-            let enforcement_dry_run = if live { dry_run } else { &dry };
             // A dry-run note counts toward the hold only when
             // enforcement is dry itself: counting it on a live run
             // would let a dry-to-live config flip enforce on a
@@ -2645,11 +2646,11 @@ fn run_cleanup_triggered(
                 &mut partition,
                 first_seen,
                 queue.notifier(),
-                !enforcement_dry_run.live(),
+                !may_act.may_enforce_cleanup(),
             );
             let held =
                 due_before_hold - (partition.due_packages.len() + partition.due_repositories.len());
-            let execution = execute_cleanup(obs, &partition, enforcement_dry_run);
+            let execution = execute_cleanup(obs, &partition, may_act);
             for failure in &execution.failures {
                 if auth_rejected.is_none() {
                     auth_rejected = crate::error::auth_rejection_reason(&failure.error);
@@ -2712,17 +2713,30 @@ fn run_cleanup_triggered(
             // a failed save leaves the timer due and the discarded
             // notifications are retried at once.
             queue.set_cleanup_last_run(Some(now));
+            // A successful sweep clears the failure backoff.
+            queue.set_cleanup_backoff(CleanupBackoff::cleared());
         }
         Err(e) => {
             if e.kind() == geectl::error::ErrorKind::AuthFailed {
                 auth_rejected = Some(e.to_string());
             }
-            eprintln!("cleanup sweep failed ({e}): the next cycle retries");
+            // A failed sweep backs off instead of re-running
+            // the full scan inline every cycle: persist the
+            // retry-after (the cycle-end save carries it, and
+            // a failed save restores the previous backoff).
+            let backoff = prev_backoff.next_failure(|count| cleanup_retry_after(now, count.get()));
+            queue.set_cleanup_backoff(backoff);
+            eprintln!(
+                "cleanup sweep failed ({e}): backing off until {} (failure {})",
+                backoff.retry_after().unwrap_or_default(),
+                backoff.failure_count()
+            );
         }
     }
     CleanupRun {
         newly_recorded,
         prev_last_run,
+        prev_backoff,
         trigger: Some(trigger),
         swept,
         auth_rejected,
@@ -2731,6 +2745,27 @@ fn run_cleanup_triggered(
         due: outcome.1,
         execution: outcome.3,
     }
+}
+
+/// Record a cleanup failure that stopped the run before
+/// sweeping (project resolution failed): arm the exponential
+/// retry-after on the queue and return the run carrying the
+/// backoff it replaced, so the caller's save persists it —
+/// and a failed save restores the previous backoff through
+/// [`save_after_cleanup`]. Shared by the daemon trigger and
+/// the manual CLI starter, whose resolution failure must
+/// back off the automatic triggers the same way.
+pub fn record_cleanup_failure(queue: &mut Queue, now: u64, trigger: CleanupTrigger) -> CleanupRun {
+    // The run snapshots the backoff it replaces, so it is
+    // constructed before the new backoff lands: rollback
+    // captures the original state directly, with no patching
+    // back over an already-mutated snapshot.
+    let run = CleanupRun::not_run(queue, Some(trigger));
+    let backoff = run
+        .prev_backoff
+        .next_failure(|count| cleanup_retry_after(now, count.get()));
+    queue.set_cleanup_backoff(backoff);
+    run
 }
 
 /// Run the cleanup sweeps when a trigger fires: the timer
@@ -2745,12 +2780,11 @@ pub fn run_cleanup_if_due(
     queue: &mut Queue,
     queue_path: &str,
     now: u64,
-    dry_run: &DryRun,
-    live: bool,
+    may_act: MayAct,
 ) -> CleanupRun {
-    let prev_last_run = queue.cleanup_last_run();
     let state = CleanupState {
-        last_run_unix: prev_last_run,
+        last_run_unix: queue.cleanup_last_run(),
+        retry_after_unix: queue.cleanup_backoff().retry_after(),
         now_unix: now,
         // Entries and review records: the store holds both, and
         // the threshold guards the store's growth, not just the
@@ -2761,7 +2795,7 @@ pub fn run_cleanup_if_due(
     let timer_due = should_run(CleanupTrigger::Timer, config, &state);
     let threshold_due = should_run(CleanupTrigger::Threshold, config, &state);
     if !timer_due && !threshold_due {
-        return CleanupRun::not_run(None, prev_last_run);
+        return CleanupRun::not_run(queue, None);
     }
     let trigger = if timer_due {
         CleanupTrigger::Timer
@@ -2771,13 +2805,19 @@ pub fn run_cleanup_if_due(
     let projects = match resolve_hygiene_projects_for_obs(config, &[], obs) {
         Ok(projects) => projects,
         Err(e) => {
-            eprintln!("cleanup skipped: cannot resolve sweep projects: {e}");
-            let mut run = CleanupRun::not_run(Some(trigger), prev_last_run);
+            // Project resolution is part of the sweep cost:
+            // its failure backs off the same way, instead of
+            // re-resolving (an OBS lookup) every cycle.
+            let mut run = record_cleanup_failure(queue, now, trigger);
+            eprintln!(
+                "cleanup skipped: cannot resolve sweep projects: {e}; backing off until {}",
+                queue.cleanup_backoff().retry_after().unwrap_or_default()
+            );
             run.auth_rejected = crate::error::auth_rejection_reason(&e);
             return run;
         }
     };
-    run_cleanup_triggered(obs, queue, now, dry_run, live, trigger, &projects)
+    run_cleanup_triggered(obs, queue, now, may_act, trigger, &projects)
 }
 
 /// Run the cleanup sweeps on demand, for the `freshcrab hygiene
@@ -2791,19 +2831,10 @@ pub fn run_cleanup_manual(
     obs: &SshObsClient,
     queue: &mut Queue,
     now: u64,
-    dry_run: &DryRun,
-    live: bool,
+    may_act: MayAct,
     projects: &[String],
 ) -> CleanupRun {
-    run_cleanup_triggered(
-        obs,
-        queue,
-        now,
-        dry_run,
-        live,
-        CleanupTrigger::Manual,
-        projects,
-    )
+    run_cleanup_triggered(obs, queue, now, may_act, CleanupTrigger::Manual, projects)
 }
 /// Reload the queue from disk at a cycle start, when the previous
 /// cycle ended with a clean save and this run writes for real. The
@@ -2934,6 +2965,7 @@ fn finish_cycle(
 ) -> bool {
     if run.newly_recorded.is_empty()
         && queue.cleanup_last_run() == run.prev_last_run
+        && queue.cleanup_backoff() == run.prev_backoff
         && queue_clean
         && !mid_cycle_failed
         && !last_cycle_changed
@@ -2958,7 +2990,7 @@ fn finish_cycle(
             queue_clean
         }
     } else {
-        save_after_cleanup(queue, dry_run, &run.newly_recorded, run.prev_last_run)
+        save_after_cleanup(queue, dry_run, run)
     }
 }
 
@@ -3048,8 +3080,8 @@ fn cycle(
     // would report clean, and the next reload would discard
     // the unsaved holds.
     let mut queue_clean = queue_clean;
-    let gate = crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled());
-    let drains = dry_run.live() && gate.drains();
+    let drains = dry_run.live()
+        && crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).drains();
     let filing_alias = drains.then(crate::pipeline::filing_alias).flatten();
     if drains {
         let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_alias.as_deref());
@@ -3078,8 +3110,8 @@ fn cycle(
                 queue,
                 observer,
                 dry_run,
+                testing.enabled(),
                 metrics,
-                gate,
             )
             .unwrap_or_else(|e| {
                 eprintln!("kill switch drain failed: {e}");
@@ -3107,7 +3139,8 @@ fn cycle(
     // skips the cycle
     // (like a paused one), it never acts; a gate that cannot be
     // trusted stops the daemon, like exhaustion.
-    let live = gate.may_act();
+    let may_act = MayAct::resolve(config, dry_run, testing.enabled());
+    let live = may_act.live_run();
     // A failed config reload pauses the live stages, like the
     // kill switch: the last good config stays loaded for the
     // read-only surfaces, but acting on it live would defeat the
@@ -3187,8 +3220,8 @@ fn cycle(
             queue,
             observer,
             dry_run,
+            testing.enabled(),
             metrics,
-            gate,
         )
         .unwrap_or_else(|e| {
             eprintln!("cancellation collection failed: {e}");
@@ -3474,9 +3507,9 @@ fn cycle(
     }
     let mut cleanup_timer = metrics.timer(STAGE_CLEANUP);
     let run = if breaker.blocks(now_unix(), fingerprint).is_some() {
-        CleanupRun::not_run(None, queue.cleanup_last_run())
+        CleanupRun::not_run(queue, None)
     } else {
-        run_cleanup_if_due(obs, config, queue, queue_path, now, dry_run, live)
+        run_cleanup_if_due(obs, config, queue, queue_path, now, may_act)
     };
     // A cleanup that never started (no trigger fired) records
     // nothing: a near-zero observation would deflate the average
@@ -3623,16 +3656,20 @@ fn start_api_listener(
     spawn_api_server(state, &config.api_bind, config.api_port, config.clone()).map(Some)
 }
 
-/// Daemon-startup budget gate: an acting run (`may_act`)
-/// refuses an unlimited budget before anything mutates; every
-/// brake — kill switch included — keeps unlimited valid,
-/// because nothing acts under it.
-fn startup_budget_check(
+/// The daemon startup budget check: a live run (the MayAct
+/// token's `live_run` — kill switch, dry-run and report-only
+/// exempt, testing live) refuses an unlimited observer budget
+/// before the daemon acts, like the one-shot path and the
+/// per-cycle gate. Extracted from `run_daemon` so the
+/// kill-switch/Live split is testable without starting the
+/// daemon.
+fn daemon_startup_budget_check(
     config: &Config,
     dry_run: &DryRun,
+    testing: &Testing,
     observer: &Observer,
-) -> Result<(), crate::observer::BudgetError> {
-    let live = crate::live_gate::LiveGate::resolve(config, dry_run, false).may_act();
+) -> Result<(), BudgetError> {
+    let live = MayAct::resolve(config, dry_run, testing.enabled()).live_run();
     observer.require_finite_for_live(live)
 }
 
@@ -3725,7 +3762,7 @@ pub fn run_daemon(
             return ExitCode::from(1);
         }
     };
-    if let Err(e) = startup_budget_check(&config, dry_run, &observer) {
+    if let Err(e) = daemon_startup_budget_check(&config, dry_run, testing, &observer) {
         eprintln!("{e}");
         return ExitCode::from(1);
     }
@@ -3981,7 +4018,8 @@ pub fn run_daemon(
                 })
                 .filter(|_| {
                     !requested
-                        && crate::live_gate::LiveGate::resolve(&current, dry_run, false).may_act()
+                        && crate::live_gate::MayAct::resolve(&current, dry_run, testing.enabled())
+                            .live_run()
                         && !auth_breaker.is_tripped()
                         && queue.entries().iter().any(crate::obs_build::active)
                 })
@@ -4103,40 +4141,6 @@ mod tests {
             .local_addr()
             .unwrap()
             .port()
-    }
-
-    #[test]
-    fn startup_budget_check_exempts_kill_switch_from_finite_budget() {
-        // Kill switch at daemon startup: nothing acts, so an
-        // unlimited budget stays valid (the pre-may_act
-        // derivation omitted kill and refused). Live without a
-        // brake still refuses; report-only/dry stay exempt.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let queue_path = dir.path().join("queue.json");
-        let observer = Observer::initialize(
-            &ObserverSettings::default(),
-            queue_path.to_str().unwrap(),
-            &DryRun::new(false),
-        )
-        .unwrap();
-        assert!(observer.is_unlimited());
-        let killed = Config {
-            kill_switch: true,
-            report_only: false,
-            ..Config::default()
-        };
-        assert!(startup_budget_check(&killed, &DryRun::new(false), &observer).is_ok());
-        let live = Config {
-            report_only: false,
-            ..Config::default()
-        };
-        assert!(startup_budget_check(&live, &DryRun::new(false), &observer).is_err());
-        assert!(startup_budget_check(&live, &DryRun::new(true), &observer).is_ok());
-        let report_only = Config {
-            report_only: true,
-            ..Config::default()
-        };
-        assert!(startup_budget_check(&report_only, &DryRun::new(false), &observer).is_ok());
     }
 
     #[test]
@@ -4588,6 +4592,57 @@ mod tests {
                 (ForgeKind::Gitea, "gitea".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn daemon_startup_budget_check_rejects_only_live_unlimited() {
+        // The startup check covers the same unlimited budget
+        // under every mode: kill switch, report-only and
+        // dry-run are exempt; Live and Testing refuse.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let live_dry = DryRun::new(false);
+        let testing = Testing::new(false);
+        let unlimited = Config {
+            report_only: false,
+            ..Config::default()
+        };
+        assert!(unlimited.observer.token_cap.is_none());
+        assert!(unlimited.observer.money_cap_micros.is_none());
+        let observer = Observer::initialize(&unlimited.observer, queue_path, &live_dry).unwrap();
+        let killed = Config {
+            kill_switch: true,
+            ..unlimited.clone()
+        };
+        assert!(
+            daemon_startup_budget_check(&killed, &live_dry, &testing, &observer).is_ok(),
+            "kill switch exempt"
+        );
+        // Report-only and dry-run are exempt at the same
+        // startup boundary, with the same unlimited budget.
+        let reported = Config {
+            report_only: true,
+            ..unlimited.clone()
+        };
+        assert!(
+            daemon_startup_budget_check(&reported, &live_dry, &testing, &observer).is_ok(),
+            "report-only exempt"
+        );
+        assert!(
+            daemon_startup_budget_check(&unlimited, &DryRun::new(true), &testing, &observer)
+                .is_ok(),
+            "dry-run exempt"
+        );
+        let err =
+            daemon_startup_budget_check(&unlimited, &live_dry, &testing, &observer).unwrap_err();
+        assert!(err.to_string().contains("unlimited"), "{err}");
+        // Testing is a live run for the budget: it refuses
+        // the same unlimited budget at startup.
+        let err =
+            daemon_startup_budget_check(&unlimited, &live_dry, &Testing::new(true), &observer)
+                .unwrap_err();
+        assert!(err.to_string().contains("unlimited"), "{err}");
     }
 
     #[test]
@@ -11199,8 +11254,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            false,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
         );
         assert!(queue.hygiene_first_seen().is_empty());
     }
@@ -11221,8 +11275,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            false,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
         );
         let first_seen = queue.hygiene_first_seen();
         assert_eq!(first_seen.len(), 2);
@@ -11303,8 +11356,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            true,
+            crate::live_gate::LiveGate::Live.may_act(),
         );
         // Both landed, so their first-seen records are cleared: a
         // stale sweep read cannot re-attempt the deletes.
@@ -11333,8 +11385,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            false,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
         );
         assert_eq!(run.trigger, None);
         assert!(!run.swept);
@@ -11368,8 +11419,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            false,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
         );
         assert_eq!(run.trigger, Some(CleanupTrigger::Timer));
         assert!(!run.swept);
@@ -11398,7 +11448,13 @@ mod tests {
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
         let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
-        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
+        let run = run_cleanup_manual(
+            &obs,
+            &mut queue,
+            HYGIENE_NOW,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
+            &projects,
+        );
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert_eq!(run.newly_qualified, 2);
         assert_eq!(run.due, 0);
@@ -11428,7 +11484,13 @@ mod tests {
         let projects =
             resolve_hygiene_projects_for_obs(&config, &["home:alice".to_string()], &obs).unwrap();
         assert_eq!(projects, vec!["home:alice".to_string()]);
-        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
+        let run = run_cleanup_manual(
+            &obs,
+            &mut queue,
+            HYGIENE_NOW,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
+            &projects,
+        );
         assert!(run.swept);
         assert_eq!(run.newly_qualified, 2);
         assert_eq!(queue.hygiene_first_seen().len(), 2);
@@ -11438,7 +11500,8 @@ mod tests {
     fn manual_failed_sweep_reports_not_run() {
         // A sweep that fails (OBS 500) is not a successful empty
         // run: swept is false, the report says ran false, and
-        // nothing is recorded or timed — the next trigger retries.
+        // nothing is recorded or timed — the failure backs off
+        // instead of retrying the full sweep next cycle.
         // The failure is on the package listing, not the project
         // meta: the lookup reads the meta too, so a 500 there
         // would fail the resolution instead of the sweep.
@@ -11452,15 +11515,59 @@ mod tests {
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
         let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
-        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
+        let run = run_cleanup_manual(
+            &obs,
+            &mut queue,
+            HYGIENE_NOW,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
+            &projects,
+        );
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert!(!run.swept);
         assert_eq!(run.newly_qualified, 0);
         assert_eq!(run.due, 0);
         assert!(queue.hygiene_first_seen().is_empty());
         assert_eq!(queue.cleanup_last_run(), None);
+        assert_eq!(queue.cleanup_failure_count(), 1);
+        assert_eq!(
+            queue.cleanup_retry_after(),
+            Some(HYGIENE_NOW + crate::cleanup::CLEANUP_FAILURE_BACKOFF_BASE_SECS)
+        );
         let report = EnforcementReport::from_run(&run, true);
         assert!(!report.ran);
+        // The manual starter saves even when the sweep failed:
+        // the backoff the run recorded must reach disk, or the
+        // automatic triggers re-run the failing sweep every
+        // cycle. Reloaded from disk, the retry-after stands.
+        assert!(save_after_cleanup(&mut queue, &live(), &run));
+        let reloaded = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert_eq!(reloaded.cleanup_failure_count(), 1);
+        assert_eq!(
+            reloaded.cleanup_retry_after(),
+            Some(HYGIENE_NOW + crate::cleanup::CLEANUP_FAILURE_BACKOFF_BASE_SECS)
+        );
+    }
+
+    #[test]
+    fn record_cleanup_failure_backoff_persists_through_save() {
+        // A resolution failure before sweeping (the manual
+        // starter's shape) arms the same backoff, and the
+        // save persists it; a failed save would restore the
+        // previous backoff through the run's prev fields.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let run = record_cleanup_failure(&mut queue, HYGIENE_NOW, CleanupTrigger::Manual);
+        assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
+        assert!(!run.swept);
+        assert_eq!(run.prev_backoff, CleanupBackoff::cleared());
+        assert!(save_after_cleanup(&mut queue, &live(), &run));
+        let reloaded = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert_eq!(reloaded.cleanup_failure_count(), 1);
+        assert_eq!(
+            reloaded.cleanup_retry_after(),
+            Some(HYGIENE_NOW + crate::cleanup::CLEANUP_FAILURE_BACKOFF_BASE_SECS)
+        );
     }
 
     #[test]
@@ -11503,7 +11610,13 @@ mod tests {
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
         let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
-        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), true, &projects);
+        let run = run_cleanup_manual(
+            &obs,
+            &mut queue,
+            HYGIENE_NOW,
+            crate::live_gate::LiveGate::Live.may_act(),
+            &projects,
+        );
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert_eq!(run.due, 2);
         assert_eq!(
@@ -11555,7 +11668,13 @@ mod tests {
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
         let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
-        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), true, &projects);
+        let run = run_cleanup_manual(
+            &obs,
+            &mut queue,
+            HYGIENE_NOW,
+            crate::live_gate::LiveGate::Live.may_act(),
+            &projects,
+        );
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert!(run.swept);
         assert_eq!(run.held, 2);
@@ -11598,7 +11717,13 @@ mod tests {
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
         let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
-        let run = run_cleanup_manual(&obs, &mut queue, HYGIENE_NOW, &live(), false, &projects);
+        let run = run_cleanup_manual(
+            &obs,
+            &mut queue,
+            HYGIENE_NOW,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
+            &projects,
+        );
         assert_eq!(run.trigger, Some(CleanupTrigger::Manual));
         assert_eq!(run.due, 2);
         assert_eq!(run.execution.skipped_dry_run.len(), 2);
@@ -11705,8 +11830,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            true,
+            crate::live_gate::LiveGate::Live.may_act(),
         );
         assert_eq!(queue.hygiene_first_seen().len(), 2);
         // Enforcement was genuinely attempted (and failed): the
@@ -11752,8 +11876,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            false,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
         );
         assert_eq!(queue.hygiene_first_seen().len(), 2);
         assert!(http.deletes().is_empty());
@@ -11798,8 +11921,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            true,
+            crate::live_gate::LiveGate::Live.may_act(),
         );
         assert_eq!(queue.hygiene_first_seen().len(), 2);
         assert!(http.deletes().is_empty());
@@ -11846,8 +11968,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            false,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
         );
         // Listed (dry run), not held: first-seen kept, nothing
         // enforced, and nothing re-queued — a held entry would
@@ -11907,8 +12028,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            true,
+            crate::live_gate::LiveGate::Live.may_act(),
         );
         // The package delete was attempted; the repository removal
         // was not — its evidence changed and was never delivered.
@@ -11945,8 +12065,18 @@ mod tests {
         assert!(save_after_cleanup(
             &mut queue,
             &live(),
-            &[("pkg:home:alice/broken".to_string(), None)],
-            Some(1000)
+            &CleanupRun {
+                newly_recorded: vec![("pkg:home:alice/broken".to_string(), None)],
+                prev_last_run: Some(1000),
+                prev_backoff: CleanupBackoff::cleared(),
+                trigger: None,
+                swept: true,
+                auth_rejected: None,
+                held: 0,
+                newly_qualified: 0,
+                due: 0,
+                execution: ExecutionReport::default()
+            }
         ));
         assert!(!client.posted().is_empty());
         assert!(
@@ -11979,7 +12109,7 @@ mod tests {
             },
             &live(),
         );
-        let run = CleanupRun::not_run(None, None);
+        let run = CleanupRun::not_run(&queue, None);
         assert!(finish_cycle(&mut queue, &live(), &run, true, true, false));
         // The rescue save landed the mutation: the next cycle's
         // reload keeps it.
@@ -12011,7 +12141,7 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let run = CleanupRun::not_run(None, None);
+        let run = CleanupRun::not_run(&queue, None);
         assert!(!finish_cycle(&mut queue, &live(), &run, true, true, false));
         // The mutation is still in memory for the next cycle.
         assert_eq!(queue.decisions().len(), 1);
@@ -12038,7 +12168,7 @@ mod tests {
             },
             &live(),
         );
-        let run = CleanupRun::not_run(None, None);
+        let run = CleanupRun::not_run(&queue, None);
         assert!(finish_cycle(&mut queue, &live(), &run, true, false, false));
         // The flush persisted nothing: the reload drops the
         // unsaved in-memory mutation, as before.
@@ -12068,7 +12198,7 @@ mod tests {
             )]),
         );
         assert!(changed);
-        let run = CleanupRun::not_run(None, None);
+        let run = CleanupRun::not_run(&queue, None);
         assert!(finish_cycle(&mut queue, &live(), &run, true, false, true));
         // The save landed the record: the reload keeps it.
         queue.load().unwrap();
@@ -12144,8 +12274,18 @@ mod tests {
         assert!(!save_after_cleanup(
             &mut queue,
             &live(),
-            &[("pkg:home:alice/broken".to_string(), None)],
-            Some(1000),
+            &CleanupRun {
+                newly_recorded: vec![("pkg:home:alice/broken".to_string(), None)],
+                prev_last_run: Some(1000),
+                prev_backoff: CleanupBackoff::cleared(),
+                trigger: None,
+                swept: true,
+                auth_rejected: None,
+                held: 0,
+                newly_qualified: 0,
+                due: 0,
+                execution: ExecutionReport::default()
+            }
         ));
         // The pending event was discarded, not sent, and only the
         // recorded key was rolled back.
@@ -12214,8 +12354,18 @@ mod tests {
         assert!(!save_after_cleanup(
             &mut queue,
             &live(),
-            &[("pkg:home:alice/broken".to_string(), replaced)],
-            Some(1000),
+            &CleanupRun {
+                newly_recorded: vec![("pkg:home:alice/broken".to_string(), replaced)],
+                prev_last_run: Some(1000),
+                prev_backoff: CleanupBackoff::cleared(),
+                trigger: None,
+                swept: true,
+                auth_rejected: None,
+                held: 0,
+                newly_qualified: 0,
+                due: 0,
+                execution: ExecutionReport::default()
+            }
         ));
         // The pending event was discarded, not sent, and the
         // replaced record was restored.
@@ -12235,6 +12385,52 @@ mod tests {
         );
         // A failed save restores the last-run time the run
         // replaced, so the next cycle's timer is still due.
+        assert_eq!(queue.cleanup_last_run(), Some(1000));
+        let _ = std::fs::remove_dir(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn save_after_cleanup_restores_nonzero_backoff_on_failure() {
+        // A queue already carrying a failure backoff: the run
+        // changes both the retry deadline and the failure count,
+        // the save fails, and both previous values come back —
+        // not the default None/0 a fresh queue would restore.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue.set_cleanup_backoff(CleanupBackoff::failed(
+            5000,
+            std::num::NonZeroU32::new(3).unwrap(),
+        ));
+        queue.set_cleanup_last_run(Some(1000));
+        queue.save(&live()).unwrap();
+        // The run re-armed the backoff and advanced the timer.
+        queue.set_cleanup_backoff(CleanupBackoff::failed(
+            9999,
+            std::num::NonZeroU32::new(4).unwrap(),
+        ));
+        queue.set_cleanup_last_run(Some(HYGIENE_NOW));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!save_after_cleanup(
+            &mut queue,
+            &live(),
+            &CleanupRun {
+                newly_recorded: Vec::new(),
+                prev_last_run: Some(1000),
+                prev_backoff: CleanupBackoff::failed(5000, std::num::NonZeroU32::new(3).unwrap(),),
+                trigger: Some(CleanupTrigger::Timer),
+                swept: false,
+                auth_rejected: None,
+                held: 0,
+                newly_qualified: 0,
+                due: 0,
+                execution: ExecutionReport::default()
+            }
+        ));
+        assert_eq!(queue.cleanup_retry_after(), Some(5000));
+        assert_eq!(queue.cleanup_failure_count(), 3);
         assert_eq!(queue.cleanup_last_run(), Some(1000));
         let _ = std::fs::remove_dir(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.to_str().unwrap()));
@@ -12261,16 +12457,10 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            false,
+            crate::live_gate::LiveGate::ReportOnly.may_act(),
         );
         assert_eq!(run.prev_last_run, None);
-        assert!(save_after_cleanup(
-            &mut queue,
-            &live(),
-            &run.newly_recorded,
-            run.prev_last_run
-        ));
+        assert!(save_after_cleanup(&mut queue, &live(), &run));
         assert_eq!(queue.cleanup_last_run(), Some(HYGIENE_NOW));
         // The next cycle reloads the store from disk: the last-run
         // time and the first-seen records survive it.
@@ -12321,8 +12511,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            true,
+            crate::live_gate::LiveGate::Live.may_act(),
         );
         // Nothing was enforced: no delete, no meta write.
         assert!(http.deletes().is_empty());
@@ -12390,8 +12579,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            true,
+            crate::live_gate::LiveGate::Live.may_act(),
         );
         // The package landed; the repository was never attempted.
         assert_eq!(http.deletes(), vec![DELETE_URL.to_string()]);
@@ -12451,8 +12639,7 @@ mod tests {
             &mut queue,
             path.to_str().unwrap(),
             HYGIENE_NOW,
-            &live(),
-            true,
+            crate::live_gate::LiveGate::Live.may_act(),
         );
         // The delete was attempted and the package was already
         // gone; both entries landed, so no first-seen remains.

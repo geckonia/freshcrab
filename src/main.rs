@@ -2455,7 +2455,7 @@ fn main() -> ExitCode {
     // daemon: initialize it and refuse a live unlimited budget
     // before the pipeline acts, so a one-shot live run cannot
     // bypass the token budget the daemon enforces.
-    let mut observer = match one_shot_observer(&config, &queue_path, &dry_run) {
+    let mut observer = match one_shot_observer(&config, &queue_path, &dry_run, testing.enabled()) {
         Ok(observer) => observer,
         Err(e) => {
             eprintln!("{e}");
@@ -2530,17 +2530,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Build the geectl HTTP client for the OBS reads. Built lazily
-/// at the two use sites (the status view, the pipeline) instead of
-/// at startup: a construction failure must not break the paths that
-/// return before any OBS read — a human decision (`--review-decide`)
-/// or a paused pipeline (the kill switch prints the paused envelope).
-/// Status needs only this client; the pipeline builds it after the
-/// kill-switch check.
-/// Print the heartbeat report line: the target, which store
-/// the report landed in, the step, and the dry-run mode. The
-/// instance is the entry the report landed on; the review path
-/// carries none, so the field is omitted there.
 /// Whether a mid-run save failure still fails a one-shot run:
 /// the final save persisted the queue, including the mutation
 /// the file lacked, so the diagnostic is stale and the run
@@ -2551,19 +2540,21 @@ fn save_failure_fails_run(final_save_succeeded: bool, save_failed: bool) -> bool
 }
 
 /// The one-shot budget observer, initialized like the daemon's:
-/// the ledger beside the queue file, an acting run
-/// (`LiveGate::may_act`) refused on an unlimited budget before
-/// the pipeline acts (the pipeline ensures the live ledger,
-/// like the daemon cycle). Kill switch, dry-run and
-/// report-only keep unlimited valid, like the daemon gate.
+/// the ledger beside the queue file, a live run (kill switch
+/// off, not dry-run, not report-only) refused on an unlimited
+/// budget before the pipeline acts (the pipeline ensures the
+/// live ledger, like the daemon cycle). The kill switch,
+/// dry-run and report-only keep unlimited valid, like the
+/// daemon gate.
 fn one_shot_observer(
     config: &freshcrab::config::Config,
     queue_path: &str,
     dry_run: &freshcrab::dry_run::DryRun,
+    testing: bool,
 ) -> Result<Observer, String> {
     let observer = Observer::initialize(&config.observer, queue_path, dry_run)
         .map_err(|e| format!("cannot initialize the budget observer ({e})"))?;
-    let live = freshcrab::live_gate::LiveGate::resolve(config, dry_run, false).may_act();
+    let live = freshcrab::live_gate::MayAct::resolve(config, dry_run, testing).live_run();
     observer
         .require_finite_for_live(live)
         .map_err(|e| e.to_string())?;
@@ -2619,6 +2610,10 @@ fn guarded_save_retry_with_sleeper(
     Err(ExitCode::from(1))
 }
 
+/// Print the heartbeat report line: the target, which store
+/// the report landed in, the step, and the dry-run mode. The
+/// instance is the entry the report landed on; the review path
+/// carries none, so the field is omitted there.
 fn print_heartbeat_report(
     target: &str,
     store: &str,
@@ -2644,6 +2639,13 @@ fn print_heartbeat_report(
     println!("{report}");
 }
 
+/// Build the geectl HTTP client for the OBS reads. Built lazily
+/// at the two use sites (the status view, the pipeline) instead of
+/// at startup: a construction failure must not break the paths that
+/// return before any OBS read — a human decision (`--review-decide`)
+/// or a paused pipeline (the kill switch prints the paused envelope).
+/// Status needs only this client; the pipeline builds it after the
+/// kill-switch check.
 fn build_geectl_http() -> Result<geectl::http::UreqClient, geectl::error::GeectlError> {
     geectl::http::UreqClient::new(geectl::http::Timeout::default())
 }
@@ -3255,13 +3257,6 @@ fn report_resolution_error(e: &str) {
     eprintln!("{}", resolution_error_message(e));
 }
 
-/// The kill-switch paused hygiene report: labelled dry
-/// whenever the run may not act (`may_act` false — kill
-/// included), never as a live run that merely paused.
-fn hygiene_paused_report(live: bool) -> freshcrab::daemon::EnforcementReport {
-    freshcrab::daemon::EnforcementReport::paused(!live)
-}
-
 /// The `freshcrab hygiene --enforce` starter: run the daemon's
 /// cleanup body on demand over the resolved projects — sweep, plan,
 /// partition by grace, notify the newly qualified entries, and
@@ -3303,9 +3298,29 @@ fn run_hygiene_enforce_cli(
         }
     };
     dry_run.log_mode();
-    let live = freshcrab::live_gate::LiveGate::resolve(&config, &dry_run, false).may_act();
+    // Testing resolves the same way (env var > config; the
+    // --testing/--no-testing flags are refused for hygiene):
+    // FRESHCRAB_TESTING=true suppresses manual enforcement
+    // exactly like it suppresses the daemon's, and an invalid
+    // value fails before anything is swept.
+    let env_testing = std::env::var("FRESHCRAB_TESTING").ok();
+    let testing = match resolve_testing(None, env_testing, config.testing) {
+        Ok(testing) => testing,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let testing = testing.enabled();
+    // The token is the enforcement authority: report-only and
+    // testing both keep enforcement dry despite `--live`.
+    let may_act = freshcrab::live_gate::MayAct::resolve(&config, &dry_run, testing);
+    let live = may_act.may_enforce_cleanup();
     if dry_run.live() && config.report_only {
         eprintln!("report_only is on: enforcement stays dry despite --live");
+    }
+    if dry_run.live() && !config.report_only && testing {
+        eprintln!("testing is on: enforcement stays dry despite --live");
     }
     // The clock is read once, for both the kill-switch report and
     // the run. One clock helper for the whole daemon
@@ -3316,7 +3331,17 @@ fn run_hygiene_enforce_cli(
     let now_unix = freshcrab::queue::now_unix();
     if config.kill_switch {
         eprintln!("kill switch is on: hygiene enforcement paused, nothing swept.");
-        return print_enforcement_report(&hygiene_paused_report(live));
+        return print_enforcement_report(&freshcrab::daemon::EnforcementReport::paused(!live));
+    }
+    // Explicit --project values are CLI input: validate them
+    // before the queue opens, so an input error exits without
+    // arming the cleanup failure backoff the automatic
+    // timer/threshold triggers (which never read this argument)
+    // would otherwise wait out. Discovery failures below still
+    // back off.
+    if let Err(e) = freshcrab::hygiene::validate_explicit_hygiene_projects(&projects) {
+        report_resolution_error(&e);
+        return ExitCode::from(1);
     }
     // The OBS client carries the credentials the sweeps need (the
     // build results and the request search are authenticated reads);
@@ -3346,11 +3371,29 @@ fn run_hygiene_enforce_cli(
 
     // The resolution lists the authenticated user's maintained
     // projects through the client above, so the client is built
-    // before it.
+    // before it. The queue opens before resolution: a failed
+    // resolution records the failure backoff on it, and the
+    // save below persists that backoff for the automatic
+    // triggers, exactly like a failed sweep.
+    let mut queue = match Queue::open_for_mode(&queue_path, &dry_run) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
     let projects =
         match freshcrab::hygiene::resolve_hygiene_projects_for_obs(&config, &projects, &obs) {
             Ok(projects) => projects,
             Err(e) => {
+                let run = freshcrab::daemon::record_cleanup_failure(
+                    &mut queue,
+                    now_unix,
+                    freshcrab::cleanup::CleanupTrigger::Manual,
+                );
+                if !freshcrab::daemon::save_after_cleanup(&mut queue, &dry_run, &run) {
+                    eprintln!("cannot save the queue: cleanup failure backoff not persisted");
+                }
                 report_resolution_error(&e);
                 return ExitCode::from(1);
             }
@@ -3366,42 +3409,34 @@ fn run_hygiene_enforce_cli(
     // environment, like the one-shot path: without a channel the
     // run notifies nothing, records no first-seen, and enforces
     // nothing — the daemon path's fail-closed shape.
-    let mut queue = match Queue::open_for_mode(&queue_path, &dry_run) {
-        Ok(queue) => queue,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
     let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
     queue.set_notifier(notifier);
-    let run = freshcrab::daemon::run_cleanup_manual(
-        &obs, &mut queue, now_unix, &dry_run, live, &projects,
-    );
+    let run = freshcrab::daemon::run_cleanup_manual(&obs, &mut queue, now_unix, may_act, &projects);
     let report = freshcrab::daemon::EnforcementReport::from_run(&run, !live);
+    // The save runs whether or not the sweep did: a failed
+    // sweep recorded the failure backoff on the queue, and
+    // returning before the save would drop it, leaving the
+    // automatic triggers to re-run the failing sweep every
+    // cycle. On a failed save the first-seen records roll
+    // back, the timer stays due and the backoff restores
+    // (see `save_after_cleanup`). The report prints either
+    // way: a run that happened but did not persist still
+    // belongs in the operator's JSON.
+    let saved = freshcrab::daemon::save_after_cleanup(&mut queue, &dry_run, &run);
+    if !saved {
+        eprintln!("cannot save the queue: enforcement state not persisted");
+    }
     if !run.swept {
         // The sweep never ran (OBS outage, auth failure): the
         // report says ran false, and the exit is 1 — a failed
-        // sweep must not read as a successful empty run. Nothing
-        // was recorded, so there is no save to attempt.
+        // sweep must not read as a successful empty run.
         eprintln!("hygiene sweep failed: no enforcement ran");
         if print_enforcement_report(&report) != ExitCode::from(0) {
             return ExitCode::from(1);
         }
         return ExitCode::from(1);
     }
-    // The save persists the first-seen records and the last-run
-    // time; on a failed save the records roll back and the timer
-    // stays due (see `save_after_cleanup`). The report prints
-    // either way: a run that happened but did not persist still
-    // belongs in the operator's JSON.
-    if !freshcrab::daemon::save_after_cleanup(
-        &mut queue,
-        &dry_run,
-        &run.newly_recorded,
-        run.prev_last_run,
-    ) {
-        eprintln!("cannot save the queue: enforcement state not persisted");
+    if !saved {
         if print_enforcement_report(&report) != ExitCode::from(0) {
             return ExitCode::from(1);
         }
@@ -3659,48 +3694,29 @@ mod tests {
         };
         assert!(unlimited.observer.token_cap.is_none());
         assert!(unlimited.observer.money_cap_micros.is_none());
-        let err = one_shot_observer(&unlimited, queue_path, &live).unwrap_err();
+        let err = one_shot_observer(&unlimited, queue_path, &live, false).unwrap_err();
         assert!(err.contains("unlimited"), "{err}");
-        assert!(one_shot_observer(&unlimited, queue_path, &dry).is_ok());
-        let report_only = freshcrab::config::Config {
-            report_only: true,
-            ..freshcrab::config::Config::default()
-        };
-        assert!(one_shot_observer(&report_only, queue_path, &live).is_ok());
-        // Kill switch: nothing acts, unlimited stays valid.
+        assert!(one_shot_observer(&unlimited, queue_path, &dry, false).is_ok());
+        // A killed run is exempt even with live dry-run
+        // settings: the token records the kill switch, so an
+        // unlimited observer does not refuse startup.
         let killed = freshcrab::config::Config {
             kill_switch: true,
             report_only: false,
             ..freshcrab::config::Config::default()
         };
-        assert!(one_shot_observer(&killed, queue_path, &live).is_ok());
+        assert!(one_shot_observer(&killed, queue_path, &live, false).is_ok());
+        let report_only = freshcrab::config::Config {
+            report_only: true,
+            ..freshcrab::config::Config::default()
+        };
+        assert!(one_shot_observer(&report_only, queue_path, &live, false).is_ok());
         let mut finite = freshcrab::config::Config {
             report_only: false,
             ..freshcrab::config::Config::default()
         };
         finite.observer.token_cap = Some(1_000_000);
-        assert!(one_shot_observer(&finite, queue_path, &live).is_ok());
-    }
-
-    #[test]
-    fn hygiene_paused_report_labels_kill_switch_dry() {
-        // Kill + --live: the paused report must not label
-        // itself a live (dry_run=false) run; nothing acts
-        // under the kill switch.
-        let killed = freshcrab::config::Config {
-            kill_switch: true,
-            report_only: false,
-            ..freshcrab::config::Config::default()
-        };
-        let live = freshcrab::live_gate::LiveGate::resolve(
-            &killed,
-            &freshcrab::dry_run::DryRun::new(false),
-            false,
-        )
-        .may_act();
-        let report = hygiene_paused_report(live);
-        assert!(!report.ran);
-        assert!(report.dry_run, "kill-paused report labelled live");
+        assert!(one_shot_observer(&finite, queue_path, &live, false).is_ok());
     }
 
     #[test]
