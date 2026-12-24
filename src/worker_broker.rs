@@ -2868,7 +2868,7 @@ impl GeectlBrokerOps {
                     ssh_key: t.ssh_key.as_deref(),
                 });
                 let wc = geectl::working_copy::checkout(
-                    client,
+                    client.as_obs(),
                     branch,
                     package,
                     None,
@@ -2923,8 +2923,8 @@ impl GeectlBrokerOps {
                 verify_contained_dir(&self.workdir_host, &path)?;
                 verify_contained_dir(&self.workdir_host, &path.join(".git"))?;
                 verify_git_dir(&path)?;
-                let mut wc =
-                    geectl::working_copy::open_for(client, &path).map_err(|e| e.to_string())?;
+                let mut wc = geectl::working_copy::open_for(client.as_obs(), &path)
+                    .map_err(|e| e.to_string())?;
                 if wc.project != branch || wc.package != package {
                     return Err(format!(
                         "checkout record names {}/{} instead of the stamped {branch}/{package}; refusing to commit",
@@ -2992,7 +2992,7 @@ impl GeectlBrokerOps {
                 });
                 let report = geectl::working_copy::commit(
                     &mut wc,
-                    Some(client),
+                    Some(client.as_obs()),
                     instance_url,
                     execution.config,
                     message,
@@ -3067,9 +3067,9 @@ impl GeectlBrokerOps {
                     .build_log(branch, &log_package, repository, arch, &query)
                     .map_err(|e| note_obs_auth(auth_failed, e))?;
                 match log {
-                    Some(log) => Ok(serde_json::json!({
-                        "text": log.text,
-                        "truncated": log.truncated,
+                    Some((text, truncated)) => Ok(serde_json::json!({
+                        "text": text,
+                        "truncated": truncated,
                     })),
                     None => Err(format!(
                         "no build log for {branch}/{log_package} {repository}/{arch}"

@@ -141,8 +141,8 @@ fn with_validator_views_versions(
         )
 }
 
-fn obs_with_creds(http: &FakeHttpClient) -> SshObsClient<'_> {
-    freshcrab::test_support::test_obs_client_as(http, "scarabeus_iv")
+fn obs_with_creds(http: &FakeHttpClient) -> geectl::obs::ObsClient<'_> {
+    freshcrab::test_support::test_raw_obs_client_as(http, "scarabeus_iv")
 }
 
 #[test]

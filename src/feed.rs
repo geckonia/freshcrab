@@ -673,6 +673,9 @@ mod tests {
                 "status {status}: {err}"
             );
             assert!(!err.contains("bob"), "login leaked: {err}");
+            // The 401 notes a rejection the guard then refuses
+            // on; drain it so the 500 leg presents again.
+            let _ = crate::error::take_auth_rejection();
         }
     }
 

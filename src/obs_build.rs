@@ -852,9 +852,9 @@ pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(
 /// else proves nothing and answers `None`.
 fn expanded_md5(client: &SshObsClient, target: &Target, revision: &str) -> Option<String> {
     let rev = RevisionSpec::parse(revision).ok()?;
-    let listing =
-        guarded_geectl(|| client.list_files_expanded(&target.project, &target.package, Some(&rev)))
-            .ok()?;
+    let listing = client
+        .list_files_expanded(&target.project, &target.package, Some(&rev))
+        .ok()?;
     let settled = service_settled(&listing);
     let md5 = listing.srcmd5?;
     (listing.link_error.is_none()
@@ -897,8 +897,11 @@ fn inspect(
     if server(base) != target.server {
         return None;
     }
-    let head =
-        || guarded_geectl(|| client.list_files(&target.project, &target.package, None, false)).ok();
+    let head = || {
+        client
+            .list_files(&target.project, &target.package, None, false)
+            .ok()
+    };
     let source = head()?;
     if !source
         .srcmd5
