@@ -376,7 +376,8 @@ pub(crate) fn run_submitter_with_state(
         );
         return Ok(report);
     }
-    run_direct_filings(
+    let snapshot = gate;
+    let result = run_direct_filings(
         queue,
         gateway,
         config,
@@ -386,18 +387,43 @@ pub(crate) fn run_submitter_with_state(
         membership,
         broker_state,
         &mut report,
-    )?;
-    run_forward_evaluations(
-        queue,
-        gateway,
-        config,
-        filing_instance,
-        dry_run,
-        may_act,
-        membership,
-        broker_state,
-        &mut report,
-    )?;
+    )
+    .and_then(|()| {
+        run_forward_evaluations(
+            queue,
+            gateway,
+            config,
+            filing_instance,
+            dry_run,
+            may_act,
+            membership,
+            broker_state,
+            &mut report,
+        )
+    });
+    // Exit drain check, covering every leg exit: an auth
+    // error (or any early return) beside a safe flip
+    // landing during the run must not leave the
+    // remaining filings/forwards unheld — the per-filing
+    // boundary checks never see another filing, and a
+    // restart lifting the brake before the next cycle's
+    // drain could file the work unreviewed. The hold
+    // persists here; its store failure replaces the leg
+    // result, since a lost hold is the worse outcome.
+    if broker_state.is_some() {
+        let gate_now = effective_gate(may_act, broker_state);
+        if boundary_flip(snapshot, gate_now) == BoundaryFlip::DrainHold {
+            let (direct, forwards) =
+                drain_hold_and_save(queue, dry_run, filing_instance, &mut report)?;
+            if direct + forwards > 0 {
+                eprintln!(
+                    "submitter: mode flipped {} during the run: {direct} direct + {forwards} forward(s) drain-held at exit",
+                    gate_now.as_str()
+                );
+            }
+        }
+    }
+    result?;
     Ok(report)
 }
 
@@ -9550,6 +9576,61 @@ mod tests {
         let queue = Queue::open(&path).unwrap();
         let bar = queue.find("bar").expect("bar entry");
         assert!(bar.testing, "drain hold beside auth latch lost on reload");
+        assert!(bar.pending_filing.is_some(), "held filing stands");
+    }
+
+    #[test]
+    fn auth_error_beside_flip_drain_holds_at_exit() {
+        // A safe flip landing during an auth-failing filing:
+        // the run exits on the auth error and never reaches
+        // another boundary check, so the exit drain check
+        // holds and persists the remaining filing. Without
+        // it a restart lifting the brake could file the
+        // remaining work unreviewed.
+        let dry = live();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap().to_string();
+        let mut queue = Queue::open(&path).unwrap();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let bar = stamped_entry_for("bar");
+        let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+        queue
+            .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
+            .expect("record bar filing");
+        record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
+        queue.save(&dry).unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip_state = state.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            flip_state.tighten_gate(crate::live_gate::LiveGate::KillSwitch);
+        }));
+        let err = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect_err("auth stops the run");
+        assert!(err.to_string().contains("authentication"), "{err}");
+        let _ = crate::error::take_auth_rejection();
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        let bar = queue.find("bar").expect("bar entry");
+        assert!(bar.testing, "exit drain hold lost on reload");
         assert!(bar.pending_filing.is_some(), "held filing stands");
     }
 
