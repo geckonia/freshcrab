@@ -95,13 +95,14 @@
 //!   path, and not alphanumerics and `-._+~` with `::` the
 //!   only parenthesised separator and parentheses only as
 //!   one or two suffix groups, an empty group only as the
-//!   soname first group followed by a group, nothing after
+//!   soname first group before `(64bit)`, nothing after
 //!   the final group (`perl(Foo::Bar)`, `pkgconfig(foo)`,
 //!   `libfoo.so.1()(64bit)`,
 //!   `libfoo.so.1(GLIBC_2.2.5)(64bit)`) - is unparsable
 //!   text the same way, never a distinct capability
 //!   collapsing to the identity it lexically names
-//!   (`oth/er`, `oth()er`, `other()`, `usr/bin/foo`).
+//!   (`oth/er`, `oth()er`, `other()`, `oth()(er)`,
+//!   `usr/bin/foo`).
 //!
 //! Touch matrix, capability kinds against roles: every
 //! pair whose satisfaction, replacement or
@@ -257,12 +258,13 @@ impl Capability {
 /// parentheses only as one or two suffix groups - a name,
 /// `name(content)`, and the soname `name()(64bit)` /
 /// `name(SYMBOL)(64bit)` - an empty group only as the
-/// first of two groups, nothing between or after the
-/// groups, no nested parentheses, and `::` the only
+/// first of two groups whose second is `(64bit)`, nothing
+/// between or after the groups, no nested parentheses, and
+/// `::` the only
 /// parenthesised separator (`perl(Foo::Bar)`,
 /// `cmake(Foo::Bar)`). A name carrying any other character
 /// or parenthesis placement (`oth/er`, `oth;er`,
-/// `oth[er]`, `oth()er`, `other()`,
+/// `oth[er]`, `oth()er`, `other()`, `oth()(er)`,
 /// `libfoo.so.1()64bit`, a relative path `usr/bin/foo`, a
 /// single parenthesised colon) is not a distinct
 /// capability; it is malformed evidence collapsing to the
@@ -308,7 +310,9 @@ fn valid_capability_name(name: &str) -> bool {
     }
     match groups.as_slice() {
         [only] => valid_group(only),
-        [first, second] => (first.is_empty() || valid_group(first)) && valid_group(second),
+        [first, second] => {
+            (valid_group(first) || (first.is_empty() && *second == "64bit")) && valid_group(second)
+        }
         _ => false,
     }
 }
@@ -3055,7 +3059,8 @@ mod tests {
         // Parentheses are recorded only as one or two suffix
         // groups - a name, `name(content)`, and the soname
         // `name()(64bit)` / `name(SYMBOL)(64bit)`. An empty
-        // group not followed by another group, a second empty
+        // group anywhere but as the first of two groups whose
+        // second is the soname `(64bit)` marker, a second empty
         // group, a third group, or text between or after the
         // groups is not a distinct capability: it is malformed
         // evidence collapsing to the identity it lexically
@@ -3075,6 +3080,9 @@ mod tests {
             "foo(bar)(baz)(qux)",
             "foo(bar)()",
             "foo()()",
+            "oth()(er)",
+            "vi()(rt)",
+            "foo()(bar)",
         ] {
             assert!(Capability::parse(bad).is_none(), "{bad:?}");
         }
@@ -3097,7 +3105,7 @@ mod tests {
         // spelling of the provider name in the requirer's
         // conflicts hides co-installability. The well-formed
         // conflict is the Fail control.
-        for conflict in ["oth()er", "other()"] {
+        for conflict in ["oth()er", "other()", "oth()(er)"] {
             let mut user = pkg("user", "1.0-1");
             user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
             user.conflicts = vec![conflict.to_string()];
@@ -3118,7 +3126,7 @@ mod tests {
         assert!(matches!(result, CheckOutcome::Fail { .. }), "{result:?}");
         // Provides against conflicts, both directions of the
         // requirer/provider pair.
-        for provide in ["vi()rt", "virt()"] {
+        for provide in ["vi()rt", "virt()", "vi()(rt)"] {
             let mut user = pkg("user", "1.0-1");
             user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
             user.provides = vec![provide.to_string()];
@@ -3157,7 +3165,7 @@ mod tests {
         // Candidate capabilities are strict: a parenthesis
         // spelling in obsoletes reads Unknown, never a
         // distinct capability that obsoletes nothing.
-        for obsolete in ["oth()er", "other()"] {
+        for obsolete in ["oth()er", "other()", "oth()(er)"] {
             let mut cand = pkg("foo2", "2.0-1");
             cand.obsoletes = vec![obsolete.to_string()];
             let result = outcome(vec![cand], vec![pkg("foo", "1.0-1")]);
@@ -3170,7 +3178,7 @@ mod tests {
         // poisons nothing.
         let mut user = pkg("user", "1.0-1");
         user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
-        user.conflicts = vec!["zzz()yyy".to_string()];
+        user.conflicts = vec!["zzz()(yyy)".to_string()];
         let mut other = pkg("other", "1.0-1");
         other.provides = vec!["libfoo.so.1()(64bit)".to_string()];
         assert_eq!(
