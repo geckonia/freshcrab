@@ -1147,11 +1147,11 @@ fn collect_runs(
         dispatch_by_forge: std::collections::BTreeMap::new(),
         outcomes: Vec::new(),
     };
-    let router = CollectRouter::new(
-        config,
-        dry_run,
-        crate::live_gate::MayAct::resolve(config, dry_run, testing).gate(),
-    );
+    // The router judges by the binding gate, not the cycle
+    // snapshot: a Live -> Testing flip before collect holds
+    // the result instead of reserving an SR slot under the
+    // stale live gate.
+    let router = CollectRouter::new(config, dry_run, gate);
     if crate::live_gate::MayAct::resolve(config, dry_run, testing).live_run() {
         if observer.is_some()
             || (queue.retire_charge.is_none()
@@ -1349,7 +1349,7 @@ fn collect_runs(
                 worker,
                 config,
                 dry_run,
-                testing,
+                gate,
                 now,
                 max_run_secs,
             )? {
@@ -1441,7 +1441,7 @@ fn collect_runs(
                 if !stale && start == SpawnStart::Fresh {
                     continue;
                 }
-                if crate::live_gate::LiveGate::resolve(config, dry_run, testing).drains() {
+                if gate.drains() {
                     // Drain collect routes finished runs only:
                     // it never kills a still-running worker. The
                     // park is bounded like every other collect
@@ -1616,7 +1616,6 @@ fn collect_runs(
             &mut report,
             config,
             dry_run,
-            testing,
             gate,
             now,
             worker.metrics(),
@@ -1689,7 +1688,7 @@ fn escalate_revoked_finished_run(
     spawn: &SpawnRecord,
     config: &Config,
     dry_run: &DryRun,
-    testing: bool,
+    gate: crate::live_gate::LiveGate,
     now: u64,
     metrics: Option<&Metrics>,
 ) -> Result<bool, String> {
@@ -1761,8 +1760,7 @@ fn escalate_revoked_finished_run(
         report,
         config,
         dry_run,
-        testing,
-        crate::live_gate::LiveGate::resolve(config, dry_run, testing),
+        gate,
         now,
         metrics,
     )
@@ -1836,7 +1834,7 @@ fn collect_handover_entry(
     worker: &Worker<'_>,
     config: &Config,
     dry_run: &DryRun,
-    testing: bool,
+    gate: crate::live_gate::LiveGate,
     now: u64,
     max_run_secs: u64,
 ) -> Result<bool, String> {
@@ -2041,7 +2039,7 @@ fn collect_handover_entry(
                         spawn,
                         config,
                         dry_run,
-                        testing,
+                        gate,
                         now,
                         worker.metrics(),
                     );
@@ -2126,7 +2124,7 @@ fn collect_handover_entry(
                     spawn,
                     config,
                     dry_run,
-                    testing,
+                    gate,
                     now,
                     worker.metrics(),
                 );
@@ -2277,8 +2275,7 @@ fn collect_handover_entry(
                     report,
                     config,
                     dry_run,
-                    testing,
-                    crate::live_gate::LiveGate::resolve(config, dry_run, testing),
+                    gate,
                     now,
                     worker.metrics(),
                 );
@@ -2427,8 +2424,7 @@ fn collect_handover_entry(
         &mut *report,
         config,
         dry_run,
-        testing,
-        crate::live_gate::LiveGate::resolve(config, dry_run, testing),
+        gate,
         now,
         worker.metrics(),
     )
@@ -2734,7 +2730,6 @@ fn route_collected_outcome(
     report: &mut DispatchReport,
     config: &Config,
     dry_run: &DryRun,
-    testing: bool,
     gate: crate::live_gate::LiveGate,
     now: u64,
     metrics: Option<&Metrics>,
@@ -2797,7 +2792,7 @@ fn route_collected_outcome(
     // route normally. A held testing filing never consumes a
     // slot, so it is never cap-stopped (see dispatch).
     if matches!(outcome, WorkerOutcome::ReadyToFile { .. })
-        && !crate::live_gate::LiveGate::resolve(config, dry_run, testing).drains()
+        && !gate.drains()
         && queue.no_sr_slot_left(config.daily_sr_cap)
         && Queue::sr_bound(entry)
         && !entry.testing_hold_applies(
@@ -5201,8 +5196,13 @@ pub fn run_pipeline_once_with_state(
     // (`Testing::warn_if_dry_run`), so both stage previews
     // survive toggling it. One gate resolution judges both
     // stages.
-    let testing_gate =
-        crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()).is_testing();
+    // A Live -> Testing flip published mid-cycle binds the
+    // suppression too, like dispatch and the submitter: the
+    // snapshot alone would land accept/follow-up writes
+    // under the testing gate.
+    let testing_gate = crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled())
+        .is_testing()
+        || flipped_testing(config);
     let accept_suppressed_testing = testing_gate
         && matches!(
             review_stage_ready(stage_config.as_ref(), ReviewStage::Accept),
@@ -26265,7 +26265,10 @@ pub(crate) mod tests {
             &mut None,
             binding.config.as_ref(),
             &dry,
-            true,
+            // Production shape: the cycle snapshot is live, so
+            // testing is false; only the binding gate carries
+            // the flip.
+            false,
             &worker,
             &inspector,
             now_unix(),
@@ -31258,7 +31261,6 @@ pub(crate) mod tests {
                     &mut report,
                     &config,
                     &dry,
-                    false,
                     crate::live_gate::LiveGate::resolve(&config, &dry, false),
                     now_unix(),
                     Some(&metrics),
