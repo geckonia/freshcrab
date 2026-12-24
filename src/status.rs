@@ -2485,10 +2485,14 @@ fn render_redmine_source_section(config: &Config, api_key: &Option<String>) -> S
 /// executor/grader-reported legs, `proven` only when the daemon
 /// verified every leg);
 /// WAIT-NITS means a GO with nits (the filing waits for the fix
-/// loop); NO-GO means a recorded NO-GO (the submitter refuses
-/// it); STALE means a stamp exists but does not prove this
-/// filing's tree (moved tree, a missing build/review leg, no
-/// verdict recorded, or a verdict for another tree); "no stamp"
+/// loop); ATTESTED-GO means an attested GO bound to no stamp
+/// evidence (live filing escalates it); UNBOUND-GO means a
+/// daemon-proven GO whose evidence does not bind this entry's
+/// stamp (the filing drops to be rebuilt graded); NO-GO means
+/// a recorded NO-GO (the submitter refuses it); STALE means a
+/// stamp exists but does not prove this filing's tree (moved
+/// tree, a missing build/review leg, no verdict recorded, or
+/// a verdict for another tree); "no stamp"
 /// means the entry carries no gate stamp at all. The stored legs
 /// and the verdict classification are shared with the submitter
 /// (`QueueEntry::stored_stamp_proves_tree`,
@@ -6585,6 +6589,73 @@ mod tests {
             )),
             "view was: {view}"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_shows_attested_and_unbound_go_labels() {
+        // The two unbound-GO labels reach the display: an
+        // attested GO bound to no stamp evidence reads
+        // ATTESTED-GO and a daemon-proven GO whose evidence
+        // does not bind this entry's stamp reads UNBOUND-GO,
+        // even though the stored stamp legs prove the tree in
+        // both cases — neither files as GREEN, and neither is
+        // STALE: the stamp proves the tree, the verdict leg is
+        // what does not bind.
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut attested_entry = stamped_entry();
+        let attested_tree = attested_entry.gate_stamp.as_ref().unwrap().tree.clone();
+        attested_entry.ocr_verdict = Some(go_verdict(&attested_tree));
+        let attested_tree = add_held(&mut queue, attested_entry, submit_filing(attested_tree));
+        let mut unbound_entry = stamped_entry();
+        unbound_entry.package = "bar".to_string();
+        assert!(
+            unbound_entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                "bar",
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
+        let unbound_tree = unbound_entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let unbound_verdict = crate::test_support::daemon_go_for_tree(&unbound_tree);
+        assert!(unbound_verdict.is_daemon_proven());
+        unbound_entry.ocr_verdict = Some(unbound_verdict);
+        let mut unbound_filing = submit_filing(unbound_tree);
+        unbound_filing.source_packages = vec!["bar".to_string()];
+        unbound_filing.source_revs = [(
+            "bar".to_string(),
+            crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let unbound_tree = add_held(&mut queue, unbound_entry, unbound_filing);
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "foo submit devel:languages:python tree {} gate ATTESTED-GO",
+                &attested_tree[..12]
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "bar submit devel:languages:python tree {} gate UNBOUND-GO",
+                &unbound_tree[..12]
+            )),
+            "view was: {view}"
+        );
+        assert!(!view.contains("gate GREEN"), "view was: {view}");
+        assert!(!view.contains("gate STALE"), "view was: {view}");
         let _ = std::fs::remove_file(&path);
     }
 

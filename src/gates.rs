@@ -474,10 +474,14 @@ impl LegEvidence {
 /// run, parsed counts reconciled against the stamped
 /// listing's spec files and bounded above plausibly) with
 /// the rpmcrab tool/version identity, digested over the
-/// exact tree, pin identity and listing. A bare attested
-/// boolean, missing counters or tool identity, unreconciled
-/// or implausible counters, or dirty counters read
-/// Unknown/Fail — never an attested Pass on a claim alone,
+/// exact tree, pin identity and listing. Missing or
+/// unverifiable evidence — a bare attested boolean, missing
+/// counters or tool identity, no checks run, unreconciled
+/// or implausible counters — reads Unknown (NOT-PROVEN);
+/// reconciled counters carrying parse failures, errors or
+/// warnings read Fail (RED): the run happened and found
+/// problems, which is proven, not unproven. Never an
+/// attested Pass on a claim alone,
 /// and never a Pass on counters that describe no run over
 /// this tree. Provenance stays `attested`, and attested is
 /// not fabrication-proof: the daemon did not run rpmcrab
@@ -2438,8 +2442,10 @@ mod tests {
     fn spec_notices_bare_attestation_without_metrics_is_not_proven() {
         // The attested boolean alone never Passes this leg:
         // only bound, clean, reconciled rpmcrab counters with
-        // the tool identity do. Missing, fabricable or dirty
-        // evidence reads Unknown/Fail, never Pass.
+        // the tool identity do. Missing or unverifiable
+        // evidence reads Unknown (NOT-PROVEN); reconciled
+        // counters with warnings read Fail (RED). Never Pass
+        // on either.
         let (listing, _local) = clean_listing_and_snapshot();
         let identity = crate::queue::StampIdentity::default();
         let tree = "a".repeat(64);
