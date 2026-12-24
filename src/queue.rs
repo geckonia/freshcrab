@@ -2147,6 +2147,15 @@ pub struct SpawnRecord {
     /// dispatcher concurrency slot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) finished: bool,
+    /// A crash disposition collect already proved for this
+    /// run (nonzero exit, forced kill) whose routing is
+    /// still deferred — broker quiescence pending, say. The
+    /// container evidence is gone by the next collect (the
+    /// container reads Gone), so the disposition persists
+    /// on the spawn until routing clears it; a completion
+    /// file beside it never outranks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) crash_reason: Option<String>,
     /// The run id: the agent session id, shared by the brief file,
     /// the completion file, and the container name.
     pub run_id: String,
@@ -2202,6 +2211,7 @@ impl SpawnRecord {
             dispatch_charge: None,
             settlement_deferred: false,
             finished: false,
+            crash_reason: None,
             run_id: run_id.to_string(),
             backend: AgentBackend::Opencode,
             container_id: Some(container_id.to_string()),
@@ -2223,6 +2233,7 @@ impl SpawnRecord {
             dispatch_charge: None,
             settlement_deferred: false,
             finished: false,
+            crash_reason: None,
             run_id: run_id.to_string(),
             backend: AgentBackend::Muse,
             container_id: None,
@@ -2245,6 +2256,7 @@ impl SpawnRecord {
             dispatch_charge: None,
             settlement_deferred: false,
             finished: false,
+            crash_reason: None,
             run_id: run_id.to_string(),
             backend: AgentBackend::External,
             container_id: None,
@@ -2424,10 +2436,22 @@ impl SpawnRecord {
                 .push(derived_container_marker(&self.run_id));
         }
         self.mode = crate::live_gate::LiveGate::union(self.mode, other.mode);
-        // A finished half proves the worker finished; an
-        // unfinished half beside it is still unresolved, so
-        // the union is finished only when both halves are.
-        self.finished = self.finished && other.finished;
+        // A finished half proves the worker finished: the
+        // other half is a stale pre-finish copy of the same
+        // run, never evidence it still runs. Distinct orphan
+        // runs beside the spawn keep their own records and
+        // still count unresolved.
+        self.finished |= other.finished;
+        self.settlement_deferred |= other.settlement_deferred;
+        if self.crash_reason.is_none() {
+            self.crash_reason = other.crash_reason.clone();
+        }
+        if self.dispatch_charge.is_none() {
+            self.dispatch_charge = other.dispatch_charge.clone();
+        }
+        if self.build_target.is_none() {
+            self.build_target = other.build_target.clone();
+        }
     }
 }
 
@@ -4681,6 +4705,12 @@ fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     if let Some(spawn) = &dropped.spawn_record {
         match &kept.spawn_record {
             None => {
+                // The carried spawn brings its epoch when the
+                // kept copy never ran: generation comparisons
+                // and the settlement charge key read it.
+                if kept.run_generation == 0 {
+                    kept.run_generation = dropped.run_generation;
+                }
                 kept.spawn_record = Some(spawn.clone());
             }
             Some(existing) if existing.run_id != spawn.run_id => {
@@ -4757,12 +4787,50 @@ fn park_cancelling_orphan(kept: &mut QueueEntry, cancellation: &Cancellation) {
     }
 }
 
+/// Advance the generation past a parked orphan run so a
+/// later run never reuses it — but never past a standing
+/// spawn: the spawn's epoch is what cancellation
+/// collection, retry and the settlement charge key compare
+/// against, and moving it strands a later cancellation
+/// naming the standing spawn (it parks beside its own run
+/// and collection refuses the generation mismatch). The
+/// parked run stands by run id, which is never reused, so
+/// a later spawn reusing the parked generation still
+/// parks it by run mismatch, never matches it.
+fn advance_generation_past_parked(kept: &mut QueueEntry, generation: u64) {
+    if kept.spawn_record.is_none() {
+        kept.run_generation = kept.run_generation.max(generation);
+    }
+}
+
+/// Align the cancellation slot's generation with the entry
+/// generation every comparison reads: a slot naming the
+/// standing spawn carries the newer of the two epochs (the
+/// cancellation was created against that spawn), and a
+/// settled slot beside the spawn rebinds to the standing
+/// epoch so retry stays reachable once the spawn clears.
+/// Without the alignment a compaction that parked a newer
+/// orphan leaves the slot generation-mismatched and
+/// collection/retry refuse it forever.
+fn align_cancellation_generation(kept: &mut QueueEntry) {
+    let Some(cancellation) = &mut kept.cancellation else {
+        return;
+    };
+    if kept
+        .spawn_record
+        .as_ref()
+        .is_none_or(|spawn| spawn.run_id == cancellation.run_id)
+    {
+        kept.run_generation = kept.run_generation.max(cancellation.generation);
+    }
+    cancellation.generation = kept.run_generation;
+}
+
 /// A cancelling slot naming a run beside the standing
 /// spawn is uncollectable: `cancelling()` blocks the entry
 /// everywhere while collection requires the slot to name
 /// the spawn, so the run parks as an orphan the guard can
-/// resolve and the slot clears. The generation maxes past
-/// the parked run so a later run never reuses it.
+/// resolve and the slot clears.
 fn park_mismatched_cancelling_slot(kept: &mut QueueEntry) {
     let Some(cancellation) = kept.cancellation.clone() else {
         return;
@@ -4774,7 +4842,7 @@ fn park_mismatched_cancelling_slot(kept: &mut QueueEntry) {
             .is_some_and(|spawn| spawn.run_id != cancellation.run_id)
     {
         park_cancelling_orphan(kept, &cancellation);
-        kept.run_generation = kept.run_generation.max(cancellation.generation);
+        advance_generation_past_parked(kept, cancellation.generation);
         kept.cancellation = None;
     }
 }
@@ -4790,12 +4858,15 @@ fn park_mismatched_cancelling_slot(kept: &mut QueueEntry) {
 /// while a losing cancelling run stands as an orphan. A
 /// cancelling winner that does not match the standing
 /// spawn never takes the slot either — it parks as an
-/// orphan beside the loser, the slot keeps a settled
-/// record or stays empty, and the generation maxes past
-/// both runs.
+/// orphan beside the loser and the slot keeps a settled
+/// record or stays empty. A cancellation naming the
+/// standing spawn always takes the slot, whatever its
+/// generation: parking it beside its own spawn loses it.
+/// Parked orphans never move a standing spawn's epoch.
 fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancellation>) {
     let Some(dropped) = dropped else {
         park_mismatched_cancelling_slot(kept);
+        align_cancellation_generation(kept);
         return;
     };
     let Some(standing) = kept.cancellation.clone() else {
@@ -4803,8 +4874,10 @@ fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancella
             .spawn_record
             .as_ref()
             .map(|spawn| spawn.run_id.as_str());
-        if dropped.generation < kept.run_generation
-            || spawn_run.is_some_and(|run| run != dropped.run_id)
+        let matches_spawn = spawn_run == Some(dropped.run_id.as_str());
+        if !matches_spawn
+            && (dropped.generation < kept.run_generation
+                || spawn_run.is_some_and(|run| run != dropped.run_id))
         {
             // Superseded by the kept entry's newer run, or
             // naming a run beside the standing spawn: the
@@ -4812,11 +4885,11 @@ fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancella
             // collection with no path to reconcile it) and a
             // still-cancelling run parks as an orphan.
             park_cancelling_orphan(kept, &dropped);
-            kept.run_generation = kept.run_generation.max(dropped.generation);
+            advance_generation_past_parked(kept, dropped.generation);
             return;
         }
-        kept.run_generation = kept.run_generation.max(dropped.generation);
         kept.cancellation = Some(dropped);
+        align_cancellation_generation(kept);
         return;
     };
     if standing.run_id == dropped.run_id && standing.generation == dropped.generation {
@@ -4841,9 +4914,9 @@ fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancella
         if kill_progress_rank(loser.kill) > kill_progress_rank(winner.kill) {
             winner.kill = loser.kill;
         }
-        kept.run_generation = kept.run_generation.max(winner.generation);
         kept.cancellation = Some(winner);
         park_mismatched_cancelling_slot(kept);
+        align_cancellation_generation(kept);
         return;
     }
     // Distinct runs: the slot belongs to the run the standing
@@ -4872,22 +4945,19 @@ fn merge_compaction_cancellation(kept: &mut QueueEntry, dropped: Option<Cancella
         // orphan like the loser instead of taking a slot
         // collection can never reconcile. The slot keeps
         // whichever record is settled, or stays empty when
-        // both are still cancelling, and the generation
-        // maxes past both parked runs.
+        // both are still cancelling.
         park_cancelling_orphan(kept, &winner);
-        kept.run_generation = kept
-            .run_generation
-            .max(winner.generation)
-            .max(loser.generation);
+        advance_generation_past_parked(kept, winner.generation.max(loser.generation));
         kept.cancellation = if cancelling_phase(winner.phase) {
             (!cancelling_phase(loser.phase)).then_some(loser)
         } else {
             Some(winner)
         };
+        align_cancellation_generation(kept);
         return;
     }
-    kept.run_generation = kept.run_generation.max(winner.generation);
     kept.cancellation = Some(winner);
+    align_cancellation_generation(kept);
 }
 
 /// Merge every action intent the two duplicates carry —
@@ -5596,7 +5666,7 @@ pub struct Queue {
     /// `QueueStoreFile`): a restart starts with none reserved, and
     /// the submitter releases each reservation as it decides the
     /// filing — a run's reservations never outlive the run.
-    reserved_sr_slots: u32,
+    reserved_sr_slots: std::collections::HashMap<(String, String), u32>,
     // Maintained-only membership is proven by the current poll, never by a stored row.
     pub(crate) retry_scope: std::collections::HashSet<String>,
     /// The lock file, held open for the Queue's lifetime. It is never
@@ -6998,7 +7068,7 @@ impl Queue {
             check_instance: None,
             check_wake: None,
             outcomes: Default::default(),
-            reserved_sr_slots: 0,
+            reserved_sr_slots: Default::default(),
             retry_scope: Default::default(),
             lock_file,
             takeover_guard: None,
@@ -10816,7 +10886,7 @@ impl Queue {
                 max_evaluated: usize::MAX,
                 max_eligible: usize::MAX,
             },
-            |_| false,
+            |_| None,
             |entry| {
                 if eligible(entry) {
                     PendingScan::Eligible
@@ -10846,19 +10916,22 @@ impl Queue {
     /// caller rejects on classification alone never shut an
     /// eligible entry behind them out of the scan.
     ///
-    /// A `beside` entry is the caller's one reserved
-    /// candidate class (the dispatch guard residue): beside
+    /// A `beside` entry belongs to one of the caller's
+    /// reserved candidate classes (the dispatch guard
+    /// residue, split so a class that never progresses —
+    /// cancelling residue the guard only skips — cannot
+    /// consume the actionable class's evaluation): beside
     /// entries keep evaluating past every bound — evaluated,
-    /// urgent cap, and eligible — until one of them is
-    /// eligible, and that one rides beside the bounds instead
+    /// urgent cap, and eligible — until one of each class is
+    /// eligible, and those ride beside the bounds instead
     /// of spending them. A scope-rejected prefix therefore
-    /// cannot spend the evaluated bound and starve the
+    /// cannot spend the evaluated bound and starve a
     /// reserved candidate behind it, in any scan phase, and
     /// a scope-rejected or classification-skipped beside
-    /// entry does not spend the reservation for the next
-    /// beside entry. Non-beside entries past a bound are not
-    /// evaluated at all: the scan walks them in memory only
-    /// to reach the beside candidate.
+    /// entry does not spend its class reservation for the
+    /// next entry of that class. Non-beside entries past a
+    /// bound are not evaluated at all: the scan walks them
+    /// in memory only to reach the beside candidates.
     ///
     /// The returned prefix end advances only over the
     /// contiguous evaluated Routine prefix: a Routine entry
@@ -10877,7 +10950,7 @@ impl Queue {
         config: &crate::config::Config,
         now: u64,
         bounds: PendingScanBounds,
-        beside: impl Fn(&QueueEntry) -> bool,
+        beside: impl Fn(&QueueEntry) -> Option<usize>,
         eligible: impl Fn(&QueueEntry) -> PendingScan,
     ) -> PendingScanResult<'_> {
         let PendingScanBounds {
@@ -10922,11 +10995,12 @@ impl Queue {
         let mut urgent_tail: Vec<&QueueEntry> = Vec::new();
         let mut routine_eligible: Vec<PendingScanEntry> = Vec::new();
         let mut tail_eligible: Vec<PendingScanEntry> = Vec::new();
-        // The one eligible beside entry and its scan phase
-        // (0 urgent head, 1 Routine, 2 urgent tail), kept out
-        // of the phase buckets so it spends no cap.
-        let mut beside_eligible: Option<(usize, PendingScanEntry)> = None;
-        let mut beside_done = false;
+        // The eligible beside entries (one per class) and
+        // their scan phases (0 urgent head, 1 Routine, 2
+        // urgent tail), kept out of the phase buckets so
+        // they spend no cap.
+        let mut beside_eligible: Vec<(usize, PendingScanEntry)> = Vec::new();
+        let mut beside_done: std::collections::HashSet<usize> = Default::default();
         // One scan step: evaluate inside the bounds when
         // `normal`, else evaluate a beside entry beside the
         // bounds until one is eligible. Returns false only
@@ -10940,8 +11014,8 @@ impl Queue {
                         PendingScan::Eligible => {
                             evaluated += 1;
                             eligible_total += 1;
-                            if beside(entry) {
-                                beside_done = true;
+                            if let Some(class) = beside(entry) {
+                                beside_done.insert(class);
                             }
                             if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
@@ -10964,14 +11038,16 @@ impl Queue {
                         }
                     }
                     true
-                } else if !beside_done && beside(entry) {
+                } else if beside(entry).is_some_and(|class| !beside_done.contains(&class)) {
                     match eligible(entry) {
                         PendingScan::Eligible => {
-                            beside_done = true;
+                            if let Some(class) = beside(entry) {
+                                beside_done.insert(class);
+                            }
                             if $phase == 1 && !routine_gap {
                                 last_routine = Some(entry.package.clone());
                             }
-                            beside_eligible = Some((
+                            beside_eligible.push((
                                 $phase,
                                 PendingScanEntry {
                                     entry,
@@ -11021,16 +11097,19 @@ impl Queue {
             scan!(2, entry, normal, tail_eligible);
         }
         let mut result = urgent_head;
-        if let Some((0, scanned)) = beside_eligible {
-            result.push(scanned);
-        }
-        result.extend(routine_eligible);
-        if let Some((1, scanned)) = beside_eligible {
-            result.push(scanned);
-        }
-        result.extend(tail_eligible);
-        if let Some((2, scanned)) = beside_eligible {
-            result.push(scanned);
+        for phase in 0..=2 {
+            if phase == 1 {
+                result.extend(std::mem::take(&mut routine_eligible));
+            }
+            if phase == 2 {
+                result.extend(std::mem::take(&mut tail_eligible));
+            }
+            result.extend(
+                beside_eligible
+                    .iter()
+                    .filter(|(beside_phase, _)| *beside_phase == phase)
+                    .map(|(_, scanned)| *scanned),
+            );
         }
         PendingScanResult {
             batch: result,
@@ -12104,6 +12183,40 @@ impl Queue {
     /// running worker keeps its cache, and the cleanup defers
     /// to the reclaim sweep (see `sweep_pending_target_cleanups`)
     /// instead of racing the live build.
+    /// Persist a crash disposition collect proved for the
+    /// standing spawn run, so a deferred routing (broker
+    /// quiescence) cannot lose it when the container later
+    /// reads Gone beside a completion file. Returns whether
+    /// the record changed.
+    pub(crate) fn record_spawn_crash_reason(
+        &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        reason: &str,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.package == package && entry.instance == instance)
+        else {
+            return false;
+        };
+        let Some(spawn) = entry
+            .spawn_record
+            .as_mut()
+            .filter(|spawn| spawn.run_id == run_id)
+        else {
+            return false;
+        };
+        if spawn.crash_reason.as_deref() == Some(reason) {
+            return false;
+        }
+        spawn.crash_reason = Some(reason.to_string());
+        entry.updated_at = now_iso();
+        true
+    }
+
     pub fn clear_spawn_for(
         &mut self,
         package: &str,
@@ -13182,6 +13295,19 @@ impl Queue {
         // shadow preview, a namespace mismatch holds nothing.
         if !self.state_allowed(dry_run, "drain-hold pending filings") {
             return (0, 0);
+        }
+        // A held filing spends none of the daily cap: its
+        // reserved slot releases with the hold, like every
+        // other hold path. Per-entry reservations make the
+        // release idempotent for already-held filings.
+        let held_filings: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.pending_filing.is_some())
+            .map(|entry| (entry.package.clone(), entry.instance.clone()))
+            .collect();
+        for (package, instance) in held_filings {
+            self.release_sr_slot_for(&package, &instance);
         }
         let mut direct = 0;
         for entry in &mut self.entries {
@@ -17059,7 +17185,7 @@ impl Queue {
     pub fn no_sr_slot_left(&self, cap: Option<u32>) -> bool {
         cap_reached(
             cap.map(|cap| cap as usize),
-            self.srs_filed_today() + self.reserved_sr_slots as usize,
+            self.srs_filed_today() + self.reserved_sr_slots(),
         )
     }
 
@@ -17067,7 +17193,7 @@ impl Queue {
     /// reads the same exhausted rule as the gates, so the snapshot
     /// carries the count the gates see.
     pub(crate) fn reserved_sr_slots(&self) -> usize {
-        self.reserved_sr_slots as usize
+        self.reserved_sr_slots.values().map(|n| *n as usize).sum()
     }
 
     /// Reserve one daily-SR-cap slot for this entry's filing: a
@@ -17085,24 +17211,35 @@ impl Queue {
         if self.no_sr_slot_left(Some(cap)) {
             return false;
         }
-        self.reserved_sr_slots += 1;
+        *self
+            .reserved_sr_slots
+            .entry((entry.package.clone(), entry.instance.clone()))
+            .or_default() += 1;
         true
     }
 
-    /// Free one reserved slot (saturating): the submitter returns
+    /// Free this entry's reserved slot: the submitter returns
     /// the reservation before it decides a filing, so a filing
     /// that already holds a slot never counts against itself — and
     /// a stale or duplicate filing never spends the dispatcher's
-    /// cap. A non-SR-bound entry frees nothing: it never reserved.
-    /// A release for a filing the dispatcher never reserved (a
-    /// stale pending from an earlier run) can free another
-    /// entry's slot; the filed count still bounds the cap, so the
-    /// gate only ever gets less conservative, never over-cap.
+    /// cap. Reservations are per entry, so a release for a
+    /// filing the dispatcher never reserved (a stale pending
+    /// from an earlier run, a second release at an exit hold)
+    /// frees nothing and can never free another entry's slot.
     pub fn release_sr_slot(&mut self, entry: &QueueEntry) {
-        if !Self::sr_bound(entry) {
-            return;
+        self.release_sr_slot_for(&entry.package, &entry.instance);
+    }
+
+    /// Release one entry's reservation by identity, for hold
+    /// sites that name the entry without holding it.
+    pub(crate) fn release_sr_slot_for(&mut self, package: &str, instance: &str) {
+        let key = (package.to_string(), instance.to_string());
+        if let Some(count) = self.reserved_sr_slots.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.reserved_sr_slots.remove(&key);
+            }
         }
-        self.reserved_sr_slots = self.reserved_sr_slots.saturating_sub(1);
     }
 
     /// Drop every daily-SR-cap reservation: a dispatch run starts
@@ -17112,7 +17249,7 @@ impl Queue {
     /// cap until restart — a run's reservations never outlive the
     /// run.
     pub fn reset_sr_reservations(&mut self) {
-        self.reserved_sr_slots = 0;
+        self.reserved_sr_slots.clear();
     }
 
     /// SR slots still free this run: the cap minus what was filed
@@ -17120,7 +17257,7 @@ impl Queue {
     /// `None` is an unlimited cap: no slots are counted.
     pub fn sr_slots_remaining(&self, cap: Option<u32>) -> Option<u32> {
         cap.map(|cap| {
-            cap.saturating_sub((self.srs_filed_today() + self.reserved_sr_slots as usize) as u32)
+            cap.saturating_sub((self.srs_filed_today() + self.reserved_sr_slots()) as u32)
         })
     }
 
@@ -20255,8 +20392,8 @@ mod tests {
             "compaction upgraded the mode stamp"
         );
         assert!(
-            !kept.spawn_record.as_ref().unwrap().finished,
-            "one finished half does not finish the union"
+            kept.spawn_record.as_ref().unwrap().finished,
+            "a stale pre-finish copy erased the recorded finish"
         );
         assert!(kept.testing, "testing mark dropped in compaction");
         assert!(!kept.testing_graduated, "graduation needs both halves");
@@ -20504,7 +20641,10 @@ mod tests {
                 kept.dispatch_intents()
             );
         }
-        assert_eq!(kept.run_generation, 7, "generation not maxed past both");
+        assert_eq!(
+            kept.run_generation, 5,
+            "parked orphans moved the standing spawn epoch"
+        );
         // Settled standing, cancelling dropped, neither
         // matching the standing spawn: the cancelling run
         // parks as an orphan and the settled record keeps
@@ -20531,8 +20671,8 @@ mod tests {
             kept.dispatch_intents()
         );
         assert_eq!(
-            kept.run_generation, 7,
-            "generation not maxed past the parked run"
+            kept.run_generation, 5,
+            "parked orphan moved the standing spawn epoch"
         );
         // Cancelling standing, settled dropped, neither
         // matching the standing spawn: the cancelling winner
@@ -20559,9 +20699,102 @@ mod tests {
             kept.dispatch_intents()
         );
         assert_eq!(
-            kept.run_generation, 7,
-            "generation not maxed past the parked run"
+            kept.run_generation, 5,
+            "parked orphan moved the standing spawn epoch"
         );
+        // Generation-5 spawn, parked generation-7 orphan, then
+        // a generation-5 cancellation for the standing spawn:
+        // parking must not move the spawn epoch, and the
+        // cancellation takes the slot collectable.
+        let mut kept = entry();
+        kept.spawn_record = Some(spawn("run-c"));
+        kept.run_generation = 5;
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-b", 7, CancelPhase::Requested, 2000));
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.run_generation, 5);
+        assert!(kept.cancellation.is_none());
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-c", 5, CancelPhase::Requested, 3000));
+        carry_lock_intent(&mut kept, &dropped);
+        let slot = kept
+            .cancellation
+            .as_ref()
+            .expect("spawn cancellation preserved");
+        assert_eq!((slot.run_id.as_str(), slot.generation), ("run-c", 5));
+        assert!(kept.cancelling());
+        kept.status = "in_progress".to_string();
+        assert!(
+            kept.needs_cancel_collection(),
+            "cancellation not collectable"
+        );
+        // The same cancellation arriving after an older build
+        // already raised the generation past the spawn: the
+        // slot rebinds to the standing generation instead of
+        // parking beside its own spawn.
+        let mut kept = entry();
+        kept.spawn_record = Some(spawn("run-c"));
+        kept.run_generation = 7;
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-c", 5, CancelPhase::Requested, 3000));
+        carry_lock_intent(&mut kept, &dropped);
+        let slot = kept
+            .cancellation
+            .as_ref()
+            .expect("spawn cancellation preserved");
+        assert_eq!(slot.generation, 7);
+        kept.status = "in_progress".to_string();
+        assert!(kept.needs_cancel_collection());
+        // No standing spawn or slot: the generation still
+        // maxes past a parked orphan so a later run never
+        // reuses it.
+        let mut kept = entry();
+        kept.run_generation = 5;
+        let mut dropped = entry();
+        dropped.cancellation = Some(cancel("run-b", 7, CancelPhase::Requested, 2000));
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.run_generation, 7);
+    }
+
+    #[test]
+    fn compaction_finished_union_preserves_completion_and_orphans() {
+        // Two copies of one run, one finished: compaction in
+        // either order keeps the proven finish, and a distinct
+        // orphan beside it still counts as unresolved.
+        let entry = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        for finished_kept in [true, false] {
+            let mut kept = entry();
+            let mut spawn = SpawnRecord::new("run-a", "cid-a", "renamed-a", "/srv/work/run-a");
+            spawn.finished = finished_kept;
+            kept.spawn_record = Some(spawn);
+            kept.add_dispatch_intent(DispatchIntent::new("run-orphan", "1000"));
+            let mut dropped = entry();
+            let mut spawn = SpawnRecord::new("run-a", "cid-a", "renamed-a", "/srv/work/run-a");
+            spawn.finished = !finished_kept;
+            spawn.settlement_deferred = !finished_kept;
+            dropped.spawn_record = Some(spawn);
+            carry_lock_intent(&mut kept, &dropped);
+            let spawn = kept.spawn_record.as_ref().unwrap();
+            assert!(spawn.finished, "finished_kept={finished_kept}");
+            assert_eq!(
+                spawn.settlement_deferred, !finished_kept,
+                "deferred park lost"
+            );
+            assert_eq!(
+                kept.distinct_orphan_intents().len(),
+                1,
+                "independent orphan evidence lost (finished_kept={finished_kept})"
+            );
+        }
     }
 
     #[test]
@@ -32806,6 +33039,7 @@ third"
                 dispatch_charge: None,
                 settlement_deferred: false,
                 finished: false,
+                crash_reason: None,
                 run_id: "run-1".to_string(),
                 backend: AgentBackend::Muse,
                 container_id: None,
@@ -41396,7 +41630,7 @@ third"
                 max_evaluated: 2,
                 max_eligible: 2,
             },
-            |_| false,
+            |_| None,
             |entry| {
                 calls.set(calls.get() + 1);
                 if entry.package == "eee" {
@@ -41420,7 +41654,7 @@ third"
                 max_evaluated: 2,
                 max_eligible: 2,
             },
-            |_| false,
+            |_| None,
             |entry| {
                 if entry.package == "eee" {
                     PendingScan::Eligible
@@ -41439,7 +41673,7 @@ third"
                 max_evaluated: 2,
                 max_eligible: 2,
             },
-            |_| false,
+            |_| None,
             |entry| {
                 if entry.package == "eee" {
                     PendingScan::Eligible
@@ -41468,7 +41702,7 @@ third"
                 max_evaluated: 1,
                 max_eligible: 1,
             },
-            |_| false,
+            |_| None,
             |entry| {
                 if entry.package == "eee" {
                     PendingScan::Eligible
@@ -41523,7 +41757,7 @@ third"
                 max_evaluated: 2,
                 max_eligible: 2,
             },
-            |entry| entry.package == "held",
+            |entry| (entry.package == "held").then_some(0),
             |entry| {
                 calls.borrow_mut().push(entry.package.clone());
                 if entry.package == "held" || entry.package == "r2" {
@@ -41565,7 +41799,7 @@ third"
                 max_evaluated: 2,
                 max_eligible: 2,
             },
-            |entry| entry.package.starts_with("held"),
+            |entry| entry.package.starts_with("held").then_some(0),
             |entry| {
                 calls.borrow_mut().push(entry.package.clone());
                 if entry.package == "held2" || entry.package == "c" {
@@ -41606,7 +41840,7 @@ third"
                 max_evaluated: 2,
                 max_eligible: 2,
             },
-            |entry| entry.package.starts_with("held"),
+            |entry| entry.package.starts_with("held").then_some(0),
             |entry| match entry.package.as_str() {
                 "held1" => PendingScan::Skipped,
                 "held2" => PendingScan::Eligible,
@@ -41639,7 +41873,7 @@ third"
                 max_evaluated: 10,
                 max_eligible: 2,
             },
-            |entry| entry.package == "held",
+            |entry| (entry.package == "held").then_some(0),
             |entry| {
                 calls.borrow_mut().push(entry.package.clone());
                 PendingScan::Eligible
@@ -41672,7 +41906,7 @@ third"
                 max_evaluated: 10,
                 max_eligible: 2,
             },
-            |entry| entry.package == "held",
+            |entry| (entry.package == "held").then_some(0),
             |entry| {
                 calls.borrow_mut().push(entry.package.clone());
                 PendingScan::Eligible
@@ -41711,7 +41945,7 @@ third"
                 max_evaluated: 10,
                 max_eligible: 1,
             },
-            |entry| entry.package.starts_with("held"),
+            |entry| entry.package.starts_with("held").then_some(0),
             |entry| {
                 calls.borrow_mut().push(entry.package.clone());
                 PendingScan::Eligible
@@ -41758,7 +41992,7 @@ third"
                     max_evaluated: 2,
                     max_eligible: 2,
                 },
-                |entry| entry.package == "held",
+                |entry| (entry.package == "held").then_some(0),
                 |entry| {
                     calls.borrow_mut().push(entry.package.clone());
                     PendingScan::Ineligible
