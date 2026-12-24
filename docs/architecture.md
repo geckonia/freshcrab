@@ -1088,7 +1088,10 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   estimate against the observer budget before a fresh
   grader can launch — an exhausted or throttled budget
   leaves the leg NOT-PROVEN without spawning, cached reuse
-  stays free, the reservation commits on a launched spawn
+  stays free, and a zero estimate waives only the reservation
+  and the grader price, never the eligibility: a degraded
+  ledger or already-over-cap spend still refuses a fresh
+  grade. The reservation commits on a launched spawn
   (a later timeout still spends) and releases on a
   definite pre-launch failure (missing snapshot, staging
   failure, podman never ran) or an unused decision. An
@@ -1136,9 +1139,12 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   stamping. Dry/report/drain collection defers
   grading, caps the worker GO claim attested with any claimed
   daemon evidence stripped, and stamps a held filing that is
-  inconsistent for live filing; flipping to testing/live
-  re-collects with grading before anything files. CleanGo
-  and graduation credit require the verdict evidence bound
+  inconsistent for live filing; a deferred Gitea maintenance
+  completion holds the same way — it binds no pool stamp,
+  replaces none a graded run bound for the same tree and
+  base, and does not escalate on the pool gate. Flipping to
+  testing/live re-collects with grading before anything
+  files. CleanGo and graduation credit require the verdict evidence bound
   to the entry's gate stamp, never daemon-proven shape
   alone: an unbound daemon GO drops the filing to be
   rebuilt graded, while an attested GO escalates at live

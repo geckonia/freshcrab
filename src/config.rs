@@ -3906,9 +3906,10 @@ fn require_agent(
     // opencode container fields set grades with that model,
     // so an unpriced model fails at load instead of denying
     // every fresh grade at collect time. Both estimates zero
-    // reserves and records nothing (`check_grader` reads
-    // `None`), so no grader price is required then; the
-    // opencode/auto backend price requirement above stands
+    // reserves and records nothing and needs no grader price
+    // (`check_grader` still enforces budget eligibility, but
+    // prices nothing), so no grader price is required then;
+    // the opencode/auto backend price requirement above stands
     // either way.
     let estimate_nonzero = observer.action_unit_estimate_input_tokens > 0
         || observer.action_unit_estimate_output_tokens > 0;

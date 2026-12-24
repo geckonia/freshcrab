@@ -12525,6 +12525,142 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dispatch_abort_releases_the_grader_reservation_unspent() {
+        // A real grader reservation taken before the worker runs
+        // releases unspent when the outcome recording aborts the
+        // dispatch: unused (cached reuse / other legs red) and
+        // not-spawned (definite pre-launch failure) alike. The
+        // headroom comes back whole and nothing charges.
+        struct ReservedGraderWorker {
+            not_spawned: bool,
+            budget: std::cell::RefCell<crate::worker::GraderBudget>,
+            seen: std::cell::RefCell<Option<crate::worker::GraderBudget>>,
+            spends: std::cell::RefCell<Vec<crate::worker::GraderSpend>>,
+        }
+        impl WorkerRunner for ReservedGraderWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                let budget = self.budget.borrow().clone();
+                *self.seen.borrow_mut() = Some(budget.clone());
+                if self.not_spawned {
+                    // Consume the reservation like the real
+                    // worker: a definite pre-launch failure
+                    // queues the not-spawned spend and the
+                    // budget reads spent, so the unused drain
+                    // cannot release it a second time.
+                    let crate::worker::GraderBudget::Reserved(id) = budget else {
+                        panic!("expected a grader reservation, got {budget:?}");
+                    };
+                    *self.budget.borrow_mut() = crate::worker::GraderBudget::Spent;
+                    self.spends.borrow_mut().push(crate::worker::GraderSpend {
+                        package: "foo".to_string(),
+                        model: "test-model".to_string(),
+                        reservation: Some(id),
+                        spawned: false,
+                    });
+                }
+                WorkerOutcome::Escalated {
+                    reason: "daemon grader did not spawn".to_string(),
+                    handoff: None,
+                }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+            fn take_grader_spends(&self) -> Vec<crate::worker::GraderSpend> {
+                std::mem::take(&mut *self.spends.borrow_mut())
+            }
+            fn grader_model(&self) -> Option<String> {
+                Some("test-model".to_string())
+            }
+            fn set_grader_budget(&self, budget: crate::worker::GraderBudget) {
+                *self.budget.borrow_mut() = budget;
+            }
+            fn take_grader_budget(&self) -> crate::worker::GraderBudget {
+                std::mem::replace(
+                    &mut *self.budget.borrow_mut(),
+                    crate::worker::GraderBudget::Unchecked,
+                )
+            }
+        }
+        for not_spawned in [false, true] {
+            let dir =
+                crate::test_support::test_tmp_fixture_dir("freshcrab-dispatch-grader-release")
+                    .unwrap();
+            let path = format!("{}/queue.json", dir.display());
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+            let mut queue = Queue::open(&path).unwrap();
+            let live = DryRun::new(false);
+            queue
+                .add(
+                    entry("foo", UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+            queue.save(&live).unwrap();
+            drop(queue);
+            let observer_dir = observer_dir();
+            let mut observer = observer_in(observer_dir.path(), 300_000, 3_000_000_000, 20, 10);
+            let mut queue = Queue::open(&path).unwrap();
+            let worker = ObstructingWorker {
+                inner: ReservedGraderWorker {
+                    not_spawned,
+                    budget: std::cell::RefCell::new(crate::worker::GraderBudget::Unchecked),
+                    seen: std::cell::RefCell::new(None),
+                    spends: std::cell::RefCell::new(Vec::new()),
+                },
+                obstruct: Box::new(move |_queue| {
+                    let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(format!("{path}.lock"));
+                    let _ = fs::remove_file(format!("{path}.guard.lock"));
+                    crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
+                    fs::remove_dir(&dir).unwrap();
+                }),
+            };
+            let cfg = config(4, Some(1));
+            let gate = allow_gate();
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+            let result = dispatcher.dispatch(&mut queue, Some(&mut observer));
+            assert!(
+                result.is_err(),
+                "the outcome save must fail (not_spawned={not_spawned}): {result:?}"
+            );
+            assert!(
+                matches!(
+                    worker.inner.seen.borrow().as_ref(),
+                    Some(crate::worker::GraderBudget::Reserved(_))
+                ),
+                "a real grader reservation was taken (not_spawned={not_spawned}): {:?}",
+                worker.inner.seen.borrow()
+            );
+            assert_eq!(
+                observer.reserved(),
+                (0, 0),
+                "reservation released on abort (not_spawned={not_spawned})"
+            );
+            assert_eq!(
+                observer.spent_today(),
+                (0, 0),
+                "nothing charged on abort (not_spawned={not_spawned})"
+            );
+            // Headroom restored: a fresh grader check proceeds.
+            let decision = observer
+                .check_grader("test-model")
+                .unwrap()
+                .expect("nonzero estimate reserves");
+            let crate::observer::BudgetDecision::Proceed(reservation) = decision else {
+                panic!("headroom not restored (not_spawned={not_spawned}): {decision:?}");
+            };
+            assert!(observer.release(reservation.id));
+            drop(queue);
+        }
+    }
+
+    #[test]
     fn dispatch_failed_outcome_rolls_back_the_spawn_record() {
         // A failed outcome recording after a landed spawn rolls
         // the in-memory spawn record back alongside the handover
@@ -12978,6 +13114,137 @@ pub(crate) mod tests {
         assert!(found.ocr_verdict.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_ready_to_file_keeps_only_the_stamp_bound_daemon_verdict() {
+        // The dispatcher decision itself: a daemon verdict whose
+        // evidence digest matches the stored gate stamp records
+        // daemon-proven with its evidence; the same verdict shape
+        // with a mismatched digest records as the attested claim
+        // it is, evidence stripped. Both record the filing.
+        struct TreeWorker {
+            inner: ReadyWorker,
+            tree: String,
+        }
+        impl WorkerRunner for TreeWorker {
+            fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+                match self.inner.run(entry, queue) {
+                    WorkerOutcome::ReadyToFile {
+                        plan,
+                        mut filing,
+                        ocr_verdict,
+                    } => {
+                        filing.tree = self.tree.clone();
+                        WorkerOutcome::ReadyToFile {
+                            plan,
+                            filing,
+                            ocr_verdict,
+                        }
+                    }
+                    other => other,
+                }
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+        }
+        let mut stamped = entry("foo", UpdateKind::Routine);
+        assert!(stamped.record_gate_green_stamped(
+            std::collections::BTreeMap::from([
+                ("foo.spec".to_string(), "a".repeat(32)),
+                ("foo.changes".to_string(), "b".repeat(32)),
+            ]),
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks(),
+        ));
+        let tree = stamped.gate_stamp.as_ref().expect("stamp").tree.clone();
+        assert!(
+            stamped.record_gate_identity(&crate::queue::StampIdentity::obs(
+                "foo",
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
+        assert!(
+            stamped
+                .record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
+        );
+        assert!(stamped.record_gate_review_stamped(
+            &tree[..12],
+            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+            crate::provenance::EvidenceProvenance::Proven,
+        ));
+        let matching = crate::test_support::daemon_go_verdict(&stamped);
+        assert!(matching.is_daemon_proven());
+        let mut mismatched_evidence = matching.daemon_evidence().expect("daemon evidence").clone();
+        mismatched_evidence.evidence_digest = "a".repeat(64);
+        let mismatched = OcrVerdict::go(
+            tree.clone(),
+            "daemon-grader:test".to_string(),
+            Some("test/model".to_string()),
+            "2026-12-23T00:00:00Z".to_string(),
+        )
+        .expect("daemon verdict")
+        .with_daemon_evidence(mismatched_evidence)
+        .expect("bound daemon verdict");
+        assert!(mismatched.is_daemon_proven());
+
+        for (verdict, bound) in [(matching, true), (mismatched, false)] {
+            let path = tmp_path();
+            let mut queue = Queue::open(&path).unwrap();
+            let live = DryRun::new(false);
+            queue
+                .add(stamped.clone(), DedupChecks::none(), &live)
+                .unwrap();
+            queue.save(&live).unwrap();
+            drop(queue);
+            let mut queue = Queue::open(&path).unwrap();
+            let worker = TreeWorker {
+                inner: ReadyWorker { verdict },
+                tree: tree.clone(),
+            };
+            let cfg = config(4, Some(1));
+            let gate = allow_gate();
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+            let report = dispatcher.dispatch(&mut queue, None).unwrap();
+            assert_eq!(report.outcomes[0].outcome, "pending-filing");
+            let found = queue.find("foo").unwrap();
+            assert_eq!(
+                found
+                    .pending_filing
+                    .as_ref()
+                    .map(|filing| filing.tree.as_str()),
+                Some(tree.as_str())
+            );
+            let recorded = found.ocr_verdict.as_ref().expect("verdict recorded");
+            if bound {
+                assert!(
+                    recorded.is_daemon_proven(),
+                    "stamp-bound verdict keeps its proof: {recorded:?}"
+                );
+                assert_eq!(
+                    recorded
+                        .daemon_evidence()
+                        .map(|evidence| evidence.evidence_digest.as_str()),
+                    Some(crate::test_support::TEST_GRADER_EVIDENCE_DIGEST)
+                );
+            } else {
+                assert!(
+                    !recorded.is_daemon_proven(),
+                    "mismatched digest must not record proven: {recorded:?}"
+                );
+                assert_eq!(
+                    recorded.provenance(),
+                    crate::provenance::EvidenceProvenance::Attested
+                );
+                assert!(recorded.daemon_evidence().is_none());
+            }
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
     }
 
     #[test]

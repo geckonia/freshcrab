@@ -3807,6 +3807,16 @@ impl<'a> Worker<'a> {
                 plan.branch_project.as_deref(),
             );
         }
+        // Deferred grading holds the Gitea completion like the
+        // other arms: the stamp carries no adversarial digest,
+        // so there is no judged evidence to bind or route on —
+        // binding it would replace a graded pool stamp for the
+        // same tree and base with unknown provenance, and
+        // routing on it would escalate a completion that is
+        // only waiting for a grading collect. The held filing
+        // records through the collect/dispatch router and live
+        // filing refuses the inconsistent stamp until a graded
+        // run replaces it.
         // Exact-tree pool gate: a Leap pool PR opens only
         // with a GREEN build + PASS review for HEAD's exact tree
         // and base. The gate binds to the filed PR base: the pool
@@ -3825,7 +3835,9 @@ impl<'a> Worker<'a> {
         // fails at the create, and the submitter backs off on the
         // duplicate refusal instead of filing twice (see
         // `crate::submitter`).
-        if let MaintenanceTarget::Gitea { options, .. } = &target {
+        if self.grader_enabled
+            && let MaintenanceTarget::Gitea { options, .. } = &target
+        {
             let base = options.base.clone();
             // The stamp was just recorded on the queue's entry, not
             // on the passed batch clone: read it fresh, or the bind
@@ -3846,7 +3858,7 @@ impl<'a> Worker<'a> {
                     entry,
                     "pool-gate",
                     format!(
-                        "no gate stamp for {}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
+                        "no consistent gate stamp for {}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
                         entry.package
                     ),
                     plan.branch_project.as_deref(),
@@ -10346,15 +10358,25 @@ mod tests {
                 "d41d8cd98f00b204e9800998ecf8427e".to_string(),
             ),
         ]);
-        assert!(entry.record_gate_green(files));
+        assert!(entry.record_gate_green_stamped(
+            files,
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks(),
+        ));
         let tree = entry
             .gate_stamp
             .as_ref()
             .expect("stamped entry")
             .tree
             .clone();
-        assert!(entry.record_gate_build("log"));
-        assert!(entry.record_gate_review(&tree[..12], &"e".repeat(64)));
+        assert!(
+            entry.record_gate_build_stamped("log", crate::provenance::EvidenceProvenance::Attested)
+        );
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            &"e".repeat(64),
+            crate::provenance::EvidenceProvenance::Proven
+        ));
         entry
     }
 
@@ -12145,6 +12167,209 @@ mod tests {
             "gitea build read key: {:?}",
             gateway.build_results_calls.borrow()
         );
+    }
+
+    #[test]
+    fn deferred_gitea_maintenance_holds_without_pool_stamp_replacement() {
+        // Drain collect defers grading: the Gitea maintenance
+        // completion holds as a pending filing with the attested
+        // claim, never escalates on the pool gate, and never
+        // replaces a pool stamp an earlier graded run bound for
+        // the same tree and base. Live resumption re-runs graded:
+        // only then does the daemon verdict record and the pool
+        // stamp bind from the graded stamp.
+        struct VerdictExecutor {
+            verdict: OcrVerdict,
+        }
+        impl UpdateExecutor for VerdictExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    self.verdict.clone(),
+                    CompletedEvidence::clean(),
+                ))
+            }
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport_cve("CVE-2026-12345");
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec.clone(),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes.clone(),
+        );
+        can_gitea_base_target(&mut gateway);
+        let listing = gitea_tree_files_for(&branch_spec, &branch_changes);
+        gateway.gitea_branch_files = Ok(listing.clone());
+        let tree = QueueEntry::gate_tree_key(&listing);
+        let pool_key = crate::gates::pool_stamp_key(&tree, "slfo-1.2");
+        let executor = VerdictExecutor {
+            verdict: OcrVerdict::go(
+                tree.clone(),
+                "ocr-run-1".to_string(),
+                Some("ocr-model".to_string()),
+                "2026-12-09T17:30:00Z".to_string(),
+            )
+            .expect("grader names the OCR run"),
+        };
+        let entry = leap_16_entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        // A pool stamp an earlier graded run bound for this exact
+        // tree and base.
+        queue
+            .record_pool_stamp(
+                &pool_key,
+                true,
+                true,
+                crate::provenance::EvidenceProvenance::Proven,
+                &dry,
+            )
+            .expect("pool stamp records");
+        let deferred = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_daemon_grader_enabled(false);
+        let outcome = deferred.run(&entry, &mut queue);
+        match &outcome {
+            WorkerOutcome::ReadyToFile {
+                filing,
+                ocr_verdict,
+                ..
+            } => {
+                assert_eq!(filing.kind, "maintenance-gitea");
+                assert_eq!(filing.tree, tree);
+                assert_eq!(
+                    ocr_verdict.provenance(),
+                    crate::provenance::EvidenceProvenance::Attested
+                );
+                assert!(ocr_verdict.daemon_evidence().is_none());
+                assert!(!ocr_verdict.is_daemon_proven());
+            }
+            other => panic!("deferred grading must hold, not escalate: {other:?}"),
+        }
+        let stamp = queue
+            .find("foo")
+            .expect("entry")
+            .gate_stamp
+            .as_ref()
+            .expect("deferred stamp");
+        assert!(!stamp.provenance_consistent(), "deferred stamp: {stamp:?}");
+        assert!(stamp.adversarial_evidence_digest().is_none());
+        let pool = queue.pool_stamp(&pool_key).expect("pool stamp stands");
+        assert!(pool.build_green && pool.review_pass);
+        assert_eq!(
+            pool.provenance,
+            crate::provenance::EvidenceProvenance::Proven,
+            "deferred completion replaced the graded pool stamp"
+        );
+        // Drain collect routes the held completion: pending
+        // filing recorded, testing hold marked, nothing filed.
+        let config = crate::config::Config {
+            report_only: true,
+            ..crate::config::Config::default()
+        };
+        let router = crate::dispatcher::CollectRouter::new(
+            &config,
+            &dry,
+            crate::live_gate::LiveGate::ReportOnly,
+        );
+        let mut report = crate::dispatcher::DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: None,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        let stored = queue.find("foo").expect("entry").clone();
+        router
+            .route(&mut queue, &None, &stored, outcome, &mut report)
+            .expect("drain collect routes");
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        let held = queue.find("foo").expect("held entry");
+        assert!(held.testing, "drain collect marks the hold");
+        assert_eq!(
+            held.pending_filing
+                .as_ref()
+                .map(|filing| filing.kind.as_str()),
+            Some("maintenance-gitea")
+        );
+        let verdict = held.ocr_verdict.as_ref().expect("claim recorded");
+        assert!(!verdict.is_daemon_proven());
+        assert!(verdict.daemon_evidence().is_none());
+        let pool = queue.pool_stamp(&pool_key).expect("pool stamp stands");
+        assert_eq!(
+            pool.provenance,
+            crate::provenance::EvidenceProvenance::Proven,
+            "drain collect replaced the graded pool stamp"
+        );
+        // Live resumption re-runs with grading: the daemon
+        // verdict records proven and the pool stamp binds from
+        // the graded stamp.
+        let live_worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let resumed = queue.find("foo").expect("entry").clone();
+        match live_worker.run(&resumed, &mut queue) {
+            WorkerOutcome::ReadyToFile {
+                filing,
+                ocr_verdict,
+                ..
+            } => {
+                assert_eq!(filing.tree, tree);
+                assert!(
+                    ocr_verdict.is_daemon_proven(),
+                    "live resumption grades: {ocr_verdict:?}"
+                );
+            }
+            other => panic!("live resumption must grade and hold ready: {other:?}"),
+        }
+        let stamp = queue
+            .find("foo")
+            .expect("entry")
+            .gate_stamp
+            .as_ref()
+            .expect("graded stamp");
+        assert!(stamp.provenance_consistent(), "graded stamp: {stamp:?}");
+        assert!(stamp.adversarial_evidence_digest().is_some());
+        let pool = queue.pool_stamp(&pool_key).expect("pool stamp bound");
+        assert!(pool.build_green && pool.review_pass);
+        assert!(pool.provenance.is_known());
     }
 
     #[test]
