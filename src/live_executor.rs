@@ -31,7 +31,9 @@ use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::handover::{new_run_id_with_prefix, strip_handover_variant_appendices, valid_run_id};
 use crate::obs_gateway::ObsGateway;
-use crate::observer::{TokenSplit, TokenUsage};
+use crate::observer::TokenSplit;
+#[cfg(test)]
+use crate::observer::TokenUsage;
 use crate::queue::{
     HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, PrefixedStampIdentity,
     QueueEntry, SpawnRecord,
@@ -475,6 +477,7 @@ impl CompletionFile {
     /// the collect spend recording reads — the fold's field set
     /// and the predicate's field set are the same rule about
     /// which fields count as metered input.
+    #[cfg(test)]
     pub fn to_token_usage(&self) -> TokenUsage {
         TokenUsage {
             input: self
@@ -2007,6 +2010,7 @@ fn egress_forwarder_prefix() -> Vec<String> {
 /// The configured worker agent persona is not carried over:
 /// the grader runs the default agent under its own brief, so
 /// the identity that wrote the diff never grades it.
+#[cfg(any(test, not(feature = "test-support")))]
 pub(crate) fn prepare_grader_spec(
     agent: &AgentSettings,
     run_id: &str,

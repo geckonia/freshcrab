@@ -31,19 +31,25 @@
 //! unavailable and the gate leg stays NOT-PROVEN: live filing
 //! refuses instead of falling back to the worker's attested GO.
 
+#[cfg(any(test, not(feature = "test-support")))]
 use crate::config::AgentSettings;
+use crate::live_executor::{ContainerInspector, kill_and_remove_container};
+#[cfg(any(test, not(feature = "test-support")))]
 use crate::live_executor::{
-    ContainerInspector, ContainerSpawner, PodmanInspector, PodmanSpawner, WORK_MOUNT,
-    kill_and_remove_container, prepare_grader_spec, read_workdir_file, reconcile_spawn_error,
-    spawn_baseline,
+    ContainerSpawner, PodmanInspector, PodmanSpawner, WORK_MOUNT, prepare_grader_spec,
+    read_workdir_file, reconcile_spawn_error, spawn_baseline,
 };
 use crate::queue::StampIdentity;
-use crate::worker::{OcrFinding, OcrVerdict, OcrVerdictKind};
+use crate::worker::OcrVerdict;
+#[cfg(any(test, not(feature = "test-support")))]
+use crate::worker::{OcrFinding, OcrVerdictKind};
 use geectl::changelog::PackageSnapshot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, not(feature = "test-support")))]
+use std::path::PathBuf;
 
 /// The evidence a daemon-run verdict judged, recorded on the
 /// verdict and on the gate stamp's adversarial-audit check so
@@ -262,6 +268,7 @@ pub struct GradeOutcome {
 
 impl GradeOutcome {
     /// No agent run started: nothing spent.
+    #[cfg(any(test, not(feature = "test-support")))]
     pub fn not_spawned(reason: String) -> Self {
         Self {
             verdict: Err(reason),
@@ -304,11 +311,14 @@ pub trait DaemonGrader {
 /// configured: always unavailable, so the adversarial leg
 /// stays NOT-PROVEN and no live filing rests on a
 /// worker-attested GO.
+#[cfg(any(test, not(feature = "test-support")))]
 pub struct UnavailableGrader {
     pub reason: std::borrow::Cow<'static, str>,
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 impl UnavailableGrader {
+    #[cfg(any(test, not(feature = "test-support")))]
     pub const fn new(reason: &'static str) -> Self {
         Self {
             reason: std::borrow::Cow::Borrowed(reason),
@@ -316,6 +326,7 @@ impl UnavailableGrader {
     }
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 impl DaemonGrader for UnavailableGrader {
     fn grade(&self, _request: &GraderRequest<'_>) -> GradeOutcome {
         GradeOutcome::not_spawned(self.reason.clone().into_owned())
@@ -324,6 +335,7 @@ impl DaemonGrader for UnavailableGrader {
 
 /// The production default before pipeline wiring: no daemon
 /// grader configured, so live filing refuses.
+#[cfg(not(any(test, feature = "test-support")))]
 pub static UNAVAILABLE_GRADER: UnavailableGrader =
     UnavailableGrader::new("daemon grader unavailable: no grader configured for this deployment");
 
@@ -334,18 +346,21 @@ pub static UNAVAILABLE_GRADER: UnavailableGrader =
 /// is 600s never blocks collect for an independent 30
 /// minutes. A grader past the bound is killed and reads
 /// unavailable, never a wedged collect.
+#[cfg(any(test, not(feature = "test-support")))]
 pub const GRADER_TIMEOUT_SECS: u64 = 30 * 60;
 
 /// The effective grader bound for one agent section: the
 /// grader cap and the configured worker backstop, whichever
 /// is smaller (at least one second, like `max_run_secs`
 /// validation).
+#[cfg(any(test, not(feature = "test-support")))]
 fn grader_timeout_secs(agent: &AgentSettings) -> u64 {
     GRADER_TIMEOUT_SECS.min(agent.max_run_secs.max(1))
 }
 
 /// The production daemon grader: the configured agent in a
 /// separate worker-image container over the staged exact tree.
+#[cfg(any(test, not(feature = "test-support")))]
 pub struct ContainerGrader {
     agent: AgentSettings,
     spawner: Box<dyn ContainerSpawner>,
@@ -354,6 +369,7 @@ pub struct ContainerGrader {
     poll_interval: std::time::Duration,
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 impl ContainerGrader {
     pub fn new(agent: AgentSettings) -> Self {
         let timeout_secs = grader_timeout_secs(&agent);
@@ -366,7 +382,10 @@ impl ContainerGrader {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Unit tests only: the seams' only callers are this
+    // module's tests, and `ContainerGrader` itself is absent
+    // from non-test test-support builds.
+    #[cfg(test)]
     pub fn with_seams(
         agent: AgentSettings,
         spawner: Box<dyn ContainerSpawner>,
@@ -446,6 +465,7 @@ impl ContainerGrader {
 /// path that escapes the staging tree. A name the daemon
 /// cannot stage safely makes the grader unavailable rather
 /// than grading a partial tree silently.
+#[cfg(any(test, not(feature = "test-support")))]
 fn staged_name(name: &str) -> Result<PathBuf, String> {
     let path = Path::new(name);
     let safe = !name.is_empty()
@@ -461,6 +481,7 @@ fn staged_name(name: &str) -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 fn grader_brief(request: &GraderRequest<'_>, grader: &str) -> String {
     format!(
         "# Daemon OCR grader\n\n\
@@ -542,10 +563,12 @@ struct GraderContainerRecord {
 static GRADER_IN_FLIGHT: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+#[cfg(any(test, not(feature = "test-support")))]
 fn grader_record_path(workdir_root: &Path, run_id: &str) -> PathBuf {
     workdir_root.join(format!("grader-{run_id}.container.json"))
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 fn write_grader_record(workdir_root: &Path, record: &GraderContainerRecord) -> Result<(), String> {
     let path = grader_record_path(workdir_root, &record.run_id);
     let text = serde_json::to_string(record)
@@ -684,6 +707,7 @@ pub(crate) fn reconcile_grader_containers(
     cleared
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 impl DaemonGrader for ContainerGrader {
     fn grade(&self, request: &GraderRequest<'_>) -> GradeOutcome {
         if request.local.is_none() {
@@ -712,6 +736,7 @@ impl DaemonGrader for ContainerGrader {
     }
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 impl ContainerGrader {
     /// Grade in `workdir`, which this invocation must create
     /// exclusively: ownership is established by successful
@@ -792,6 +817,7 @@ impl ContainerGrader {
     /// return is whether a grader container may still stand
     /// (cleanup failed or unprovable): the identity record
     /// then stays for recovery instead of clearing here.
+    #[cfg(any(test, not(feature = "test-support")))]
     fn grade_staged(
         &self,
         request: &GraderRequest<'_>,
@@ -900,6 +926,7 @@ impl ContainerGrader {
         (GradeOutcome::spawned(verdict), container_left)
     }
 
+    #[cfg(any(test, not(feature = "test-support")))]
     fn await_verdict(
         &self,
         request: &GraderRequest<'_>,
@@ -1011,6 +1038,7 @@ impl ContainerGrader {
     /// [`kill_and_remove_container`] authority, so the
     /// await-path cleanup and the uncertain-spawn reconcile
     /// never drift.
+    #[cfg(any(test, not(feature = "test-support")))]
     fn cleanup_container(
         &self,
         container_name: &str,
@@ -1028,6 +1056,7 @@ impl ContainerGrader {
 
 /// The daemon's own verdict timestamp (RFC 3339 UTC): the
 /// recorded verdict never carries a container-claimed clock.
+#[cfg(any(test, not(feature = "test-support")))]
 fn daemon_now_rfc3339() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1049,6 +1078,7 @@ fn daemon_now_rfc3339() -> String {
 /// evidence, tool and model — never the container's claims
 /// about them. A mismatched verdict is unavailable, not a GO
 /// for another tree.
+#[cfg(any(test, not(feature = "test-support")))]
 pub fn bind_daemon_verdict(
     claimed: OcrVerdict,
     request: &GraderRequest<'_>,

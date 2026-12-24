@@ -302,13 +302,6 @@ pub enum SourceHealth {
     NotConfigured { reason: String },
 }
 
-impl SourceHealth {
-    /// True only when the forge answers.
-    pub fn is_up(&self) -> bool {
-        matches!(self, SourceHealth::Up)
-    }
-}
-
 /// What kind of queue item a poll produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {

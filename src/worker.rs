@@ -679,7 +679,7 @@ impl OcrVerdict {
     }
 
     /// The daemon grader evidence, on a daemon-run verdict.
-    pub fn daemon_evidence(&self) -> Option<&crate::grader::DaemonGraderEvidence> {
+    pub(crate) fn daemon_evidence(&self) -> Option<&crate::grader::DaemonGraderEvidence> {
         self.daemon_evidence.as_ref()
     }
 
@@ -2728,7 +2728,7 @@ impl<'a> Worker<'a> {
     /// `Worker::new` call sites don't change. The pipeline
     /// wires the container grader from the agent config;
     /// forged-claim probes inject unavailable/NO-GO graders.
-    pub fn with_daemon_grader(mut self, grader: &'a dyn DaemonGrader) -> Self {
+    pub(crate) fn with_daemon_grader(mut self, grader: &'a dyn DaemonGrader) -> Self {
         self.grader = grader;
         self
     }

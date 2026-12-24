@@ -1378,16 +1378,6 @@ impl Config {
         self.admits_target(ForgeKind::Jira, target)
     }
 
-    /// True when a Redmine project target is in scope: Redmine
-    /// issues carry a bare project name target, never an OBS
-    /// `project/package`, so the package list cannot name them —
-    /// only the exclusions list applies, on the whole project
-    /// name. The assignee list is the issue
-    /// scope.
-    pub fn watched_redmine_project(&self, target: &str) -> bool {
-        self.admits_target(ForgeKind::Redmine, target)
-    }
-
     /// The per-forge scope rule: the single place that says which
     /// scope governs a forge. The poll scope and the ingest filter
     /// both read it — `scope_for_forge` derives the poll scope
