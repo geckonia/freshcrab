@@ -1773,20 +1773,13 @@ impl Notifier {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::dry_run::DryRun;
     use crate::http::FakeHttpClient;
     use crate::queue::{HandoffKind, HandoffProgress, HandoffRecord, QueueEntry, UpdateKind};
     use crate::review_queue::ReviewRecord;
     use crate::target::Target;
     use std::collections::BTreeMap;
 
-    fn live() -> DryRun {
-        DryRun::new(false)
-    }
-
-    fn dry() -> DryRun {
-        DryRun::new(true)
-    }
+    use crate::test_support::{dry, live};
 
     fn test_item() -> NotifyItem {
         NotifyItem {

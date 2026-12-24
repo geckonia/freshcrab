@@ -4593,26 +4593,7 @@ mod tests {
         ));
     }
 
-    fn factory_plan() -> UpdatePlan {
-        UpdatePlan {
-            package: "foo".to_string(),
-            instance: "default".to_string(),
-            factory_version: "1.9".to_string(),
-            upstream_version: "2.0".to_string(),
-            source: "repology".to_string(),
-            devel_project: Some("devel:languages:python".to_string()),
-            devel_package: Some("foo".to_string()),
-            branch_project: Some("home:scarabeus_iv".to_string()),
-            kind: UpdateKind::Routine,
-            target: Target::Factory,
-            changes_entry: "- Update to version 2.0.".to_string(),
-            description: "Update foo to 2.0.".to_string(),
-            cves: Vec::new(),
-            cve_regression_test: None,
-            dispatch_run_id: None,
-            mode: None,
-        }
-    }
+    use crate::test_support::factory_plan;
 
     #[test]
     fn run_worktree_target_removal_keeps_sources() {

@@ -13061,15 +13061,7 @@ mod delta_watch_tests {
         ])
     }
 
-    fn go_verdict(tree: &str) -> OcrVerdict {
-        OcrVerdict::go(
-            tree.to_string(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-        )
-        .expect("a GO builds")
-    }
+    use crate::test_support::go_verdict;
 
     /// An executor that reports the update as completed: the
     /// worker runs live to a filing without a real agent backend.
@@ -23892,26 +23884,7 @@ pub(crate) mod tests {
         .expect("grader names the OCR run")
     }
 
-    fn factory_plan() -> UpdatePlan {
-        UpdatePlan {
-            package: "foo".to_string(),
-            instance: "default".to_string(),
-            factory_version: "1.9".to_string(),
-            upstream_version: "2.0".to_string(),
-            source: "repology".to_string(),
-            devel_project: Some("devel:languages:python".to_string()),
-            devel_package: Some("foo".to_string()),
-            branch_project: Some("home:scarabeus_iv".to_string()),
-            kind: UpdateKind::Routine,
-            target: Target::Factory,
-            changes_entry: "- Update to version 2.0.".to_string(),
-            description: "Update foo to 2.0.".to_string(),
-            cves: Vec::new(),
-            cve_regression_test: None,
-            dispatch_run_id: None,
-            mode: None,
-        }
-    }
+    use crate::test_support::factory_plan;
 
     fn dispatch_agent(workdir_root: &std::path::Path) -> AgentSettings {
         AgentSettings {

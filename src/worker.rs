@@ -11535,7 +11535,7 @@ mod tests {
         // and changes.
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let plan = factory_plan();
+        let plan = factory_plan_with_instance("");
         let local = PackageSnapshot {
             files: BTreeMap::from([
                 ("foo.spec".to_string(), "branch spec".to_string()),
@@ -11718,7 +11718,7 @@ mod tests {
         // closed — never staged local-only as if it were new.
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let plan = factory_plan();
+        let plan = factory_plan_with_instance("");
         let stage = |gateway: &FakeObsGateway,
                      stamped: &BTreeMap<String, String>|
          -> Result<GraderExtraFiles, GeectlError> {
@@ -16010,26 +16010,7 @@ mod tests {
 
     /// A Factory plan for `foo` 1.9 -> 2.0, for the executor
     /// reporting tests.
-    fn factory_plan() -> UpdatePlan {
-        UpdatePlan {
-            package: "foo".to_string(),
-            instance: String::new(),
-            factory_version: "1.9".to_string(),
-            upstream_version: "2.0".to_string(),
-            source: "repology".to_string(),
-            devel_project: Some("devel:languages:python".to_string()),
-            devel_package: Some("foo".to_string()),
-            branch_project: Some("home:scarabeus_iv".to_string()),
-            kind: UpdateKind::Routine,
-            target: Target::Factory,
-            changes_entry: "- Update to version 2.0.".to_string(),
-            description: "Update foo to 2.0.".to_string(),
-            cves: Vec::new(),
-            cve_regression_test: None,
-            dispatch_run_id: None,
-            mode: None,
-        }
-    }
+    use crate::test_support::factory_plan_with_instance;
 
     fn cycle_pkg(name: &str, deps: &[&str]) -> geectl::obs::PackageDeps {
         geectl::obs::PackageDeps {
@@ -16081,7 +16062,8 @@ mod tests {
             Ok(vec![cycle_pkg("foo", &["bar"])]),
         );
         let outcome =
-            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).unwrap();
+            build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
+                .unwrap();
         assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
     }
 
@@ -16109,12 +16091,24 @@ mod tests {
             Ok(vec![cycle_pkg("foo", &["bar"])]),
         );
         let whole = vec![vec!["bar".to_string(), "foo".to_string()]];
-        let outcome =
-            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &whole).unwrap();
+        let outcome = build_cycle_gate_outcome(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            &whole,
+        )
+        .unwrap();
         assert_eq!(outcome, CheckOutcome::Pass);
         let partial = vec![vec!["foo".to_string()]];
-        let outcome =
-            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &partial).unwrap();
+        let outcome = build_cycle_gate_outcome(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            &partial,
+        )
+        .unwrap();
         assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
     }
 
@@ -16140,7 +16134,8 @@ mod tests {
             Ok(vec![cycle_pkg("foo", &[])]),
         );
         let outcome =
-            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).unwrap();
+            build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
+                .unwrap();
         assert_eq!(outcome, CheckOutcome::Pass);
     }
 
@@ -16156,12 +16151,16 @@ mod tests {
             ),
             Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected")),
         );
-        assert!(build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).is_err());
+        assert!(
+            build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
+                .is_err()
+        );
         // Unpinned fake evidence passes: an acyclic default graph
         // and a dependency-free candidate entry.
         let gateway = FakeObsGateway::new();
         let outcome =
-            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).unwrap();
+            build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
+                .unwrap();
         assert_eq!(outcome, CheckOutcome::Pass);
     }
 
@@ -16179,8 +16178,14 @@ mod tests {
             ),
             Ok(vec![cycle_pkg("python-foo", &["python-foo"])]),
         );
-        let outcome =
-            build_cycle_gate_outcome(&gateway, &factory_plan(), None, "python-foo", &[]).unwrap();
+        let outcome = build_cycle_gate_outcome(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "python-foo",
+            &[],
+        )
+        .unwrap();
         assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
     }
 
@@ -16189,7 +16194,7 @@ mod tests {
         // OBS maintenance: the Update graph alone is acyclic for
         // foo; the base Leap graph carries bar -> foo, so the
         // candidate dep on bar closes a cycle there.
-        let mut plan = factory_plan();
+        let mut plan = factory_plan_with_instance("");
         plan.target = Target::Leap {
             version: "15.6".to_string(),
         };
@@ -16233,7 +16238,10 @@ mod tests {
             ),
             Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected")),
         );
-        assert!(build_cycle_gate_outcome(&gateway, &factory_plan(), None, "foo", &[]).is_err());
+        assert!(
+            build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
+                .is_err()
+        );
     }
 
     #[test]
@@ -16241,7 +16249,7 @@ mod tests {
         // OBS maintenance arm: the candidate entry is the dotted
         // source package, judged as an alias of the submitted
         // package — its self-dependency fails.
-        let mut plan = factory_plan();
+        let mut plan = factory_plan_with_instance("");
         plan.target = Target::Leap {
             version: "15.6".to_string(),
         };
@@ -16281,7 +16289,7 @@ mod tests {
     fn build_cycle_gate_reads_the_plan_package_on_the_gitea_arm() {
         // Gitea arm: the candidate entry is keyed by the plan
         // package, not the (renamed) devel branch package.
-        let mut plan = factory_plan();
+        let mut plan = factory_plan_with_instance("");
         plan.target = Target::Leap {
             version: "16.0".to_string(),
         };
@@ -16356,7 +16364,8 @@ mod tests {
             }),
         );
         let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
+                .unwrap()
         else {
             panic!("expected read evidence");
         };
@@ -16379,7 +16388,8 @@ mod tests {
     fn rdeps_gate_no_drop_passes_with_no_query() {
         let gateway = rdeps_gateway(&["foo", "libfoo1"], &["foo", "libfoo1", "libfoo2"]);
         let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
+                .unwrap()
         else {
             panic!("expected read evidence");
         };
@@ -16397,7 +16407,8 @@ mod tests {
         // whatdependson query runs over an unproven drop set.
         let gateway = rdeps_gateway(&["foo", "libfoo1"], &[]);
         let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
+                .unwrap()
         else {
             panic!("expected read evidence");
         };
@@ -16421,7 +16432,9 @@ mod tests {
             );
         }
         let unknown =
-            match candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap() {
+            match candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
+                .unwrap()
+            {
                 CandidateGraphEvidenceOutcome::Unknown(unknown) => unknown,
                 CandidateGraphEvidenceOutcome::Read(_) => panic!("expected Unknown evidence"),
             };
@@ -16457,7 +16470,8 @@ mod tests {
             Ok(vec![rdeps_pkg("foo", &["foo"])]),
         );
         let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
+                .unwrap()
         else {
             panic!("expected read evidence");
         };
@@ -16501,7 +16515,8 @@ mod tests {
             Ok(vec![rdeps_pkg("foo", &["foo"])]),
         );
         let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
+                .unwrap()
         else {
             panic!("expected read evidence");
         };
@@ -16527,7 +16542,8 @@ mod tests {
             Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected")),
         );
         let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan(), None, "foo").unwrap()
+            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
+                .unwrap()
         else {
             panic!("expected read evidence");
         };
@@ -16544,7 +16560,7 @@ mod tests {
         // submitter owns the filing.
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
-        let plan = factory_plan();
+        let plan = factory_plan_with_instance("");
         let mut reported: Vec<(String, HandoffProgress)> = Vec::new();
         match DryRunExecutor.execute(
             &plan,
@@ -16582,7 +16598,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let err = DryRunExecutor
             .execute(
-                &factory_plan(),
+                &factory_plan_with_instance(""),
                 &gateway,
                 &dry,
                 &mut |_, _| Err("lock gone".to_string()),

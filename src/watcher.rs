@@ -1913,13 +1913,9 @@ mod tests {
             )
     }
 
-    fn live() -> &'static DryRun {
-        Box::leak(Box::new(DryRun::new(false)))
-    }
+    use crate::test_support::live_static as live;
 
-    fn dry() -> &'static DryRun {
-        Box::leak(Box::new(DryRun::new(true)))
-    }
+    use crate::test_support::dry_static as dry;
 
     #[test]
     fn repology_state_dir_bare_queue_path_is_cwd() {

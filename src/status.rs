@@ -4577,9 +4577,7 @@ mod tests {
         );
     }
 
-    fn live() -> DryRun {
-        DryRun::new(false)
-    }
+    use crate::test_support::live;
 
     /// A queue path no store exists at: the held section reads an
     /// empty queue, so the live-view tests above keep asserting on
@@ -4658,15 +4656,7 @@ mod tests {
         entry
     }
 
-    fn go_verdict(tree: &str) -> OcrVerdict {
-        OcrVerdict::go(
-            tree.to_string(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-        )
-        .expect("grader names the OCR run")
-    }
+    use crate::test_support::go_verdict;
 
     fn nogo_verdict(tree: &str) -> OcrVerdict {
         OcrVerdict::no_go(

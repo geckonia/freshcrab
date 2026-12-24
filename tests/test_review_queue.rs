@@ -7,14 +7,13 @@
 #![cfg(feature = "test-support")]
 
 use freshcrab::config::Config;
-use freshcrab::dry_run::DryRun;
 use freshcrab::queue::{Queue, QueueEntry, UpdateKind};
 use freshcrab::review_queue::{
     ActionBudget, Instance, OwnFiling, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
     classify_records, comment_on, discover_on, own_filings, request_changes_on,
 };
 use freshcrab::target::Target;
-use freshcrab::test_support::FakeSource;
+use freshcrab::test_support::{FakeSource, dry, live};
 use geectl::auth::Credentials;
 use geectl::pull_request::{
     PullRequest, PullRequestBackend, PullRequestEndpoint, PullRequestRef, PullRequestStatus,
@@ -40,14 +39,6 @@ fn tmp_path(suffix: &str) -> String {
         std::thread::current().id(),
         suffix
     )
-}
-
-fn dry() -> DryRun {
-    DryRun::new(true)
-}
-
-fn live() -> DryRun {
-    DryRun::new(false)
 }
 
 fn test_config() -> Config {

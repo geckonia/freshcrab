@@ -14255,15 +14255,7 @@ pub(crate) mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
-    fn go_verdict(tree: &str) -> OcrVerdict {
-        OcrVerdict::go(
-            tree.to_string(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-        )
-        .expect("grader names the OCR run")
-    }
+    use crate::test_support::go_verdict;
 
     fn dispatch_with_verdict(verdict: OcrVerdict) -> (DispatchReport, Queue, String) {
         let path = tmp_path();

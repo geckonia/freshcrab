@@ -17681,13 +17681,7 @@ mod tests {
         assert!(!changelog_only(&old, &new));
     }
 
-    fn live() -> DryRun {
-        DryRun::new(false)
-    }
-
-    fn dry() -> DryRun {
-        DryRun::new(true)
-    }
+    use crate::test_support::{dry, live};
 
     fn tmp_path() -> String {
         // Shares the construction with the daemon poll tests via
@@ -35129,15 +35123,7 @@ third"
         let _ = std::fs::remove_file(&path);
     }
 
-    fn go_verdict(tree: &str) -> OcrVerdict {
-        OcrVerdict::go(
-            tree.to_string(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-        )
-        .expect("grader names the OCR run")
-    }
+    use crate::test_support::go_verdict;
 
     fn no_go_verdict(tree: &str) -> OcrVerdict {
         OcrVerdict::no_go(
