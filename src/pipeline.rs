@@ -944,15 +944,17 @@ fn park_broker_busy(
     report: &mut DispatchReport,
     now: u64,
     dry_run: &DryRun,
-) -> bool {
+) {
     eprintln!(
         "collect: {}: broker operation still in flight after the container stopped, leaving parked for the next collect",
         entry.package
     );
+    // A failed heartbeat save rides the report, like every
+    // other park; parking itself clears nothing, so the
+    // caller's save decision reads only actual clears.
     if heartbeat_parked_log(queue, entry, now, dry_run) {
         report.save_failed = true;
     }
-    false
 }
 
 /// Park a spawned entry whose run state cannot be proven, or
@@ -1539,7 +1541,7 @@ fn collect_runs(
                 // retries the quiesce against the same
                 // registry entry instead of routing beside a
                 // mutation still landing.
-                cleared_any |= park_broker_busy(queue, entry, &mut report, now, dry_run);
+                park_broker_busy(queue, entry, &mut report, now, dry_run);
                 continue;
             }
             crate::worker_log::stopped(&spawn.run_id);

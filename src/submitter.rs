@@ -541,10 +541,11 @@ fn exit_testing_hold(
     let mut resolved = Vec::new();
     let mut mapping_held = false;
     for mut candidate in all_forward_candidates(queue) {
-        // A forward the leg resolved to an excluded
-        // destination was already skipped outside scope; its
-        // unbound testing destination is that decision, not
-        // an unresolved mapping to hold.
+        // A forward the leg judged ineligible — resolved to
+        // an excluded destination, or unresolved with no
+        // eligible name — was already skipped outside scope;
+        // its stale or unbound testing destination is that
+        // decision, not a mapping to hold.
         if decisions
             .forward_ineligible
             .contains(&(candidate.instance.clone(), candidate.reference.clone()))
@@ -4339,13 +4340,17 @@ impl ForwardMembershipFacts {
     }
 }
 
-fn hold_unresolved_forward(
-    record: &mut ReviewRecord,
+/// Whether any name an unresolved forward could resolve to
+/// is eligible. Judged independently of whether a testing
+/// hold is written beside it, so a Live -> Testing flip
+/// landing during mapping still records the eligibility
+/// decision the exit sweep reads.
+fn unresolved_forward_eligible_any(
     scope: &crate::config::PreparedWatchScope,
     facts: &ForwardMembershipFacts,
     target: &str,
     membership: Option<&std::collections::BTreeSet<String>>,
-) {
+) -> bool {
     // A name is eligible when the prepared scope admits the
     // target with it as the bound package
     // (`repository_in_scope(target, Some(name))`): the target
@@ -4358,7 +4363,7 @@ fn hold_unresolved_forward(
     // besides; with a membership, a list that is empty or
     // names the target admits any bare unexcluded member,
     // and any other list admits only a member it names.
-    let eligible_any = scope.repository_target_admissible(target)
+    scope.repository_target_admissible(target)
         && match membership {
             None => {
                 scope.packages_empty()
@@ -4369,8 +4374,17 @@ fn hold_unresolved_forward(
                 facts.has_bare_unexcluded_member
             }
             Some(_) => facts.has_bare_unexcluded_member_package,
-        };
-    if eligible_any {
+        }
+}
+
+fn hold_unresolved_forward(
+    record: &mut ReviewRecord,
+    scope: &crate::config::PreparedWatchScope,
+    facts: &ForwardMembershipFacts,
+    target: &str,
+    membership: Option<&std::collections::BTreeSet<String>>,
+) {
+    if unresolved_forward_eligible_any(scope, facts, target, membership) {
         record.testing_mapping_hold = true;
     }
 }
@@ -4565,10 +4579,16 @@ fn run_forward_evaluations(
             if let Some(record) = reviews.get_mut(queue, &candidate.instance, &candidate.reference)
             {
                 hold_unresolved(record);
-                // Testing judged it ineligible (no mapping
-                // hold): the exit sweep must not partition a
-                // stale bound destination into a hold.
-                if testing && dry_run.live() && !record.testing_mapping_hold {
+                // Judged ineligible, whether or not a hold was
+                // written: a flip landing during mapping is
+                // not bound in this loop, so testing can still
+                // be false here, and the exit sweep must not
+                // partition a stale bound destination into a
+                // hold beside the skipped outcome.
+                if dry_run.live()
+                    && !record.testing_mapping_hold
+                    && !unresolved_forward_eligible_any(&scope, &facts, &target, membership)
+                {
                     decisions
                         .forward_ineligible
                         .insert((candidate.instance.clone(), candidate.reference.clone()));
@@ -4608,7 +4628,16 @@ fn run_forward_evaluations(
                 let in_scope = eligible(destination);
                 hold_unresolved(record);
                 if !in_scope {
-                    if testing && dry_run.live() && !record.testing_mapping_hold {
+                    // The cached destination is out of scope
+                    // and no eligible name could resolve,
+                    // whether or not a hold was written beside
+                    // it: a flip landing during mapping leaves
+                    // testing false here, and the exit sweep
+                    // must not hold the excluded forward.
+                    if dry_run.live()
+                        && !record.testing_mapping_hold
+                        && !unresolved_forward_eligible_any(&scope, &facts, &target, membership)
+                    {
                         decisions
                             .forward_ineligible
                             .insert((candidate.instance.clone(), candidate.reference.clone()));
@@ -4686,11 +4715,16 @@ fn run_forward_evaluations(
                     reviews.get_mut(queue, &candidate.instance, &candidate.reference)
                 {
                     hold_unresolved(record);
-                    // Unresolved but judged ineligible in
-                    // testing (no mapping hold): a stale bound
+                    // Unresolved and judged ineligible,
+                    // whether or not a hold was written: a
+                    // flip landing during this lookup leaves
+                    // testing false here, and a stale bound
                     // destination is not an exit-sweep hold
                     // beside the skipped outcome.
-                    if testing && dry_run.live() && !record.testing_mapping_hold {
+                    if dry_run.live()
+                        && !record.testing_mapping_hold
+                        && !unresolved_forward_eligible_any(&scope, &facts, &target, membership)
+                    {
                         decisions
                             .forward_ineligible
                             .insert((candidate.instance.clone(), candidate.reference.clone()));
@@ -10087,6 +10121,48 @@ mod tests {
         assert!(
             !queue.reviews()[0].forward_withheld(),
             "unresolved excluded forward held at exit: {:?}",
+            queue.reviews()[0]
+        );
+
+        // Same candidate, Live at entry: the flip to Testing
+        // lands during the mapping lookup, so the leg judges
+        // eligibility with testing still false and writes no
+        // hold. The exit sweep must still skip it: the
+        // eligibility decision stands whether or not a hold
+        // was written beside it.
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        record.testing_factory_package = Some("foo".to_string());
+        queue.reviews_mut().push(record);
+        let mut cfg = config(Some(10));
+        cfg.exclusions.push("foo".to_string());
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(None);
+        gateway.factory_packages_for_devel = Ok(vec!["foo".to_string()]);
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip_state = state.clone();
+        *gateway.factory_packages_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            flip_state.tighten_gate(crate::live_gate::LiveGate::Testing);
+        }));
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &cfg,
+            Some("default"),
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_skipped, 1, "{:?}", report.outcomes);
+        assert_eq!(report.forwards_held, 0, "{:?}", report.outcomes);
+        assert!(
+            !queue.reviews()[0].forward_withheld(),
+            "flip during mapping held the excluded forward at exit: {:?}",
             queue.reviews()[0]
         );
     }

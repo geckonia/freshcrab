@@ -2543,6 +2543,10 @@ pub struct FakeObsGateway {
     /// state through it (e.g. a mode flip landing while the
     /// first filing's tree is re-read).
     pub source_files_hook: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
+    /// Hook run inside `factory_packages_for_devel`: tests pin
+    /// mid-mapping state through it (e.g. a mode flip landing
+    /// while a forward destination is being resolved).
+    pub factory_packages_hook: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>>,
     /// The canned `file_forward` answer, separate from
     /// `file_submit`: forwards file through `file_forward`
     /// only, so a test that cans only `file_submit` proves the
@@ -2706,6 +2710,7 @@ impl FakeObsGateway {
             file_submit_refusal_rule: None,
             file_submit_hook: std::cell::RefCell::new(None),
             source_files_hook: std::cell::RefCell::new(None),
+            factory_packages_hook: std::cell::RefCell::new(None),
             file_forward: Ok(None),
             file_forward_payloads: std::cell::RefCell::new(Vec::new()),
             file_forward_refusal_rule: None,
@@ -3199,6 +3204,10 @@ impl ObsGateway for FakeObsGateway {
         project: &str,
         package: &str,
     ) -> Result<Vec<String>, GeectlError> {
+        let hook = self.factory_packages_hook.borrow().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.factory_packages_for_devel_calls
             .set(self.factory_packages_for_devel_calls.get() + 1);
         let mut names = self.factory_packages_for_devel.clone()?;

@@ -268,6 +268,12 @@ pub enum AuthLatchSync {
     /// released: the current credential was never rejected,
     /// so its immediate probe stands.
     StaleReleased { epoch: u64 },
+    /// The breaker mirror installed the current rejection
+    /// over an empty or stale latch: the final latch refuses
+    /// the current generation, but the rejection is the
+    /// breaker's own trip mirrored back, not fresh evidence,
+    /// so the breaker must not re-trip on it.
+    MirroredRejected { epoch: u64 },
     /// A rejection binds the current generation, binds the
     /// newer resolved generation a stale sync fingerprint
     /// predates, or carries no recorded generation and fails
@@ -555,8 +561,11 @@ impl BrokerState {
     /// brokers refuse it without waiting for a fresh
     /// rejection. A standing current rejection is never
     /// mirrored over: its epoch is the evidence that it is
-    /// new. The returned epoch is the latch epoch after
-    /// any mirror.
+    /// new. A mirror that lands reports
+    /// [`AuthLatchSync::MirroredRejected`], so the caller
+    /// describes the final latched state without re-tripping
+    /// on its own mirror. The returned epoch is the latch
+    /// epoch after any mirror.
     pub fn sync_auth_latch_mirroring(
         &self,
         current: &str,
@@ -572,13 +581,14 @@ impl BrokerState {
         let mirror = mirror.filter(|mirror| *mirror == current);
         let mut auth = self.auth();
         match &auth.latched {
-            None => {
-                if let Some(mirror) = mirror {
+            None => match mirror {
+                Some(mirror) => {
                     auth.latched = Some(Some(mirror.to_string()));
                     auth.epoch += 1;
+                    AuthLatchSync::MirroredRejected { epoch: auth.epoch }
                 }
-                AuthLatchSync::Unlatched { epoch: auth.epoch }
-            }
+                None => AuthLatchSync::Unlatched { epoch: auth.epoch },
+            },
             Some(None) => AuthLatchSync::CurrentRejected { epoch: auth.epoch },
             Some(Some(bound)) if bound == current => {
                 AuthLatchSync::CurrentRejected { epoch: auth.epoch }
@@ -592,7 +602,11 @@ impl BrokerState {
             Some(Some(_)) => {
                 auth.latched = mirror.map(|mirror| Some(mirror.to_string()));
                 auth.epoch += 1;
-                AuthLatchSync::StaleReleased { epoch: auth.epoch }
+                if mirror.is_some() {
+                    AuthLatchSync::MirroredRejected { epoch: auth.epoch }
+                } else {
+                    AuthLatchSync::StaleReleased { epoch: auth.epoch }
+                }
             }
         }
     }
@@ -1068,7 +1082,7 @@ pub fn authorize_at(
     let effective = crate::live_gate::LiveGate::effective(scope.mode, current);
     if op.mutating() && !effective.may_act() {
         return Err(format!(
-            "{} refused: the daemon is in {} mode; mutating OBS operations do not start under a safe gate",
+            "{} refused: the effective gate is {}; mutating OBS operations do not start under a safe gate",
             op.name(),
             effective.as_str()
         ));
@@ -1376,8 +1390,10 @@ type BrokerRegistry = Mutex<Vec<(String, Arc<BrokerServing>, PathBuf, Option<Soc
 static BROKERS: BrokerRegistry = Mutex::new(Vec::new());
 
 /// Register a broker under its run id. A broker already
-/// registered for the run is stopped first: abandon must stop
-/// every broker the run ever had, never only the newest.
+/// registered for the run is stopped first and stays
+/// registered while an operation is still executing on it:
+/// abandon must stop and quiesce every broker the run ever
+/// had, never only the newest.
 pub fn register(run_id: &str, handle: &BrokerHandle) {
     // A poisoned registry cannot record the broker, and an
     // unregistered broker would authorize operations no
@@ -1386,21 +1402,33 @@ pub fn register(run_id: &str, handle: &BrokerHandle) {
         handle.stop();
         return;
     };
+    let mut already_registered = false;
     brokers.retain(|(id, serving, path, socket)| {
-        if id == run_id {
-            serving.request_stop();
-            remove_own_socket(path, *socket);
-            false
-        } else {
-            true
+        if id != run_id {
+            return true;
         }
+        if Arc::ptr_eq(serving, &handle.serving) {
+            already_registered = true;
+            return true;
+        }
+        serving.request_stop();
+        remove_own_socket(path, *socket);
+        // Keep the stopped broker visible while an operation
+        // is still executing: in_flight and abandon must
+        // quiesce it, never confirm beside it. A quiescent
+        // stopped entry prunes here instead of accumulating:
+        // begin() after the stop bails uncounted, so no
+        // operation can start on it again.
+        serving.in_flight.load(Ordering::SeqCst) > 0
     });
-    brokers.push((
-        run_id.to_string(),
-        Arc::clone(&handle.serving),
-        handle.socket_path.clone(),
-        handle.socket_id,
-    ));
+    if !already_registered {
+        brokers.push((
+            run_id.to_string(),
+            Arc::clone(&handle.serving),
+            handle.socket_path.clone(),
+            handle.socket_id,
+        ));
+    }
 }
 
 /// Whether a broker is registered for the run: the queue's
@@ -3628,6 +3656,44 @@ mod tests {
     }
 
     #[test]
+    fn auth_latch_sync_mirror_reports_the_mirrored_rejection() {
+        // The mirror installs a current rejection: over an
+        // empty latch and over a stale latch alike, the sync
+        // result must describe the final latched state, never
+        // an unlatched or released one. A mirror the
+        // credential rotated away from installs nothing and
+        // the stale release stands.
+        let state = BrokerState::default();
+        let stamp = state.set_credential_generation("gen-b", None);
+        let sync = state.sync_auth_latch_mirroring("gen-b", stamp, Some("gen-b"));
+        assert!(
+            matches!(sync, AuthLatchSync::MirroredRejected { .. }),
+            "mirror over an empty latch not reported mirrored: {sync:?}"
+        );
+        assert!(state.auth_latched(), "mirrored rejection not latched");
+
+        let state = BrokerState::default();
+        let stamp = state.set_credential_generation("gen-b", None);
+        state.trip_auth_latch_for(Some("gen-a"));
+        let sync = state.sync_auth_latch_mirroring("gen-b", stamp, Some("gen-b"));
+        assert!(
+            matches!(sync, AuthLatchSync::MirroredRejected { .. }),
+            "mirror over a stale latch not reported mirrored: {sync:?}"
+        );
+        assert!(state.auth_latched(), "mirrored rejection not latched");
+
+        let state = BrokerState::default();
+        let stamp = state.set_credential_generation("gen-b", None);
+        state.trip_auth_latch_for(Some("gen-a"));
+        let sync = state.sync_auth_latch_mirroring("gen-b", stamp, Some("gen-a"));
+        assert!(
+            matches!(sync, AuthLatchSync::StaleReleased { .. }),
+            "rotated-away mirror installed a rejection: {sync:?}"
+        );
+        assert!(!state.auth_latched());
+    }
+
+    #[test]
     fn broker_rejection_binds_the_resolved_credential_generation() {
         // The daemon published gen-a at cycle start; the
         // credential rotated mid-cycle and the broker resolved
@@ -3848,7 +3914,25 @@ mod tests {
         // refuses mutation even when the current gate is live.
         let mut dry = scope.clone();
         dry.mode = Some(LiveGate::DryRun);
-        assert!(authorize_at(&dry, &BrokerOp::Branch, LiveGate::Live).is_err());
+        // The refusal names the effective gate, not the
+        // daemon: a dry-run stamp on a live daemon refuses
+        // because the effective gate is dry-run.
+        let err = authorize_at(&dry, &BrokerOp::Branch, LiveGate::Live)
+            .expect_err("dry stamp refuses mutation under a live gate");
+        assert!(
+            err.contains("effective gate is dry-run"),
+            "refusal does not name the effective gate: {err}"
+        );
+        assert!(
+            !err.contains("daemon is in"),
+            "refusal charges the daemon with the stamp's gate: {err}"
+        );
+        let err = authorize_at(&scope, &BrokerOp::Branch, LiveGate::DryRun)
+            .expect_err("live stamp refuses mutation under a dry gate");
+        assert!(
+            err.contains("effective gate is dry-run"),
+            "refusal does not name the effective gate: {err}"
+        );
     }
 
     #[test]
@@ -4548,6 +4632,52 @@ mod tests {
         assert!(call_at(&socket, "token-2", &BrokerOp::Branch).is_err());
         assert_eq!(seen.lock().unwrap().as_slice(), ["branch", "branch"]);
     }
+
+    #[test]
+    fn register_replacement_keeps_a_busy_replaced_broker_visible() {
+        // Replacing a busy broker with an idle one stops the
+        // replaced broker, but its in-flight operation still
+        // counts: in_flight sees it and try_abandon cannot
+        // confirm quiescence until it finishes. Once it
+        // finishes, a later registration prunes the stopped
+        // entries instead of accumulating them.
+        let run = "opencode-replaced-busy-1076";
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let (_busy, socket, token, started, release) = serve_slow_test_broker(dir.path(), run);
+        let caller = std::thread::spawn(move || call_at(&socket, token, &BrokerOp::Branch));
+        while !started.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let replacement_dir = crate::test_support::test_tempdir().unwrap();
+        let (_replacement, _socket, _token) = serve_test_broker(replacement_dir.path(), run);
+        let busy_visible = in_flight(run);
+        let confirmed = try_abandon(run);
+        let still_registered = registered(run);
+        release.store(true, Ordering::SeqCst);
+        assert!(caller.join().unwrap().is_ok());
+        assert!(
+            busy_visible,
+            "replaced broker's in-flight operation invisible"
+        );
+        assert!(
+            !confirmed,
+            "try_abandon confirmed beside the replaced broker's operation"
+        );
+        assert!(still_registered, "busy replaced broker forgotten");
+        assert!(try_abandon(run), "quiesced run does not confirm");
+        let third_dir = crate::test_support::test_tempdir().unwrap();
+        let (_third, _socket, _token) = serve_test_broker(third_dir.path(), run);
+        let entries = BROKERS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, ..)| id == run)
+            .count();
+        assert_eq!(entries, 1, "stopped quiescent entries accumulate");
+        assert!(abandon(run));
+        assert!(!registered(run));
+    }
+
     /// Canned OBS for the stamped branch package: meta (with
     /// an optional scmsync), obsinfo absent, a one-file
     /// listing, the spec download, and the commit
