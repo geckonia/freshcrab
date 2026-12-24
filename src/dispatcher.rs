@@ -1737,6 +1737,90 @@ impl<'a> Dispatcher<'a> {
         Ok(())
     }
 
+    /// Resolve residue runs on terminal entries through the
+    /// orphan authority: an unfinished spawn and each
+    /// distinct orphan intent are separate possible workers,
+    /// cleared only on confirmed resolution of that exact
+    /// run. The entry status and escalation reason stand —
+    /// reconciliation frees worker slots, it does not
+    /// re-triage the entry. A cancelling spawn is
+    /// cancellation's and is never touched here (distinct
+    /// orphans beside it still resolve); a finished spawn is
+    /// filing evidence and stands. A fresh lock means a
+    /// concurrent owner may still act, so the entry waits.
+    fn reconcile_terminal_residue(&self, queue: &mut Queue, now: u64) -> Result<(), QueueError> {
+        let terminal: Vec<QueueEntry> = queue
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.status != "pending"
+                    && entry.status != "in_progress"
+                    && (entry.has_dispatch_intent() || entry.spawn_record.is_some())
+                    && entry.lock.as_ref().is_none_or(|lock| lock.is_stale(now))
+            })
+            .cloned()
+            .collect();
+        let mut changed = false;
+        for entry in &terminal {
+            let spawn_run = entry
+                .spawn_record
+                .as_ref()
+                .filter(|spawn| !spawn.finished && !entry.cancelling())
+                .map(|spawn| spawn.run_id.clone());
+            let mut runs: Vec<crate::queue::DispatchIntent> = entry.distinct_orphan_intents();
+            if let Some(spawn) = &entry.spawn_record
+                && spawn_run.as_deref() == Some(spawn.run_id.as_str())
+                && !runs.iter().any(|intent| intent.run_id == spawn.run_id)
+            {
+                runs.push(crate::queue::DispatchIntent::from_spawn(spawn));
+            }
+            let reason = format!(
+                "terminal residue on {} entry reconciled at dispatch; resolving the possible orphan instead of holding its concurrency slot",
+                entry.status
+            );
+            let mut resolved: Vec<String> = Vec::new();
+            for run in &runs {
+                let mut run = run.clone();
+                if let Some(spawn) = &entry.spawn_record
+                    && spawn.run_id == run.run_id
+                {
+                    run.merge_identity(&crate::queue::DispatchIntent::from_spawn(spawn));
+                }
+                if self.resolve_orphan_run(
+                    queue,
+                    OrphanRun {
+                        package: &entry.package,
+                        instance: &entry.instance,
+                        run_id: &run.run_id,
+                        container_bearing: run.container_bearing(),
+                        container_id: run.container_id.as_deref(),
+                        container_name: run.container_name.as_deref(),
+                        handover_path: run.handover_path.as_deref(),
+                        extra_container_targets: &run.extra_container_targets,
+                        extra_handover_paths: &run.extra_handover_paths,
+                    },
+                    &reason,
+                ) {
+                    resolved.push(run.run_id.clone());
+                }
+            }
+            for run_id in &resolved {
+                queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, run_id);
+                changed = true;
+            }
+            if let Some(run_id) = &spawn_run
+                && resolved.contains(run_id)
+            {
+                queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run)?;
+                changed = true;
+            }
+        }
+        if changed {
+            queue.save(self.dry_run)?;
+        }
+        Ok(())
+    }
+
     /// Dispatch the pending queue entries. Returns the report. Each run
     /// starts by resetting entries stranded in `in_progress` by a
     /// crashed earlier run (crash recovery), and every status change is
@@ -1820,6 +1904,16 @@ impl<'a> Dispatcher<'a> {
         if recovered > 0 && self.dry_run.live() {
             eprintln!("recovered {recovered} stranded in_progress queue entries");
             queue.report_progress();
+        }
+        // Terminal residue reconciliation: collect and reclaim
+        // read pending/in-progress, the guard reads pending,
+        // so residue on a terminal entry (escalated, blocked,
+        // done, cancelled) had no path and held its worker
+        // slots forever. Resolve it through the orphan
+        // authority before batch sizing; confirmed records
+        // clear, unconfirmed stand and keep counting.
+        if self.dry_run.live() && !queue.is_shadow() {
+            self.reconcile_terminal_residue(queue, now)?;
         }
         // Dispatch order comes from Queue::pending_prioritized():
         // the config's effective priority rank — an override for a
@@ -1943,8 +2037,24 @@ impl<'a> Dispatcher<'a> {
         // of an observer are rejected in memory, so they are
         // scan-skipped — no scope evaluation and no share of
         // the evaluated bound.
+        // Guard residue splits by progress: cancelling/
+        // cancelled residue evaluates beside the bounds and
+        // is skipped for cancellation, actionable residue
+        // reaches the guard. One slot each, so urgent
+        // cancelling residue — never rotated by the Routine
+        // cursor — cannot consume the actionable evaluation
+        // every pass. Neither slot is fresh capacity.
+        let guard_class = |entry: &crate::queue::QueueEntry| -> Option<usize> {
+            if !is_guard_residue(entry) {
+                None
+            } else if entry.cancelling() || entry.cancelled() {
+                Some(1)
+            } else {
+                Some(0)
+            }
+        };
         let fresh_taken = std::cell::Cell::new(0usize);
-        let guard_taken = std::cell::Cell::new(false);
+        let guard_taken = std::cell::Cell::new([false; 2]);
         let scan = queue.pending_matching_bounded(
             self.config,
             now,
@@ -1953,11 +2063,11 @@ impl<'a> Dispatcher<'a> {
                 max_evaluated,
                 max_eligible: max_scanned,
             },
-            |entry| is_guard_residue(entry),
+            |entry| guard_class(entry),
             |entry| {
-                let guard = is_guard_residue(entry);
-                if guard {
-                    if guard_taken.get() {
+                let guard = guard_class(entry);
+                if let Some(class) = guard {
+                    if guard_taken.get()[class] {
                         return PendingScan::Skipped;
                     }
                 } else if fresh_taken.get() >= fresh_candidates {
@@ -1975,8 +2085,10 @@ impl<'a> Dispatcher<'a> {
                 if !self.in_scope(queue, entry) {
                     return PendingScan::Ineligible;
                 }
-                if guard {
-                    guard_taken.set(true);
+                if let Some(class) = guard {
+                    let mut taken = guard_taken.get();
+                    taken[class] = true;
+                    guard_taken.set(taken);
                 } else {
                     fresh_taken.set(fresh_taken.get() + 1);
                 }
@@ -6167,9 +6279,23 @@ pub(crate) mod tests {
     #[test]
     fn dispatch_terminal_spawn_holds_a_concurrency_slot_until_resolved() {
         // An escalated entry with an unfinished spawn is an
-        // unresolved worker: it holds its concurrency slot
-        // until resolution proves it finished, so dispatch
-        // never runs a second worker beside it.
+        // unresolved worker: while resolution cannot confirm
+        // it stopped, it holds its concurrency slot, so
+        // dispatch never runs a second worker beside it.
+        // Confirmed resolution clears it (see
+        // dispatch_terminal_residue_reconciles_and_frees_slot).
+        struct UnconfirmedWorker;
+        impl WorkerRunner for UnconfirmedWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("no fresh dispatch beside unconfirmed terminal residue");
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                false
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+        }
         let dir = observer_dir();
         let path = dir.path().join("queue.json");
         let live = DryRun::new(false);
@@ -6186,9 +6312,98 @@ pub(crate) mod tests {
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let cfg = config(1, None);
         let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let dispatcher = Dispatcher::new(&UnconfirmedWorker, &cfg, &live, false, &gate);
         assert_eq!(dispatcher.dispatch(&mut queue, None).unwrap().parked, 0);
         assert!(queue.find("a").unwrap().spawn_record.is_none());
+        assert!(
+            queue.find("held").unwrap().spawn_record.is_some(),
+            "unconfirmed terminal spawn cleared"
+        );
+    }
+
+    #[test]
+    fn dispatch_cancelling_residue_does_not_starve_actionable_guard() {
+        // Urgent cancelling residue evaluates every pass and
+        // is skipped for cancellation; it must not consume
+        // the one guard evaluation, or the Routine actionable
+        // residue behind it never reaches the guard (urgent
+        // entries do not rotate through the Routine cursor).
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut cancelling = entry("cancelling", UpdateKind::Security);
+        cancelling.spawn_record = Some(SpawnRecord::new("run-a", "ca", "ca", "/srv/work/run-a"));
+        cancelling.cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-a".to_string(),
+            generation: 0,
+            phase: crate::queue::CancelPhase::Cancelled,
+            requested_at: 1,
+            reconciled_at: Some(2),
+            updated_at: 1,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        queue.add(cancelling, DedupChecks::none(), &live).unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-b", "cb", "cb", "/srv/work/run-b"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 0, "guard granted fresh capacity");
+        assert_eq!(
+            report.escalated, 1,
+            "actionable residue starved by cancelling residue: {:?}",
+            report.outcomes
+        );
+        assert_eq!(queue.find("held").unwrap().status, "escalated");
+        assert!(
+            queue.find("cancelling").unwrap().spawn_record.is_some(),
+            "cancelling residue touched"
+        );
+    }
+
+    #[test]
+    fn dispatch_terminal_residue_reconciles_and_frees_slot() {
+        // Terminal residue (escalated spawn + distinct orphan)
+        // reconciles through the orphan authority before batch
+        // sizing: confirmed resolution clears the records, the
+        // escalation stands, and the freed slot dispatches
+        // fresh work at concurrency 1.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.status = "escalated".to_string();
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        held.dispatch_orphans = vec![crate::queue::DispatchIntent::new("run-1", "1000")];
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue
+            .add(entry("a", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        let held = queue.find("held").unwrap();
+        assert_eq!(held.status, "escalated", "reconciliation moved the entry");
+        assert!(held.spawn_record.is_none(), "terminal spawn not reconciled");
+        assert!(
+            !held.has_dispatch_intent(),
+            "terminal orphan not reconciled"
+        );
+        assert_eq!(
+            report.parked, 1,
+            "reconciled slot did not free fresh dispatch"
+        );
     }
 
     #[test]
@@ -6227,7 +6442,20 @@ pub(crate) mod tests {
         assert_eq!(report.escalated, 1, "residue never reached the guard");
         assert_eq!(queue.find("held").unwrap().status, "escalated");
         // A non-pending entry's spawn plus two orphans is
-        // three workers: at concurrency 2 nothing fresh parks.
+        // three workers: while resolution cannot confirm
+        // them stopped, at concurrency 2 nothing fresh parks.
+        struct UnconfirmedWorker;
+        impl WorkerRunner for UnconfirmedWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                panic!("no fresh dispatch beside unconfirmed terminal residue");
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                false
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                None
+            }
+        }
         let dir = observer_dir();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -6243,6 +6471,7 @@ pub(crate) mod tests {
         queue.save(&live).unwrap();
         drop(queue);
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let dispatcher = Dispatcher::new(&UnconfirmedWorker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.parked, 0, "three workers on one entry counted once");
     }
