@@ -151,7 +151,7 @@ use crate::duplicated_binaries::{
     compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, normalized_name,
 };
 use crate::gates::CheckOutcome;
-use crate::version::compare_evr;
+use crate::version::{compare_dependency_evr, evr_parts};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -229,26 +229,33 @@ impl Capability {
 
     /// Whether a provide satisfies this requirement: same
     /// name, and when the requirement is versioned the
-    /// provide must be versioned and compare as required.
-    /// An unversioned provide never satisfies a versioned
-    /// requirement.
-    fn satisfied_by(&self, provide: &Capability) -> bool {
+    /// provide must be versioned and compare as required
+    /// under dependency semantics
+    /// ([`compare_dependency_evr`]): a component the bound
+    /// does not name is not compared, so a provider
+    /// `2.0-1` satisfies `= 2.0` and an epoch-bearing
+    /// provider satisfies an epoch-less bound. An
+    /// unversioned provide never satisfies a versioned
+    /// requirement. `None` when the comparison itself is
+    /// unparsable: unknown, never a guessed satisfaction
+    /// or refusal.
+    fn satisfied_by(&self, provide: &Capability) -> Option<bool> {
         if self.name != provide.name {
-            return false;
+            return Some(false);
         }
         match (self.op, &self.evr, &provide.evr) {
-            (None, _, _) => true,
+            (None, _, _) => Some(true),
             (Some(op), Some(want), Some(have)) => {
-                let ord = compare_evr(have, want);
-                match op {
+                let ord = compare_dependency_evr(have, want)?;
+                Some(match op {
                     CapOp::Less => ord == Ordering::Less,
                     CapOp::LessEq => ord != Ordering::Greater,
                     CapOp::Equal => ord == Ordering::Equal,
                     CapOp::GreaterEq => ord != Ordering::Less,
                     CapOp::Greater => ord == Ordering::Greater,
-                }
+                })
             }
-            _ => false,
+            _ => Some(false),
         }
     }
 }
@@ -336,29 +343,14 @@ fn balanced_parens(name: &str) -> bool {
     depth == 0
 }
 
-/// An EVR the judge can order: optional numeric epoch,
-/// then a version with no whitespace or operator
-/// characters, optionally `-release`. Anything else is
-/// malformed and reads Unknown, never a guessed ordering.
+/// An EVR the judge can order: exactly the shared EVR
+/// grammar ([`evr_parts`]) the dependency comparison
+/// parses, so capability validation and comparison can
+/// never disagree — `1.0-1-2` and `.1` are malformed
+/// evidence here exactly as they are unparsable there,
+/// and read Unknown, never a guessed ordering.
 fn valid_evr(evr: &str) -> bool {
-    if evr.is_empty()
-        || !evr
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._+~^-:".contains(c))
-    {
-        return false;
-    }
-    let rest = match evr.split_once(':') {
-        Some((epoch, rest)) => {
-            if epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_digit()) || rest.contains(':')
-            {
-                return false;
-            }
-            rest
-        }
-        None => evr,
-    };
-    !rest.is_empty() && !rest.starts_with('-') && !rest.ends_with('-')
+    evr_parts(evr).is_some()
 }
 
 /// One file a binary package owns.
@@ -412,6 +404,12 @@ pub struct RepoCell {
     /// The target project whose repository the candidate
     /// lands in; judged scope keys on it.
     pub project: String,
+    /// The source package the candidate binaries were built
+    /// from: the snapshot's source identity, bound
+    /// independently of binary names — a dotted maintenance
+    /// source, or a source producing only differently named
+    /// subpackages, need not emit a binary of its own name.
+    pub source_package: String,
     pub repository: String,
     pub arch: String,
     /// The snapshot is the whole repository for the cell,
@@ -482,6 +480,23 @@ pub fn installcheck_outcome(cells: Option<&[RepoCell]>) -> CheckOutcome {
         };
     }
     CheckOutcome::Pass
+}
+
+/// Whether a merged-repo snapshot is bound to the
+/// submission it judges: every cell names the target
+/// project and the queried source package, and at least
+/// one judged cell carries candidate binaries. Source
+/// identity is the cell's `source_package`, never a
+/// binary name: a dotted maintenance source or a source
+/// producing only differently named subpackages binds
+/// exactly as a source emitting its own name does.
+pub fn snapshot_bound(cells: &[RepoCell], target_project: &str, source_package: &str) -> bool {
+    cells
+        .iter()
+        .all(|cell| cell.project == target_project && cell.source_package == source_package)
+        && cells
+            .iter()
+            .any(|cell| cell.judged && !cell.candidate.is_empty())
 }
 
 enum CellVerdict {
@@ -879,45 +894,87 @@ fn requirement_satisfied(
     requirer: &Parsed<'_>,
     req: &Capability,
     index: &ProvideIndex<'_>,
-) -> bool {
-    index.get(&req.name).is_some_and(|providers| {
-        providers.iter().any(|(provider, cap)| {
-            req.satisfied_by(cap)
-                && (std::ptr::eq(*provider, requirer)
-                    || (arch_in_cell(cell_arch, &provider.pkg.arch)
-                        && co_installable(requirer, provider)))
-        })
-    })
+) -> Option<bool> {
+    let mut unknown = false;
+    if let Some(providers) = index.get(&req.name) {
+        for (provider, cap) in providers {
+            if !std::ptr::eq(*provider, requirer) && !arch_in_cell(cell_arch, &provider.pkg.arch) {
+                continue;
+            }
+            match req.satisfied_by(cap) {
+                Some(true) => {
+                    if std::ptr::eq(*provider, requirer) {
+                        return Some(true);
+                    }
+                    match co_installable(requirer, provider) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+    }
+    if unknown { None } else { Some(false) }
 }
 
 /// Whether `cap` (a conflicts/obsoletes entry of one
 /// package) names `other`: by package name with the
 /// version test against the other's EVR, or by a provide
-/// the other carries.
-fn cap_names(cap: &Capability, other: &Parsed<'_>) -> bool {
+/// the other carries. `None` when a version comparison
+/// that could name it is unparsable.
+fn cap_names(cap: &Capability, other: &Parsed<'_>) -> Option<bool> {
     let self_cap = Capability {
         name: other.pkg.name.clone(),
         op: Some(CapOp::Equal),
         evr: Some(other.pkg.evr.clone()),
     };
-    (cap.name == other.pkg.name && cap.satisfied_by(&self_cap))
-        || other.provides.iter().any(|p| cap.satisfied_by(p))
+    let mut unknown = false;
+    let mut judge = |result: Option<bool>| match result {
+        Some(true) => true,
+        Some(false) => false,
+        None => {
+            unknown = true;
+            false
+        }
+    };
+    if (cap.name == other.pkg.name && judge(cap.satisfied_by(&self_cap)))
+        || other.provides.iter().any(|p| judge(cap.satisfied_by(p)))
         || other.pkg.files.iter().any(|file| {
-            cap.satisfied_by(&Capability {
+            judge(cap.satisfied_by(&Capability {
                 name: file.path.clone(),
                 op: None,
                 evr: None,
-            })
+            }))
         })
+    {
+        return Some(true);
+    }
+    if unknown { None } else { Some(false) }
 }
 
 /// Whether two packages can co-install: neither conflicts
-/// with nor obsoletes the other.
-fn co_installable(a: &Parsed<'_>, b: &Parsed<'_>) -> bool {
-    !a.conflicts.iter().any(|c| cap_names(c, b))
-        && !b.conflicts.iter().any(|c| cap_names(c, a))
-        && !a.obsoletes.iter().any(|c| cap_names(c, b))
-        && !b.obsoletes.iter().any(|c| cap_names(c, a))
+/// with nor obsoletes the other. `None` when a naming
+/// comparison is unparsable and none proves a clash.
+fn co_installable(a: &Parsed<'_>, b: &Parsed<'_>) -> Option<bool> {
+    let mut unknown = false;
+    for cap in a.conflicts.iter().chain(a.obsoletes.iter()) {
+        match cap_names(cap, b) {
+            Some(true) => return Some(false),
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    for cap in b.conflicts.iter().chain(b.obsoletes.iter()) {
+        match cap_names(cap, a) {
+            Some(true) => return Some(false),
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    if unknown { None } else { Some(true) }
 }
 
 fn judge_cell(cell: &RepoCell) -> CellVerdict {
@@ -984,9 +1041,9 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     // provide it carries, the same naming co_installable
     // uses. Replaced target binaries leave the merged set.
     let replaced = |t: &Parsed<'_>| {
-        candidate
-            .iter()
-            .any(|c| c.pkg.name == t.pkg.name || c.obsoletes.iter().any(|o| cap_names(o, t)))
+        candidate.iter().any(|c| {
+            c.pkg.name == t.pkg.name || c.obsoletes.iter().any(|o| cap_names(o, t) == Some(true))
+        })
     };
     let survivors: Vec<&Parsed<'_>> = target.iter().filter(|t| !replaced(t)).collect();
     let replaced_pkgs: Vec<&Parsed<'_>> = target.iter().filter(|t| replaced(t)).collect();
@@ -1130,7 +1187,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         {
             if let Some(entries) = merged_index.get(&req.name) {
                 for (provider, cap) in entries {
-                    if req.satisfied_by(cap)
+                    if req.satisfied_by(cap) == Some(true)
                         && !std::ptr::eq(*provider, *requirer)
                         && arch_in_cell(&cell.arch, &provider.pkg.arch)
                         && survivors.iter().any(|surv| std::ptr::eq(*surv, *provider))
@@ -1160,16 +1217,25 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     }
 
     let mut problems: Vec<String> = Vec::new();
+    let mut unknowns: Vec<String> = Vec::new();
     // Candidate requirements must resolve in the merged
-    // set through a co-installable provider.
+    // set through a co-installable provider. An
+    // unparsable comparison reads Unknown, never a
+    // proven unresolved Fail or a guessed Pass.
     for cand in &candidate {
         for req in &cand.requires {
-            if !requirement_satisfied(&cell.arch, cand, req, &merged_index) {
-                problems.push(format!(
+            match requirement_satisfied(&cell.arch, cand, req, &merged_index) {
+                Some(true) => {}
+                Some(false) => problems.push(format!(
                     "{} requires {}, which nothing co-installable in the merged repo provides",
                     cand.pkg.name,
                     cap_text(req)
-                ));
+                )),
+                None => unknowns.push(format!(
+                    "{} requires {}, whose satisfaction comparison is unparsable",
+                    cand.pkg.name,
+                    cap_text(req)
+                )),
             }
         }
     }
@@ -1178,16 +1244,24 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     // unresolved after.
     for surv in &survivors {
         for req in &surv.requires {
-            if arch_in_cell(&cell.arch, &surv.pkg.arch)
-                && replaced_names.contains(&req.name)
-                && requirement_satisfied(&cell.arch, surv, req, &target_index)
-                && !requirement_satisfied(&cell.arch, surv, req, &merged_index)
-            {
-                problems.push(format!(
+            if !arch_in_cell(&cell.arch, &surv.pkg.arch) || !replaced_names.contains(&req.name) {
+                continue;
+            }
+            match (
+                requirement_satisfied(&cell.arch, surv, req, &target_index),
+                requirement_satisfied(&cell.arch, surv, req, &merged_index),
+            ) {
+                (Some(true), Some(false)) => problems.push(format!(
                     "{} requires {}, which the candidate replacement drops from the merged repo",
                     surv.pkg.name,
                     cap_text(req)
-                ));
+                )),
+                (Some(true), None) | (None, Some(false)) => unknowns.push(format!(
+                    "{} requires {}, whose satisfaction comparison is unparsable",
+                    surv.pkg.name,
+                    cap_text(req)
+                )),
+                _ => {}
             }
         }
     }
@@ -1230,12 +1304,28 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                       a_file: &PackageFile,
                       b_pkg: &Parsed<'_>,
                       b_file: &PackageFile,
-                      problems: &mut Vec<String>| {
+                      problems: &mut Vec<String>,
+                      unknowns: &mut Vec<String>| {
         if a_pkg.pkg.name == b_pkg.pkg.name && a_pkg.pkg.arch == b_pkg.pkg.arch {
             return;
         }
-        if !co_installable(a_pkg, b_pkg) {
-            return;
+        match co_installable(a_pkg, b_pkg) {
+            Some(true) => {}
+            Some(false) => return,
+            None => {
+                // The shared path is proven; whether the
+                // pair can co-install is not, so the clash
+                // reads Unknown, never a proven Fail or a
+                // silent Pass. Identical files clash with
+                // nothing either way.
+                if !(a_file.is_dir && b_file.is_dir) && !provably_identical(a_file, b_file) {
+                    unknowns.push(format!(
+                        "file {} is owned by both {} and {}, whose co-installability comparison is unparsable",
+                        a_file.path, a_pkg.pkg.name, b_pkg.pkg.name
+                    ));
+                }
+                return;
+            }
         }
         if a_file.is_dir && b_file.is_dir {
             // Shared directories are not a conflict unless
@@ -1257,11 +1347,11 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     for (path, entries) in &candidate_owners {
         for (i, (a_pkg, a_file)) in entries.iter().enumerate() {
             for (b_pkg, b_file) in &entries[i + 1..] {
-                check_pair(a_pkg, a_file, b_pkg, b_file, &mut problems);
+                check_pair(a_pkg, a_file, b_pkg, b_file, &mut problems, &mut unknowns);
             }
             if let Some(survivors_at_path) = survivor_owners.get(path) {
                 for (b_pkg, b_file) in survivors_at_path {
-                    check_pair(a_pkg, a_file, b_pkg, b_file, &mut problems);
+                    check_pair(a_pkg, a_file, b_pkg, b_file, &mut problems, &mut unknowns);
                 }
             }
         }
@@ -1270,6 +1360,11 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         problems.sort();
         problems.dedup();
         return CellVerdict::Fail(problems);
+    }
+    if !unknowns.is_empty() {
+        unknowns.sort();
+        unknowns.dedup();
+        return CellVerdict::Unknown(unknowns.join("; "));
     }
     // Deferred capability-text touches: evidence that can
     // hide a replacement or a dropped capability, judged
@@ -1532,6 +1627,7 @@ mod tests {
     fn cell(candidate: Vec<BinaryPackage>, target: Vec<BinaryPackage>) -> RepoCell {
         RepoCell {
             project: "openSUSE:Factory".to_string(),
+            source_package: "foo".to_string(),
             repository: "standard".to_string(),
             arch: "x86_64".to_string(),
             complete: true,
@@ -1543,6 +1639,97 @@ mod tests {
 
     fn outcome(candidate: Vec<BinaryPackage>, target: Vec<BinaryPackage>) -> CheckOutcome {
         installcheck_outcome(Some(&[cell(candidate, target)]))
+    }
+
+    #[test]
+    fn dependency_bound_omits_release_and_epoch_like_rpm() {
+        // A provider 2.0-1 satisfies `= 2.0`: the bound names
+        // no release, so release is not compared. An epoch
+        // the bound omits is likewise not compared; an epoch
+        // it names is.
+        for (provider_evr, bound, passes) in [
+            ("2.0-1", "foo = 2.0", true),
+            ("3:2.0-1", "foo = 2.0", true),
+            ("3:2.0-1", "foo = 3:2.0", true),
+            ("3:2.0-1", "foo = 2:2.0", false),
+            ("2.0-2", "foo = 2.0-1", false),
+            ("2.0-1", "foo = 2.0-1", true),
+        ] {
+            let mut cand = pkg("bar", "1.0-1");
+            cand.requires = vec![bound.to_string()];
+            let result = outcome(vec![cand], vec![pkg("foo", provider_evr)]);
+            if passes {
+                assert_eq!(result, CheckOutcome::Pass, "{provider_evr} vs {bound}");
+            } else {
+                assert!(
+                    matches!(result, CheckOutcome::Fail { .. }),
+                    "{provider_evr} vs {bound}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_capability_evr_reads_unknown_never_decides() {
+        // The shared EVR grammar rejects a second dash and a
+        // version naming no alphanumeric head; capability
+        // validation uses the same grammar.
+        for bound in ["foo = 1.0-1-2", "foo = .1", "foo = 1.0-", "foo = :1.0"] {
+            let mut cand = pkg("bar", "1.0-1");
+            cand.requires = vec![bound.to_string()];
+            let result = outcome(vec![cand], vec![pkg("foo", "1.0-1")]);
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{bound}: {result:?}"
+            );
+        }
+        // An unparsable comparison itself is unknown.
+        let req = Capability::parse("foo = 2.0").expect("bound parses");
+        let provide = Capability {
+            name: "foo".to_string(),
+            op: Some(CapOp::Equal),
+            evr: Some("1.0-1-2".to_string()),
+        };
+        assert_eq!(req.satisfied_by(&provide), None);
+    }
+
+    #[test]
+    fn snapshot_binds_source_identity_not_binary_names() {
+        // A dotted maintenance source producing only a
+        // differently named subpackage binds; a snapshot
+        // for another source, another project, or with no
+        // judged candidate cell does not.
+        let mut judged = cell(vec![pkg("libfoo1", "2.0-1")], vec![pkg("libfoo1", "1.0-1")]);
+        judged.source_package = "foo.openSUSE_Leap_16.0_Update".to_string();
+        assert!(snapshot_bound(
+            std::slice::from_ref(&judged),
+            "openSUSE:Factory",
+            "foo.openSUSE_Leap_16.0_Update"
+        ));
+        assert!(!snapshot_bound(
+            std::slice::from_ref(&judged),
+            "openSUSE:Factory",
+            "foo"
+        ));
+        assert!(!snapshot_bound(
+            std::slice::from_ref(&judged),
+            "devel:foo",
+            "foo.openSUSE_Leap_16.0_Update"
+        ));
+        let mut empty = judged.clone();
+        empty.candidate.clear();
+        assert!(!snapshot_bound(
+            &[empty],
+            "openSUSE:Factory",
+            "foo.openSUSE_Leap_16.0_Update"
+        ));
+        let mut unjudged = judged;
+        unjudged.judged = false;
+        assert!(!snapshot_bound(
+            &[unjudged],
+            "openSUSE:Factory",
+            "foo.openSUSE_Leap_16.0_Update"
+        ));
     }
 
     #[test]

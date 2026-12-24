@@ -170,11 +170,12 @@ use crate::notify::strip_newlines;
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry, StampIdentity};
 use crate::scope::ValidationContext;
-use crate::source_policy::{ListingCommitted, ListingKind, judge_source_policy};
+use crate::source_policy::{ListingCommitted, ListingKind, judge_source_policy_guarded};
 #[cfg(test)]
 use crate::validate::{ARTIFACT_WRAPPER_SUFFIXES, PREBUILT_BINARY_SUFFIXES};
 use crate::validate::{
-    ListingMetadata, generated_plain_name, is_prebuilt_binary_artifact, listing_metadata,
+    ListingMetadata, generated_entry, generated_plain_name, has_suffix_ignore_case,
+    is_prebuilt_binary_artifact, listing_metadata,
 };
 use crate::waits::{BuildMatrix, SettledBuildState, settled_build_state};
 #[cfg(test)]
@@ -1380,13 +1381,6 @@ pub struct DaemonGateEvidence<'a> {
     pub installcheck: CheckOutcome,
 }
 
-/// Whether `name` ends with `suffix`, ASCII case-insensitively,
-/// without allocating or slicing on a char boundary.
-fn has_suffix_ignore_case(name: &str, suffix: &str) -> bool {
-    let (name, suffix) = (name.as_bytes(), suffix.as_bytes());
-    name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-}
-
 /// Whether a name is a spec file. The one predicate every
 /// consumer uses — snapshot reads, the gate legs, the cleaner,
 /// the diff classifier — matched case-insensitively like
@@ -1571,12 +1565,23 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     // spec-less package (kiwi, Dockerfile, mkosi) still
     // carries service rules, and a proven policy refusal is
     // Fail even though the spec legs cannot judge it.
-    let policy = judge_source_policy(
+    // The policy judge runs under the unwind guard every
+    // policy evaluation shares: a parser panic over the
+    // submitted files reads Unknown for this package,
+    // never a worker crash.
+    let policy = match judge_source_policy_guarded(
         evidence.filing_package,
         evidence.listing_kind,
         &evidence.listing.keys().cloned().collect(),
         &local.files,
-    );
+    ) {
+        Ok(policy) => policy,
+        Err(message) => {
+            return CheckOutcome::Unknown {
+                reason: format!("source-policy run panicked: {message}"),
+            };
+        }
+    };
     if !local.files.keys().any(|name| is_spec_file(name)) {
         if !policy.findings.is_empty() {
             let pairs: Vec<(String, String)> = policy
@@ -1603,6 +1608,107 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     }
     let unread = unread_text_files(evidence.listing, local);
     if !unread.is_empty() {
+        // A proven finding on the exact names and bytes
+        // read stays Fail beside the unread file, as on
+        // the spec-less path above; only the unjudged
+        // remainder reads Unknown. Proven here: the
+        // policy findings, a downgrade over the specs the
+        // snapshot did read (an unread spec's own bytes
+        // prove nothing, so it is excluded from the
+        // guard's input), and the registry error findings
+        // attributable to read specs (below).
+        let mut pairs: Vec<(String, String)> = policy
+            .findings
+            .iter()
+            .map(|finding| (finding.rule.to_string(), finding.message.clone()))
+            .collect();
+        let read_pairs: Vec<(String, String)> = snapshot_pairs(local)
+            .into_iter()
+            .filter(|(name, _)| !unread.contains(name))
+            .collect();
+        if read_pairs.iter().any(|(name, _)| is_spec_file(name)) {
+            let target_pairs = evidence.target.map(snapshot_pairs);
+            let downgrade = judge_evr_downgrade_with_overrides(
+                &read_pairs,
+                target_pairs.as_deref(),
+                evidence.package,
+                evidence.target_project,
+                evidence.downgrade_overrides,
+            );
+            pairs.extend(
+                downgrade
+                    .downgrades
+                    .iter()
+                    .map(|message| ("version-downgrade".to_string(), message.clone())),
+            );
+        }
+        // The registry validators over the proven view:
+        // every listing name, with bytes only for the
+        // files the snapshot read — an unread file stands
+        // empty, so every entry the validators judge is a
+        // read spec's entry and every error they raise on
+        // it is proven (unread bytes cannot add a listed
+        // file or un-name a read entry). The one finding
+        // an unread spec could explain is an unreferenced
+        // file it might reference; that rule is dropped
+        // while a spec is unread.
+        {
+            let mut proven: BTreeMap<String, String> = BTreeMap::new();
+            for name in evidence.listing.keys() {
+                if matches!(
+                    listing_metadata(name),
+                    Some(ListingMetadata::Link | ListingMetadata::Aggregate)
+                ) {
+                    continue;
+                }
+                let plain = generated_plain_name(name).unwrap_or(name.as_str());
+                let content = if unread.iter().any(|unread| unread == plain) {
+                    String::new()
+                } else {
+                    local.files.get(plain).cloned().unwrap_or_default()
+                };
+                proven.entry(plain.to_string()).or_insert(content);
+            }
+            let new_files = EffectivePackage::new(proven.into_iter().collect());
+            let base_files = evidence
+                .target
+                .map(|target| EffectivePackage::new(snapshot_pairs(target)));
+            let committed = ListingCommitted {
+                listing: evidence.listing,
+            };
+            let ctx = ValidationCtx {
+                target_kind: evidence.target_project.map(target_kind_for),
+                downloader: evidence.url_downloader,
+                committed: Some(&committed),
+                ..ValidationCtx::default()
+            };
+            let spec_unread = unread.iter().any(|name| is_spec_file(name));
+            pairs.extend(
+                [
+                    &CopyrightHolderValidator as &dyn SourceValidator,
+                    &SourceFilesValidator,
+                    &SourceUrlValidator,
+                ]
+                .iter()
+                .flat_map(|validator| validator.validate(&new_files, base_files.as_ref(), ctx))
+                .filter(|finding| finding.severity == Severity::Error)
+                .filter(|finding| !(spec_unread && finding.rule == "source-file-unreferenced"))
+                .map(|finding| (finding.rule.to_string(), finding.message.clone())),
+            );
+        }
+        if !pairs.is_empty() {
+            let mut unknowns: Vec<String> = policy.unknowns.clone();
+            unknowns.push(format!(
+                "branch listing carries spec/changes the snapshot did not read: {}",
+                unread.join(", ")
+            ));
+            return CheckOutcome::Fail {
+                reason: fail_reason(
+                    &pairs,
+                    &unknowns.iter().map(String::as_str).collect::<Vec<_>>(),
+                ),
+            };
+        }
         return CheckOutcome::Unknown {
             reason: format!(
                 "branch listing carries spec/changes the snapshot did not read: {}",
@@ -1767,8 +1873,9 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         .listing
         .keys()
         .filter_map(|name| {
-            name.strip_prefix("_service:download_files:")
-                .filter(|file| !file.is_empty())
+            generated_entry(name)
+                .filter(|(service, _file)| *service == "download_files")
+                .map(|(_service, file)| file)
         })
         .collect();
     if generated.is_empty() && !evidence.listing.contains_key("_service") {
@@ -3565,6 +3672,118 @@ mod tests {
     }
 
     #[test]
+    fn source_validator_policy_fail_dominates_unread_text_unknown() {
+        // A proven policy finding beside an unread generated
+        // spec/changes file stays Fail, as on the spec-less
+        // path; the unread file does not demote it to Unknown.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("_service".to_string(), "d".repeat(32));
+        listing.insert("_service:tar_scm:foo.spec".to_string(), "e".repeat(32));
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"tar_scm\"/></services>".to_string(),
+        );
+        let evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("service-mode-not-allowed")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_downgrade_fail_dominates_unread_text_unknown() {
+        // A proven downgrade on the exact spec bytes read
+        // beside an unread generated changes file stays
+        // Fail; the unread file does not demote it.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("_service".to_string(), "d".repeat(32));
+        listing.insert("_service:tar_scm:foo.changes".to_string(), "e".repeat(32));
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"tar_scm\" mode=\"manual\"/></services>".to_string(),
+        );
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name:           foo\nVersion:        1.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-1.0.tar.gz\n\n%description\nFoo.\n".to_string(),
+        );
+        let (_target_listing, target) = clean_listing_and_snapshot();
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target = Some(&target);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("version-downgrade")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_registry_error_beside_unread_spec_stays_fail() {
+        // A registry error attributable to a read spec —
+        // its Source0 resolves to no listed file, and
+        // unread bytes cannot add a file — stays Fail
+        // beside an unread generated spec. An unreferenced
+        // file the unread spec could reference proves
+        // nothing and stays Unknown.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("_service".to_string(), "d".repeat(32));
+        listing.insert("_service:tar_scm:bar.spec".to_string(), "e".repeat(32));
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"tar_scm\" mode=\"manual\"/></services>".to_string(),
+        );
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        missing-2.0.tar.gz\n\n%description\nFoo.\n".to_string(),
+        );
+        let (_target_listing, target) = clean_listing_and_snapshot();
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target = Some(&target);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("source-entry-unresolved")),
+            "{outcome:?}"
+        );
+        // Control: the only registry finding is an
+        // unreferenced file the unread spec could name.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("_service".to_string(), "d".repeat(32));
+        listing.insert("_service:tar_scm:bar.spec".to_string(), "e".repeat(32));
+        listing.insert("stray.tar.gz".to_string(), "f".repeat(32));
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"tar_scm\" mode=\"manual\"/></services>".to_string(),
+        );
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target = Some(&target);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
     fn daemon_gate_missing_snapshot_is_not_proven_never_attested_pass() {
         // Moved/missing identity: no verified snapshot, so the
         // snapshot legs read Unknown proven — a full worker claim
@@ -3948,7 +4167,9 @@ mod tests {
                     | GateCheck::BuildCycle
                     | GateCheck::Rdeps
                     | GateCheck::SourceBinaries
+                    | GateCheck::SonameAbi
                     | GateCheck::DuplicatedBinaries
+                    | GateCheck::Installcheck
             ) {
                 match &result.outcome {
                     CheckOutcome::Unknown { reason } => assert!(

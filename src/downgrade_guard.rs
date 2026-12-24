@@ -337,24 +337,33 @@ pub fn judge_evr_downgrade_with_overrides(
     judgement
 }
 
-/// The epoch-bump sibling of an authorized downgrade: filed
-/// EVR newer by epoch while the version goes backwards. The
-/// guard passes it (EVR order), but the version-only registry
-/// and changelog rules refuse it, so the same recorded entry
-/// authorizes those legs. Returns one message per spec whose
-/// version is lower and whose exact EVR pair an entry names
-/// for this package and target; empty authorizes nothing.
-pub fn authorized_version_lower(
+/// One spec an override decision affects: a proven
+/// downgrade, or the epoch-bump sibling (filed EVR newer
+/// by epoch while the version goes backwards, which the
+/// version-only registry and changelog rules refuse).
+/// `authorized` is whether a recorded entry names exactly
+/// this package, target, and EVR pair.
+struct AffectedSpec {
+    file: String,
+    filed: crate::version::SpecEvr,
+    current: crate::version::SpecEvr,
+    authorized: bool,
+    decided_by: String,
+    reason: String,
+}
+
+/// Every affected spec between the two sets, resolved
+/// through the guard's own counterpart resolution: an
+/// ambiguous match affects nothing here either — a
+/// first-match authorization beside the guard's Unknown
+/// would be a false audit record.
+fn affected_specs(
     new_files: &[(String, String)],
-    base_files: Option<&[(String, String)]>,
-    package: Option<&str>,
-    target_project: Option<&str>,
+    base_files: &[(String, String)],
+    package: &str,
+    target_project: &str,
     overrides: &[DowngradeOverride],
-) -> Vec<String> {
-    let (Some(base_files), Some(package), Some(target)) = (base_files, package, target_project)
-    else {
-        return Vec::new();
-    };
+) -> Vec<AffectedSpec> {
     let base_specs: Vec<&(String, String)> = base_files
         .iter()
         .filter(|(name, _)| is_spec_file(name))
@@ -363,12 +372,8 @@ pub fn authorized_version_lower(
         .iter()
         .map(|(_, text)| parse_spec_name(text))
         .collect();
-    let mut messages = Vec::new();
+    let mut affected = Vec::new();
     for (new_file, new_text) in new_files.iter().filter(|(name, _)| is_spec_file(name)) {
-        // The guard's own counterpart resolution: an
-        // ambiguous match authorizes nothing here either —
-        // a first-match message beside the guard's Unknown
-        // would be a false audit record.
         let Counterpart::One(index) = counterpart(
             new_file,
             parse_spec_name(new_text).as_deref(),
@@ -381,26 +386,139 @@ pub fn authorized_version_lower(
         let (Ok(filed), Ok(current)) = (parse_spec_evr(new_text), parse_spec_evr(base_text)) else {
             continue;
         };
-        // Only the epoch-bump sibling: a plain downgrade is
-        // the guard's allowed verdict, never this one.
-        if filed.epoch <= current.epoch
-            || compare_versions(&filed.version, &current.version) != Ordering::Less
-        {
+        let downgrade = filed.compare(&current) == Some(Ordering::Less);
+        let epoch_bump = filed.epoch > current.epoch
+            && compare_versions(&filed.version, &current.version) == Ordering::Less;
+        if !downgrade && !epoch_bump {
             continue;
         }
-        if let Some(entry) = overrides.iter().find(|entry| {
+        let entry = overrides.iter().find(|entry| {
             entry.package == package
-                && entry.target_project == target
+                && entry.target_project == target_project
                 && entry.filed_evr == filed.to_string()
                 && entry.target_evr == current.to_string()
-        }) {
-            messages.push(format!(
-                "{new_file}: filed version {} is older than {} in {} under a newer epoch — authorized by {}: {}",
-                filed.version, current.version, entry.target_project, entry.decided_by, entry.reason
-            ));
-        }
+        });
+        affected.push(AffectedSpec {
+            file: new_file.clone(),
+            filed,
+            current,
+            authorized: entry.is_some(),
+            decided_by: entry
+                .map(|entry| entry.decided_by.clone())
+                .unwrap_or_default(),
+            reason: entry.map(|entry| entry.reason.clone()).unwrap_or_default(),
+        });
     }
-    messages
+    affected
+}
+
+/// One authorized spec whose filed version is lower: the
+/// exact spec and version pair a version-only downgrade
+/// error names, so a consumer suppresses that error only
+/// for its own authorized spec and preserves a sibling's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedDowngradeSpec {
+    pub file: String,
+    pub filed_version: String,
+    pub target_version: String,
+}
+
+/// The authorized version-lower specs between the two
+/// sets: plain downgrades and epoch-bump siblings alike,
+/// each named by its own recorded entry.
+pub fn authorized_downgrade_specs(
+    new_files: &[(String, String)],
+    base_files: Option<&[(String, String)]>,
+    package: Option<&str>,
+    target_project: Option<&str>,
+    overrides: &[DowngradeOverride],
+) -> Vec<AuthorizedDowngradeSpec> {
+    let (Some(base_files), Some(package), Some(target)) = (base_files, package, target_project)
+    else {
+        return Vec::new();
+    };
+    affected_specs(new_files, base_files, package, target, overrides)
+        .into_iter()
+        .filter(|spec| {
+            spec.authorized
+                && compare_versions(&spec.filed.version, &spec.current.version) == Ordering::Less
+        })
+        .map(|spec| AuthorizedDowngradeSpec {
+            file: spec.file,
+            filed_version: spec.filed.version,
+            target_version: spec.current.version,
+        })
+        .collect()
+}
+
+/// The epoch-bump sibling of an authorized downgrade: filed
+/// EVR newer by epoch while the version goes backwards. The
+/// guard passes it (EVR order), but the version-only registry
+/// and changelog rules refuse it, so the same recorded entry
+/// authorizes those legs. Returns one message per spec whose
+/// version is lower under a newer epoch and whose exact EVR
+/// pair an entry names for this package and target; empty
+/// authorizes nothing.
+pub fn authorized_version_lower(
+    new_files: &[(String, String)],
+    base_files: Option<&[(String, String)]>,
+    package: Option<&str>,
+    target_project: Option<&str>,
+    overrides: &[DowngradeOverride],
+) -> Vec<String> {
+    let (Some(base_files), Some(package), Some(target)) = (base_files, package, target_project)
+    else {
+        return Vec::new();
+    };
+    affected_specs(new_files, base_files, package, target, overrides)
+        .into_iter()
+        .filter(|spec| {
+            spec.authorized
+                && spec.filed.epoch > spec.current.epoch
+                && compare_versions(&spec.filed.version, &spec.current.version) == Ordering::Less
+        })
+        .map(|spec| {
+            format!(
+                "{}: filed version {} is older than {} in {} under a newer epoch — authorized by {}: {}",
+                spec.file,
+                spec.filed.version,
+                spec.current.version,
+                target, spec.decided_by, spec.reason,
+            )
+        })
+        .collect()
+}
+
+/// Whether a recorded override authorizes every affected
+/// spec between the two sets — every proven downgrade and
+/// every epoch-bump sibling — with nothing unjudgeable.
+/// One matching entry never authorizes the whole filing
+/// beside an unauthorized sibling. The one decision the
+/// filing-force, changelog, and review-grading consumers
+/// share.
+pub fn downgrade_fully_authorized(
+    new_files: &[(String, String)],
+    base_files: Option<&[(String, String)]>,
+    package: Option<&str>,
+    target_project: Option<&str>,
+    overrides: &[DowngradeOverride],
+) -> bool {
+    let (Some(base_files), Some(package), Some(target)) = (base_files, package, target_project)
+    else {
+        return false;
+    };
+    let judgement = judge_evr_downgrade_with_overrides(
+        new_files,
+        Some(base_files),
+        Some(package),
+        Some(target),
+        overrides,
+    );
+    let affected = affected_specs(new_files, base_files, package, target, overrides);
+    !affected.is_empty()
+        && affected.iter().all(|spec| spec.authorized)
+        && judgement.downgrades.is_empty()
+        && judgement.unknowns.is_empty()
 }
 
 /// The filing-force decision over already-read spec pairs:
@@ -415,6 +533,15 @@ pub fn filing_force_authorized(
     target_project: &str,
     overrides: &[DowngradeOverride],
 ) -> Option<String> {
+    if !downgrade_fully_authorized(
+        new_files,
+        Some(base_files),
+        Some(package),
+        Some(target_project),
+        overrides,
+    ) {
+        return None;
+    }
     let judgement = judge_evr_downgrade_with_overrides(
         new_files,
         Some(base_files),
@@ -429,22 +556,15 @@ pub fn filing_force_authorized(
         Some(target_project),
         overrides,
     );
-    if (!judgement.allowed.is_empty() || !version_lower.is_empty())
-        && judgement.downgrades.is_empty()
-        && judgement.unknowns.is_empty()
-    {
-        Some(
-            judgement
-                .allowed
-                .iter()
-                .chain(version_lower.iter())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-    } else {
-        None
-    }
+    Some(
+        judgement
+            .allowed
+            .iter()
+            .chain(version_lower.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
 }
 
 #[cfg(test)]
@@ -905,6 +1025,51 @@ mod tests {
             )
             .len(),
             1
+        );
+    }
+
+    #[test]
+    fn filing_force_requires_every_affected_spec_authorized() {
+        // An authorized downgrade beside an unauthorized
+        // epoch bump (version lower, EVR newer): the one
+        // entry authorizes its own spec only, never force
+        // for the whole filing.
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "devel:foo".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        let new = vec![
+            ("foo.spec".to_string(), spec("foo", None, "1.0", Some("0"))),
+            (
+                "bar.spec".to_string(),
+                spec("bar", Some("1"), "1.0", Some("0")),
+            ),
+        ];
+        let base = vec![
+            ("foo.spec".to_string(), spec("foo", None, "2.0", Some("0"))),
+            ("bar.spec".to_string(), spec("bar", None, "2.0", Some("0"))),
+        ];
+        assert!(
+            filing_force_authorized(
+                &new,
+                &base,
+                "foo",
+                "devel:foo",
+                std::slice::from_ref(&entry),
+            )
+            .is_none()
+        );
+        // With its own entry for the epoch bump, force is
+        // authorized for both.
+        let mut bump_entry = entry.clone();
+        bump_entry.filed_evr = "1:1.0-0".to_string();
+        assert!(
+            filing_force_authorized(&new, &base, "foo", "devel:foo", &[entry, bump_entry],)
+                .is_some()
         );
     }
 

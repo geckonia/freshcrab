@@ -89,7 +89,7 @@ pub fn compare_evr(a: &str, b: &str) -> Ordering {
 /// alphanumeric (`.`, `~`, `...` name no version), an empty
 /// release (`3.0-`), or a second dash (`1.0-1-2`: neither
 /// version nor release carries one).
-fn evr_parts(evr: &str) -> Option<(Option<u64>, &str, Option<&str>)> {
+pub(crate) fn evr_parts(evr: &str) -> Option<(Option<u64>, &str, Option<&str>)> {
     if evr.is_empty()
         || !evr.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^' | ':' | '-')
@@ -676,13 +676,16 @@ fn spec_tag_macro(line: &str) -> Option<(String, Option<String>)> {
         ("name:", "name"),
         ("version:", "version"),
         ("release:", "release"),
-        ("epoch:", "epoch"),
         ("url:", "url"),
         ("buildarch:", "buildarch"),
     ] {
         if strip_ascii_case_prefix(trimmed, tag).is_some() {
             return Some((macro_name.to_string(), spec_tag_line(line, tag)));
         }
+    }
+    // The epoch seed reads through the one epoch tag reader.
+    if strip_ascii_case_prefix(trimmed, "epoch:").is_some() {
+        return Some(("epoch".to_string(), spec_epoch_line(line)));
     }
     for (prefix, macro_prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
         let Some(rest) = strip_ascii_case_prefix(trimmed, prefix) else {

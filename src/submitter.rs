@@ -5418,7 +5418,7 @@ fn evaluate_forward_for_record(
                 ),
                 ForwardVerdict::Ownership => (
                     format!(
-                        "forward OWNERSHIP for {}: the package is new to Factory and would land unowned: {}",
+                        "forward OWNERSHIP for {}: {}",
                         candidate.package, forward_reason
                     ),
                     format!(

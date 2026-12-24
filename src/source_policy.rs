@@ -29,6 +29,7 @@
 //! here: that is the egress proxy's call, the named
 //! residual.
 
+use crate::validate::{generated_entry, has_suffix_ignore_case};
 use geectl::error::GeectlError;
 use geectl::local_build::{ServiceUrlOutcome, UrlDownloader};
 use geectl::validators::{CommittedFiles, EffectivePackage};
@@ -75,12 +76,6 @@ fn git_normalize(name: &str) -> String {
     name.replace('+', "_")
 }
 
-/// Whether `name` ends with `suffix`, ASCII case-insensitively.
-fn has_suffix_ignore_case(name: &str, suffix: &str) -> bool {
-    let (name, suffix) = (name.as_bytes(), suffix.as_bytes());
-    name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-}
-
 /// The stem of a `.spec`/`.changes` file name, when it is one.
 fn text_stem<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     has_suffix_ignore_case(name, suffix).then(|| &name[..name.len() - suffix.len()])
@@ -114,8 +109,45 @@ pub fn judge_source_policy(
     let mut verdict = SourcePolicyVerdict::default();
     let defined = judge_service_file(names, contents, &mut verdict);
     judge_generated_files(kind, names, defined.as_ref(), &mut verdict);
-    judge_name_target(target_package, names, contents, &mut verdict);
+    judge_name_target(
+        target_package,
+        kind,
+        names,
+        contents,
+        defined.as_ref(),
+        &mut verdict,
+    );
     verdict
+}
+
+/// [`judge_source_policy`] under an unwind guard: a
+/// parser panic over the submitted files is contained
+/// and returned as the panic message, so every caller —
+/// the daemon gate and the review grading alike — reads
+/// it as unknown for that package or review, never a
+/// daemon crash.
+pub fn judge_source_policy_guarded(
+    target_package: Option<&str>,
+    kind: ListingKind,
+    names: &BTreeSet<String>,
+    contents: &BTreeMap<String, String>,
+) -> Result<SourcePolicyVerdict, String> {
+    guarded_policy_run(|| judge_source_policy(target_package, kind, names, contents))
+}
+
+fn guarded_policy_run<F>(run: F) -> Result<SourcePolicyVerdict, String>
+where
+    F: FnOnce() -> SourcePolicyVerdict,
+{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|payload| {
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            (*message).to_string()
+        } else if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else {
+            "unknown panic".to_string()
+        }
+    })
 }
 
 /// The services the `_service` file defines, judging each
@@ -245,9 +277,8 @@ fn judge_generated_files(
         return;
     };
     for name in generated {
-        let rest = &name["_service:".len()..];
-        match rest.split_once(':') {
-            Some((service, file)) if !service.is_empty() && !file.is_empty() => {
+        match generated_entry(name) {
+            Some((service, _file)) => {
                 if !defined.contains(service) {
                     verdict.finding(
                         "generated-service-file-stray",
@@ -257,7 +288,7 @@ fn judge_generated_files(
                     );
                 }
             }
-            _ => verdict.finding(
+            None => verdict.finding(
                 "generated-service-file-stray",
                 format!("{name} is a generated _service file naming no service output"),
             ),
@@ -273,11 +304,47 @@ fn judge_generated_files(
 /// unknown over it, so only the service rules above judge it.
 fn judge_name_target(
     target_package: Option<&str>,
+    kind: ListingKind,
     names: &BTreeSet<String>,
     contents: &BTreeMap<String, String>,
+    defined: Option<&BTreeSet<String>>,
     verdict: &mut SourcePolicyVerdict,
 ) {
-    if !names.iter().any(|name| text_stem(name, ".spec").is_some()) {
+    // The name a listing entry judges under: a plain entry
+    // its own name, a generated entry of a defined service
+    // its validated output basename
+    // (`_service:obs_scm:foo.spec` is `foo.spec`). Output of
+    // an undefined service, a malformed generated name, and
+    // any generated entry in a git tree is stray evidence
+    // the generated-file rule already refuses; it is no
+    // stem evidence here. The original listing key is
+    // retained beside the basename for content reads.
+    fn effective<'a>(
+        name: &'a str,
+        kind: ListingKind,
+        defined: Option<&BTreeSet<String>>,
+    ) -> Option<&'a str> {
+        match generated_entry(name) {
+            Some((service, file)) => match (kind, defined) {
+                (ListingKind::Obs, Some(defined)) if defined.contains(service) => Some(file),
+                _ => None,
+            },
+            None if name.starts_with("_service:") => None,
+            None => Some(name),
+        }
+    }
+    // A spec-shaped name anywhere — plain, or generated
+    // output of any service — means this view carries a
+    // spec to judge; only validated output (above) counts
+    // as stem evidence, so an undefined service's spec
+    // reads stray plus stem-missing, never spec-less.
+    if !names.iter().any(|name| {
+        let judged = match generated_entry(name) {
+            Some((_service, file)) => file,
+            None => name.as_str(),
+        };
+        text_stem(judged, ".spec").is_some()
+    }) {
         return;
     }
     let Some(target) = target_package.filter(|target| !target.is_empty()) else {
@@ -289,7 +356,8 @@ fn judge_name_target(
     // judges instead of refusing for its spelling alone. The
     // Name tag below still names the target exactly.
     let stem_matches = |name: &String, suffix: &str| {
-        text_stem(name, suffix)
+        effective(name, kind, defined)
+            .and_then(|effective| text_stem(effective, suffix))
             .is_some_and(|stem| git_normalize(stem).eq_ignore_ascii_case(&git_normalize(target)))
     };
     let stem_specs: Vec<&String> = names
@@ -359,8 +427,7 @@ pub struct ListingCommitted<'a> {
 impl ListingCommitted<'_> {
     fn generated_md5(&self, name: &str) -> Option<String> {
         self.listing.iter().find_map(|(entry, hash)| {
-            let rest = entry.strip_prefix("_service:")?;
-            let (_service, file) = rest.split_once(':')?;
+            let (_service, file) = generated_entry(entry)?;
             (file == name && is_md5_digest(hash)).then(|| hash.to_ascii_lowercase())
         })
     }
@@ -381,12 +448,10 @@ impl CommittedFiles for ListingCommitted<'_> {
 
     fn contains(&self, name: &str) -> bool {
         self.listing.contains_key(name)
-            || self.listing.keys().any(|entry| {
-                entry
-                    .strip_prefix("_service:")
-                    .and_then(|rest| rest.split_once(':'))
-                    .is_some_and(|(_service, file)| file == name)
-            })
+            || self
+                .listing
+                .keys()
+                .any(|entry| generated_entry(entry).is_some_and(|(_service, file)| file == name))
     }
 }
 
@@ -776,6 +841,15 @@ mod tests {
     }
 
     #[test]
+    fn policy_panic_is_contained_by_the_guard() {
+        let result = guarded_policy_run(|| panic!("policy boom"));
+        assert_eq!(result.expect_err("panic contained"), "policy boom");
+        let clean =
+            guarded_policy_run(SourcePolicyVerdict::default).expect("clean run passes through");
+        assert_eq!(clean, SourcePolicyVerdict::default());
+    }
+
+    #[test]
     fn clean_submission_judges_clean() {
         let (names, contents) = clean_view();
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
@@ -881,6 +955,43 @@ mod tests {
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
         assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
         assert_eq!(verdict.findings[0].rule, "generated-service-file-stray");
+    }
+
+    #[test]
+    fn generated_only_spec_and_changes_match_the_target() {
+        // A defined service generating the stem spec and
+        // changes: the validated output basenames judge
+        // against the target, contents read under the
+        // original listing keys.
+        let names = name_set(&[
+            "_service",
+            "_service:obs_scm:foo.spec",
+            "_service:obs_scm:foo.changes",
+        ]);
+        let contents = content_map(&[
+            (
+                "_service",
+                "<services><service name=\"obs_scm\" mode=\"manual\"/></services>",
+            ),
+            ("_service:obs_scm:foo.spec", "Name: foo\nVersion: 2.0\n"),
+        ]);
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict, SourcePolicyVerdict::default(), "{verdict:?}");
+        // An undefined service's output is no stem evidence:
+        // the stray finding stands and the stem is missing.
+        let names = name_set(&[
+            "_service",
+            "_service:other:foo.spec",
+            "_service:other:foo.changes",
+        ]);
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "spec-target-mismatch"),
+            "{verdict:?}"
+        );
     }
 
     #[test]

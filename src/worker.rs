@@ -5299,10 +5299,6 @@ impl<'a> Worker<'a> {
         // is Unknown, never Pass.
         let duplicated_binaries = match plan.branch_project.as_deref() {
             Some(candidate_project) => {
-                let build_package = match maintenance_target {
-                    Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
-                    _ => branch_package,
-                };
                 match Worker::duplicated_binaries_leg(
                     gateway,
                     plan,
@@ -5346,31 +5342,17 @@ impl<'a> Worker<'a> {
         let installcheck = match plan.branch_project.as_deref() {
             Some(candidate_project) => {
                 let target_project = installcheck_target.as_str();
-                // The same package choice as the build leg:
-                // the maintenance Gitea arm builds the plan
-                // package, every other arm the branch package.
-                let installcheck_package = match maintenance_target {
-                    Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
-                    _ => branch_package,
-                };
-                match gateway.merged_repo_cells(
-                    candidate_project,
-                    installcheck_package,
-                    target_project,
-                ) {
+                match gateway.merged_repo_cells(candidate_project, build_package, target_project) {
                     Ok(Some(cells))
-                        if cells.iter().any(|cell| cell.project != target_project)
-                            || !cells.iter().any(|cell| {
-                                cell.judged
-                                    && cell
-                                        .candidate
-                                        .iter()
-                                        .any(|binary| binary.name == installcheck_package)
-                            }) =>
+                        if !crate::installcheck::snapshot_bound(
+                            &cells,
+                            target_project,
+                            build_package,
+                        ) =>
                     {
                         CheckOutcome::Unknown {
                             reason: format!(
-                                "merged-repo snapshot for {} does not name {target_project} with a judged candidate cell for {installcheck_package}",
+                                "merged-repo snapshot for {} does not name {target_project} with a judged candidate cell for source {build_package}",
                                 plan.package
                             ),
                         }
@@ -6216,23 +6198,13 @@ impl<'a> Worker<'a> {
         }
         let local_pairs = crate::gates::snapshot_pairs(local);
         let target_pairs = target.map(crate::gates::snapshot_pairs);
-        let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
+        crate::downgrade_guard::downgrade_fully_authorized(
             &local_pairs,
             target_pairs.as_deref(),
             Some(package),
             target_project,
             self.downgrade_overrides,
-        );
-        let version_lower = crate::downgrade_guard::authorized_version_lower(
-            &local_pairs,
-            target_pairs.as_deref(),
-            Some(package),
-            target_project,
-            self.downgrade_overrides,
-        );
-        (!judgement.allowed.is_empty() || !version_lower.is_empty())
-            && judgement.downgrades.is_empty()
-            && judgement.unknowns.is_empty()
+        )
     }
 
     /// The CVEs the plan's submission claims to fix, as the
