@@ -1300,14 +1300,20 @@ pub(crate) fn reconcile_spawn_error(
                     note: format!("pre-existing container {container_name} left untouched"),
                 }
             } else {
+                // Kill/remove act on the verified id, never
+                // the name: a same-named successor taking the
+                // name between inspect and cleanup is not this
+                // spawn's container to remove.
                 let kill_first = identity.state == ContainerState::Running;
-                let note = kill_and_remove_container(
-                    inspector,
-                    container_name,
-                    container_name,
-                    kill_first,
-                )
-                .unwrap_or_else(|| format!("container {container_name} killed and removed"));
+                let note =
+                    kill_and_remove_container(inspector, container_name, &identity.id, kill_first)
+                        .unwrap_or_else(|| {
+                            if kill_first {
+                                format!("container {container_name} killed and removed")
+                            } else {
+                                format!("container {container_name} removed")
+                            }
+                        });
                 ReconciledSpawn {
                     launched: true,
                     note,
@@ -1323,18 +1329,6 @@ pub(crate) fn reconcile_spawn_error(
             },
         },
         Err(e) => {
-            if matches!(baseline, SpawnBaseline::Present(_)) && !error.launched_confirmed() {
-                // The standing pre-existing container explains
-                // the failure; an unanswerable re-inspect does
-                // not turn it into this spawn's spend, and
-                // nothing is removed on a guess.
-                return ReconciledSpawn {
-                    launched: false,
-                    note: format!(
-                        "pre-existing container {container_name} left untouched (re-inspect failed: {e})"
-                    ),
-                };
-            }
             let note = format!(
                 "container {container_name} state unknown ({e}); it may still run, remove it manually (podman rm --force {container_name})"
             );
@@ -1508,6 +1502,7 @@ impl ContainerSpawner for PodmanSpawner {
         let child = std::process::Command::new("podman")
             .args(podman_run_argv(spec))
             .envs(spec.env_materialized.iter().cloned())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2651,6 +2646,55 @@ mod tests {
     }
 
     #[test]
+    fn kill_refusal_beside_successful_remove_is_cleaned() {
+        // Real podman refuses to kill a non-running container
+        // (exit 125) while `rm --force` succeeds: that is
+        // cleaned up, on the reconcile path and the grader
+        // await timeout/inspect-error paths alike. A failed
+        // remove beside the kill refusal still names both.
+        struct KillRefusingInspector {
+            remove_fails: bool,
+        }
+        impl ContainerInspector for KillRefusingInspector {
+            fn inspect(&self, _id: &str) -> Result<ContainerState, String> {
+                Ok(ContainerState::Exited { exit_code: 0 })
+            }
+            fn kill(&self, _id: &str) -> Result<(), String> {
+                Err("podman kill failed: can only kill running containers".to_string())
+            }
+            fn remove(&self, _id: &str) -> Result<(), String> {
+                if self.remove_fails {
+                    Err("podman rm failed".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        assert_eq!(
+            kill_and_remove_container(
+                &KillRefusingInspector {
+                    remove_fails: false
+                },
+                "freshcrab-grader-x",
+                "container-id",
+                true,
+            ),
+            None,
+            "remove success is the stopped confirmation"
+        );
+        let note = kill_and_remove_container(
+            &KillRefusingInspector { remove_fails: true },
+            "freshcrab-grader-x",
+            "container-id",
+            true,
+        )
+        .expect("failed remove names the container");
+        assert!(note.contains("kill failed"), "{note}");
+        assert!(note.contains("remove failed"), "{note}");
+        assert!(note.contains("podman rm --force container-id"), "{note}");
+    }
+
+    #[test]
     fn provider_key_derivation() {
         assert_eq!(
             provider_api_key_env("anthropic/claude-opus-4-1"),
@@ -3698,8 +3742,11 @@ mod tests {
         );
         assert!(err.contains("no container id"), "{err}");
         let name = name.borrow().clone().expect("spawn attempted");
-        assert_eq!(*killed.borrow(), [format!("force:{name}")]);
-        assert_eq!(*removed.borrow(), [name]);
+        assert!(name.starts_with("freshcrab-worker-"), "{name}");
+        // Cleanup acts on the verified container id, not the
+        // name a successor could have taken.
+        assert_eq!(*killed.borrow(), ["force:uncertain-container-id"]);
+        assert_eq!(*removed.borrow(), ["uncertain-container-id"]);
     }
 
     #[test]
