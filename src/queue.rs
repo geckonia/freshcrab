@@ -3750,6 +3750,40 @@ impl QueueEntry {
         self.dispatch_intent.is_some() || !self.dispatch_orphans.is_empty()
     }
 
+    /// Whether a distinct orphan run stands beside the spawn
+    /// record (see `distinct_orphan_intents`), without cloning
+    /// any intent: the per-cycle predicate form, so an entry
+    /// whose only evidence is a finished spawn (and its
+    /// matching intent) is never cloned for work it cannot
+    /// produce.
+    pub fn has_distinct_orphan_intent(&self) -> bool {
+        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
+        self.dispatch_intent
+            .iter()
+            .chain(self.dispatch_orphans.iter())
+            .any(|intent| Some(intent.run_id.as_str()) != spawn_run)
+    }
+
+    /// How many distinct orphan runs stand beside the spawn
+    /// record, deduplicated by run id, without cloning any
+    /// intent: the per-cycle counting form of
+    /// `distinct_orphan_intents().len()`.
+    pub fn distinct_orphan_intent_count(&self) -> usize {
+        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
+        let mut seen: Vec<&str> = Vec::new();
+        for intent in self
+            .dispatch_intent
+            .iter()
+            .chain(self.dispatch_orphans.iter())
+        {
+            let run = intent.run_id.as_str();
+            if Some(run) != spawn_run && !seen.contains(&run) {
+                seen.push(run);
+            }
+        }
+        seen.len()
+    }
+
     /// The orphan runs that are not the spawn record's run:
     /// a matching intent is the spawn's duplicate, every other
     /// run is a distinct possible orphan beside it.
@@ -19274,6 +19308,45 @@ mod tests {
         .unwrap();
         assert!(!q.find("foo").unwrap().has_dispatch_intent());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn distinct_orphan_predicate_and_count_match_the_cloned_list() {
+        // The borrow-only forms judge the same set as
+        // distinct_orphan_intents: a matching intent beside a
+        // finished spawn is no distinct orphan, a distinct
+        // intent beside that finished spawn stands, and stored
+        // duplicates of one run count once.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let mut spawn = SpawnRecord::new("run-a", "cid-a", "renamed-a", "/srv/work/run-a");
+        spawn.finished = true;
+        entry.spawn_record = Some(spawn);
+        entry.dispatch_intent = Some(DispatchIntent::new("run-a", "1000"));
+        assert!(!entry.has_distinct_orphan_intent());
+        assert_eq!(entry.distinct_orphan_intent_count(), 0);
+        entry.dispatch_orphans = vec![
+            DispatchIntent::new("run-b", "1000"),
+            DispatchIntent::new("run-b", "1001"),
+            DispatchIntent::new("run-c", "1000"),
+        ];
+        assert!(entry.has_distinct_orphan_intent());
+        assert_eq!(
+            entry.distinct_orphan_intent_count(),
+            entry.distinct_orphan_intents().len()
+        );
+        assert_eq!(entry.distinct_orphan_intent_count(), 2);
+        entry.spawn_record = None;
+        assert_eq!(
+            entry.distinct_orphan_intent_count(),
+            entry.distinct_orphan_intents().len()
+        );
     }
 
     #[test]

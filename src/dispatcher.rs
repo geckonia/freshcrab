@@ -1749,13 +1749,24 @@ impl<'a> Dispatcher<'a> {
     /// filing evidence and stands. A fresh lock means a
     /// concurrent owner may still act, so the entry waits.
     fn reconcile_terminal_residue(&self, queue: &mut Queue, now: u64) -> Result<(), QueueError> {
+        // Only entries with a run to resolve are cloned: an
+        // unfinished non-cancelling spawn, or a distinct
+        // orphan intent beside any spawn (finished included).
+        // A finished-only spawn (matching intent included) and
+        // a cancelling spawn with no distinct orphan produce
+        // no runs, so they are filtered here instead of being
+        // cloned and reason-formatted every cycle.
         let terminal: Vec<QueueEntry> = queue
             .entries()
             .iter()
             .filter(|entry| {
                 entry.status != "pending"
                     && entry.status != "in_progress"
-                    && (entry.has_dispatch_intent() || entry.spawn_record.is_some())
+                    && (entry.has_distinct_orphan_intent()
+                        || entry
+                            .spawn_record
+                            .as_ref()
+                            .is_some_and(|spawn| !spawn.finished && !entry.cancelling()))
                     && entry.lock.as_ref().is_none_or(|lock| lock.is_stale(now))
             })
             .cloned()
@@ -1773,6 +1784,9 @@ impl<'a> Dispatcher<'a> {
                 && !runs.iter().any(|intent| intent.run_id == spawn.run_id)
             {
                 runs.push(crate::queue::DispatchIntent::from_spawn(spawn));
+            }
+            if runs.is_empty() {
+                continue;
             }
             let reason = format!(
                 "terminal residue on {} entry reconciled at dispatch; resolving the possible orphan instead of holding its concurrency slot",
@@ -1990,7 +2004,7 @@ impl<'a> Dispatcher<'a> {
                     .spawn_record
                     .as_ref()
                     .is_some_and(|spawn| !spawn.finished),
-            ) + entry.distinct_orphan_intents().len() as u32
+            ) + entry.distinct_orphan_intent_count() as u32
         };
         let guard_live = self.dry_run.live() && !queue.is_shadow();
         let is_guard_residue = |entry: &crate::queue::QueueEntry| {
@@ -3180,27 +3194,20 @@ impl<'a> Dispatcher<'a> {
                     // DispatchIntent: the standing intents, plus
                     // the spawn run as an intent when distinct.
                     let mut runs = standing.dispatch_intents();
+                    let intent_runs = runs.len();
                     if let Some(spawn) = &standing.spawn_record
                         && !runs.iter().any(|intent| intent.run_id == spawn.run_id)
                     {
                         runs.push(crate::queue::DispatchIntent::from_spawn(spawn));
                     }
-                    let run_names = standing
-                        .dispatch_intents()
+                    // Intent runs name their recorded-at stamp;
+                    // a spawn run distinct from every intent
+                    // names only its run id. Derived from the
+                    // one `runs` clone, never re-cloned intents.
+                    let run_names = runs[..intent_runs]
                         .iter()
                         .map(|intent| format!("{} recorded {}", intent.run_id, intent.recorded_at))
-                        .chain(
-                            standing
-                                .spawn_record
-                                .iter()
-                                .filter(|spawn| {
-                                    !standing
-                                        .dispatch_intents()
-                                        .iter()
-                                        .any(|intent| intent.run_id == spawn.run_id)
-                                })
-                                .map(|spawn| spawn.run_id.clone()),
-                        )
+                        .chain(runs[intent_runs..].iter().map(|run| run.run_id.clone()))
                         .collect::<Vec<_>>()
                         .join(", ");
                     let reason = format!(
@@ -6540,6 +6547,63 @@ pub(crate) mod tests {
             report.parked, 1,
             "reconciled slot did not free fresh dispatch"
         );
+    }
+
+    #[test]
+    fn dispatch_terminal_finished_spawn_beside_distinct_orphan_reconciles_orphan_only() {
+        // A finished spawn is filing evidence and stands, but
+        // a distinct orphan beside it is still a possible
+        // worker: terminal reconciliation resolves the orphan
+        // and leaves the finished spawn (and a finished-only
+        // entry) untouched, freeing the orphan slot for fresh
+        // work at concurrency 1.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.status = "escalated".to_string();
+        let mut spawn = SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0");
+        spawn.finished = true;
+        held.spawn_record = Some(spawn);
+        held.dispatch_orphans = vec![crate::queue::DispatchIntent::new("run-1", "1000")];
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        let mut done = entry("done", UpdateKind::Routine);
+        done.status = "done".to_string();
+        let mut spawn = SpawnRecord::new("run-2", "c2", "c2", "/srv/work/run-2");
+        spawn.finished = true;
+        done.spawn_record = Some(spawn);
+        done.dispatch_intent = Some(crate::queue::DispatchIntent::new("run-2", "1000"));
+        queue.add(done, DedupChecks::none(), &live).unwrap();
+        queue
+            .add(entry("a", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        let held = queue.find("held").unwrap();
+        assert_eq!(held.status, "escalated");
+        assert!(
+            held.spawn_record
+                .as_ref()
+                .is_some_and(|spawn| spawn.finished),
+            "finished spawn cleared beside its distinct orphan"
+        );
+        assert!(
+            !held.has_dispatch_intent(),
+            "distinct orphan beside finished spawn not reconciled"
+        );
+        let done = queue.find("done").unwrap();
+        assert!(done.spawn_record.is_some(), "finished-only spawn touched");
+        assert!(
+            done.has_dispatch_intent(),
+            "finished-only matching intent touched"
+        );
+        assert_eq!(report.parked, 1, "orphan slot did not free fresh dispatch");
     }
 
     #[test]
