@@ -1880,7 +1880,7 @@ fn main() -> ExitCode {
         // The dry-run shadow claim stands (preview), and
         // heartbeat below stays open — it reports progress
         // on work already held, the completion path.
-        let gate = freshcrab::live_gate::LiveGate::resolve(&config, &dry_run, config.testing);
+        let gate = claim_gate(&config, &dry_run, &testing);
         if dry_run.live() && !gate.may_dispatch() {
             eprintln!(
                 "cannot claim {package}: {} mode takes no new work",
@@ -2550,6 +2550,18 @@ fn main() -> ExitCode {
 /// `--maintainer`) takes no final save, so its failure still fails the run.
 fn save_failure_fails_run(final_save_succeeded: bool, save_failed: bool) -> bool {
     save_failed && !final_save_succeeded
+}
+
+/// The gate a live `claim` judges by: the resolved testing
+/// mode (CLI/env override over the config file), never the
+/// raw config value — with `testing: true` and `--no-testing`
+/// the run is Live, and the claim gate must say so.
+fn claim_gate(
+    config: &freshcrab::config::Config,
+    dry_run: &freshcrab::dry_run::DryRun,
+    testing: &freshcrab::testing::Testing,
+) -> freshcrab::live_gate::LiveGate {
+    freshcrab::live_gate::LiveGate::resolve(config, dry_run, testing.enabled())
 }
 
 /// The one-shot budget observer, initialized like the daemon's:
@@ -3571,6 +3583,34 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
 mod tests {
     use super::*;
     use freshcrab::review_queue::Instance;
+
+    #[test]
+    fn claim_gate_uses_the_resolved_testing_mode() {
+        // `testing: true` in the config with `--no-testing`
+        // resolves Live; the claim gate must agree with the
+        // run instead of computing Testing from the config.
+        let config = freshcrab::config::Config {
+            testing: true,
+            report_only: false,
+            ..freshcrab::config::Config::default()
+        };
+        let live = freshcrab::dry_run::DryRun::new(false);
+        assert_eq!(
+            claim_gate(&config, &live, &freshcrab::testing::Testing::new(false)),
+            freshcrab::live_gate::LiveGate::Live
+        );
+        // And a resolved testing run over a live config is
+        // Testing, not Live.
+        let config = freshcrab::config::Config {
+            testing: false,
+            report_only: false,
+            ..freshcrab::config::Config::default()
+        };
+        assert_eq!(
+            claim_gate(&config, &live, &freshcrab::testing::Testing::new(true)),
+            freshcrab::live_gate::LiveGate::Testing
+        );
+    }
 
     #[test]
     #[cfg(unix)]

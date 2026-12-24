@@ -369,14 +369,7 @@ pub(crate) fn run_submitter_with_state(
         // Already-recorded filings/forwards get the hold now:
         // the spawn stamp is gone once collected, so without
         // this a flip back would file them unreviewed.
-        let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
-        if direct + forwards > 0 {
-            queue
-                .save(dry_run)
-                .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
-        }
-        report.direct_held += direct;
-        report.forwards_held += forwards;
+        let (direct, forwards) = drain_hold_and_save(queue, dry_run, filing_instance, &mut report)?;
         eprintln!(
             "submitter: {} mode: nothing filed, {direct} direct + {forwards} forward(s) drain-held",
             gate.as_str()
@@ -406,6 +399,30 @@ pub(crate) fn run_submitter_with_state(
         &mut report,
     )?;
     Ok(report)
+}
+
+/// Drain-hold every pending filing/forward and persist the
+/// hold before returning: a hold reported to the caller must
+/// survive a reload, and a store failure propagates instead
+/// of leaving the hold in memory only. Every drain site
+/// (upfront, mid-loop direct, forward boundary, mid-loop
+/// forward) goes through here so no site can drain without
+/// saving.
+fn drain_hold_and_save(
+    queue: &mut Queue,
+    dry_run: &DryRun,
+    filing_instance: Option<&str>,
+    report: &mut SubmitterReport,
+) -> Result<(usize, usize), GeectlError> {
+    let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+    if direct + forwards > 0 {
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
+    }
+    report.direct_held += direct;
+    report.forwards_held += forwards;
+    Ok((direct, forwards))
 }
 
 /// The outcome of filing one pending filing.
@@ -697,9 +714,8 @@ fn run_direct_filings(
         if broker_state.is_some() {
             match boundary_flip(snapshot, gate_now) {
                 BoundaryFlip::DrainHold => {
-                    let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
-                    report.direct_held += direct;
-                    report.forwards_held += forwards;
+                    let (direct, forwards) =
+                        drain_hold_and_save(queue, dry_run, filing_instance, report)?;
                     eprintln!(
                         "submitter: mode flipped {} mid-loop: {direct} direct + {forwards} forward(s) drain-held",
                         gate_now.as_str()
@@ -4273,14 +4289,8 @@ fn run_forward_evaluations(
     if broker_state.is_some() {
         match boundary_flip(snapshot, gate_now) {
             BoundaryFlip::DrainHold => {
-                let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
-                if direct + forwards > 0 {
-                    queue
-                        .save(dry_run)
-                        .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
-                }
-                report.direct_held += direct;
-                report.forwards_held += forwards;
+                let (direct, forwards) =
+                    drain_hold_and_save(queue, dry_run, filing_instance, report)?;
                 eprintln!(
                     "submitter: mode flipped {}: {direct} direct + {forwards} forward(s) drain-held",
                     gate_now.as_str()
@@ -4582,14 +4592,7 @@ fn run_forward_evaluations(
             continue;
         }
         if flip == BoundaryFlip::DrainHold {
-            let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
-            if direct + forwards > 0 {
-                queue
-                    .save(dry_run)
-                    .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
-            }
-            report.direct_held += direct;
-            report.forwards_held += forwards;
+            drain_hold_and_save(queue, dry_run, filing_instance, report)?;
             eprintln!(
                 "submitter: mode flipped {} mid-loop: forward evaluations held",
                 gate_now.as_str()
@@ -9429,6 +9432,87 @@ mod tests {
         .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert!(queue.find("foo").unwrap().pending_filing.is_some());
+    }
+
+    #[test]
+    fn direct_mid_loop_drain_hold_survives_reload_without_forwards() {
+        // A safe flip landing while the first filing files
+        // drain-holds the remaining filing mid-loop. The hold
+        // must persist even when the forward pass then sees
+        // nothing left to hold: a reload must not restore the
+        // held filing as unheld work.
+        let dry = live();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap().to_string();
+        let mut queue = Queue::open(&path).unwrap();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let bar = stamped_entry_for("bar");
+        let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+        queue
+            .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
+            .expect("record bar filing");
+        record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
+        queue.save(&dry).unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip_state = state.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            flip_state.tighten_gate(crate::live_gate::LiveGate::KillSwitch);
+        }));
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{report:?}");
+        assert_eq!(report.direct_held, 1, "{report:?}");
+        assert_eq!(report.forwards_held, 0, "{report:?}");
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        let bar = queue.find("bar").expect("bar entry");
+        assert!(bar.testing, "mid-loop drain hold lost on reload");
+        assert!(bar.pending_filing.is_some(), "held filing stands");
+    }
+
+    #[test]
+    fn drain_hold_save_failure_propagates_and_counts_nothing() {
+        // The drain hold persists at the drain point: a store
+        // failure propagates as the drain-hold error and the
+        // report counts no hold that never reached the store.
+        let dry = live();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.save(&dry).unwrap();
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        let mut report = SubmitterReport::default();
+        let err = drain_hold_and_save(&mut queue, &dry, None, &mut report)
+            .expect_err("a drain hold that cannot persist must fail");
+        assert!(
+            err.to_string().contains("cannot save drain hold"),
+            "error names the drain hold: {err}"
+        );
+        assert_eq!(report.direct_held, 0);
+        assert_eq!(report.forwards_held, 0);
     }
 
     #[test]
