@@ -42,14 +42,17 @@
 use crate::ident::{IdentityMembership, identity_reference, last_segment_package};
 use crate::sources::ForgeKind;
 use crate::target::Target;
-use crate::url::{HttpsBaseError, raw_authority, validate_https_base};
+use crate::url::{
+    HttpsBaseError, raw_authority, redact_label_for_error, redact_url_for_error,
+    validate_https_base,
+};
 use crate::validate::{
     is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
 };
 use geectl::obs_name::valid_obs_name;
 use noyalib::compat::serde_yaml;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 
@@ -762,9 +765,9 @@ pub struct Config {
     /// executor from it.
     pub agent: Option<AgentSettings>,
     /// The forges the daemon polls each cycle (`src/sources/`):
-    /// any of `obs`, `gitea`, `bugwarden`, `github`, `gitlab`,
-    /// `jira`. Empty (the default) polls no forge; a newly listed
-    /// forge is picked up on the next poll cycle, no restart. An
+    /// any forge kind `ForgeKind` parses. Empty (the default)
+    /// polls no forge; a newly listed forge is picked up on the
+    /// next poll cycle, no restart. An
     /// entry may carry the instance label after a colon —
     /// `obs:api.opensuse.org` — and the queue handle keys on it
     /// (`obs:api.opensuse.org:<id>`); a bare entry keys on the
@@ -1510,6 +1513,81 @@ pub(crate) fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// A malformed config line safe to echo in a pre-pass error:
+/// the line number names the line, so the echo only needs
+/// its shape. A `key:value` or URL-bearing line redacts
+/// through [`redact_url_for_error`] (scheme+host, or the key
+/// alone); a bare token line — no colon at all — could be a
+/// pasted credential and echoes nothing.
+fn shown_config_line(trimmed: &str) -> String {
+    if trimmed.contains(':') {
+        redact_url_for_error(trimmed)
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+/// A config key safe to echo in an error: only the config-key
+/// shape (lowercase snake_case, no digits, bounded length —
+/// every static known key fits) echoes, plus the known
+/// `github_repos_` prefix of a dynamic per-host key
+/// (`github_repos_<HOST>`, the host uppercased by
+/// `host_suffix`) with its untrusted suffix redacted. Any
+/// other key is arbitrary operator text and does not echo
+/// through a duplicate/invalid-key diagnostic; the line
+/// numbers in those diagnostics still locate it. A lowercase
+/// snake_case credential is indistinguishable from a typo'd
+/// key name and echoes like one — unknown keys, the position
+/// with no line number, never echo at all. A
+/// `package_overrides:` entry key is a package name, not a
+/// config key, and never echoes through this helper: its
+/// duplicate diagnostic names the entry and both lines
+/// instead.
+fn shown_config_key(key: &str) -> String {
+    if key
+        .strip_prefix("github_repos_")
+        .is_some_and(|suffix| !suffix.is_empty())
+    {
+        "github_repos_<redacted>".to_string()
+    } else if !key.is_empty()
+        && key.len() <= 40
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    {
+        key.to_string()
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+/// The hosts and derived name of a host-suffix collision,
+/// safe to echo together: the derived name (`GITHUB_TOKEN_<HOST>`,
+/// `github_repos_<HOST>`) spells the normalized host through
+/// `host_suffix`, and the two colliding hosts spell the same
+/// suffix, so when either host redacts, echoing the other host
+/// or the derived suffix would expose the redacted segment in
+/// another spelling. All three redact together, keeping only
+/// the known derived prefix; when both hosts may echo, the
+/// diagnostic names them and the derived name as before.
+fn shown_host_collision(
+    first: &str,
+    host: &str,
+    derived: &str,
+    derived_prefix: &str,
+) -> (String, String, String) {
+    let shown_first = redact_label_for_error(first);
+    let shown_host = redact_label_for_error(host);
+    if shown_first.contains("<redacted>") || shown_host.contains("<redacted>") {
+        (
+            "<redacted>".to_string(),
+            "<redacted>".to_string(),
+            format!("{derived_prefix}_<redacted>"),
+        )
+    } else {
+        (shown_first, shown_host, redact_label_for_error(derived))
+    }
+}
+
 /// Reject the YAML the documented subset never allowed, before the
 /// text reaches noyalib: the library parses full YAML, so inline
 /// flow syntax, `0x`/`0o`/`0b` integers, leading-zero integers,
@@ -1542,8 +1620,11 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
     // belongs to it, and whether a `:` inside the item is a typo
     // depends on the list (see the list-item branch below).
     let mut list_key: Option<&str> = None;
-    let mut seen_top: HashSet<&str> = HashSet::new();
-    let mut seen_section: HashSet<&str> = HashSet::new();
+    // Duplicate sets record the first definition line, so a
+    // duplicate diagnostic locates the pair, not just the
+    // second occurrence.
+    let mut seen_top: HashMap<&str, usize> = HashMap::new();
+    let mut seen_section: HashMap<&str, usize> = HashMap::new();
     // The `package_overrides:` section nests one map per package,
     // and a `track:` map inside it — three levels the flat section
     // machine never allowed. The per-level duplicate sets are
@@ -1552,9 +1633,9 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
     // so the same field name under two packages never trips the
     // flat section's duplicate check.
     let mut in_package_overrides = false;
-    let mut seen_packages: HashSet<String> = HashSet::new();
-    let mut seen_override_fields: HashSet<String> = HashSet::new();
-    let mut seen_track_fields: HashSet<String> = HashSet::new();
+    let mut seen_packages: HashMap<String, usize> = HashMap::new();
+    let mut seen_override_fields: HashMap<String, usize> = HashMap::new();
+    let mut seen_track_fields: HashMap<String, usize> = HashMap::new();
     let mut in_package = false;
     let mut in_track = false;
     for (lineno, raw_line) in text.lines().enumerate() {
@@ -1622,7 +1703,9 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 && list_item_colon_is_typo(key, item)
             {
                 return Err(ConfigError(format!(
-                    "line {lineno}: ':' in a {key} list item is not a mapping, got {item:?}"
+                    "line {lineno}: ':' in a {shown_key} list item is not a mapping, got {shown:?}",
+                    shown_key = shown_config_key(key),
+                    shown = redact_url_for_error(item)
                 )));
             }
             continue;
@@ -1641,11 +1724,13 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             // not a `key: value` line at all.
             if indented {
                 return Err(ConfigError(format!(
-                    "line {lineno}: expected 'subkey: value', got {trimmed:?}"
+                    "line {lineno}: expected 'subkey: value', got {shown:?}",
+                    shown = shown_config_line(trimmed)
                 )));
             }
             return Err(ConfigError(format!(
-                "line {lineno}: expected 'key: value', got {trimmed:?}"
+                "line {lineno}: expected 'key: value', got {shown:?}",
+                shown = shown_config_line(trimmed)
             )));
         };
         // `key:value` with no space after the colon is not a
@@ -1654,7 +1739,8 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
         // and failing (or folding) as a generic error.
         if !value.is_empty() && !value.starts_with(' ') {
             return Err(ConfigError(format!(
-                "line {lineno}: expected a space after the colon in 'key: value', got {trimmed:?}"
+                "line {lineno}: expected a space after the colon in 'key: value', got {shown:?}",
+                shown = shown_config_line(trimmed)
             )));
         }
         let key = key.trim();
@@ -1672,7 +1758,10 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             )));
         }
         if key.contains(' ') {
-            return Err(ConfigError(format!("line {lineno}: invalid key {key:?}")));
+            return Err(ConfigError(format!(
+                "line {lineno}: invalid key {shown:?}",
+                shown = shown_config_key(key)
+            )));
         }
         if in_package_overrides {
             // The `package_overrides:` section nests one map per
@@ -1692,12 +1781,18 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                     // same package is a duplicate.
                     if !trimmed_value.is_empty() {
                         return Err(ConfigError(format!(
-                            "line {lineno}: package_overrides entries must be mappings (a package name followed by indented fields), got {trimmed:?}"
+                            "line {lineno}: package_overrides entries must be mappings (a package name followed by indented fields), got {shown:?}",
+                            shown = shown_config_line(trimmed)
                         )));
                     }
-                    if !seen_packages.insert(key.to_string()) {
+                    if let Some(first) = seen_packages.insert(key.to_string(), lineno) {
+                        // The key is a package name, not a
+                        // snake_case config key: name the entry
+                        // and both lines, echoing no arbitrary
+                        // input.
                         return Err(ConfigError(format!(
-                            "line {lineno}: duplicate package_overrides entry {key:?}"
+                            "line {lineno}: duplicate package_overrides entry (first defined on line {first})",
+                            first = first
                         )));
                     }
                     seen_override_fields.clear();
@@ -1710,12 +1805,15 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 4 => {
                     if !in_package {
                         return Err(ConfigError(format!(
-                            "line {lineno}: package_overrides field {key:?} without a package above it"
+                            "line {lineno}: package_overrides field {shown:?} without a package above it",
+                            shown = shown_config_key(key)
                         )));
                     }
-                    if !seen_override_fields.insert(key.to_string()) {
+                    if let Some(first) = seen_override_fields.insert(key.to_string(), lineno) {
                         return Err(ConfigError(format!(
-                            "line {lineno}: duplicate package_overrides field {key:?}"
+                            "line {lineno}: duplicate package_overrides field {shown:?} (first defined on line {first})",
+                            first = first,
+                            shown = shown_config_key(key)
                         )));
                     }
                     // Only `track:` opens a nested map; every
@@ -1723,7 +1821,8 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                     if trimmed_value.is_empty() {
                         if key != "track" {
                             return Err(ConfigError(format!(
-                                "line {lineno}: package_overrides field {key:?} needs a value"
+                                "line {lineno}: package_overrides field {shown:?} needs a value",
+                                shown = shown_config_key(key)
                             )));
                         }
                         seen_track_fields.clear();
@@ -1737,17 +1836,21 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 6 => {
                     if !in_track {
                         return Err(ConfigError(format!(
-                            "line {lineno}: package_overrides track field {key:?} without a track: above it"
+                            "line {lineno}: package_overrides track field {shown:?} without a track: above it",
+                            shown = shown_config_key(key)
                         )));
                     }
-                    if !seen_track_fields.insert(key.to_string()) {
+                    if let Some(first) = seen_track_fields.insert(key.to_string(), lineno) {
                         return Err(ConfigError(format!(
-                            "line {lineno}: duplicate package_overrides track field {key:?}"
+                            "line {lineno}: duplicate package_overrides track field {shown:?} (first defined on line {first})",
+                            first = first,
+                            shown = shown_config_key(key)
                         )));
                     }
                     if trimmed_value.is_empty() {
                         return Err(ConfigError(format!(
-                            "line {lineno}: package_overrides track field {key:?} needs a value"
+                            "line {lineno}: package_overrides track field {shown:?} needs a value",
+                            shown = shown_config_key(key)
                         )));
                     }
                     list_open = false;
@@ -1760,11 +1863,19 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 }
             }
         } else if indented {
-            if !seen_section.insert(key) {
-                return Err(ConfigError(format!("line {lineno}: duplicate key {key}")));
+            if let Some(first) = seen_section.insert(key, lineno) {
+                return Err(ConfigError(format!(
+                    "line {lineno}: duplicate key {shown} (first defined on line {first})",
+                    first = first,
+                    shown = shown_config_key(key)
+                )));
             }
-        } else if !seen_top.insert(key) {
-            return Err(ConfigError(format!("line {lineno}: duplicate key {key}")));
+        } else if let Some(first) = seen_top.insert(key, lineno) {
+            return Err(ConfigError(format!(
+                "line {lineno}: duplicate key {shown} (first defined on line {first})",
+                first = first,
+                shown = shown_config_key(key)
+            )));
         }
         let value = value.trim();
         if !indented {
@@ -1802,7 +1913,8 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             // `key:`, so it would silently mean "empty/default".
             if is_null_scalar(value) && is_list_or_section_key(key, indented) {
                 return Err(ConfigError(format!(
-                    "line {lineno}: {key}: explicit null is not allowed here"
+                    "line {lineno}: {shown}: explicit null is not allowed here",
+                    shown = shown_config_key(key)
                 )));
             }
             check_subset_scalar(value, lineno)?;
@@ -1904,14 +2016,20 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
     }
     if raw.contains('[') || raw.contains(']') || raw.contains('{') || raw.contains('}') {
         return Err(ConfigError(format!(
-            "line {lineno}: unsupported value syntax: {raw}"
+            "line {lineno}: unsupported value syntax: {:?}",
+            redact_url_for_error(raw)
         )));
     }
     if raw.starts_with(['&', '*', '!', '|', '>']) {
         return Err(ConfigError(format!(
-            "line {lineno}: unsupported value syntax: {raw}"
+            "line {lineno}: unsupported value syntax: {:?}",
+            redact_url_for_error(raw)
         )));
     }
+    // The four refused spellings are known literals, so the
+    // diagnostic names the matched one directly: redacting
+    // it would hide which casing to fix, and a finite known
+    // set carries no credential.
     if raw == "True" || raw == "TRUE" || raw == "False" || raw == "FALSE" {
         return Err(ConfigError(format!(
             "line {lineno}: unsupported boolean {raw:?} (use true/false, or quote it as a string)"
@@ -1919,23 +2037,27 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
     }
     if raw.ends_with(':') {
         return Err(ConfigError(format!(
-            "line {lineno}: ':' at the end of an unquoted value must be quoted: {raw}"
+            "line {lineno}: ':' at the end of an unquoted value must be quoted: {:?}",
+            redact_url_for_error(raw)
         )));
     }
     if contains_unquoted_colon_space(raw) {
         return Err(ConfigError(format!(
-            "line {lineno}: ':' inside an unquoted value must be quoted: {raw}"
+            "line {lineno}: ':' inside an unquoted value must be quoted: {:?}",
+            redact_url_for_error(raw)
         )));
     }
     // A `+` sign is only an integer spelling when every character
     // after it is a digit (`+3`); `+3abc` is a string in YAML 1.2
-    // and in the subset.
+    // and in the subset. The branch proves the shape, so the
+    // diagnostic names the spelling directly, like the boolean
+    // literals above: sign+digits carries no credential.
     if let Some(rest) = raw.strip_prefix('+')
         && !rest.is_empty()
         && rest.chars().all(|c| c.is_ascii_digit())
     {
         return Err(ConfigError(format!(
-            "line {lineno}: unsupported value syntax: {raw}"
+            "line {lineno}: unsupported value syntax: {raw:?}"
         )));
     }
     // Non-decimal integers (`0x`, `0o`, `0b`, with an optional `-`):
@@ -1961,8 +2083,9 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
         };
         let tail = &digits[2..];
         if !tail.is_empty() && tail.chars().all(is_digit) {
+            // Shape-proven numeric spelling: named directly.
             return Err(ConfigError(format!(
-                "line {lineno}: unsupported value syntax: {raw}"
+                "line {lineno}: unsupported value syntax: {raw:?}"
             )));
         }
     }
@@ -1975,6 +2098,7 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
         && digits.starts_with('0')
         && digits[1..].chars().all(|c| c.is_ascii_digit())
     {
+        // Shape-proven numeric spelling: named directly.
         return Err(ConfigError(format!(
             "line {lineno}: leading-zero integer {raw:?} is not in the config subset"
         )));
@@ -2010,6 +2134,19 @@ fn key_as_str(key: &str) -> String {
 }
 
 fn require_list(map: &serde_yaml::Mapping, name: &str) -> Result<Vec<String>, ConfigError> {
+    require_list_shown(map, name, name)
+}
+
+/// [`require_list`] with the diagnostic name separated from the
+/// lookup key: a dynamic key derived from untrusted text (the
+/// per-host `github_repos_<HOST>` key spells the host through
+/// `host_suffix`) must not echo raw through the list-shape
+/// errors when its shown form redacts the suffix.
+fn require_list_shown(
+    map: &serde_yaml::Mapping,
+    name: &str,
+    shown_name: &str,
+) -> Result<Vec<String>, ConfigError> {
     match map.get(name) {
         None => Ok(Vec::new()),
         Some(serde_yaml::Value::Null) => Ok(Vec::new()),
@@ -2020,19 +2157,26 @@ fn require_list(map: &serde_yaml::Mapping, name: &str) -> Result<Vec<String>, Co
                     serde_yaml::Value::String(s) => {
                         if s.is_empty() {
                             return Err(ConfigError(format!(
-                                "{name}: entries must be non-empty strings"
+                                "{shown_name}: entries must be non-empty strings",
+                                shown_name = shown_name
                             )));
                         }
                         out.push(s.clone());
                     }
                     _ => {
-                        return Err(ConfigError(format!("{name}: list entries must be strings")));
+                        return Err(ConfigError(format!(
+                            "{shown_name}: list entries must be strings",
+                            shown_name = shown_name
+                        )));
                     }
                 }
             }
             Ok(out)
         }
-        Some(_) => Err(ConfigError(format!("{name}: expected a list"))),
+        Some(_) => Err(ConfigError(format!(
+            "{shown_name}: expected a list",
+            shown_name = shown_name
+        ))),
     }
 }
 
@@ -2151,9 +2295,15 @@ fn check_unknown_keys(
         })
         .collect();
     if !unknown.is_empty() {
+        // An unknown key is arbitrary operator text, never
+        // echoed: a credential pasted as a key name is a plain
+        // alphanumeric/underscore label that URL redaction
+        // preserves verbatim. The count rides (one placeholder
+        // per key); the operator finds the key in their file.
+        let shown: Vec<String> = unknown.iter().map(|_| "<redacted>".to_string()).collect();
         return Err(ConfigError(format!(
             "unknown {label} keys: {}",
-            unknown.join(", ")
+            shown.join(", ")
         )));
     }
     Ok(())
@@ -2424,9 +2574,12 @@ fn validate_bind(value: String, key: &str, default: &str) -> Result<String, Conf
     if value.is_empty() {
         return Ok(default.to_string());
     }
-    value
-        .parse::<std::net::IpAddr>()
-        .map_err(|_| ConfigError(format!("{key}: expected an IP address, got {value:?}")))?;
+    value.parse::<std::net::IpAddr>().map_err(|_| {
+        ConfigError(format!(
+            "{key}: expected an IP address, got {shown:?}",
+            shown = redact_url_for_error(&value)
+        ))
+    })?;
     Ok(value)
 }
 
@@ -2438,6 +2591,7 @@ fn validate_bind(value: String, key: &str, default: &str) -> Result<String, Conf
 /// Trailing slashes are stripped, so the base joins the `/item?...`
 /// path cleanly.
 fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
+    let shown = redact_url_for_error(&raw);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -2449,7 +2603,7 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
         .or_else(|| lower.strip_prefix("http://"))
     else {
         return Err(ConfigError(format!(
-            "ui_base_url: expected an http:// or https:// URL, got {raw:?}"
+            "ui_base_url: expected an http:// or https:// URL, got {shown:?}"
         )));
     };
     // The authority structure comes from the `url` crate: a
@@ -2463,13 +2617,13 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     // spelling the parser collapses.
     url::Url::parse(base).map_err(|_| {
         ConfigError(format!(
-            "ui_base_url: expected a host after the scheme, got {raw:?}"
+            "ui_base_url: expected a host after the scheme, got {shown:?}"
         ))
     })?;
     let authority = raw_authority(base);
     if authority.is_empty() {
         return Err(ConfigError(format!(
-            "ui_base_url: expected a host after the scheme, got {raw:?}"
+            "ui_base_url: expected a host after the scheme, got {shown:?}"
         )));
     }
     // No userinfo: `https://user@host` names a host the authority
@@ -2480,14 +2634,14 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     // authority carries the check.
     if authority.contains('@') {
         return Err(ConfigError(format!(
-            "ui_base_url: expected a host with no userinfo, got {raw:?}"
+            "ui_base_url: expected a host with no userinfo, got {shown:?}"
         )));
     }
     if base.chars().any(|c| c.is_whitespace() || c == '\\')
         || base.contains(['?', '#', '"', '<', '>'])
     {
         return Err(ConfigError(format!(
-            "ui_base_url: expected a base URL with no whitespace, backslash, query, fragment, or quote/angle character, got {raw:?}"
+            "ui_base_url: expected a base URL with no whitespace, backslash, query, fragment, or quote/angle character, got {shown:?}"
         )));
     }
     Ok(Some(base.to_string()))
@@ -2512,18 +2666,21 @@ fn validate_priority_overrides(
             Some((handle, word)) => (handle, word),
             None => {
                 return Err(ConfigError(format!(
-                    "invalid priority_overrides entry {entry:?}: expected 'handle:priority'"
+                    "invalid priority_overrides entry {shown:?}: expected 'handle:priority'",
+                    shown = redact_label_for_error(entry)
                 )));
             }
         };
         if !valid_override_handle(handle) {
             return Err(ConfigError(format!(
-                "invalid priority_overrides entry {entry:?}: the handle must be non-empty with no whitespace"
+                "invalid priority_overrides entry {shown:?}: the handle must be non-empty with no whitespace",
+                shown = redact_label_for_error(entry)
             )));
         }
         let Some(priority) = Priority::parse(word) else {
             return Err(ConfigError(format!(
-                "invalid priority_overrides entry {entry:?}: expected a priority of security, hotfix, or routine"
+                "invalid priority_overrides entry {shown:?}: expected a priority of security, hotfix, or routine",
+                shown = redact_label_for_error(entry)
             )));
         };
         let override_entry = PriorityOverride {
@@ -2600,18 +2757,20 @@ fn validate_package_overrides(
         let package = key_as_str(key);
         if !valid_bare_package_name(&package) {
             return Err(ConfigError(format!(
-                "package_overrides {package:?}: expected a valid OBS package name"
+                "package_overrides {shown:?}: expected a valid OBS package name",
+                shown = redact_label_for_error(&package)
             )));
         }
+        let shown_package = redact_label_for_error(&package);
         let serde_yaml::Value::Mapping(override_map) = value else {
             return Err(ConfigError(format!(
-                "package_overrides {package}: expected an override mapping"
+                "package_overrides {shown_package}: expected an override mapping"
             )));
         };
         check_unknown_keys(
             override_map,
             OVERRIDE_KEYS,
-            &format!("package_overrides {package}"),
+            &format!("package_overrides {shown_package}"),
             &[],
         )?;
         let track = parse_track(&package, override_map.get("track"))?;
@@ -2625,14 +2784,15 @@ fn validate_package_overrides(
                 let partner = s.trim();
                 if !valid_bare_package_name(partner) {
                     return Err(ConfigError(format!(
-                        "package_overrides {package} lockstep_with: expected a valid OBS package name, got {s:?}"
+                        "package_overrides {shown_package} lockstep_with: expected a valid OBS package name, got {shown:?}",
+                        shown = redact_label_for_error(s)
                     )));
                 }
                 Some(partner.to_string())
             }
             Some(_) => {
                 return Err(ConfigError(format!(
-                    "package_overrides {package} lockstep_with: expected a string"
+                    "package_overrides {shown_package} lockstep_with: expected a string"
                 )));
             }
         };
@@ -2640,7 +2800,7 @@ fn validate_package_overrides(
             && partner == &package
         {
             return Err(ConfigError(format!(
-                "package_overrides {package} lockstep_with: a package cannot lockstep with itself"
+                "package_overrides {shown_package} lockstep_with: a package cannot lockstep with itself"
             )));
         }
         let skip = match override_map.get("skip") {
@@ -2649,20 +2809,20 @@ fn validate_package_overrides(
                 let reason = s.trim();
                 if reason.is_empty() {
                     return Err(ConfigError(format!(
-                        "package_overrides {package} skip: the reason must be non-empty"
+                        "package_overrides {shown_package} skip: the reason must be non-empty"
                     )));
                 }
                 Some(reason.to_string())
             }
             Some(_) => {
                 return Err(ConfigError(format!(
-                    "package_overrides {package} skip: expected a string"
+                    "package_overrides {shown_package} skip: expected a string"
                 )));
             }
         };
         if track.is_none() && pin.is_none() && lockstep_with.is_none() && skip.is_none() {
             return Err(ConfigError(format!(
-                "package_overrides {package}: the override names no field (pin, track, lockstep_with, or skip)"
+                "package_overrides {shown_package}: the override names no field (pin, track, lockstep_with, or skip)"
             )));
         }
         overrides.push(PackageOverride {
@@ -2691,7 +2851,7 @@ fn validate_package_overrides(
         if excluded.contains(entry.package.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {}: package is excluded and can never yield a candidate",
-                entry.package
+                redact_label_for_error(&entry.package)
             )));
         }
         // The overridden package itself must be watched when the
@@ -2702,7 +2862,7 @@ fn validate_package_overrides(
         if !packages.is_empty() && !watched.contains(entry.package.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {}: package is not a watched package",
-                entry.package
+                redact_label_for_error(&entry.package)
             )));
         }
         let Some(partner) = &entry.lockstep_with else {
@@ -2710,20 +2870,23 @@ fn validate_package_overrides(
         };
         if excluded.contains(partner.as_str()) {
             return Err(ConfigError(format!(
-                "package_overrides {} lockstep_with: partner {partner:?} is excluded and can never yield a candidate",
-                entry.package
+                "package_overrides {} lockstep_with: partner {shown_partner:?} is excluded and can never yield a candidate",
+                redact_label_for_error(&entry.package),
+                shown_partner = redact_label_for_error(partner)
             )));
         }
         if skipped.contains(partner.as_str()) {
             return Err(ConfigError(format!(
-                "package_overrides {} lockstep_with: partner {partner:?} is skipped and can never yield a candidate",
-                entry.package
+                "package_overrides {} lockstep_with: partner {shown_partner:?} is skipped and can never yield a candidate",
+                redact_label_for_error(&entry.package),
+                shown_partner = redact_label_for_error(partner)
             )));
         }
         if !packages.is_empty() && !watched.contains(partner.as_str()) {
             return Err(ConfigError(format!(
-                "package_overrides {} lockstep_with: partner {partner:?} is not a watched package",
-                entry.package
+                "package_overrides {} lockstep_with: partner {shown_partner:?} is not a watched package",
+                redact_label_for_error(&entry.package),
+                shown_partner = redact_label_for_error(partner)
             )));
         }
     }
@@ -2742,14 +2905,17 @@ fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<String, Confi
         serde_yaml::Value::Number(n) => n.to_string(),
         _ => {
             return Err(ConfigError(format!(
-                "package_overrides {package} pin: expected a string"
+                "package_overrides {shown_package} pin: expected a string",
+                shown_package = redact_label_for_error(package)
             )));
         }
     };
     let pin = raw.trim();
     if pin.is_empty() || pin.contains(char::is_whitespace) {
         return Err(ConfigError(format!(
-            "package_overrides {package} pin: expected a non-empty version with no whitespace, got {raw:?}"
+            "package_overrides {shown_package} pin: expected a non-empty version with no whitespace, got {shown:?}",
+            shown_package = redact_label_for_error(package),
+            shown = redact_label_for_error(&raw)
         )));
     }
     Ok(pin.to_string())
@@ -2769,22 +2935,23 @@ fn parse_track(
     let Some(value) = value else {
         return Ok(None);
     };
+    let shown_package = redact_label_for_error(package);
     let serde_yaml::Value::Mapping(track) = value else {
         return Err(ConfigError(format!(
-            "package_overrides {package} track: expected a mapping"
+            "package_overrides {shown_package} track: expected a mapping"
         )));
     };
     check_unknown_keys(
         track,
         TRACK_KEYS,
-        &format!("package_overrides {package} track"),
+        &format!("package_overrides {shown_package} track"),
         &[],
     )?;
     // Unsupported first: the config asks for something the
     // watcher cannot honour, whatever else the track says.
     if track.get("subdirectory").is_some() {
         return Err(ConfigError(format!(
-            "package_overrides {package} track subdirectory: not supported by the watcher — no collector reads subdirectory versions"
+            "package_overrides {shown_package} track subdirectory: not supported by the watcher — no collector reads subdirectory versions"
         )));
     }
     let string_field = |name: &str| -> Result<Option<String>, ConfigError> {
@@ -2794,13 +2961,13 @@ fn parse_track(
                 let value = s.trim();
                 if value.is_empty() {
                     return Err(ConfigError(format!(
-                        "package_overrides {package} track {name}: must be non-empty"
+                        "package_overrides {shown_package} track {name}: must be non-empty"
                     )));
                 }
                 Ok(Some(value.to_string()))
             }
             Some(_) => Err(ConfigError(format!(
-                "package_overrides {package} track {name}: expected a string"
+                "package_overrides {shown_package} track {name}: expected a string"
             ))),
         }
     };
@@ -2809,7 +2976,8 @@ fn parse_track(
         && !TRACK_REGISTRIES.contains(&registry.as_str())
     {
         return Err(ConfigError(format!(
-            "package_overrides {package} track registry: unknown collector {registry:?} (expected repology, anitya, pypi, npm, crates, or distrowatch)"
+            "package_overrides {shown_package} track registry: unknown collector {shown:?} (expected repology, anitya, pypi, npm, crates, or distrowatch)",
+            shown = redact_label_for_error(registry)
         )));
     }
     let forge = string_field("forge")?;
@@ -2817,7 +2985,8 @@ fn parse_track(
         && forge != "github"
     {
         return Err(ConfigError(format!(
-            "package_overrides {package} track forge: unknown forge {forge:?} (track forge supports github only; a GitLab checker comes from the spec URL)"
+            "package_overrides {shown_package} track forge: unknown forge {shown:?} (track forge supports github only; a GitLab checker comes from the spec URL)",
+            shown = redact_label_for_error(forge)
         )));
     }
     let repo = string_field("repo")?;
@@ -2825,18 +2994,19 @@ fn parse_track(
         && !is_owner_repo(repo)
     {
         return Err(ConfigError(format!(
-            "package_overrides {package} track repo: expected owner/repo, got {repo:?}"
+            "package_overrides {shown_package} track repo: expected owner/repo, got {shown:?}",
+            shown = redact_label_for_error(repo)
         )));
     }
     match (&forge, &repo) {
         (Some(_), None) => {
             return Err(ConfigError(format!(
-                "package_overrides {package} track forge: a forge needs a repo (owner/repo)"
+                "package_overrides {shown_package} track forge: a forge needs a repo (owner/repo)"
             )));
         }
         (None, Some(_)) => {
             return Err(ConfigError(format!(
-                "package_overrides {package} track repo: a repo needs a forge"
+                "package_overrides {shown_package} track repo: a repo needs a forge"
             )));
         }
         _ => {}
@@ -2844,15 +3014,19 @@ fn parse_track(
     let tag_prefix = string_field("tag_prefix")?;
     let tag_regex = string_field("tag_regex")?;
     if let Some(pattern) = &tag_regex
-        && let Err(e) = regex::Regex::new(pattern)
+        && regex::Regex::new(pattern).is_err()
     {
+        // The regex error echoes the pattern (snippet and
+        // caret), so it never rides along: the redacted
+        // pattern and the field name are the diagnostic.
         return Err(ConfigError(format!(
-            "package_overrides {package} track tag_regex: invalid regex {pattern:?}: {e}"
+            "package_overrides {shown_package} track tag_regex: invalid regex {shown:?}",
+            shown = redact_url_for_error(pattern)
         )));
     }
     if tag_prefix.is_some() && tag_regex.is_some() {
         return Err(ConfigError(format!(
-            "package_overrides {package} track: tag_prefix and tag_regex are alternatives, set one"
+            "package_overrides {shown_package} track: tag_prefix and tag_regex are alternatives, set one"
         )));
     }
     if registry.is_none()
@@ -2862,7 +3036,7 @@ fn parse_track(
         && tag_regex.is_none()
     {
         return Err(ConfigError(format!(
-            "package_overrides {package} track: the track names no field (registry, forge, tag_prefix, or tag_regex)"
+            "package_overrides {shown_package} track: the track names no field (registry, forge, tag_prefix, or tag_regex)"
         )));
     }
     Ok(Some(Track {
@@ -3029,7 +3203,8 @@ pub fn set_priority_override(
 ) -> Result<Priority, ConfigError> {
     if !valid_override_handle(handle) {
         return Err(ConfigError(format!(
-            "invalid handle {handle:?}: must be non-empty with no whitespace"
+            "invalid handle {shown:?}: must be non-empty with no whitespace",
+            shown = redact_label_for_error(handle)
         )));
     }
     // Read before the guard: a missing config (including a
@@ -3047,7 +3222,8 @@ pub fn set_priority_override(
         .map_err(|e| ConfigError(format!("prioritize would leave the config invalid: {e}")))?;
     if config.priority_override(handle) != Some(priority) {
         return Err(ConfigError(format!(
-            "prioritize would leave {handle} at another priority: refusing to write"
+            "prioritize would leave {shown} at another priority: refusing to write",
+            shown = redact_label_for_error(handle)
         )));
     }
     replace_config(path, &text, &updated)
@@ -3228,12 +3404,14 @@ pub(crate) fn validate_home_project(raw: String) -> Result<String, ConfigError> 
     };
     let Some(name) = trimmed.strip_prefix("home:") else {
         return Err(ConfigError(format!(
-            "invalid home_project {raw:?}: expected \"home:<username>\" (or empty to derive it from the acting OBS login)"
+            "invalid home_project {shown:?}: expected \"home:<username>\" (or empty to derive it from the acting OBS login)",
+            shown = redact_label_for_error(&raw)
         )));
     };
     if !valid_bare_package_name(name) {
         return Err(ConfigError(format!(
-            "invalid home_project {raw:?}: expected \"home:<username>\" with a valid OBS username"
+            "invalid home_project {shown:?}: expected \"home:<username>\" with a valid OBS username",
+            shown = redact_label_for_error(&raw)
         )));
     }
     Ok(trimmed.to_string())
@@ -3249,7 +3427,8 @@ pub(crate) fn validate_maintenance_gitea_host(raw: String) -> Result<String, Con
     };
     if !no_whitespace(trimmed) {
         return Err(ConfigError(format!(
-            "invalid maintenance_gitea_host {raw:?}: expected a geectl alias with no whitespace (or empty to leave the pool host unnamed)"
+            "invalid maintenance_gitea_host {:?}: expected a geectl alias with no whitespace (or empty to leave the pool host unnamed)",
+            redact_label_for_error(&raw)
         )));
     }
     Ok(trimmed.to_string())
@@ -3264,7 +3443,8 @@ pub(crate) fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, Co
     for package in &packages {
         if !valid_package_entry(package) {
             return Err(ConfigError(format!(
-                "invalid packages entry {package:?}: expected a valid OBS package name or a qualified repository (project/package, or a nested path)"
+                "invalid packages entry {shown:?}: expected a valid OBS package name or a qualified repository (project/package, or a nested path)",
+                shown = redact_label_for_error(package)
             )));
         }
     }
@@ -3365,7 +3545,8 @@ pub(crate) fn validate_exclusions(exclusions: Vec<String>) -> Result<Vec<String>
     for exclusion in &exclusions {
         if !valid_exclusion_entry(exclusion) {
             return Err(ConfigError(format!(
-                "invalid exclusions entry {exclusion:?}: expected a bare package name or a single bug component/product name (no project or repository qualifier)"
+                "invalid exclusions entry {shown:?}: expected a bare package name or a single bug component/product name (no project or repository qualifier)",
+                shown = redact_label_for_error(exclusion)
             )));
         }
     }
@@ -3381,7 +3562,8 @@ pub(crate) fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<Str
     for project in &projects {
         if !valid_project_name(project) {
             return Err(ConfigError(format!(
-                "invalid hygiene_projects entry {project:?}: expected a valid OBS project name"
+                "invalid hygiene_projects entry {shown:?}: expected a valid OBS project name",
+                shown = redact_label_for_error(project)
             )));
         }
     }
@@ -3407,17 +3589,27 @@ pub fn validate_build_cycle_allowlist(
 ) -> Result<Vec<Vec<String>>, ConfigError> {
     let mut allowlist: Vec<Vec<String>> = Vec::with_capacity(entries.len());
     for entry in &entries {
+        // The entry echoes member by member through the label
+        // redactor: plain package names name themselves, a
+        // credential pasted as a member never rides along.
+        let shown_entry = entry
+            .split(',')
+            .map(|member| redact_label_for_error(member.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut members: Vec<String> = Vec::new();
         for member in entry.split(',') {
             let member = member.trim();
             if !valid_bare_package_name(member) {
                 return Err(ConfigError(format!(
-                    "invalid build_cycle_allowlist entry {entry:?}: {member:?} is not an exact package name"
+                    "invalid build_cycle_allowlist entry {shown_entry:?}: {shown_member:?} is not an exact package name",
+                    shown_member = redact_label_for_error(member)
                 )));
             }
             if members.iter().any(|seen| seen == member) {
                 return Err(ConfigError(format!(
-                    "invalid build_cycle_allowlist entry {entry:?}: duplicate member {member:?}"
+                    "invalid build_cycle_allowlist entry {shown_entry:?}: duplicate member {shown_member:?}",
+                    shown_member = redact_label_for_error(member)
                 )));
             }
             members.push(member.to_string());
@@ -3425,7 +3617,7 @@ pub fn validate_build_cycle_allowlist(
         members.sort();
         if allowlist.contains(&members) {
             return Err(ConfigError(format!(
-                "invalid build_cycle_allowlist entry {entry:?}: duplicate entry"
+                "invalid build_cycle_allowlist entry {shown_entry:?}: duplicate entry"
             )));
         }
         allowlist.push(members);
@@ -3438,7 +3630,11 @@ pub fn validate_build_cycle_allowlist(
         }) {
             return Err(ConfigError(format!(
                 "invalid build_cycle_allowlist entry {:?}: contained in another entry, it would exempt nothing",
-                entry.join(", ")
+                entry
+                    .iter()
+                    .map(|member| redact_label_for_error(member))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
     }
@@ -3467,27 +3663,49 @@ fn parse_decimal_micros(raw: &str) -> Result<u64, ConfigError> {
         None => (raw, None),
     };
     if whole.is_empty() || !whole.chars().all(|c| c.is_ascii_digit()) {
-        return Err(ConfigError(format!("invalid decimal amount {raw:?}")));
+        return Err(ConfigError(format!(
+            "invalid decimal amount {shown:?}",
+            shown = redact_url_for_error(raw)
+        )));
     }
     let mut micros: u64 = whole
         .parse::<u64>()
-        .map_err(|_| ConfigError(format!("invalid decimal amount {raw:?}")))?
+        .map_err(|_| {
+            ConfigError(format!(
+                "invalid decimal amount {shown:?}",
+                shown = redact_url_for_error(raw)
+            ))
+        })?
         .checked_mul(MICROS_PER_MILLION)
-        .ok_or_else(|| ConfigError(format!("decimal amount {raw:?} is too large")))?;
+        .ok_or_else(|| {
+            ConfigError(format!(
+                "decimal amount {shown:?} is too large",
+                shown = redact_url_for_error(raw)
+            ))
+        })?;
     if let Some(frac) = frac {
         if frac.is_empty() || frac.len() > 6 || !frac.chars().all(|c| c.is_ascii_digit()) {
-            return Err(ConfigError(format!("invalid decimal amount {raw:?}")));
+            return Err(ConfigError(format!(
+                "invalid decimal amount {shown:?}",
+                shown = redact_url_for_error(raw)
+            )));
         }
         let mut digits = frac.to_string();
         while digits.len() < 6 {
             digits.push('0');
         }
-        let frac_micros: u64 = digits
-            .parse()
-            .map_err(|_| ConfigError(format!("invalid decimal amount {raw:?}")))?;
-        micros = micros
-            .checked_add(frac_micros)
-            .ok_or_else(|| ConfigError(format!("decimal amount {raw:?} is too large")))?;
+        let frac_micros: u64 = digits.parse().map_err(|_| {
+            ConfigError(format!(
+                "invalid decimal amount {shown:?}",
+                shown = redact_url_for_error(raw)
+            ))
+        })?;
+        micros = micros.checked_add(frac_micros).ok_or_else(|| {
+            ConfigError(format!(
+                "decimal amount {shown:?} is too large",
+                shown = redact_url_for_error(raw)
+            ))
+        })?;
     }
     Ok(micros)
 }
@@ -3506,17 +3724,20 @@ fn valid_model_name(name: &str) -> bool {
 fn parse_model_price(raw: &str) -> Result<(String, ModelPrice), ConfigError> {
     let (model, prices) = raw.split_once('=').ok_or_else(|| {
         ConfigError(format!(
-            "invalid observer price {raw:?}: expected \"model=input:output\""
+            "invalid observer price {shown:?}: expected \"model=input:output\"",
+            shown = redact_url_for_error(raw)
         ))
     })?;
     if model.is_empty() || !valid_model_name(model) {
         return Err(ConfigError(format!(
-            "invalid observer price model {model:?}"
+            "invalid observer price model {shown:?}",
+            shown = redact_label_for_error(model)
         )));
     }
     let (input, output) = prices.split_once(':').ok_or_else(|| {
         ConfigError(format!(
-            "invalid observer price {raw:?}: expected \"model=input:output\""
+            "invalid observer price {shown:?}: expected \"model=input:output\"",
+            shown = redact_url_for_error(raw)
         ))
     })?;
     Ok((
@@ -3576,7 +3797,8 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
                 let (model, price) = parse_model_price(entry)?;
                 if model_prices.insert(model.clone(), price).is_some() {
                     return Err(ConfigError(format!(
-                        "observer prices: duplicate model {model:?}"
+                        "observer prices: duplicate model {shown:?}",
+                        shown = redact_label_for_error(&model)
                     )));
                 }
             }
@@ -3587,7 +3809,8 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
     let action_unit_model = require_section_string(section, "action_unit_model", "observer")?;
     if !action_unit_model.is_empty() && !valid_model_name(&action_unit_model) {
         return Err(ConfigError(format!(
-            "observer action_unit_model: invalid model {action_unit_model:?}"
+            "observer action_unit_model: invalid model {shown:?}",
+            shown = redact_label_for_error(&action_unit_model)
         )));
     }
     let count = |name: &str| -> Result<u64, ConfigError> {
@@ -3619,7 +3842,8 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
         }
         if !model_prices.contains_key(&action_unit_model) {
             return Err(ConfigError(format!(
-                "observer action_unit_model: no price configured for model {action_unit_model:?}"
+                "observer action_unit_model: no price configured for model {shown:?}",
+                shown = redact_label_for_error(&action_unit_model)
             )));
         }
     }
@@ -3753,7 +3977,8 @@ fn require_agent(
         "auto" => AgentBackend::Auto,
         other => {
             return Err(ConfigError(format!(
-                "agent backend: unknown backend {other:?} (opencode | muse | external | auto)"
+                "agent backend: unknown backend {shown:?} (opencode | muse | external | auto)",
+                shown = redact_label_for_error(other)
             )));
         }
     };
@@ -3766,7 +3991,10 @@ fn require_agent(
         None
     } else {
         if agent.contains(char::is_whitespace) {
-            return Err(ConfigError(format!("agent agent: invalid agent {agent:?}")));
+            return Err(ConfigError(format!(
+                "agent agent: invalid agent {shown:?}",
+                shown = redact_label_for_error(&agent)
+            )));
         }
         Some(agent)
     };
@@ -3790,11 +4018,15 @@ fn require_agent(
             ));
         }
         if !valid_model_name(&model) {
-            return Err(ConfigError(format!("agent model: invalid model {model:?}")));
+            return Err(ConfigError(format!(
+                "agent model: invalid model {shown:?}",
+                shown = redact_label_for_error(&model)
+            )));
         }
         if !model_prices.contains_key(&model) {
             return Err(ConfigError(format!(
-                "agent model: no price configured for model {model:?}"
+                "agent model: no price configured for model {shown:?}",
+                shown = redact_label_for_error(&model)
             )));
         }
         if container_image.is_empty() {
@@ -3826,7 +4058,8 @@ fn require_agent(
         }
         if grader_prefix.contains(char::is_whitespace) || grader_prefix.contains(':') {
             return Err(ConfigError(format!(
-                "agent grader_prefix: invalid grader prefix {grader_prefix:?}"
+                "agent grader_prefix: invalid grader prefix {shown:?}",
+                shown = redact_label_for_error(&grader_prefix)
             )));
         }
         Some(grader_prefix)
@@ -3990,7 +4223,8 @@ pub(crate) fn validate_bugzilla_assignees(
         let trimmed = assignee.trim();
         if !is_email_like(trimmed) {
             return Err(ConfigError(format!(
-                "invalid bugzilla_assignees entry {assignee:?}: expected an email address"
+                "invalid bugzilla_assignees entry {shown:?}: expected an email address",
+                shown = redact_label_for_error(assignee)
             )));
         }
         entries.push(trimmed.to_string());
@@ -4109,7 +4343,8 @@ fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
             None => match c {
                 '\\' => {
                     return Err(ConfigError(format!(
-                        "invalid jira_search {raw:?}: backslash outside a string literal in the base JQL fragment — JQL allows a backslash escape only inside a quoted string, so a bare backslash fails at Jira poll time"
+                        "invalid jira_search {shown:?}: backslash outside a string literal in the base JQL fragment — JQL allows a backslash escape only inside a quoted string, so a bare backslash fails at Jira poll time",
+                        shown = redact_url_for_error(&raw)
                     )));
                 }
                 '\'' | '"' => string = Some(c),
@@ -4118,7 +4353,8 @@ fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
                     depth -= 1;
                     if depth < 0 {
                         return Err(ConfigError(format!(
-                            "invalid jira_search {raw:?}: unbalanced ')' in the base JQL fragment — the builder wraps the base in parens, so an unbalanced paren breaks out of that containment"
+                            "invalid jira_search {shown:?}: unbalanced ')' in the base JQL fragment — the builder wraps the base in parens, so an unbalanced paren breaks out of that containment",
+                            shown = redact_url_for_error(&raw)
                         )));
                     }
                 }
@@ -4128,12 +4364,15 @@ fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
     }
     if let Some(q) = string {
         return Err(ConfigError(format!(
-            "invalid jira_search {raw:?}: unterminated {q} string in the base JQL fragment"
+            "invalid jira_search {shown:?}: unterminated {q} string in the base JQL fragment",
+            q = q,
+            shown = redact_url_for_error(&raw)
         )));
     }
     if depth != 0 {
         return Err(ConfigError(format!(
-            "invalid jira_search {raw:?}: unbalanced '(' in the base JQL fragment — the builder wraps the base in parens, so an unbalanced paren breaks out of that containment"
+            "invalid jira_search {shown:?}: unbalanced '(' in the base JQL fragment — the builder wraps the base in parens, so an unbalanced paren breaks out of that containment",
+            shown = redact_url_for_error(&raw)
         )));
     }
     Ok(trimmed.to_string())
@@ -4160,7 +4399,8 @@ pub(crate) fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<Stri
             .any(|c| c.is_control() || matches!(c, ',' | '(' | ')' | '"' | '\'' | '\\'));
         if trimmed.is_empty() || !no_whitespace(trimmed) || trimmed.contains('@') || has_metachar {
             return Err(ConfigError(format!(
-                "invalid jira_assignees entry {assignee:?}: expected a Jira accountId (no whitespace, no '@', and no JQL metacharacters — ',', '(', ')', quotes, or backslash)"
+                "invalid jira_assignees entry {shown:?}: expected a Jira accountId (no whitespace, no '@', and no JQL metacharacters — ',', '(', ')', quotes, or backslash)",
+                shown = redact_label_for_error(assignee)
             )));
         }
         entries.push(trimmed.to_string());
@@ -4182,7 +4422,8 @@ pub(crate) fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String
         let trimmed = project.trim();
         if !is_project_key(trimmed) {
             return Err(ConfigError(format!(
-                "invalid jira_projects entry {project:?}: expected a Jira project key ([A-Z][A-Z0-9]+)"
+                "invalid jira_projects entry {shown:?}: expected a Jira project key ([A-Z][A-Z0-9]+)",
+                shown = redact_label_for_error(project)
             )));
         }
         entries.push(trimmed.to_string());
@@ -4200,6 +4441,7 @@ pub(crate) fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String
 /// explicitly with its own message, like the `forges` check — the
 /// loader never upgrades it to https. A trailing slash is stripped.
 fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
+    let shown = redact_url_for_error(&raw);
     let base = validate_https_base(&raw).map_err(|error| {
         let detail = match error {
             HttpsBaseError::HttpRejected => "expected an https:// URL (http:// is not accepted)",
@@ -4210,7 +4452,7 @@ fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
                 "expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
             }
         };
-        ConfigError(format!("invalid jira_base_url {raw:?}: {detail}"))
+        ConfigError(format!("invalid jira_base_url {shown:?}: {detail}"))
     })?;
     // The Jira base is stricter than a generic https base: a bare
     // host only — no userinfo, port, backslash, or %-encoding — so
@@ -4220,7 +4462,7 @@ fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
     let host = base.strip_prefix("https://").unwrap_or(&base);
     if host.chars().any(|c| matches!(c, '@' | ':' | '\\' | '%')) {
         return Err(ConfigError(format!(
-            "invalid jira_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
+            "invalid jira_base_url {shown:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
         )));
     }
     Ok(base)
@@ -4241,7 +4483,8 @@ pub(crate) fn validate_redmine_assignees(assignees: Vec<String>) -> Result<Vec<u
         let parsed = trimmed.parse::<u64>().ok().filter(|id| *id > 0);
         let Some(id) = parsed else {
             return Err(ConfigError(format!(
-                "invalid redmine_assignees entry {assignee:?}: expected a Redmine user id (a quoted positive integer)"
+                "invalid redmine_assignees entry {shown:?}: expected a Redmine user id (a quoted positive integer)",
+                shown = redact_label_for_error(assignee)
             )));
         };
         if !entries.contains(&id) {
@@ -4262,6 +4505,7 @@ pub(crate) fn validate_redmine_assignees(assignees: Vec<String>) -> Result<Vec<u
 /// it to https, and the API key never travels over plain http.
 /// A trailing slash is stripped.
 fn validate_redmine_base_url(raw: String) -> Result<String, ConfigError> {
+    let shown = redact_url_for_error(&raw);
     let base = validate_https_base(&raw).map_err(|error| {
         let detail = match error {
             HttpsBaseError::HttpRejected => "expected an https:// URL (http:// is not accepted)",
@@ -4272,12 +4516,12 @@ fn validate_redmine_base_url(raw: String) -> Result<String, ConfigError> {
                 "expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
             }
         };
-        ConfigError(format!("invalid redmine_base_url {raw:?}: {detail}"))
+        ConfigError(format!("invalid redmine_base_url {shown:?}: {detail}"))
     })?;
     let host = base.strip_prefix("https://").unwrap_or(&base);
     if host.chars().any(|c| matches!(c, '@' | ':' | '\\' | '%')) {
         return Err(ConfigError(format!(
-            "invalid redmine_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
+            "invalid redmine_base_url {shown:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
         )));
     }
     Ok(base)
@@ -4303,15 +4547,16 @@ fn validate_jira_built_jql_len(
     Ok(())
 }
 
-/// Validate a `github_repos` value at config load (`key` names the
-/// key being validated, so a per-host failure names its key): every
-/// entry is an `owner/repo` spelling the GitHub source polls. An
+/// Validate a `github_repos` value at config load (`shown_key`
+/// names the key being validated, already redacted by the caller
+/// when its host suffix may not echo, so a per-host failure
+/// names its key): every entry is an `owner/repo` spelling the GitHub source polls. An
 /// entry that is not `owner/repo` can never match a pull request
 /// target, so it fails here, not as a poll that silently selects
 /// nothing. Entries are trimmed, and duplicates are dropped,
 /// first-seen wins (like `forges`).
 pub(crate) fn validate_github_repos(
-    key: &str,
+    shown_key: &str,
     repos: Vec<String>,
 ) -> Result<Vec<String>, ConfigError> {
     let mut entries = Vec::new();
@@ -4319,7 +4564,9 @@ pub(crate) fn validate_github_repos(
         let trimmed = repo.trim();
         if !is_owner_repo(trimmed) {
             return Err(ConfigError(format!(
-                "invalid {key} entry {repo:?}: expected owner/repo"
+                "invalid {shown_key} entry {shown:?}: expected owner/repo",
+                shown_key = shown_key,
+                shown = redact_label_for_error(repo)
             )));
         }
         let entry = trimmed.to_string();
@@ -4361,8 +4608,10 @@ fn validate_github_repos_by_host(
             // duplicates). Only genuinely different hosts spelling
             // to one key fail here.
             if first != host {
+                let (shown_first, shown_host, shown_key) =
+                    shown_host_collision(&first, &host, &key, "github_repos");
                 return Err(ConfigError(format!(
-                    "hosts {first:?} and {host:?} spell the same github_repos key {key:?}"
+                    "hosts {shown_first:?} and {shown_host:?} spell the same github_repos key {shown_key:?}"
                 )));
             }
         }
@@ -4375,7 +4624,8 @@ fn validate_github_repos_by_host(
     );
     if map.get(default_key.as_str()).is_some() {
         return Err(ConfigError(format!(
-            "key {default_key:?} is unused: the default host reads github_repos, never a suffixed key"
+            "key {shown:?} is unused: the default host reads github_repos, never a suffixed key",
+            shown = redact_label_for_error(&default_key)
         )));
     }
     let mut by_host = BTreeMap::new();
@@ -4385,21 +4635,31 @@ fn validate_github_repos_by_host(
         }
         let Some(host) = expected.get(&key) else {
             return Err(ConfigError(format!(
-                "key {key:?} names no configured GitHub host; add a github:<host> forges entry or drop the key"
+                "key {shown:?} names no configured GitHub host; add a github:<host> forges entry or drop the key",
+                // The suffix is arbitrary operator text (it
+                // matched no configured host): only the known
+                // prefix rides.
+                shown = "github_repos_<redacted>"
             )));
         };
-        let repos = validate_github_repos(&key, require_list(map, &key)?)?;
+        // The key spells the host through `host_suffix`: it
+        // names the list only when the host itself may echo.
+        let shown_key = if redact_label_for_error(host).contains("<redacted>") {
+            "github_repos_<redacted>".to_string()
+        } else {
+            key.clone()
+        };
+        let repos = validate_github_repos(&shown_key, require_list_shown(map, &key, &shown_key)?)?;
         by_host.insert(host.clone(), repos);
     }
     Ok(by_host)
 }
 
 /// Validate the `forges` value at config load: every entry must
-/// name a forge the source registry knows (`src/sources/`):
-/// `obs`, `gitea`, `bugwarden`, `github`, `gitlab`, `jira`,
-/// `redmine`, with
-/// an optional `:instance` label after the name. Only `obs`,
-/// `gitea`, `github`, and `gitlab` take an instance; the label must
+/// name a forge kind the source registry knows (`ForgeKind`'s
+/// parser is the one spelling table), with an optional
+/// `:instance` label after the name. Only `obs`, `gitea`,
+/// `github`, and `gitlab` take an instance; the label must
 /// be non-empty with no colon or whitespace, and a bare host (no
 /// userinfo, path, or backslash). Duplicate entries
 /// (same forge, same instance) are dropped, first-seen order kept.
@@ -4409,39 +4669,44 @@ fn validate_github_repos_by_host(
 fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> {
     let mut entries = Vec::new();
     for forge in &forges {
+        let shown = redact_url_for_error(forge);
         let (name, instance) = match forge.split_once(':') {
             Some((name, instance)) => (name, Some(instance)),
             None => (forge.as_str(), None),
         };
+        // The parser is the one spelling table: a newly
+        // supported forge kind validates here without a
+        // second list drifting behind it.
+        let kind: ForgeKind = name.parse().map_err(|_| {
+            ConfigError(format!(
+                "invalid forges entry {shown:?}: expected one of {}",
+                ForgeKind::ALL.map(|kind| kind.as_str()).join(", ")
+            ))
+        })?;
         // An `http://` label is rejected explicitly, with its own
         // message: the normalizer never upgrades it to https, and
         // the colon check below would otherwise reject it with a
         // misleading message about colons.
-        if matches!(name, "github" | "gitlab")
+        if matches!(kind, ForgeKind::GitHub | ForgeKind::GitLab)
             && instance.is_some_and(|label| label.to_ascii_lowercase().starts_with("http://"))
         {
             return Err(ConfigError(format!(
-                "invalid forges entry {forge:?}: http:// labels are not accepted; use the bare host (https only)"
-            )));
-        }
-        if !matches!(
-            name,
-            "obs" | "gitea" | "bugwarden" | "github" | "gitlab" | "jira" | "redmine"
-        ) {
-            return Err(ConfigError(format!(
-                "invalid forges entry {forge:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira, redmine"
+                "invalid forges entry {shown:?}: http:// labels are not accepted; use the bare host (https only)"
             )));
         }
         let instance = match instance {
             Some(label) => {
                 if label.is_empty() || label.contains(':') || label.contains(char::is_whitespace) {
                     return Err(ConfigError(format!(
-                        "invalid forges entry {forge:?}: the instance after ':' must be non-empty with no colon or whitespace"
+                        "invalid forges entry {shown:?}: the instance after ':' must be non-empty with no colon or whitespace"
                     )));
                 }
-                if !matches!(name, "obs" | "gitea" | "github" | "gitlab") {
+                if !matches!(
+                    kind,
+                    ForgeKind::Obs | ForgeKind::Gitea | ForgeKind::GitHub | ForgeKind::GitLab
+                ) {
                     return Err(ConfigError(format!(
-                        "invalid forges entry {forge:?}: only obs, gitea, github and gitlab entries take an instance label"
+                        "invalid forges entry {shown:?}: only obs, gitea, github and gitlab entries take an instance label"
                     )));
                 }
                 // A label is a bare host: userinfo or a path in it
@@ -4453,16 +4718,11 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
                 // the API suffix) is already folded in, so the
                 // check reads the normalized host, not the raw
                 // label.
-                let kind: ForgeKind = name.parse().map_err(|_| {
-                    ConfigError(format!(
-                        "invalid forges entry {forge:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira, redmine"
-                    ))
-                })?;
                 let normalized = kind.normalize_host(label);
                 let bare = normalized.trim_end_matches('/');
                 if bare.contains('@') || bare.contains('/') || bare.contains('\\') {
                     return Err(ConfigError(format!(
-                        "invalid forges entry {forge:?}: the instance after ':' must be a bare host (no userinfo, path, or backslash)"
+                        "invalid forges entry {shown:?}: the instance after ':' must be a bare host (no userinfo, path, or backslash)"
                     )));
                 }
                 label.to_string()
@@ -4509,8 +4769,10 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
             if let Some(first) = seen.insert(var.clone(), host.clone())
                 && first != host
             {
+                let (shown_first, shown_host, shown_var) =
+                    shown_host_collision(&first, &host, &var, base);
                 return Err(ConfigError(format!(
-                    "hosts {first:?} and {host:?} spell the same credential variable {var:?}"
+                    "hosts {shown_first:?} and {shown_host:?} spell the same credential variable {shown_var:?}"
                 )));
             }
         }
@@ -4801,8 +5063,18 @@ pub fn load_config_text(text: &str) -> Result<Config, ConfigError> {
         return Ok(Config::default());
     }
     check_subset_syntax(text)?;
-    let parsed: serde_yaml::Value =
-        serde_yaml::from_str(text).map_err(|e| ConfigError(format!("invalid config: {e}")))?;
+    let parsed: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| {
+        // The parser message can echo config text (a key, an
+        // anchor, a snippet), so only its location rides
+        // along — the pre-pass already names the subset
+        // shapes with line numbers.
+        match e.location() {
+            Some(location) => {
+                ConfigError(format!("invalid config: YAML parse error at {location}"))
+            }
+            None => ConfigError("invalid config: YAML parse error".to_string()),
+        }
+    })?;
     let serde_yaml::Value::Mapping(map) = parsed else {
         return Err(ConfigError(
             "config must be a mapping of key: value pairs".to_string(),
@@ -5147,10 +5419,13 @@ mod tests {
         // A validator that re-spelled the rule lets its key
         // through here.
         for (text, label) in [
-            ("bogus: 1\n", "unknown config keys: bogus"),
-            ("observer:\n  bogus: 1\n", "unknown observer keys: bogus"),
-            ("planner:\n  bogus: 1\n", "unknown planner keys: bogus"),
-            ("agent:\n  bogus: 1\n", "unknown agent keys: bogus"),
+            ("bogus: 1\n", "unknown config keys: <redacted>"),
+            (
+                "observer:\n  bogus: 1\n",
+                "unknown observer keys: <redacted>",
+            ),
+            ("planner:\n  bogus: 1\n", "unknown planner keys: <redacted>"),
+            ("agent:\n  bogus: 1\n", "unknown agent keys: <redacted>"),
         ] {
             let err = load_config_text(text).unwrap_err();
             assert!(err.0.contains(label), "unexpected error: {err}");
@@ -5655,6 +5930,96 @@ mod tests {
         // A password-only userinfo has an empty username: only
         // the raw at-sign check rejects it.
         assert!(load_config_text("ui_base_url: https://:pass@host.example\n").is_err());
+        // The validation error never echoes the credential.
+        let err = load_config_text("ui_base_url: SECRETmarker1234567890\n").unwrap_err();
+        assert!(
+            !err.to_string().contains("SECRETmarker1234567890"),
+            "got: {err}"
+        );
+        let err = load_config_text("ui_base_url: https://user:SECRET@host.example\n")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("SECRET"), "{err}");
+        let err = load_config_text("jira_base_url: https://user:SECRET@host.example\n")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("SECRET"), "{err}");
+        let err = load_config_text("forges:\n  - github:http://user:SECRET@host.example\n")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("SECRET"), "{err}");
+        // Malformed lines never echo the whole line or item:
+        // the syntax pre-pass redacts like the validators.
+        // Every validator that echoes a value is in the matrix:
+        // a credential-shaped spelling in any field errors
+        // without the credential reaching the message.
+        for text in [
+            "ui_base_url:https://user:SECRET@host.example\n",
+            "SECRETTOKEN\n",
+            "packages:\n  - user:SECRET@host.example\n",
+            "bad key SECRET: value\n",
+            "package_overrides:\n  vim: SECRET\n",
+            "home_project: https://user:SECRET@host.example\n",
+            // Unknown keys, every section and nesting level.
+            // A token-shaped key without URL punctuation (plain
+            // alphanumeric/underscore) must not echo either.
+            "SECRET_token_1234567890abcdef: 1\n",
+            "observer:\n  SECRET_token_1234567890abcdef: 1\n",
+            "planner:\n  SECRET_token_1234567890abcdef: 1\n",
+            "agent:\n  SECRET_token_1234567890abcdef: 1\n",
+            "package_overrides:\n  foo:\n    SECRET_token_1234567890abcdef: 1\n",
+            "package_overrides:\n  foo:\n    track:\n      SECRET_token_1234567890abcdef: 1\n",
+            "user@SECRET.example: 1\n",
+            "observer:\n  user@SECRET.example: 1\n",
+            "planner:\n  user@SECRET.example: 1\n",
+            "agent:\n  user@SECRET.example: 1\n",
+            "package_overrides:\n  foo:\n    user@SECRET.example: 1\n",
+            "package_overrides:\n  foo:\n    track:\n      user@SECRET.example: 1\n",
+            // Duplicate keys, pre-pass.
+            "user@SECRET.example: 1\nuser@SECRET.example: 2\n",
+            "package_overrides:\n  user@SECRET.example:\n    pin: 1\n  user@SECRET.example:\n    pin: 2\n",
+            // Targets.
+            "targets:\n  - 'https://user:SECRET@host.example'\n",
+            // jira_search: every rejection branch.
+            "jira_search: 'x\\SECRET'\n",
+            "jira_search: 'SECRET)'\n",
+            "jira_search: '(SECRET'\n",
+            "jira_search: \"'SECRET\"\n",
+            // Assignees.
+            "bugzilla_assignees:\n  - 'user:SECRET@host@evil.example'\n",
+            "jira_assignees:\n  - 'user@SECRET.example'\n",
+            "redmine_assignees:\n  - 'user:SECRET@host.example'\n",
+            // Observer price and model.
+            "observer:\n  prices:\n    - 'https://user:SECRET@host.example'\n",
+            "observer:\n  prices:\n    - 'user:SECRET=1:2'\n",
+            "observer:\n  prices:\n    - 'model=SECRET'\n",
+            "observer:\n  prices:\n    - 'user@SECRET.example=1:2'\n    - 'user@SECRET.example=1:2'\n",
+            "observer:\n  action_unit_model: 'user:SECRET'\n",
+            "observer:\n  action_unit_model: 'user@SECRET.example'\n  action_unit_estimate_input_tokens: 1\n",
+            // Agent backend, agent, model, grader_prefix.
+            "agent:\n  backend: 'https://user:SECRET@host.example'\n",
+            "agent:\n  agent: 'a SECRET'\n",
+            "agent:\n  model: 'user:SECRET'\n",
+            "agent:\n  model: 'user@SECRET.example'\n",
+            "agent:\n  backend: external\n  grader_prefix: 'user:SECRET'\n",
+            // tag_regex pattern and the regex error behind it.
+            "package_overrides:\n  foo:\n    track:\n      tag_regex: '(SECRET'\n",
+            "package_overrides:\n  foo:\n    track:\n      tag_regex: 'token:SECRET('\n",
+            // A YAML parse failure past the pre-pass.
+            "packages:\n  - \"SECRET\n",
+        ] {
+            let err = load_config_text(text).unwrap_err().to_string();
+            assert!(!err.contains("SECRET"), "{text:?} -> {err}");
+        }
+        // The priority handle is operator text too.
+        let err = set_priority_override(
+            std::path::Path::new("unused"),
+            "a SECRET",
+            Priority::Security,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("SECRET"), "{err}");
         // An empty userinfo is normalized away by the parser:
         // `https://@host` keeps the `@` in the stored spelling.
         assert!(load_config_text("ui_base_url: https://@host.example\n").is_err());
@@ -5775,6 +6140,16 @@ mod tests {
             let err = load_config_text(&format!("exclusions:\n  - {entry}\n")).unwrap_err();
             assert!(err.to_string().contains("exclusions"), "{entry}: {err}");
         }
+        // A credential-shaped entry is refused without echoing
+        // the credential into the load error, like every other
+        // validator value echo.
+        let err = load_config_text("exclusions:\n  - \"https://user:SECRET@host.example\"\n")
+            .unwrap_err();
+        assert!(!err.to_string().contains("SECRET"), "{err}");
+        assert!(err.to_string().contains("https://host.example"), "{err}");
+        let err = load_config_text("exclusions:\n  - \"label:SECRET\"\n").unwrap_err();
+        assert!(!err.to_string().contains("SECRET"), "{err}");
+        assert!(err.to_string().contains("<redacted>"), "{err}");
         let cfg = load_config_text("exclusions:\n  - gcc\n  - gcc-c++\n").unwrap();
         assert_eq!(cfg.exclusions, ["gcc", "gcc-c++"]);
         // A single bug component or product-only target may carry
@@ -6619,6 +6994,73 @@ mod tests {
                 "{text}: {err}"
             );
         }
+        // A punctuation-bearing host segment is refused
+        // without echoing it in any spelling: the derived
+        // credential variable uppercases the host through
+        // `host_suffix`, and the colliding host spells the
+        // same segment with a hyphen, so the complete
+        // message carries no marker case-insensitively.
+        let err = load_config_text(
+            "forges:\n  - github:a;SECRETmarker.example.com\n  - github:a-SECRETmarker.example.com\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("credential variable"), "{err}");
+        assert!(
+            !err.to_string()
+                .to_ascii_lowercase()
+                .contains("secretmarker"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("<redacted>"), "{err}");
+        // The github_repos key collision is the same derived
+        // suffix: neither host nor the key echoes the marker.
+        let entries = vec![
+            ForgeEntry {
+                forge: "github".to_string(),
+                instance: "a;SECRETmarker.example.com".to_string(),
+            },
+            ForgeEntry {
+                forge: "github".to_string(),
+                instance: "a-SECRETmarker.example.com".to_string(),
+            },
+        ];
+        let err = validate_github_repos_by_host(&serde_yaml::Mapping::new(), &entries).unwrap_err();
+        assert!(err.to_string().contains("github_repos key"), "{err}");
+        assert!(
+            !err.to_string()
+                .to_ascii_lowercase()
+                .contains("secretmarker"),
+            "{err}"
+        );
+        // A per-host list error names its key only when the
+        // host itself may echo: a punctuation-bearing host
+        // keeps the derived suffix out of the message.
+        let err = load_config_text(
+            "forges:\n  - github:a;SECRETmarker.example.com\ngithub_repos_A_SECRETMARKER_EXAMPLE_COM:\n  - not-a-repo\n",
+        )
+        .unwrap_err();
+        assert!(
+            !err.to_string()
+                .to_ascii_lowercase()
+                .contains("secretmarker"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("github_repos_<redacted>"), "{err}");
+        // The list-shape errors name the same key: scalar,
+        // non-string and empty entries keep the suffix out too.
+        for value in ["not-a-list", "\n  - 3", "\n  - ''"] {
+            let err = load_config_text(&format!(
+                "forges:\n  - github:a;SECRETmarker.example.com\ngithub_repos_A_SECRETMARKER_EXAMPLE_COM: {value}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                !err.to_string()
+                    .to_ascii_lowercase()
+                    .contains("secretmarker"),
+                "{value}: {err}"
+            );
+            assert!(err.to_string().contains("github_repos_<redacted>"), "{err}");
+        }
         // The same host spelled twice is one host, not a
         // collision.
         assert!(
@@ -6785,6 +7227,13 @@ mod tests {
                 vec!["rust".to_string()],
             ]
         );
+        // A credential pasted as a member never echoes in the
+        // load error, like every other validator echo.
+        let err = load_config_text(
+            "build_cycle_allowlist:\n  - 'gcc, https://user:SECRETVALUE@host.example/x'\n",
+        )
+        .unwrap_err();
+        assert!(!err.to_string().contains("SECRETVALUE"), "{err}");
         for bad in [
             // Empty member, trailing comma, duplicate member.
             "build_cycle_allowlist:\n  - gcc,,glibc\n",
@@ -7075,6 +7524,16 @@ mod tests {
         );
         // A bad entry fails at load on any backend, handover
         // included; a handover backend needs no list at all.
+        // A credential pasted as an entry never echoes in the
+        // load error, like every other validator echo.
+        for bad in [
+            "https://user:SECRETVALUE@api.example.com/x",
+            "api.example.com:SECRETVALUE",
+        ] {
+            let err = load_config_text(&format!("{base}  egress_allowlist:\n    - '{bad}'\n"))
+                .unwrap_err();
+            assert!(!err.to_string().contains("SECRETVALUE"), "{err}");
+        }
         for bad in [
             "localhost",
             "127.0.0.1",
@@ -8450,12 +8909,39 @@ mod tests {
         assert!(load_config_text("[foo]: 1\n").is_err());
     }
 
+    /// Refused numeric spellings are named in the diagnostic:
+    /// each branch has already proven the raw is sign+digits
+    /// or a non-decimal integer, so no credential can ride
+    /// there and the operator sees the spelling to fix.
+    #[test]
+    fn subset_refused_numeric_spellings_are_named() {
+        for spelling in ["+3", "0x1F", "0o17", "0b101"] {
+            let err = load_config_text(&format!("bugzilla_search: {spelling}\n")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("unsupported value syntax: \"{spelling}\"")),
+                "got: {err}"
+            );
+        }
+    }
+
     /// Leading-zero integers are refused by the pre-pass in every
     /// position: YAML would read `010` as a string, so string
     /// fields and list items would silently load it without the
     /// refusal.
     #[test]
     fn subset_rejects_leading_zero_integers() {
+        // Shape-proven refused spellings are named, like the
+        // boolean literals: sign+digits carries no credential
+        // and redacting it hides the spelling to fix.
+        for spelling in ["010", "-010"] {
+            let err = load_config_text(&format!("bugzilla_search: {spelling}\n")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("leading-zero integer \"{spelling}\"")),
+                "got: {err}"
+            );
+        }
         assert!(load_config_text("concurrency: 010\n").is_err());
         assert!(load_config_text("concurrency: -010\n").is_err());
         assert!(load_config_text("bugzilla_search: 010\n").is_err());
@@ -8501,11 +8987,16 @@ mod tests {
     /// string` — the opposite of the subset rule.)
     #[test]
     fn subset_yaml11_booleans_must_be_quoted_for_strings() {
-        let err = load_config_text("bugzilla_search: True\n").unwrap_err();
-        assert!(
-            err.to_string().contains("unsupported boolean"),
-            "got: {err}"
-        );
+        // Every refused spelling is named in the diagnostic:
+        // the four are known literals, never redacted away.
+        for literal in ["True", "TRUE", "False", "FALSE"] {
+            let err = load_config_text(&format!("bugzilla_search: {literal}\n")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("unsupported boolean \"{literal}\"")),
+                "got: {err}"
+            );
+        }
         // Quoted, it loads as a string.
         let cfg = load_config_text("bugzilla_search: \"True\"\n").unwrap();
         assert_eq!(cfg.bugzilla_search, "True");
@@ -8559,7 +9050,57 @@ mod tests {
         );
         let err = load_config_text("observer:\n  token_cap: 1\n  token_cap: 2\n").unwrap_err();
         assert!(
-            err.to_string().contains("line 3: duplicate key token_cap"),
+            err.to_string()
+                .contains("line 3: duplicate key token_cap (first defined on line 2)"),
+            "got: {err}"
+        );
+        // A repeated package name is not a snake_case key: the
+        // diagnostic names the package entry and both lines
+        // instead of echoing the name as "<redacted>".
+        let err = load_config_text(
+            "package_overrides:\n  ffmpeg-4:\n    pin: 1\n  ffmpeg-4:\n    pin: 2\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("line 4: duplicate package_overrides entry (first defined on line 2)"),
+            "got: {err}"
+        );
+        assert!(!err.to_string().contains("<redacted>"), "got: {err}");
+        // A repeated per-host key: host_suffix uppercases the
+        // host, so the key is not snake_case either. The
+        // diagnostic identifies the per-host setting and both
+        // lines, keeping the suffix redacted.
+        let err = load_config_text(
+            "github_repos_GHE_EXAMPLE_COM:\n  - owner/repo\ngithub_repos_GHE_EXAMPLE_COM:\n  - owner/other\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "line 3: duplicate key github_repos_<redacted> (first defined on line 1)"
+            ),
+            "got: {err}"
+        );
+        assert!(!err.to_string().contains("GHE_EXAMPLE_COM"), "got: {err}");
+        // Every duplicate diagnostic in the pre-pass locates
+        // the pair: section, override-field and track-field
+        // duplicates carry the first definition line too.
+        let err =
+            load_config_text("package_overrides:\n  foo:\n    pin: 1\n    pin: 2\n").unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "line 4: duplicate package_overrides field \"pin\" (first defined on line 3)"
+            ),
+            "got: {err}"
+        );
+        let err = load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      registry: pypi\n      registry: npm\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "line 5: duplicate package_overrides track field \"registry\" (first defined on line 4)"
+            ),
             "got: {err}"
         );
         let err = load_config_text("my key: 3\n").unwrap_err();
