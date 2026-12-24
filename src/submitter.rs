@@ -1687,12 +1687,11 @@ fn file_pending_filing(
     // spawn's duplicate, not a distinct orphan: collect owns
     // it and the guard does not fire.
     if dry_run.live()
-        && let Some(intent) = entry.distinct_orphan_intents().first()
+        && let Some(run_id) = entry.first_distinct_orphan_run_id()
     {
         return FileOutcome::Duplicate {
             reason: format!(
-                "unreconciled dispatch intent (run {}) distinct from the spawn record",
-                intent.run_id
+                "unreconciled dispatch intent (run {run_id}) distinct from the spawn record"
             ),
         };
     }
