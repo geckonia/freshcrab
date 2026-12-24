@@ -33,7 +33,8 @@ use crate::handover::{new_run_id_with_prefix, strip_handover_variant_appendices,
 use crate::obs_gateway::ObsGateway;
 use crate::observer::{TokenSplit, TokenUsage};
 use crate::queue::{
-    HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, QueueEntry, SpawnRecord,
+    HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, PrefixedStampIdentity,
+    QueueEntry, SpawnRecord,
 };
 use crate::worker::{CompletedSteps, Execution, OcrVerdict, UpdateExecutor, UpdatePlan};
 use serde::{Deserialize, Serialize};
@@ -170,20 +171,14 @@ pub struct CompletionFile {
     pub steps: CompletedSteps,
     /// The tree key from step 7 (gate.sh `key()`).
     pub gate_stamp_tree: String,
-    /// The expanded identity the gate stamp judged, per source
-    /// package (OBS arms): the `gate-stamp-identity` capture's
-    /// `source_revs`, read
-    /// at gate time, never a freeze capture. Empty on a legacy
-    /// completion recorded before stamp identity existed:
-    /// unknown provenance, collect escalates instead of trusting
-    /// the freeze pin alone.
-    #[serde(default)]
-    pub gate_stamp_source_revs: std::collections::BTreeMap<String, String>,
-    /// The fork head commit the gate stamp judged
-    /// (`maintenance-gitea`): the stamp's `gitea_head_sha`.
-    /// `None` on the OBS arms and on a legacy completion.
-    #[serde(default)]
-    pub gate_stamp_gitea_head_sha: Option<String>,
+    /// The expanded identity the gate stamp judged: the
+    /// `gate-stamp-identity` capture, read at gate time,
+    /// never a freeze capture. Empty on a legacy completion
+    /// recorded before stamp identity existed: unknown
+    /// provenance, collect escalates instead of trusting the
+    /// freeze pin alone.
+    #[serde(default, flatten)]
+    pub identity: PrefixedStampIdentity,
     /// The branch project the package lives in.
     pub branch_project: String,
     /// The filing for the submitter agent run, or `null` when no
@@ -4014,8 +4009,7 @@ mod tests {
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: "tree-abc".to_string(),
-            gate_stamp_source_revs: Default::default(),
-            gate_stamp_gitea_head_sha: None,
+            identity: Default::default(),
             branch_project: "home:user:branches:foo".to_string(),
             pending_filing: Some(PendingFiling {
                 kind: "submit".to_string(),
@@ -4027,8 +4021,7 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
-                source_revs: Default::default(),
-                gitea_head_sha: None,
+                identity: Default::default(),
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -4820,8 +4813,7 @@ mod tests {
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: "tree-abc".to_string(),
-            gate_stamp_source_revs: Default::default(),
-            gate_stamp_gitea_head_sha: None,
+            identity: Default::default(),
             branch_project: "home:user:branches:foo".to_string(),
             pending_filing: None,
             verdict: None,

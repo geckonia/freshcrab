@@ -249,8 +249,7 @@ fn test_filing() -> PendingFiling {
         changes_entry: "- test".to_string(),
         cves: Vec::new(),
         tree: "abc123".to_string(),
-        source_revs: std::collections::BTreeMap::new(),
-        gitea_head_sha: None,
+        identity: Default::default(),
         gitea_owner: None,
         gitea_repo: None,
         gitea_head: None,
@@ -880,7 +879,9 @@ fn decide_test_queue() -> (
     grad.testing = true;
     grad.testing_graduation_streak = 1;
     queue.add(grad, DedupChecks::none(), &dry_run).unwrap();
-    queue.reviews_mut().push(test_record("obs:9", "default"));
+    queue
+        .reviews_mut_for_test()
+        .push(test_record("obs:9", "default"));
     queue.save(&dry_run).unwrap();
     (Mutex::new(queue), dir, path)
 }

@@ -133,6 +133,31 @@ fn parse_gate_stamp_gitea_head_sha(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+/// Parse one `--gate-stamp-tree <tree>` heartbeat ref: the
+/// tree key is a gate tree key (64 lowercase hex), judged by
+/// `digest::is_gate_tree_key` — a malformed tree is a usage
+/// error, never a stored ref collect must guess at.
+fn parse_gate_stamp_tree(value: &str) -> Result<String, String> {
+    if !crate::digest::is_gate_tree_key(value) {
+        return Err(format!(
+            "gate stamp tree {value:?} is not a gate tree key (64 lowercase hex)"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// Parse one `--stamp-key <key>` record-verdict ref: the
+/// stamp key shape (64 lowercase hex), judged by
+/// `digest::is_stamp_key`.
+fn parse_stamp_key(value: &str) -> Result<String, String> {
+    if !crate::digest::is_stamp_key(value) {
+        return Err(format!(
+            "stamp key {value:?} is not a stamp key (64 lowercase hex)"
+        ));
+    }
+    Ok(value.to_string())
+}
+
 /// The known `heartbeat --step` names, in pipeline order: the
 /// updater steps (branch, bump, build, validate, file — see
 /// `worker/brief.md`, "The step names are fixed") then the review
@@ -301,7 +326,7 @@ pub enum Commands {
 
         /// the stamp key derived from fresh forge reads
         /// contemporaneous with the grade
-        #[arg(long, value_name = "key")]
+        #[arg(long, value_name = "key", value_parser = parse_stamp_key)]
         stamp_key: String,
     },
 
@@ -325,7 +350,7 @@ pub enum Commands {
         branch_project: Option<String>,
 
         /// the gate-stamp tree key for the tree under work
-        #[arg(long, value_name = "tree", conflicts_with = "watcher")]
+        #[arg(long, value_name = "tree", value_parser = parse_gate_stamp_tree, conflicts_with = "watcher")]
         gate_stamp_tree: Option<String>,
 
         /// the gate stamp's expanded identity for one source package, as <package>=<expanded-srcmd5>, reported with the stamp tree when the stamp is known (repeat per source package; OBS arms)
@@ -434,7 +459,7 @@ pub enum Commands {
         package: Option<String>,
 
         /// the stamped gate tree key the expanded files must hash to (OBS arms)
-        #[arg(long, value_name = "tree", requires_all = ["project", "package"], conflicts_with_all = ["gitea_owner", "gitea_repo", "gitea_branch"])]
+        #[arg(long, value_name = "tree", value_parser = parse_gate_stamp_tree, requires_all = ["project", "package"], conflicts_with_all = ["gitea_owner", "gitea_repo", "gitea_branch"])]
         tree: Option<String>,
 
         /// the fork owner (maintenance-gitea; with --gitea-repo and --gitea-branch)
@@ -825,7 +850,7 @@ mod tests {
             "--package",
             "foo",
             "--tree",
-            "abc123",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ])
         .unwrap();
         match cli.command {
@@ -839,7 +864,10 @@ mod tests {
             }) => {
                 assert_eq!(project.as_deref(), Some("home:alice:branches:foo"));
                 assert_eq!(package.as_deref(), Some("foo"));
-                assert_eq!(tree.as_deref(), Some("abc123"));
+                assert_eq!(
+                    tree.as_deref(),
+                    Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                );
                 assert_eq!(gitea_owner, None);
                 assert_eq!(instance, None);
             }
@@ -969,7 +997,7 @@ mod tests {
             "--branch-project",
             "home:alice:branches:foo",
             "--gate-stamp-tree",
-            "abc123",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "--gate-stamp-source-rev",
             "foo=0123456789abcdef0123456789abcdef",
             "--gate-stamp-source-rev",
@@ -995,7 +1023,10 @@ mod tests {
                 assert_eq!(watcher, None);
                 assert_eq!(step.as_deref(), Some("build"));
                 assert_eq!(branch_project.as_deref(), Some("home:alice:branches:foo"));
-                assert_eq!(gate_stamp_tree.as_deref(), Some("abc123"));
+                assert_eq!(
+                    gate_stamp_tree.as_deref(),
+                    Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                );
                 assert_eq!(
                     gate_stamp_source_revs,
                     vec![
@@ -1135,7 +1166,10 @@ mod tests {
         for extra in [
             vec!["--step", "build"],
             vec!["--branch-project", "home:alice:branches:foo"],
-            vec!["--gate-stamp-tree", "abc123"],
+            vec![
+                "--gate-stamp-tree",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
             vec![
                 "--gate-stamp-source-rev",
                 "foo=0123456789abcdef0123456789abcdef",
@@ -4127,6 +4161,61 @@ mod tests {
                 assert!(borderline);
             }
             _ => panic!("expected the record-verdict subcommand"),
+        }
+    }
+
+    #[test]
+    fn stamp_key_and_tree_parsers_reject_malformed_values() {
+        // The digest-shaped CLI refs (heartbeat
+        // --gate-stamp-tree, gate-stamp-identity --tree,
+        // record-verdict --stamp-key) judge through the digest
+        // shape rules: a short, uppercase, or non-hex value is
+        // a usage error at parse time, never a stored ref.
+        for bad in [
+            "abc123".to_string(),
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(63),
+            "a".repeat(65),
+        ] {
+            let err = Cli::try_parse_from([
+                "freshcrab",
+                "heartbeat",
+                "foo",
+                "--step",
+                "build",
+                "--gate-stamp-tree",
+                bad.as_str(),
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+            let err = Cli::try_parse_from([
+                "freshcrab",
+                "gate-stamp-identity",
+                "--project",
+                "home:alice:branches:foo",
+                "--package",
+                "foo",
+                "--tree",
+                bad.as_str(),
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+            let err = Cli::try_parse_from([
+                "freshcrab",
+                "record-verdict",
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                "--grade",
+                "low",
+                "--stamp-key",
+                bad.as_str(),
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
         }
     }
 

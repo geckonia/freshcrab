@@ -4950,7 +4950,7 @@ fn daemon_verdict(
             .to_string(),
         tree_digest: crate::grader::evidence_tree_digest(
             &stamp.tree,
-            &stamp.identity(),
+            &stamp.identity,
             &stamp.files,
         ),
         grader: "daemon-grader:test".to_string(),
