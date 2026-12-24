@@ -3715,6 +3715,11 @@ const AGENT_KEYS: &[&str] = &[
 /// renders into the handover file as `{prefix}:{run_id}` — a
 /// blank prefix, or one containing whitespace or `:`, fails
 /// at load, so a misconfigured watcher can never collect.
+/// A container backend (`opencode`/`auto`) also requires the
+/// command itself to be opencode (a path ending in
+/// `opencode` included): the daemon grader drives the
+/// opencode CLI on it, so a wrapper command fails at load
+/// instead of selecting the unavailable grader per grade.
 fn require_agent(
     map: &serde_yaml::Mapping,
     observer: &ObserverSettings,
@@ -3911,6 +3916,23 @@ fn require_agent(
     // prices nothing), so no grader price is required then;
     // the opencode/auto backend price requirement above stands
     // either way.
+    // A container backend (`opencode`/`auto`) requires the
+    // daemon grader for live filing, and the grader drives
+    // the opencode CLI on the configured command: a wrapper
+    // command would load and then select the unavailable
+    // grader on every fresh grade, discovered one completed
+    // job at a time. Refuse it at load, naming the command
+    // shape that grades. A handover backend keeps its own
+    // command (`muse`, an external watcher); its grader
+    // simply stays unconfigured unless the command is
+    // opencode.
+    if settings.backend.container_bearing() && !settings.grader_configured() {
+        return Err(ConfigError(format!(
+            "agent command: {:?} cannot run the daemon grader a {} backend requires (the grader drives the opencode CLI; name the opencode command itself, a path ending in opencode included, not a wrapper)",
+            settings.command,
+            settings.backend.as_str()
+        )));
+    }
     let estimate_nonzero = observer.action_unit_estimate_input_tokens > 0
         || observer.action_unit_estimate_output_tokens > 0;
     if settings.grader_configured()
@@ -7236,6 +7258,38 @@ mod tests {
             let agent = cfg.agent.as_ref().unwrap();
             assert!(agent.opencode_configured(), "{command}");
             assert!(!agent.grader_configured(), "{command}");
+        }
+    }
+
+    #[test]
+    fn container_backend_wrapper_command_fails_at_load() {
+        // A container backend requires the daemon grader, and
+        // the grader drives the opencode CLI on the configured
+        // command: a wrapper loads no longer, instead of
+        // selecting the unavailable grader on every fresh
+        // grade. A path ending in opencode is the same
+        // command and loads.
+        for backend in ["opencode", "auto"] {
+            let base = format!(
+                "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: {backend}\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
+            );
+            for command in [
+                "opencode-wrapper",
+                "/usr/local/bin/opencode-wrapper",
+                "opencode run",
+            ] {
+                let err = load_config_text(&format!("{base}  command: '{command}'\n")).unwrap_err();
+                assert!(
+                    err.to_string().contains("daemon grader"),
+                    "{backend} {command}: {err}"
+                );
+            }
+            let cfg =
+                load_config_text(&format!("{base}  command: /usr/local/bin/opencode\n")).unwrap();
+            assert!(
+                cfg.agent.as_ref().unwrap().grader_configured(),
+                "{backend}: a path ending in opencode grades"
+            );
         }
     }
 

@@ -4646,6 +4646,19 @@ pub fn run_pipeline_once(
             .map(|agent| agent.claim_window_secs(backend))
             .unwrap_or(crate::config::DEFAULT_CLAIM_WINDOW_SECS)
     };
+    // Grader-container recovery beside the reclaim: a daemon
+    // crash after a grader launch (or a failed cleanup)
+    // leaves a persisted identity record under the workdir
+    // root; reconcile exactly those containers before the
+    // cycle acts. Live only — a dry cycle kills nothing.
+    if dry_run.live()
+        && let Some(agent) = &config.agent
+    {
+        crate::grader::reconcile_grader_containers(
+            std::path::Path::new(&agent.workdir_root),
+            &PodmanInspector,
+        );
+    }
     let reclaim_timer = metrics.timer(STAGE_RECLAIM);
     let reclaim = match reclaim_for_cycle(queue, now, dry_run, &PodmanInspector, &claim_window) {
         Ok(reclaim) => reclaim,

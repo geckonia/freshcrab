@@ -3743,6 +3743,19 @@ pub fn run_daemon(
             .map(|agent| agent.claim_window_secs(backend))
             .unwrap_or(crate::config::DEFAULT_CLAIM_WINDOW_SECS)
     };
+    // Grader-container recovery at startup: a previous daemon
+    // that crashed after a grader launch left its persisted
+    // identity record under the workdir root; reconcile
+    // exactly those containers (live only) before the first
+    // cycle, beside the startup reclaim.
+    if dry_run.live()
+        && let Some(agent) = &config.agent
+    {
+        crate::grader::reconcile_grader_containers(
+            std::path::Path::new(&agent.workdir_root),
+            &PodmanInspector,
+        );
+    }
     let startup_reclaim_timer = metrics.timer(STAGE_RECLAIM);
     let startup_reclaim = reclaim_at_startup(&mut queue, now_unix(), dry_run, &claim_window);
     drop(startup_reclaim_timer);

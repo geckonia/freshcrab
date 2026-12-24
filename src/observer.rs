@@ -2300,6 +2300,22 @@ impl Observer {
         actual: TokenUsage,
         dry_run: &DryRun,
     ) -> Result<u64, BudgetError> {
+        self.commit_inner(reservation_id, actual, None, dry_run)
+    }
+
+    /// `commit` with an attribution row folded into the same
+    /// guarded save: spend, row and reservation release land
+    /// together or not at all, so a failed second write can
+    /// never leave committed spend reported as not metered
+    /// (or a retry charging it twice — the reservation is
+    /// still held on failure, and the ledger rolled back).
+    fn commit_inner(
+        &mut self,
+        reservation_id: u64,
+        actual: TokenUsage,
+        attribution: Option<(&str, &str, TokenSplit)>,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
@@ -2364,6 +2380,21 @@ impl Observer {
                     return Err(error);
                 }
             };
+            if let Some((package, model, split)) = attribution {
+                let pricing = self.collection_pricing(model);
+                if let Err(error) = self.record_attribution_inner_at(
+                    package,
+                    "daemon-grader",
+                    "opencode",
+                    &pricing,
+                    split,
+                    today,
+                ) {
+                    self.ledger = ledger_before;
+                    self.reservations = reservations_before;
+                    return Err(error);
+                }
+            }
             match self.save_if_unmodified(dry_run) {
                 Ok(GuardedSave::Written) => {
                     // The spend is recorded and persisted: surface
@@ -2723,12 +2754,16 @@ impl Observer {
     /// the action-unit estimate, attributed to the package
     /// under the `daemon-grader` step at the grader model:
     /// the container reports no tokens, so the estimate is
-    /// the recorded spend. The ledger spend lands through
-    /// the reservation commit; the attribution row carries
-    /// the same estimate split with zero overshoot, so the
-    /// estimate records exactly once. A zero estimate
-    /// records no spend and no row, and still releases the
-    /// reservation through the commit.
+    /// the recorded spend. Spend, attribution row and
+    /// reservation release land in one guarded save (the
+    /// row carries the same estimate split, so the estimate
+    /// records exactly once): a failure anywhere — pricing,
+    /// attribution, the save itself — commits nothing and
+    /// keeps the reservation, so the caller never reports
+    /// committed spend as not metered and no recovery retry
+    /// can charge it twice. A zero estimate records no spend
+    /// and no row, and still releases the reservation
+    /// through the commit.
     pub fn commit_grader_estimate(
         &mut self,
         reservation_id: u64,
@@ -2737,23 +2772,17 @@ impl Observer {
         dry_run: &DryRun,
     ) -> Result<u64, BudgetError> {
         let estimate = self.action_unit_estimate();
-        let cost = self.commit(reservation_id, estimate, dry_run)?;
-        if estimate.input != 0 || estimate.output != 0 {
-            self.record_attributed(
-                package,
-                "daemon-grader",
-                "opencode",
-                model,
-                TokenSplit {
-                    input: estimate.input,
-                    output: estimate.output,
-                    cache_read: 0,
-                    cache_write: 0,
-                },
-                dry_run,
-            )?;
-        }
-        Ok(cost)
+        let attribution = (estimate.input != 0 || estimate.output != 0).then_some((
+            package,
+            model,
+            TokenSplit {
+                input: estimate.input,
+                output: estimate.output,
+                cache_read: 0,
+                cache_write: 0,
+            },
+        ));
+        self.commit_inner(reservation_id, estimate, attribution, dry_run)
     }
 
     /// Meter one daemon grader run at the action-unit
@@ -3911,6 +3940,85 @@ mod tests {
             .unwrap();
         let decision = observer.check_action_unit().unwrap();
         assert!(matches!(decision, BudgetDecision::BudgetExhausted { .. }));
+    }
+
+    #[test]
+    fn commit_grader_estimate_is_atomic_spend_row_and_reservation() {
+        // Spend, attribution row and reservation release land
+        // in one save: a failed save commits nothing, keeps
+        // the reservation, and records no row — the caller
+        // never reports committed spend as not metered, and a
+        // retry cannot charge twice.
+        let dir = tmpdir();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let mut cfg = settings(300_000, 3_000_000_000);
+        cfg.budget_file = sub.join("budget.json").to_str().unwrap().to_string();
+        cfg.action_unit_estimate_input_tokens = 100;
+        let queue = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut observer = Observer::initialize(&cfg, queue.to_str().unwrap(), &live).unwrap();
+        let reservation = match observer.check_grader("test-model").unwrap() {
+            Some(BudgetDecision::Proceed(reservation)) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        // Break the ledger path: the settlement save fails.
+        fs::remove_dir_all(&sub).unwrap();
+        assert!(
+            observer
+                .commit_grader_estimate(reservation.id, "foo", "test-model", &live)
+                .is_err()
+        );
+        assert_eq!(observer.reserved(), (100, 100), "reservation kept");
+        assert_eq!(observer.spent_today(), (0, 0), "no spend committed");
+        assert!(
+            observer.snapshot().attribution_today.is_empty(),
+            "no attribution row committed"
+        );
+
+        // Success lands exactly once: spend and row together,
+        // reservation released, a second settle of the same
+        // reservation charges nothing more.
+        let dir = tmpdir();
+        let mut cfg = settings(300_000, 3_000_000_000);
+        cfg.action_unit_estimate_input_tokens = 100;
+        let mut observer = observer_in(dir.path(), cfg);
+        let reservation = match observer.check_grader("test-model").unwrap() {
+            Some(BudgetDecision::Proceed(reservation)) => reservation,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        // Attribution failure (unpriced grader model) rolls
+        // the whole settlement back: no spend, no row, the
+        // reservation still held for the real settle below.
+        assert!(
+            observer
+                .commit_grader_estimate(reservation.id, "foo", "unpriced-model", &live)
+                .is_err()
+        );
+        assert_eq!(
+            observer.spent_today(),
+            (0, 0),
+            "attribution failure commits no spend"
+        );
+        assert_eq!(observer.reserved(), (100, 100), "reservation kept");
+        assert!(observer.snapshot().attribution_today.is_empty());
+        let cost = observer
+            .commit_grader_estimate(reservation.id, "foo", "test-model", &live)
+            .unwrap();
+        assert!(cost > 0);
+        assert_eq!(observer.reserved(), (0, 0));
+        assert_eq!(observer.spent_today().0, 100);
+        let rows = observer.snapshot().attribution_today;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].package, "foo");
+        assert_eq!(rows[0].step, "daemon-grader");
+        assert!(
+            observer
+                .commit_grader_estimate(reservation.id, "foo", "test-model", &live)
+                .is_err(),
+            "settled reservation never charges twice"
+        );
+        assert_eq!(observer.spent_today().0, 100);
     }
 
     #[test]

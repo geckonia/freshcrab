@@ -1218,6 +1218,10 @@ pub(crate) fn spawn_baseline(
 pub(crate) struct ReconciledSpawn {
     pub launched: bool,
     pub note: String,
+    /// A container this spawn may own is still standing (or
+    /// unprovable): its persisted identity record must stay
+    /// for recovery instead of being cleared with the grade.
+    pub container_left: bool,
 }
 
 /// Kill (when it may still run) and remove a container by id
@@ -1226,9 +1230,9 @@ pub(crate) struct ReconciledSpawn {
 /// kill refusal beside it (podman refuses to kill a
 /// non-running container) is not a cleanup failure. `Some`
 /// names the container and the manual removal, logged here
-/// and carried in the caller's error, since no spawn record
-/// owns these containers and a failed removal must never
-/// read as silent litter.
+/// and carried in the caller's error: a failed removal must
+/// never read as silent litter beside the record (spawn or
+/// grader identity) that owns the container.
 pub(crate) fn kill_and_remove_container(
     inspector: &dyn ContainerInspector,
     container_name: &str,
@@ -1280,6 +1284,7 @@ pub(crate) fn reconcile_spawn_error(
         return ReconciledSpawn {
             launched: false,
             note: format!("no container {container_name} was launched"),
+            container_left: false,
         };
     }
     match inspector.inspect_identity(container_name) {
@@ -1295,6 +1300,7 @@ pub(crate) fn reconcile_spawn_error(
                     return ReconciledSpawn {
                         launched: true,
                         note,
+                        container_left: true,
                     };
                 }
             };
@@ -1302,6 +1308,7 @@ pub(crate) fn reconcile_spawn_error(
                 ReconciledSpawn {
                     launched: error.launched_confirmed(),
                     note: format!("pre-existing container {container_name} left untouched"),
+                    container_left: false,
                 }
             } else {
                 // Kill/remove act on the verified id, never
@@ -1309,23 +1316,26 @@ pub(crate) fn reconcile_spawn_error(
                 // name between inspect and cleanup is not this
                 // spawn's container to remove.
                 let kill_first = identity.state == ContainerState::Running;
-                let note =
-                    kill_and_remove_container(inspector, container_name, &identity.id, kill_first)
-                        .unwrap_or_else(|| {
-                            if kill_first {
-                                format!("container {container_name} killed and removed")
-                            } else {
-                                format!("container {container_name} removed")
-                            }
-                        });
+                let cleanup_failure =
+                    kill_and_remove_container(inspector, container_name, &identity.id, kill_first);
+                let container_left = cleanup_failure.is_some();
+                let note = cleanup_failure.unwrap_or_else(|| {
+                    if kill_first {
+                        format!("container {container_name} killed and removed")
+                    } else {
+                        format!("container {container_name} removed")
+                    }
+                });
                 ReconciledSpawn {
                     launched: true,
                     note,
+                    container_left,
                 }
             }
         }
         Ok(None) => ReconciledSpawn {
             launched: error.launched_confirmed(),
+            container_left: false,
             note: if error.launched_confirmed() {
                 format!("container {container_name} already gone")
             } else {
@@ -1340,6 +1350,7 @@ pub(crate) fn reconcile_spawn_error(
             ReconciledSpawn {
                 launched: true,
                 note,
+                container_left: true,
             }
         }
     }
