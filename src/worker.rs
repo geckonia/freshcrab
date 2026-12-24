@@ -62,10 +62,10 @@ use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
 use crate::duplicated_binaries::{RepoListing, duplicated_binaries_outcome};
 use crate::gates::{
-    CheckOutcome, DaemonGateEvidence, GateCheck, GateRecord, GateVerdict, LegEvidence,
-    PreviousAbi, SpecCleanerRunner, build_gate_outcome, daemon_gate_outcomes, evaluate_gate,
-    is_changes_file, is_text_file, soname_abi_outcome, spec_cleaner_outcome,
-    spec_notices_evidence, validate_changelog_snapshots,
+    CheckOutcome, DaemonGateEvidence, GateCheck, GateRecord, GateVerdict, LegEvidence, PreviousAbi,
+    SpecCleanerRunner, build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file,
+    is_text_file, soname_abi_outcome, spec_cleaner_outcome, spec_notices_evidence,
+    validate_changelog_snapshots,
 };
 use crate::grader::{DaemonGrader, GraderRequest};
 pub use crate::live_executor::CompletionFile;
@@ -3018,6 +3018,23 @@ pub struct Worker<'a> {
     /// grader. Cached verdict reuse never consults it, so
     /// reuse stays free even on an exhausted budget.
     grader_budget: std::cell::RefCell<GraderBudget>,
+    /// The per-package overrides from config, for the
+    /// `source-binaries` gate leg's exact-name allowlist and
+    /// the `soname-abi` gate leg's exact-name removal
+    /// allowlist. Empty when the caller attached none: every
+    /// artifact name / uncovered soname removal then fails
+    /// that leg.
+    package_overrides: &'a [PackageOverride],
+    /// The operator's recorded intentional-downgrade
+    /// decisions from config, for the daemon gate's EVR
+    /// downgrade leg. Empty authorizes nothing.
+    downgrade_overrides: &'a [crate::config::DowngradeOverride],
+    /// The URL downloader for the gate source leg's URL
+    /// enforce comparison: the system downloader in
+    /// production, a no-fetch double under test support, an
+    /// injected downloader in probes. `None` leaves a pending
+    /// URL download unjudged and the leg Unknown.
+    url_downloader: Option<&'a (dyn geectl::local_build::UrlDownloader + Send + Sync)>,
 }
 
 /// One daemon grader outcome to settle in the observer
@@ -3056,23 +3073,6 @@ pub enum GraderBudget {
     /// fresh grade: a second fresh grade in the same entry
     /// has no reservation and must not launch unreserved.
     Spent,
-    /// The per-package overrides from config, for the
-    /// `source-binaries` gate leg's exact-name allowlist and
-    /// the `soname-abi` gate leg's exact-name removal
-    /// allowlist. Empty when the caller attached none: every
-    /// artifact name / uncovered soname removal then fails
-    /// that leg.
-    package_overrides: &'a [PackageOverride],
-    /// The operator's recorded intentional-downgrade
-    /// decisions from config, for the daemon gate's EVR
-    /// downgrade leg. Empty authorizes nothing.
-    downgrade_overrides: &'a [crate::config::DowngradeOverride],
-    /// The URL downloader for the gate source leg's URL
-    /// enforce comparison: the system downloader in
-    /// production, a no-fetch double under test support, an
-    /// injected downloader in probes. `None` leaves a pending
-    /// URL download unjudged and the leg Unknown.
-    url_downloader: Option<&'a (dyn geectl::local_build::UrlDownloader + Send + Sync)>,
 }
 
 impl<'a> Worker<'a> {
@@ -5410,6 +5410,7 @@ impl<'a> Worker<'a> {
                     soname_abi: soname_abi.clone(),
                     downgrade_overrides: self.downgrade_overrides,
                     duplicated_binaries: duplicated_binaries.clone(),
+                    installcheck: installcheck.clone(),
                 },
                 adversarial,
                 &spec_notices,
@@ -9618,6 +9619,7 @@ mod tests {
             &changelog_spec("2.0"),
             &changelog_branch_changes(None),
         ));
+        can_devel_base_listing(&mut gateway);
         for (project, name, text) in [
             (
                 "home:scarabeus_iv:branches:foo-2.0",
