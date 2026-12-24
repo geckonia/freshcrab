@@ -63,6 +63,58 @@ pub fn dry() -> DryRun {
     DryRun::new(true)
 }
 
+/// A leaked live run for tests whose subject borrows the
+/// `DryRun` for `'static` (the watcher).
+pub fn live_static() -> &'static DryRun {
+    Box::leak(Box::new(DryRun::new(false)))
+}
+
+/// A leaked dry run, the `live_static` counterpart.
+pub fn dry_static() -> &'static DryRun {
+    Box::leak(Box::new(DryRun::new(true)))
+}
+
+/// The routine Factory update plan every suite stages:
+/// `foo` 1.9 -> 2.0 from Repology, devel
+/// `devel:languages:python`, branch `home:scarabeus_iv`.
+/// `instance` is the one leg suites spell differently.
+pub fn factory_plan_with_instance(instance: &str) -> crate::worker::UpdatePlan {
+    crate::worker::UpdatePlan {
+        package: "foo".to_string(),
+        instance: instance.to_string(),
+        factory_version: "1.9".to_string(),
+        upstream_version: "2.0".to_string(),
+        source: "repology".to_string(),
+        devel_project: Some("devel:languages:python".to_string()),
+        devel_package: Some("foo".to_string()),
+        branch_project: Some("home:scarabeus_iv".to_string()),
+        kind: crate::queue::UpdateKind::Routine,
+        target: crate::target::Target::Factory,
+        changes_entry: "- Update to version 2.0.".to_string(),
+        description: "Update foo to 2.0.".to_string(),
+        cves: Vec::new(),
+        cve_regression_test: None,
+        dispatch_run_id: None,
+        mode: None,
+    }
+}
+
+/// `factory_plan_with_instance` on the `default` instance.
+pub fn factory_plan() -> crate::worker::UpdatePlan {
+    factory_plan_with_instance("default")
+}
+
+/// A GO OCR verdict binding `tree`, run `ocr-run-1`.
+pub fn go_verdict(tree: &str) -> crate::worker::OcrVerdict {
+    crate::worker::OcrVerdict::go(
+        tree.to_string(),
+        "ocr-run-1".to_string(),
+        None,
+        "2026-12-09T17:30:00Z".to_string(),
+    )
+    .expect("grader names the OCR run")
+}
+
 /// A gate token naming `gate`, for tests: the production
 /// mint is `MayAct::resolve` from config + dry-run +
 /// testing and the gate's own mint is crate-only, so a

@@ -586,6 +586,24 @@ mod tests {
         http
     }
 
+    /// Add the `devel:bar` project-meta route carrying the
+    /// scmsync URL: the git-leg route every maintainer-scope
+    /// case spells, with the URL as the variable under test.
+    trait WithScmsyncMeta {
+        fn with_scmsync_meta(self, scmsync_url: &str) -> Self;
+    }
+
+    impl WithScmsyncMeta for crate::http::FakeHttpClient {
+        fn with_scmsync_meta(self, scmsync_url: &str) -> Self {
+            self.with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                &format!(
+                    "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>{scmsync_url}</scmsync></project>"
+                ),
+            )
+        }
+    }
+
     /// Resolve `bob`'s scope over `http`, building the OBS,
     /// Factory and (when `gitea_base` is given) Gitea clients
     /// over it.
@@ -699,10 +717,7 @@ mod tests {
             "bar devel:bar\n",
             &[("bar", "devel:bar", "bar")],
         )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
-            )
+            .with_scmsync_meta("https://src.opensuse.org/devel:bar/bar")
             .with(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
@@ -718,15 +733,8 @@ mod tests {
     /// partial, never empty, and never a loud error.
     #[test]
     fn maintainer_scope_records_failed_git_read() {
-        let http = git_scope_http(
-            "<entry name=\"bar\"/>",
-            "bar devel:bar\n",
-            &[],
-        )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
-            )
+        let http = git_scope_http("<entry name=\"bar\"/>", "bar devel:bar\n", &[])
+            .with_scmsync_meta("https://src.opensuse.org/devel:bar/bar")
             .with_status(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 500,
@@ -750,10 +758,7 @@ mod tests {
             "bar devel:bar\n",
             &[("bar", "devel:bar", "bar")],
         )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
-            )
+            .with_scmsync_meta("https://src.opensuse.org/devel:bar/bar")
             .with(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": [], "groups": ["team"]}}}"#,
@@ -774,15 +779,8 @@ mod tests {
     /// is the exact drop mode #730 fixes.
     #[test]
     fn maintainer_scope_fails_unparsable_scmsync_url() {
-        let http = git_scope_http(
-            "<entry name=\"bar\"/>",
-            "bar devel:bar\n",
-            &[],
-        )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/onlyone</scmsync></project>",
-            );
+        let http = git_scope_http("<entry name=\"bar\"/>", "bar devel:bar\n", &[])
+            .with_scmsync_meta("https://src.opensuse.org/onlyone");
         let (scope, _) =
             resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
@@ -817,15 +815,8 @@ mod tests {
     /// a 404 would read as "no file" and silently drop the leg.
     #[test]
     fn maintainer_scope_fails_scmsync_host_mismatch() {
-        let http = git_scope_http(
-            "<entry name=\"bar\"/>",
-            "bar devel:bar\n",
-            &[],
-        )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
-            );
+        let http = git_scope_http("<entry name=\"bar\"/>", "bar devel:bar\n", &[])
+            .with_scmsync_meta("https://src.opensuse.org/devel:bar/bar");
         let (scope, _) =
             resolve_scope(&http, Some("https://other.example.com"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
@@ -849,10 +840,7 @@ mod tests {
             "bar devel:bar\n",
             &[("bar", "devel:bar", "bar")],
         )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://SRC.OPENSUSE.ORG/devel:bar/bar</scmsync></project>",
-            )
+            .with_scmsync_meta("https://SRC.OPENSUSE.ORG/devel:bar/bar")
             .with(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
@@ -872,15 +860,8 @@ mod tests {
     /// and nothing was fetched over plain http at all.
     #[test]
     fn maintainer_scope_fails_scmsync_scheme_mismatch() {
-        let http = git_scope_http(
-            "<entry name=\"bar\"/>",
-            "bar devel:bar\n",
-            &[],
-        )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>http://src.opensuse.org:80/devel:bar/bar</scmsync></project>",
-            );
+        let http = git_scope_http("<entry name=\"bar\"/>", "bar devel:bar\n", &[])
+            .with_scmsync_meta("http://src.opensuse.org:80/devel:bar/bar");
         let (scope, _) =
             resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
@@ -919,10 +900,7 @@ mod tests {
             "bar devel:bar\n",
             &[("bar", "devel:bar", "bar")],
         )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org:443/devel:bar/bar</scmsync></project>",
-            )
+            .with_scmsync_meta("https://src.opensuse.org:443/devel:bar/bar")
             .with(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
@@ -943,10 +921,7 @@ mod tests {
             "bar devel:bar\n",
             &[("bar", "devel:bar", "bar")],
         )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
-            )
+            .with_scmsync_meta("https://src.opensuse.org/devel:bar/bar")
             .with(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}, "other": {"users": [], "groups": ["missing"]}}}"#,
@@ -968,10 +943,7 @@ mod tests {
             "bar devel:bar\n",
             &[("bar", "devel:bar", "bar")],
         )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
-            )
+            .with_scmsync_meta("https://src.opensuse.org/devel:bar/bar")
             .with(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}, "other": {"users": ["bob"], "groups": []}}}"#,
@@ -992,10 +964,7 @@ mod tests {
             "old devel:bar\n",
             &[("old", "devel:bar", "new")],
         )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
-            )
+            .with_scmsync_meta("https://src.opensuse.org/devel:bar/bar")
             .with(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"new": {"users": ["bob"], "groups": []}}}"#,
@@ -1055,10 +1024,7 @@ mod tests {
             "bar devel:bar\nbar2 devel:bar\n",
             &[("bar", "devel:bar", "bar"), ("bar2", "devel:bar", "bar2")],
         )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
-            )
+            .with_scmsync_meta("https://src.opensuse.org/devel:bar/bar")
             .with(
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}, "bar2": {"users": [], "groups": ["team"]}}}"#,
@@ -1081,15 +1047,8 @@ mod tests {
     /// JSON warning may carry the secret or the token.
     #[test]
     fn maintainer_scope_unparsable_url_names_no_credentials() {
-        let http = git_scope_http(
-            "<entry name=\"bar\"/>",
-            "bar devel:bar\n",
-            &[],
-        )
-            .with(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://user:secret@src.opensuse.org/onlyone?token=abc123</scmsync></project>",
-            );
+        let http = git_scope_http("<entry name=\"bar\"/>", "bar devel:bar\n", &[])
+            .with_scmsync_meta("https://user:secret@src.opensuse.org/onlyone?token=abc123");
         let (scope, _) =
             resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());

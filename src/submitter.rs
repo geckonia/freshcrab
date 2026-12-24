@@ -7368,9 +7368,7 @@ mod tests {
         Queue::open(&path).expect("test queue")
     }
 
-    fn live() -> DryRun {
-        DryRun::new(false)
-    }
+    use crate::test_support::live;
 
     fn config(daily_sr_cap: Option<u32>) -> Config {
         // Submitter tests judge live filing: report-only would
@@ -7784,15 +7782,7 @@ mod tests {
         entry
     }
 
-    fn go_verdict(tree: &str) -> OcrVerdict {
-        OcrVerdict::go(
-            tree.to_string(),
-            "ocr-run-1".to_string(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-        )
-        .expect("grader names the OCR run")
-    }
+    use crate::test_support::go_verdict;
 
     fn record_verdict(
         queue: &mut Queue,
@@ -19655,16 +19645,13 @@ mod tests {
         );
     }
 
-    /// The scmsync owner/repo reaches the gateway verbatim: a
-    /// colon project (`devel:languages:python`) is the owner, not
-    /// flattened to its last segment. The fake returns canned
-    /// answers whatever it is called with, so the test pins the
-    /// recorded call instead — a parser regression must fail here,
-    /// not pass on the canned maintainership.
-    #[test]
-    fn scmsync_colon_project_reaches_the_gateway_verbatim() {
-        use geectl::maintainership::{MaintainerInfo, Maintainership};
-        let dry = live();
+    /// The scmsync forward fixture: a queue holding the
+    /// forward record and a gateway canned with the Factory
+    /// and devel source files every scmsync case reads. Each
+    /// case sets only `package_scmsync` and `gitea_endpoint`
+    /// — the variable under test — then runs
+    /// `run_scmsync_case`; assertions stay per-case.
+    fn scmsync_fixture() -> (Queue, FakeObsGateway) {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
@@ -19693,12 +19680,14 @@ mod tests {
             "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
                 .to_string(),
         );
-        gateway.package_scmsync = Ok(Some(
-            "https://src.opensuse.org/devel:languages:python/foo".to_string(),
-        ));
-        gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
-            "https://src.opensuse.org:443".to_string(),
-        ));
+        (queue, gateway)
+    }
+
+    /// Finish the scmsync fixture (maintainership naming
+    /// `carol`, no workflow reviewers, forward filing
+    /// `1400001`) and run the submitter live over it.
+    fn run_scmsync_case(queue: &mut Queue, gateway: &mut FakeObsGateway) -> SubmitterReport {
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {
@@ -19709,15 +19698,33 @@ mod tests {
         });
         gateway.workflow_reviewers = Ok(Vec::new());
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(
-            &mut queue,
-            &gateway,
+        run_submitter(
+            queue,
+            gateway,
             &config(Some(10)),
             Some("default"),
-            &dry,
+            &live(),
             false,
         )
-        .expect("submitter run");
+        .expect("submitter run")
+    }
+
+    /// The scmsync owner/repo reaches the gateway verbatim: a
+    /// colon project (`devel:languages:python`) is the owner, not
+    /// flattened to its last segment. The fake returns canned
+    /// answers whatever it is called with, so the test pins the
+    /// recorded call instead — a parser regression must fail here,
+    /// not pass on the canned maintainership.
+    #[test]
+    fn scmsync_colon_project_reaches_the_gateway_verbatim() {
+        let (mut queue, mut gateway) = scmsync_fixture();
+        gateway.package_scmsync = Ok(Some(
+            "https://src.opensuse.org/devel:languages:python/foo".to_string(),
+        ));
+        gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
+            "https://src.opensuse.org:443".to_string(),
+        ));
+        let report = run_scmsync_case(&mut queue, &mut gateway);
         assert_eq!(report.forwards_filed, 1);
         assert_eq!(
             gateway.maintainership_calls(),
@@ -19735,61 +19742,14 @@ mod tests {
     /// reviewers are read through the wrong instance.
     #[test]
     fn scmsync_foreign_host_abstains_without_reading_maintainership() {
-        use geectl::maintainership::{MaintainerInfo, Maintainership};
-        let dry = live();
-        let mut queue = test_queue();
-        queue.reviews_mut().push(forward_record());
-        let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        let (mut queue, mut gateway) = scmsync_fixture();
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org/devel:languages:python/foo".to_string(),
         ));
         gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
             "https://other.example.com:443".to_string(),
         ));
-        gateway.maintainership = Ok(Maintainership {
-            version: "1.0".to_string(),
-            project: MaintainerInfo {
-                users: vec!["carol".to_string()],
-                groups: Vec::new(),
-            },
-            packages: BTreeMap::new(),
-        });
-        gateway.workflow_reviewers = Ok(Vec::new());
-        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(
-            &mut queue,
-            &gateway,
-            &config(Some(10)),
-            Some("default"),
-            &dry,
-            false,
-        )
-        .expect("submitter run");
+        let report = run_scmsync_case(&mut queue, &mut gateway);
         assert_eq!(report.forwards_filed, 0);
         assert!(
             gateway.maintainership_calls().is_empty(),
@@ -19809,64 +19769,17 @@ mod tests {
     /// way -- none of them proves the URL's endpoint.
     #[test]
     fn scmsync_named_endpoint_without_client_identity_abstains_without_reading() {
-        use geectl::maintainership::{MaintainerInfo, Maintainership};
         for client_endpoint in [
             None,
             Some(crate::obs_gateway::ScmsyncEndpoint::Malformed),
             Some(crate::obs_gateway::ScmsyncEndpoint::BarePath),
         ] {
-            let dry = live();
-            let mut queue = test_queue();
-            queue.reviews_mut().push(forward_record());
-            let mut gateway = forward_gateway();
-            gateway.source_file_by_key.insert(
-                (
-                    "openSUSE:Factory".to_string(),
-                    "foo".to_string(),
-                    "foo.spec".to_string(),
-                ),
-                "Name: foo\nVersion: 1.9\n".to_string(),
-            );
-            gateway.source_file_by_key.insert(
-                (
-                    "devel:languages:python".to_string(),
-                    "foo".to_string(),
-                    "foo.spec".to_string(),
-                ),
-                "Name: foo\nVersion: 2.0\n".to_string(),
-            );
-            gateway.source_file_by_key.insert(
-                (
-                    "devel:languages:python".to_string(),
-                    "foo".to_string(),
-                    "foo.changes".to_string(),
-                ),
-                "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                    .to_string(),
-            );
+            let (mut queue, mut gateway) = scmsync_fixture();
             gateway.package_scmsync = Ok(Some(
                 "https://src.opensuse.org/devel:languages:python/foo".to_string(),
             ));
             gateway.gitea_endpoint = client_endpoint.clone();
-            gateway.maintainership = Ok(Maintainership {
-                version: "1.0".to_string(),
-                project: MaintainerInfo {
-                    users: vec!["carol".to_string()],
-                    groups: Vec::new(),
-                },
-                packages: BTreeMap::new(),
-            });
-            gateway.workflow_reviewers = Ok(Vec::new());
-            gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-            let report = run_submitter(
-                &mut queue,
-                &gateway,
-                &config(Some(10)),
-                Some("default"),
-                &dry,
-                false,
-            )
-            .expect("submitter run");
+            let report = run_scmsync_case(&mut queue, &mut gateway);
             assert_eq!(report.forwards_filed, 0, "{client_endpoint:?}");
             assert!(
                 gateway.maintainership_calls().is_empty(),
@@ -19890,64 +19803,17 @@ mod tests {
     /// and abstains the same way.
     #[test]
     fn scmsync_malformed_host_abstains_without_reading_maintainership() {
-        use geectl::maintainership::{MaintainerInfo, Maintainership};
         for url in [
             "git@host/devel:languages:python/foo",
             "git@[::1]garbage/devel:languages:python/foo",
             "https://[::1]garbage/devel:languages:python/foo",
         ] {
-            let dry = live();
-            let mut queue = test_queue();
-            queue.reviews_mut().push(forward_record());
-            let mut gateway = forward_gateway();
-            gateway.source_file_by_key.insert(
-                (
-                    "openSUSE:Factory".to_string(),
-                    "foo".to_string(),
-                    "foo.spec".to_string(),
-                ),
-                "Name: foo\nVersion: 1.9\n".to_string(),
-            );
-            gateway.source_file_by_key.insert(
-                (
-                    "devel:languages:python".to_string(),
-                    "foo".to_string(),
-                    "foo.spec".to_string(),
-                ),
-                "Name: foo\nVersion: 2.0\n".to_string(),
-            );
-            gateway.source_file_by_key.insert(
-                (
-                    "devel:languages:python".to_string(),
-                    "foo".to_string(),
-                    "foo.changes".to_string(),
-                ),
-                "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                    .to_string(),
-            );
+            let (mut queue, mut gateway) = scmsync_fixture();
             gateway.package_scmsync = Ok(Some(url.to_string()));
             gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
                 "https://src.opensuse.org:443".to_string(),
             ));
-            gateway.maintainership = Ok(Maintainership {
-                version: "1.0".to_string(),
-                project: MaintainerInfo {
-                    users: vec!["carol".to_string()],
-                    groups: Vec::new(),
-                },
-                packages: BTreeMap::new(),
-            });
-            gateway.workflow_reviewers = Ok(Vec::new());
-            gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-            let report = run_submitter(
-                &mut queue,
-                &gateway,
-                &config(Some(10)),
-                Some("default"),
-                &dry,
-                false,
-            )
-            .expect("submitter run");
+            let report = run_scmsync_case(&mut queue, &mut gateway);
             assert_eq!(report.forwards_filed, 0, "{url}");
             assert!(
                 gateway.maintainership_calls().is_empty(),
@@ -19965,61 +19831,14 @@ mod tests {
     /// the forward files as before.
     #[test]
     fn scmsync_matching_host_reads_maintainership() {
-        use geectl::maintainership::{MaintainerInfo, Maintainership};
-        let dry = live();
-        let mut queue = test_queue();
-        queue.reviews_mut().push(forward_record());
-        let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        let (mut queue, mut gateway) = scmsync_fixture();
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org/devel:languages:python/foo".to_string(),
         ));
         gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
             "https://src.opensuse.org:443".to_string(),
         ));
-        gateway.maintainership = Ok(Maintainership {
-            version: "1.0".to_string(),
-            project: MaintainerInfo {
-                users: vec!["carol".to_string()],
-                groups: Vec::new(),
-            },
-            packages: BTreeMap::new(),
-        });
-        gateway.workflow_reviewers = Ok(Vec::new());
-        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(
-            &mut queue,
-            &gateway,
-            &config(Some(10)),
-            Some("default"),
-            &dry,
-            false,
-        )
-        .expect("submitter run");
+        let report = run_scmsync_case(&mut queue, &mut gateway);
         assert_eq!(report.forwards_filed, 1);
         assert_eq!(
             gateway.maintainership_calls(),
@@ -20037,61 +19856,14 @@ mod tests {
     /// reviewers are read through the https instance.
     #[test]
     fn scmsync_scheme_mismatch_abstains_without_reading_maintainership() {
-        use geectl::maintainership::{MaintainerInfo, Maintainership};
-        let dry = live();
-        let mut queue = test_queue();
-        queue.reviews_mut().push(forward_record());
-        let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-        (
-            "devel:languages:python".to_string(),
-            "foo".to_string(),
-            "foo.changes".to_string(),
-        ),
-        "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-            .to_string(),
-    );
+        let (mut queue, mut gateway) = scmsync_fixture();
         gateway.package_scmsync = Ok(Some(
             "http://src.opensuse.org:80/devel:languages:python/foo".to_string(),
         ));
         gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
             "https://src.opensuse.org:443".to_string(),
         ));
-        gateway.maintainership = Ok(Maintainership {
-            version: "1.0".to_string(),
-            project: MaintainerInfo {
-                users: vec!["carol".to_string()],
-                groups: Vec::new(),
-            },
-            packages: BTreeMap::new(),
-        });
-        gateway.workflow_reviewers = Ok(Vec::new());
-        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(
-            &mut queue,
-            &gateway,
-            &config(Some(10)),
-            Some("default"),
-            &dry,
-            false,
-        )
-        .expect("submitter run");
+        let report = run_scmsync_case(&mut queue, &mut gateway);
         assert_eq!(report.forwards_filed, 0);
         assert!(
             gateway.maintainership_calls().is_empty(),
@@ -20108,61 +19880,14 @@ mod tests {
     /// reads through a client on `https://forge`.
     #[test]
     fn scmsync_default_https_port_reads_maintainership() {
-        use geectl::maintainership::{MaintainerInfo, Maintainership};
-        let dry = live();
-        let mut queue = test_queue();
-        queue.reviews_mut().push(forward_record());
-        let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-        (
-            "devel:languages:python".to_string(),
-            "foo".to_string(),
-            "foo.changes".to_string(),
-        ),
-        "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-            .to_string(),
-    );
+        let (mut queue, mut gateway) = scmsync_fixture();
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org:443/devel:languages:python/foo".to_string(),
         ));
         gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
             "https://src.opensuse.org:443".to_string(),
         ));
-        gateway.maintainership = Ok(Maintainership {
-            version: "1.0".to_string(),
-            project: MaintainerInfo {
-                users: vec!["carol".to_string()],
-                groups: Vec::new(),
-            },
-            packages: BTreeMap::new(),
-        });
-        gateway.workflow_reviewers = Ok(Vec::new());
-        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(
-            &mut queue,
-            &gateway,
-            &config(Some(10)),
-            Some("default"),
-            &dry,
-            false,
-        )
-        .expect("submitter run");
+        let report = run_scmsync_case(&mut queue, &mut gateway);
         assert_eq!(report.forwards_filed, 1);
         assert_eq!(
             gateway.maintainership_calls(),

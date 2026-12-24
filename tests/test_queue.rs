@@ -8,6 +8,7 @@
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::{DedupChecks, Queue, QueueEntry, UpdateKind};
 use freshcrab::target::Target;
+use freshcrab::test_support::live;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -84,10 +85,6 @@ fn tmp_path() -> String {
         std::process::id(),
         std::thread::current().id()
     )
-}
-
-fn live() -> DryRun {
-    DryRun::new(false)
 }
 
 #[test]
