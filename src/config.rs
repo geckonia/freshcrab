@@ -2862,9 +2862,10 @@ fn validate_downgrade_overrides(
 ) -> Result<Vec<DowngradeOverride>, ConfigError> {
     let mut entries: Vec<DowngradeOverride> = Vec::new();
     for entry in &overrides {
+        let shown_entry = redact_label_for_error(entry);
         let invalid = |why: &str| {
             ConfigError(format!(
-                "invalid downgrade_overrides entry {entry:?}: {why}; expected 'package@target-project filed-evr over target-evr by who -- reason'"
+                "invalid downgrade_overrides entry {shown_entry:?}: {why}; expected 'package@target-project filed-evr over target-evr by who -- reason'"
             ))
         };
         let (head, reason) = entry
@@ -3273,26 +3274,28 @@ fn require_source_binaries_allow(
     package: &str,
     value: Option<&serde_yaml::Value>,
 ) -> Result<Vec<String>, ConfigError> {
+    let shown_package = redact_label_for_error(package);
     let Some(value) = value else {
         return Ok(Vec::new());
     };
     let serde_yaml::Value::Sequence(items) = value else {
         return Err(ConfigError(format!(
-            "package_overrides {package} source_binaries_allow: expected a list of exact file names"
+            "package_overrides {shown_package} source_binaries_allow: expected a list of exact file names"
         )));
     };
     if items.is_empty() {
         return Err(ConfigError(format!(
-            "package_overrides {package} source_binaries_allow: the list must name at least one file"
+            "package_overrides {shown_package} source_binaries_allow: the list must name at least one file"
         )));
     }
     let mut names: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
         let serde_yaml::Value::String(name) = item else {
             return Err(ConfigError(format!(
-                "package_overrides {package} source_binaries_allow: expected a string file name"
+                "package_overrides {shown_package} source_binaries_allow: expected a string file name"
             )));
         };
+        let shown_name = redact_label_for_error(name);
         if name.trim() != name
             || name.is_empty()
             || name == "."
@@ -3302,7 +3305,7 @@ fn require_source_binaries_allow(
             })
         {
             return Err(ConfigError(format!(
-                "package_overrides {package} source_binaries_allow: {name:?} is not an exact file name (no paths, globs, or surrounding whitespace)"
+                "package_overrides {shown_package} source_binaries_allow: {shown_name:?} is not an exact file name (no paths, globs, or surrounding whitespace)"
             )));
         }
         if name.starts_with("_service:") {
@@ -3323,7 +3326,7 @@ fn require_source_binaries_allow(
                                 || matches!(ch, '*' | '?' | '[' | ']')
                         }) =>
                 {
-                    format!("list the plain file name {plain:?} instead")
+                    format!("list the plain file name {:?} instead", redact_label_for_error(plain))
                 }
                 Some(_) => {
                     "the plain name it generates is listing metadata or not a prebuilt binary artifact the scan judges; remove the entry".to_string()
@@ -3333,22 +3336,22 @@ fn require_source_binaries_allow(
                 }
             };
             return Err(ConfigError(format!(
-                "package_overrides {package} source_binaries_allow: {name:?} is the service-generated form; {hint}"
+                "package_overrides {shown_package} source_binaries_allow: {shown_name:?} is the service-generated form; {hint}"
             )));
         }
         if listing_metadata(name).is_some() {
             return Err(ConfigError(format!(
-                "package_overrides {package} source_binaries_allow: {name:?} is listing metadata the source-binaries scan never judges; remove it"
+                "package_overrides {shown_package} source_binaries_allow: {shown_name:?} is listing metadata the source-binaries scan never judges; remove it"
             )));
         }
         if !is_prebuilt_binary_artifact(name) {
             return Err(ConfigError(format!(
-                "package_overrides {package} source_binaries_allow: {name:?} is not a prebuilt binary artifact name the source-binaries scan judges; it would exempt nothing"
+                "package_overrides {shown_package} source_binaries_allow: {shown_name:?} is not a prebuilt binary artifact name the source-binaries scan judges; it would exempt nothing"
             )));
         }
         if names.contains(name) {
             return Err(ConfigError(format!(
-                "package_overrides {package} source_binaries_allow: duplicate file name {name:?}"
+                "package_overrides {shown_package} source_binaries_allow: duplicate file name {shown_name:?}"
             )));
         }
         names.push(name.clone());
@@ -3370,34 +3373,36 @@ fn require_soname_removal_allow(
     package: &str,
     value: Option<&serde_yaml::Value>,
 ) -> Result<Vec<String>, ConfigError> {
+    let shown_package = redact_label_for_error(package);
     let Some(value) = value else {
         return Ok(Vec::new());
     };
     let serde_yaml::Value::Sequence(items) = value else {
         return Err(ConfigError(format!(
-            "package_overrides {package} soname_removal_allow: expected a list of exact soname names"
+            "package_overrides {shown_package} soname_removal_allow: expected a list of exact soname names"
         )));
     };
     if items.is_empty() {
         return Err(ConfigError(format!(
-            "package_overrides {package} soname_removal_allow: the list must name at least one soname"
+            "package_overrides {shown_package} soname_removal_allow: the list must name at least one soname"
         )));
     }
     let mut names: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
         let serde_yaml::Value::String(name) = item else {
             return Err(ConfigError(format!(
-                "package_overrides {package} soname_removal_allow: expected a string soname name"
+                "package_overrides {shown_package} soname_removal_allow: expected a string soname name"
             )));
         };
+        let shown_name = redact_label_for_error(name);
         if crate::gates::judged_soname(name).as_deref() != Some(name.as_str()) {
             return Err(ConfigError(format!(
-                "package_overrides {package} soname_removal_allow: {name:?} is not an exact judged soname name (qualifiers as recorded, no paths, globs, or surrounding whitespace); it would exempt nothing"
+                "package_overrides {shown_package} soname_removal_allow: {shown_name:?} is not an exact judged soname name (qualifiers as recorded, no paths, globs, or surrounding whitespace); it would exempt nothing"
             )));
         }
         if names.contains(name) {
             return Err(ConfigError(format!(
-                "package_overrides {package} soname_removal_allow: duplicate soname name {name:?}"
+                "package_overrides {shown_package} soname_removal_allow: duplicate soname name {shown_name:?}"
             )));
         }
         names.push(name.clone());
@@ -6617,6 +6622,16 @@ mod tests {
 
     #[test]
     fn downgrade_overrides_parse_and_validate() {
+        // Credential-shaped operator text in the new config
+        // surfaces redacts in diagnostics, never echoes raw.
+        for text in [
+            "downgrade_overrides:\n  - bogus https://user:secretpass@example.com/x\n",
+            "package_overrides:\n  foo:\n    source_binaries_allow:\n      - https://user:secretpass@example.com/x.bin\n",
+            "package_overrides:\n  foo:\n    soname_removal_allow:\n      - https://user:secretpass@example.com/libfoo.so.1\n",
+        ] {
+            let err = load_config_text(text).unwrap_err();
+            assert!(!err.to_string().contains("secretpass"), "{err}");
+        }
         let cfg = load_config_text(
             "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0-0 over 2.0-0 by tom -- bad upstream release\n  - bar@devel:languages:python 1:1.0-<CI_CNT>.<B_CNT> over 2:9.9-0 by ondrej -- coordinated epoch removal\n",
         )

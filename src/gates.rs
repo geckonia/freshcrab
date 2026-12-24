@@ -2966,7 +2966,7 @@ pub fn daemon_gate_outcomes(
     // Pass/Fail from the exclusion check, Unknown when no
     // scope was supplied — never an attested Pass with no
     // attestor behind it.
-    let tracked = match evidence.tracked {
+    let mut tracked = match evidence.tracked {
         Some(true) => GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
         Some(false) => GateOutcome::proven(
             GateCheck::Tracked,
@@ -2981,13 +2981,18 @@ pub fn daemon_gate_outcomes(
             },
         ),
     };
+    // Tracked judged the branch package's scope only: a
+    // sibling filing's exclusion is unjudged, like every
+    // per-package leg.
+    tracked.outcome = guard_siblings(tracked.outcome);
     // Skill-scripts rests on the executor's attested
     // skill-driven steps, like the residual legs.
-    let skill_scripts = attested_or_unknown(
+    let mut skill_scripts = attested_or_unknown(
         GateCheck::SkillScripts,
         evidence.skill_scripts_attested,
         "skill-scripts step",
     );
+    skill_scripts.outcome = guard_siblings(skill_scripts.outcome);
     // Parse-surface records a note with unknown provenance:
     // no daemon parse scan judges every spec in the listing,
     // so the leg claims no proof however whole the verified
@@ -4164,7 +4169,9 @@ mod tests {
         for result in &outcomes {
             if matches!(
                 result.check,
-                GateCheck::SourceValidator
+                GateCheck::Tracked
+                    | GateCheck::SkillScripts
+                    | GateCheck::SourceValidator
                     | GateCheck::DownloadFiles
                     | GateCheck::Rpmspec
                     | GateCheck::Prep
