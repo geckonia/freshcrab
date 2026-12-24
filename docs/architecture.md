@@ -1182,7 +1182,19 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   fabricate clean counters within the bounds; the digest
   binds that claim to the tree and the provenance stays
   `attested` until the daemon holds the built RPMs and runs
-  rpmcrab itself. The
+  rpmcrab itself.
+  Legs the daemon does not judge itself are attested,
+  never proven: a resolved `target`, `skill-scripts` (the
+  executor's attested skill-driven steps), passing
+  `rpmspec`/`prep`/`build-summary` (inferred from build
+  state), and passing `spec-header`/`spec-comments`/
+  `patch-tags` (inferred from the spec-cleaner run); an
+  unattested skill-scripts leg leaves its check UNKNOWN
+  with unknown provenance and the run NOT-PROVEN, and an
+  unresolved target likewise reads UNKNOWN with unknown
+  provenance. `tracked` is proven from the daemon's
+  config-scope read, or UNKNOWN when no scope was supplied.
+  The
   `download_files` leg proves only generated output that names
   a spec source — unmatched generated output reads UNKNOWN.
   `parse-surface` records a note with unknown provenance: the
