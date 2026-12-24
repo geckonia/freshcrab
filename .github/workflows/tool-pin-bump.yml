@@ -107,7 +107,7 @@ jobs:
               if ! git diff --name-only "origin/${DEFAULT_BRANCH}...HEAD" -- . > /tmp/changed.txt; then
                 echo "::error::git diff against origin/${DEFAULT_BRANCH} failed" >&2; exit 1
               fi
-              others=$(grep -v -e '^Dockerfile$' -e '^contrib/quadlet/Containerfile$' -e '^contrib/compose/.env.example$' /tmp/changed.txt || true)
+              others=$(grep -Fvx -e Dockerfile -e contrib/quadlet/Containerfile -e contrib/compose/.env.example /tmp/changed.txt || true)
               if [ -n "${others}" ]; then echo "branch ${branch} carries non-pin changes; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; fi
               # Remember the exact SHA whose diff was just
               # verified: the registry lookups below take time,
@@ -133,7 +133,7 @@ jobs:
           if ! git status --porcelain=v1 --untracked-files=all > /tmp/status.txt; then
             echo "::error::git status failed after pin bump" >&2; exit 1
           fi
-          others=$(cut -c4- /tmp/status.txt | grep -v -e '^Dockerfile$' -e '^contrib/quadlet/Containerfile$' -e '^contrib/compose/.env.example$' || true)
+          others=$(cut -c4- /tmp/status.txt | grep -Fvx -e Dockerfile -e contrib/quadlet/Containerfile -e contrib/compose/.env.example || true)
           if [ -n "${others}" ]; then
             echo "::error::unexpected changed files after pin bump:" >&2
             printf '%s\n' "${others}" >&2
