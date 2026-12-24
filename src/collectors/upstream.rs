@@ -356,21 +356,6 @@ pub fn github_release_date(body: &str, version: &str) -> Result<Option<String>, 
     Ok(matching_release(&releases, version).and_then(|release| release.published_at.clone()))
 }
 
-/// The release date (`published_at`) of the release whose tag is
-/// on `filter`'s stream and names `version`, or None when there
-/// is no such release or it carries no date. The tagged twin of
-/// `github_release_date`: the untagged lookup strips only a
-/// leading `v`, so it never finds a prefixed tag like `rust-v2.0`.
-pub fn github_release_date_tagged(
-    body: &str,
-    version: &str,
-    filter: &TagFilter,
-) -> Result<Option<String>, HttpError> {
-    let releases = parse_github_releases(body)?;
-    Ok(matching_tagged_release(&releases, version, filter)
-        .and_then(|release| release.published_at.clone()))
-}
-
 /// Compare two release dates: Some(true) when the candidate is
 /// strictly newer, None when either date is missing or
 /// unparsable -- an unparsable date is no date, so no verdict.
@@ -652,17 +637,6 @@ fn parse_gitlab_tags(body: &str) -> Result<Vec<GitlabTag>, HttpError> {
         .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))
 }
 
-/// The tag whose name is on `filter`'s stream and names `version`,
-/// if any.
-fn matching_tagged_tag<'a>(
-    tags: &'a [GitlabTag],
-    version: &str,
-    filter: &TagFilter,
-) -> Option<&'a GitlabTag> {
-    tags.iter()
-        .find(|tag| filter.version_on_stream(&tag.name, version))
-}
-
 /// Parse a GitLab tags list and check whether any tag matches
 /// `version` (leading `v`/`V` stripped, compared with RPM comparison).
 /// A body that fails to parse is an error, never a non-match: a
@@ -678,35 +652,6 @@ pub fn gitlab_has_release(body: &str, version: &str) -> Result<bool, HttpError> 
 pub fn gitlab_release_date(body: &str, version: &str) -> Result<Option<String>, HttpError> {
     let tags = parse_gitlab_tags(body)?;
     Ok(matching_tag(&tags, version)
-        .and_then(|tag| tag.commit.as_ref())
-        .and_then(|commit| commit.committed_date.clone()))
-}
-
-/// Parse a GitLab tags list and check whether any tag on
-/// `filter`'s stream names `version`. A body that fails to parse
-/// is an error, never a non-match: a 200-with-garbage must fail
-/// the confirm, not read as "no release".
-pub fn gitlab_has_tagged_release(
-    body: &str,
-    version: &str,
-    filter: &TagFilter,
-) -> Result<bool, HttpError> {
-    let tags = parse_gitlab_tags(body)?;
-    Ok(matching_tagged_tag(&tags, version, filter).is_some())
-}
-
-/// The commit date (`committed_date`) of the tag on `filter`'s
-/// stream naming `version`, or None when there is no such tag or
-/// it carries no date. The tagged twin of `gitlab_release_date`:
-/// the untagged lookup strips only a leading `v`/`V`, so it never
-/// finds a prefixed tag like `rust-v2.0`.
-pub fn gitlab_release_date_tagged(
-    body: &str,
-    version: &str,
-    filter: &TagFilter,
-) -> Result<Option<String>, HttpError> {
-    let tags = parse_gitlab_tags(body)?;
-    Ok(matching_tagged_tag(&tags, version, filter)
         .and_then(|tag| tag.commit.as_ref())
         .and_then(|commit| commit.committed_date.clone()))
 }

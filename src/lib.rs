@@ -18,7 +18,7 @@ pub mod api;
 pub mod api_dto;
 pub(crate) mod atomic;
 pub mod bounded_net;
-pub mod build_cycle;
+pub(crate) mod build_cycle;
 pub mod cleanup;
 // The clap Subcommand derive in cli generates a large unoptimized
 // stack frame; the enum shape is the CLI surface, not hand-written
@@ -45,7 +45,7 @@ pub mod forward;
 pub mod forward_check;
 pub mod gate_identity;
 pub(crate) mod gates;
-pub mod grader;
+pub(crate) mod grader;
 pub mod handover;
 pub mod http;
 pub mod hygiene;

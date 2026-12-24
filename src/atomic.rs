@@ -236,31 +236,6 @@ thread_local! {
     pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Write `text` to `path` atomically: a unique tmp file in the same
-/// directory (pid + nanoseconds, created with O_EXCL), fsync, rename
-/// over the target, fsync the parent directory. The tmp name is
-/// built from the target as a `PathBuf`, never through `display()`:
-/// a non-UTF8 target keeps its exact bytes in the tmp name instead
-/// of a lossy replacement. `text` is written exactly as given; the
-/// callers that need a trailing newline add it. Any failure removes
-/// the tmp file instead of leaving an orphan behind.
-///
-/// The landed mode preserves an existing regular file's mode
-/// and is `0600` for a new file; state writers use
-/// [`atomic_write_private`] to always land `0600`.
-///
-/// A parent-directory fsync failure is logged, not an error: the
-/// rename already landed and the file itself is fsynced, so the
-/// write succeeded — only the rename's durability is unconfirmed.
-/// Reporting failure after the write landed made the config writer
-/// exit 1 on a written config and the queue save discard
-/// notifications for a landed save.
-#[cfg(test)]
-pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = write_tmp_file(path, text, ModePolicy::Preserve)?;
-    rename_tmp_file(&tmp, path).map(|_| ())
-}
-
 /// Atomic write for daemon state: the landed file is always
 /// `0600` on Unix, tightening a state file an older
 /// umask-default write left wider — on write: a state file no
@@ -977,6 +952,13 @@ pub(crate) fn atomic_write_if_unchanged_with_hooks_private(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mode-preserving atomic write, test-only: production
+    /// state writers use `atomic_write_private` (always 0600).
+    fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+        let tmp = write_tmp_file(path, text, ModePolicy::Preserve)?;
+        rename_tmp_file(&tmp, path).map(|_| ())
+    }
 
     #[test]
     fn directory_sync_injection_consumed_on_open_failure() {

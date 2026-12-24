@@ -17171,35 +17171,10 @@ impl Queue {
         self.pool_stamps.iter().find(|s| s.key == key)
     }
 
-    /// Record a gate run on the unlabeled entry for `package` and, when the
-    /// run is GREEN, bind the build and review sub-records for the
-    /// stamped tree: the build kind is `obs` (the daemon-read OBS
-    /// build state of the branch tree) and the review is the
-    /// daemon grader's adversarial audit, bound by its evidence
-    /// digest to the tree's 12-hex prefix when the adversarial
-    /// leg is a daemon-proven Pass; an attested (deferred)
-    /// review binds by `review_sha256` (the sha of the audited
-    /// plan) instead and proves no live filing. The
-    /// RPM sub-record is not set here: the daemon records no local
-    /// RPM directory, and the shipped-binary check is the
-    /// executor's rpmcrab step, recorded as the run's SpecNotices
-    /// outcome, not as a stamp sub-record. In dry-run, records
-    /// the would-do and mutates the shadow preview. Returns the
-    /// record: Stamped when the tree is stamped (the caller reads the tree back
-    /// from the entry), Dropped when the run was RED,
-    /// LeftUntouched otherwise (not proven, or no entry for the
-    /// package).
-    pub fn stamp_gate_run(
-        &mut self,
-        package: &str,
-        files: std::collections::BTreeMap<String, String>,
-        run: &GateRun,
-        review_sha256: &str,
-        dry_run: &DryRun,
-    ) -> GateRecord {
-        self.stamp_gate_run_for(package, "", files, run, review_sha256, dry_run)
-    }
-
+    /// Stamp the gate run on the entry for `package`/`instance`:
+    /// in dry-run records the would-do and mutates the shadow
+    /// preview. Returns Stamped, Dropped (run RED), or
+    /// LeftUntouched (not proven, or no entry).
     pub(crate) fn stamp_gate_run_for(
         &mut self,
         package: &str,

@@ -6439,20 +6439,6 @@ pub fn own_filings(
         .collect()
 }
 
-/// The OBS URL the update pipeline files submit requests to.
-/// That is the configured effective `obs_url` (the production
-/// API base when none is configured): the pipeline builds its
-/// `SshObsClient` for that URL (`with_base_and_credentials`), so a
-/// custom `obs_url` IS where the pipeline files — keying filings,
-/// or the filing alias, by the production base points them at
-/// the wrong instance while the SRs land on the custom default,
-/// and the gate then scopes to the wrong alias.
-/// Used to key freshcrab's own filings by filing instance (see
-/// `own_filings`).
-pub fn effective_obs_url() -> Result<String, GeectlError> {
-    Ok(effective_obs_url_and_instances()?.0)
-}
-
 /// The filing URL plus the instance-URL map, from one config
 /// load: the map holds every configured `[instances]` alias with
 /// its URL, and `default` maps to the filing URL when no
