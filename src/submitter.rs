@@ -410,9 +410,18 @@ pub(crate) fn run_submitter_with_state(
     // drain could file the work unreviewed. The hold
     // persists here; its store failure replaces the leg
     // result, since a lost hold is the worse outcome.
-    if broker_state.is_some() {
+    {
         let gate_now = effective_gate(may_act, broker_state);
-        if boundary_flip(snapshot, gate_now) == BoundaryFlip::TestingHold {
+        // Testing at entry counts too, not only a flip
+        // during the run: a flip landing just before the
+        // submitter resolves snapshot Testing, and an early
+        // exit then leaves the same unmarked remainder a
+        // mid-run flip would. The partition is idempotent,
+        // so a completed testing run re-holds nothing.
+        if boundary_flip(snapshot, gate_now) != BoundaryFlip::DrainHold
+            && (snapshot == crate::live_gate::LiveGate::Testing
+                || gate_now == crate::live_gate::LiveGate::Testing)
+        {
             exit_testing_hold(
                 queue,
                 config,
@@ -9864,6 +9873,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn start_testing_latch_break_holds_at_exit() {
+        // Testing already on at entry (a flip landing just
+        // before the submitter) with the auth latch tripped:
+        // the direct loop breaks at the latch before marking
+        // anything, so the exit partition marks and persists
+        // the pending filing like a mid-run flip would.
+        let dry = live();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap().to_string();
+        let mut queue = Queue::open(&path).unwrap();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.save(&dry).unwrap();
+        let gateway = FakeObsGateway::new();
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Testing,
+        ));
+        state.trip_auth_latch();
+        run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            true,
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        let foo = queue.find("foo").expect("foo entry");
+        assert!(foo.testing, "start-testing exit hold lost on reload");
+        assert!(foo.pending_filing.is_some(), "held filing stands");
     }
 
     #[test]
