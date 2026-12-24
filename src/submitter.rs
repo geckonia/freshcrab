@@ -4566,6 +4566,14 @@ fn run_forward_evaluations(
             if let Some(record) = reviews.get_mut(queue, &candidate.instance, &candidate.reference)
             {
                 hold_unresolved(record);
+                // Testing judged it ineligible (no mapping
+                // hold): the exit sweep must not partition a
+                // stale bound destination into a hold.
+                if testing && dry_run.live() && !record.testing_mapping_hold {
+                    decisions
+                        .forward_ineligible
+                        .insert((candidate.instance.clone(), candidate.reference.clone()));
+                }
             }
             continue;
         }
@@ -4601,6 +4609,11 @@ fn run_forward_evaluations(
                 let in_scope = eligible(destination);
                 hold_unresolved(record);
                 if !in_scope {
+                    if testing && dry_run.live() && !record.testing_mapping_hold {
+                        decisions
+                            .forward_ineligible
+                            .insert((candidate.instance.clone(), candidate.reference.clone()));
+                    }
                     continue;
                 }
                 let (outcome, reason) = match unavailable {
@@ -4674,6 +4687,15 @@ fn run_forward_evaluations(
                     reviews.get_mut(queue, &candidate.instance, &candidate.reference)
                 {
                     hold_unresolved(record);
+                    // Unresolved but judged ineligible in
+                    // testing (no mapping hold): a stale bound
+                    // destination is not an exit-sweep hold
+                    // beside the skipped outcome.
+                    if testing && dry_run.live() && !record.testing_mapping_hold {
+                        decisions
+                            .forward_ineligible
+                            .insert((candidate.instance.clone(), candidate.reference.clone()));
+                    }
                 }
                 if let Err(err) = &unresolved
                     && is_auth_error(err)
@@ -10037,6 +10059,35 @@ mod tests {
         assert!(
             !queue.reviews()[0].forward_withheld(),
             "resolved excluded forward held at exit: {:?}",
+            queue.reviews()[0]
+        );
+    }
+
+    #[test]
+    fn testing_exit_sweep_skips_unresolved_bound_excluded_forward() {
+        // Unresolved mapping, scope excludes the target, no
+        // mapping hold — but a stale bound destination stands
+        // from an earlier binding. The leg skipped it; the
+        // exit sweep must not partition the stale destination
+        // into a hold beside the skipped outcome.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        record.testing_factory_package = Some("foo".to_string());
+        queue.reviews_mut().push(record);
+        let mut cfg = config(Some(10));
+        cfg.exclusions.push("foo".to_string());
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(None);
+        gateway.factory_packages_for_devel = Ok(vec!["foo".to_string()]);
+        let report = run_submitter(&mut queue, &gateway, &cfg, Some("default"), &dry, true)
+            .expect("submitter run");
+        assert_eq!(report.forwards_skipped, 1, "{:?}", report.outcomes);
+        assert_eq!(report.forwards_held, 0, "{:?}", report.outcomes);
+        assert!(
+            !queue.reviews()[0].forward_withheld(),
+            "unresolved excluded forward held at exit: {:?}",
             queue.reviews()[0]
         );
     }

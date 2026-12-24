@@ -1522,6 +1522,7 @@ fn collect_runs(
                 &entry.instance,
                 &spawn.run_id,
                 reason,
+                dry_run,
             );
         }
         // Filing can stay cap-held after Podman has confirmed the worker stopped.

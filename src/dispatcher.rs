@@ -1811,8 +1811,26 @@ impl<'a> Dispatcher<'a> {
             if let Some(run_id) = &spawn_run
                 && resolved.contains(run_id)
             {
-                queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run)?;
-                changed = true;
+                // Deferrable like collect/reclaim: a broker
+                // race after stop confirmation keeps the spawn
+                // standing for the next pass instead of
+                // aborting the whole dispatch (and the
+                // submitter behind it) on one entry.
+                match queue.clear_spawn_deferrable(&entry.package, &entry.instance, self.dry_run) {
+                    Ok(crate::queue::SpawnClear::Cleared(_)) => changed = true,
+                    Ok(crate::queue::SpawnClear::BrokerBusy(run_id)) => {
+                        eprintln!(
+                            "dispatch: terminal residue for {} run {run_id} broker-busy; spawn stands",
+                            entry.package
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "dispatch: terminal residue spawn clear for {} failed ({e}); spawn stands",
+                            entry.package
+                        );
+                    }
+                }
             }
         }
         if changed {
@@ -1981,11 +1999,37 @@ impl<'a> Dispatcher<'a> {
                 && entry.kind != UpdateKind::Hotfix
                 && (entry.has_dispatch_intent() || entry.spawn_record.is_some())
         };
+        // Guard residue splits by progress: cancelling/
+        // cancelled residue evaluates beside the bounds and
+        // is skipped for cancellation, actionable residue
+        // reaches the guard. One reserved evaluation per
+        // class present, so urgent cancelling residue —
+        // never rotated by the Routine cursor — cannot
+        // consume the actionable evaluation every pass, and
+        // neither class eats fresh refill capacity when it
+        // evaluates on the scan's normal path.
+        let guard_class = |entry: &crate::queue::QueueEntry| -> Option<usize> {
+            if !is_guard_residue(entry) {
+                None
+            } else if entry.cancelling() || entry.cancelled() {
+                Some(1)
+            } else {
+                Some(0)
+            }
+        };
         let unresolved = queue
             .entries()
             .iter()
             .fold(0u32, |total, entry| total.saturating_add(workers(entry)));
-        let guard_reserved = usize::from(queue.entries().iter().any(is_guard_residue));
+        let guard_reserved = [0, 1]
+            .iter()
+            .filter(|class| {
+                queue
+                    .entries()
+                    .iter()
+                    .any(|entry| guard_class(entry) == Some(**class))
+            })
+            .count();
         let live_slots = unresolved.saturating_mul(slots_per_entry);
         let batch_size = if unresolved == 0 {
             (self.config.concurrency / slots_per_entry).max(1) as usize
@@ -2037,22 +2081,6 @@ impl<'a> Dispatcher<'a> {
         // of an observer are rejected in memory, so they are
         // scan-skipped — no scope evaluation and no share of
         // the evaluated bound.
-        // Guard residue splits by progress: cancelling/
-        // cancelled residue evaluates beside the bounds and
-        // is skipped for cancellation, actionable residue
-        // reaches the guard. One slot each, so urgent
-        // cancelling residue — never rotated by the Routine
-        // cursor — cannot consume the actionable evaluation
-        // every pass. Neither slot is fresh capacity.
-        let guard_class = |entry: &crate::queue::QueueEntry| -> Option<usize> {
-            if !is_guard_residue(entry) {
-                None
-            } else if entry.cancelling() || entry.cancelled() {
-                Some(1)
-            } else {
-                Some(0)
-            }
-        };
         let fresh_taken = std::cell::Cell::new(0usize);
         let guard_taken = std::cell::Cell::new([false; 2]);
         let scan = queue.pending_matching_bounded(
@@ -6364,6 +6392,56 @@ pub(crate) mod tests {
         assert!(
             queue.find("cancelling").unwrap().spawn_record.is_some(),
             "cancelling residue touched"
+        );
+    }
+
+    #[test]
+    fn dispatch_two_guard_classes_keep_fresh_refill() {
+        // Both guard classes present beside fresh capacity:
+        // each class reserves its own evaluation, so neither
+        // eats the fresh refill candidates. Concurrency 3,
+        // two residue workers, one fresh slot: both fresh
+        // refill candidates evaluate.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut cancelling = entry("cancelling", UpdateKind::Routine);
+        cancelling.spawn_record = Some(SpawnRecord::new("run-a", "ca", "ca", "/srv/work/run-a"));
+        cancelling.cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-a".to_string(),
+            generation: 0,
+            phase: crate::queue::CancelPhase::Cancelled,
+            requested_at: 1,
+            reconciled_at: Some(2),
+            updated_at: 2,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        queue.add(cancelling, DedupChecks::none(), &live).unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.spawn_record = Some(SpawnRecord::new("run-b", "cb", "cb", "/srv/work/run-b"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        // First fresh refill candidate is lock-held: it
+        // spends no slot, so the second must still dispatch.
+        let mut locked = entry("a", UpdateKind::Routine);
+        locked.lock = Some(crate::queue::ItemLock::new("worker", now_unix()));
+        queue.add(locked, DedupChecks::none(), &live).unwrap();
+        queue
+            .add(entry("b", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(3, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.parked, 1, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        assert!(
+            queue.find("b").unwrap().spawn_record.is_some(),
+            "second fresh refill candidate bound-skipped by guard classes: {:?}",
+            report.outcomes
         );
     }
 

@@ -12169,20 +12169,6 @@ impl Queue {
         }
     }
 
-    /// Clear the live-executor spawn record for the (package,
-    /// instance) pair (reclaim integration): reclaiming a stale lock
-    /// re-queues the entry, and
-    /// a lingering spawn record would refuse the next spawn
-    /// (`record_spawn_for` fails closed on a live spawn). Returns
-    /// the cleared spawn's handover path, if it had one, so the
-    /// caller can remove the orphaned handover file. In dry-run,
-    /// records the would-do and mutates the shadow preview, like every other
-    /// queue mutator.
-    /// The run worktree's build cache goes only for a confirmed-
-    /// terminal run (see `run_worktree_cleanup_safe`): a still-
-    /// running worker keeps its cache, and the cleanup defers
-    /// to the reclaim sweep (see `sweep_pending_target_cleanups`)
-    /// instead of racing the live build.
     /// Persist a crash disposition collect proved for the
     /// standing spawn run, so a deferred routing (broker
     /// quiescence) cannot lose it when the container later
@@ -12194,7 +12180,11 @@ impl Queue {
         instance: &str,
         run_id: &str,
         reason: &str,
+        dry_run: &DryRun,
     ) -> bool {
+        if !self.state_allowed(dry_run, "record spawn crash reason") {
+            return false;
+        }
         let Some(entry) = self
             .entries
             .iter_mut()
@@ -12217,6 +12207,20 @@ impl Queue {
         true
     }
 
+    /// Clear the live-executor spawn record for the (package,
+    /// instance) pair (reclaim integration): reclaiming a stale lock
+    /// re-queues the entry, and
+    /// a lingering spawn record would refuse the next spawn
+    /// (`record_spawn_for` fails closed on a live spawn). Returns
+    /// the cleared spawn's handover path, if it had one, so the
+    /// caller can remove the orphaned handover file. In dry-run,
+    /// records the would-do and mutates the shadow preview, like every other
+    /// queue mutator.
+    /// The run worktree's build cache goes only for a confirmed-
+    /// terminal run (see `run_worktree_cleanup_safe`): a still-
+    /// running worker keeps its cache, and the cleanup defers
+    /// to the reclaim sweep (see `sweep_pending_target_cleanups`)
+    /// instead of racing the live build.
     pub fn clear_spawn_for(
         &mut self,
         package: &str,
