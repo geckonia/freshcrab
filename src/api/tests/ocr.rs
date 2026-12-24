@@ -519,6 +519,26 @@ fn block_withholds_evidence_including_handoff_and_escalation_copies() {
     assert!(entry.handoff.unwrap().evidence.contains(secret));
 }
 
+#[test]
+fn bound_daemon_go_labels_proven_beside_attested_stamp() {
+    // The stamp stays attested (spec-notices leg); the bound
+    // daemon-grader verdict itself is proven, and the label
+    // names the verdict provenance, never the stamp's.
+    let mut entry = proved_entry();
+    let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+    assert!(entry.record_gate_review_stamped(
+        &tree[..12],
+        crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+        crate::provenance::EvidenceProvenance::Proven
+    ));
+    entry.ocr_verdict = Some(crate::test_support::daemon_go_verdict(&entry));
+    assert_eq!(
+        entry.evidence_provenance(),
+        crate::provenance::EvidenceProvenance::Attested
+    );
+    assert_eq!(detail(&entry).0["ocr"]["verdict"], "GO \u{b7} proven");
+}
+
 fn proved_entry() -> QueueEntry {
     let mut entry = stamped_entry();
     let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
