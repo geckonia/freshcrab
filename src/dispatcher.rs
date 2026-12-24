@@ -5191,21 +5191,7 @@ pub(crate) mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let entry = queue.find("foo").unwrap().clone();
-        let mut report = DispatchReport {
-            dispatched: 0,
-            filed: 0,
-            planned: 0,
-            skipped: 0,
-            cap_stopped: 0,
-            escalated: 0,
-            save_failed: false,
-            stuck: 0,
-            parked: 0,
-            held: 0,
-            cap_remaining: Some(20),
-            dispatch_by_forge: std::collections::BTreeMap::new(),
-            outcomes: Vec::new(),
-        };
+        let mut report = empty_report();
         // Persisted skip: the clear lands with the outcome save,
         // so a decision is recorded for it.
         dispatcher
@@ -13225,21 +13211,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let cfg = config(4, Some(20));
-        let mut report = DispatchReport {
-            dispatched: 0,
-            filed: 0,
-            planned: 0,
-            skipped: 0,
-            cap_stopped: 0,
-            escalated: 0,
-            save_failed: false,
-            stuck: 0,
-            parked: 0,
-            held: 0,
-            cap_remaining: Some(20),
-            dispatch_by_forge: std::collections::BTreeMap::new(),
-            outcomes: Vec::new(),
-        };
+        let mut report = empty_report();
         let record = |kind: HandoffKind, attempt: u32, time: Option<u64>| {
             HandoffRecord::new(
                 kind,
@@ -13387,21 +13359,7 @@ pub(crate) mod tests {
         // second count: its dispatched and skipped sums equal the
         // report totals, so the cycle log line and the status view
         // can never disagree with the pipeline line.
-        let mut report = DispatchReport {
-            dispatched: 0,
-            filed: 0,
-            planned: 0,
-            skipped: 0,
-            cap_stopped: 0,
-            escalated: 0,
-            save_failed: false,
-            stuck: 0,
-            parked: 0,
-            held: 0,
-            cap_remaining: Some(20),
-            dispatch_by_forge: std::collections::BTreeMap::new(),
-            outcomes: Vec::new(),
-        };
+        let mut report = empty_report();
         report.count_dispatched("obs", "default");
         report.count_dispatched("obs", "other");
         report.count_dispatched("obs", "default");
@@ -15768,5 +15726,381 @@ pub(crate) mod tests {
                 .is_err()
         );
         assert!(report.outcomes.is_empty());
+    }
+
+    struct RecordingRunner {
+        stops: Mutex<Vec<SpawnRecord>>,
+    }
+    impl WorkerRunner for RecordingRunner {
+        fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            panic!("orphan resolution never dispatches");
+        }
+        fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+            self.stops.lock().unwrap().push(spawn.clone());
+            false
+        }
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            None
+        }
+    }
+
+    fn orphan<'a>(
+        instance: &'a str,
+        extra_targets: &'a [String],
+        extra_paths: &'a [String],
+    ) -> OrphanRun<'a> {
+        OrphanRun {
+            package: "foo",
+            instance,
+            run_id: "run-1",
+            container_bearing: false,
+            container_id: None,
+            container_name: None,
+            handover_path: None,
+            extra_container_targets: extra_targets,
+            extra_handover_paths: extra_paths,
+        }
+    }
+
+    fn stop_targets(record: &SpawnRecord) -> Vec<String> {
+        let mut targets: Vec<String> = record
+            .container_id
+            .iter()
+            .chain(record.container_name.iter())
+            .chain(record.extra_container_targets.iter())
+            .cloned()
+            .collect();
+        targets.sort();
+        targets
+    }
+
+    #[test]
+    fn orphan_container_leg_fires_on_any_single_identity() {
+        // The container leg is a union: any one identity —
+        // caller bearing, recorded id, recorded name, extra
+        // target, same-run spawn record, same-run intent —
+        // alone makes the run container-bearing, so an
+        // unconfirmed stop keeps it unresolved. Empty id/name
+        // alone are no identity and resolve by revoke alone.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let runner = RecordingRunner {
+            stops: Mutex::new(Vec::new()),
+        };
+        let dispatcher = Dispatcher::new(&runner, &cfg, &live, false, &gate);
+        let extra = vec!["extra-container".to_string()];
+        let no_extra: Vec<String> = Vec::new();
+
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let plain = entry("foo", UpdateKind::Routine);
+        let instance = plain.instance.clone();
+        queue.add(plain, DedupChecks::none(), &live).unwrap();
+        // No identity at all, and empty id/name: revoke alone.
+        for (id, name) in [(None, None), (Some(""), Some(""))] {
+            let mut run = orphan(&instance, &no_extra, &no_extra);
+            run.container_id = id;
+            run.container_name = name;
+            assert!(
+                dispatcher.resolve_orphan_run(&queue, run, "test"),
+                "identity-free orphan must resolve by revoke alone"
+            );
+        }
+        assert_eq!(runner.stops.lock().unwrap().len(), 0);
+        // Each caller identity alone bears the container leg.
+        let mut bearing = orphan(&instance, &no_extra, &no_extra);
+        bearing.container_bearing = true;
+        let mut by_id = orphan(&instance, &no_extra, &no_extra);
+        by_id.container_id = Some("cid");
+        let mut by_name = orphan(&instance, &no_extra, &no_extra);
+        by_name.container_name = Some("cname");
+        let extra_path = vec![
+            dir.path()
+                .join("extra-handover.json")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let by_extra = orphan(&instance, &extra, &extra_path);
+        for run in [bearing, by_id, by_name, by_extra] {
+            assert!(
+                !dispatcher.resolve_orphan_run(&queue, run, "test"),
+                "unconfirmed stop must keep the orphan unresolved"
+            );
+        }
+        assert_eq!(runner.stops.lock().unwrap().len(), 4);
+        // The stop carries each supplied identity, not just a
+        // count: dropping any assignment in resolve_orphan_run
+        // loses the target here.
+        {
+            let stops = runner.stops.lock().unwrap();
+            assert_eq!(stop_targets(&stops[0]), Vec::<String>::new());
+            assert_eq!(stops[1].container_id.as_deref(), Some("cid"));
+            assert_eq!(stops[2].container_name.as_deref(), Some("cname"));
+            assert_eq!(stop_targets(&stops[3]), vec!["extra-container"]);
+            assert_eq!(stops[3].extra_handover_paths, extra_path);
+        }
+
+        // Same-run spawn record alone bears it.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut spawned = entry("foo", UpdateKind::Routine);
+        let instance = spawned.instance.clone();
+        let mut spawn = SpawnRecord::new("run-1", "spawn-id", "spawn-name", "/srv/work/run-1");
+        spawn.extra_container_targets = vec!["spawn-extra".to_string()];
+        spawned.spawn_record = Some(spawn);
+        queue.add(spawned, DedupChecks::none(), &live).unwrap();
+        assert!(!dispatcher.resolve_orphan_run(
+            &queue,
+            orphan(&instance, &no_extra, &no_extra),
+            "test"
+        ));
+        assert_eq!(runner.stops.lock().unwrap().len(), 5);
+        assert_eq!(
+            stop_targets(&runner.stops.lock().unwrap()[4]),
+            vec!["spawn-extra", "spawn-id", "spawn-name"]
+        );
+
+        // Same-run intent alone bears it.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut intended = entry("foo", UpdateKind::Routine);
+        let instance = intended.instance.clone();
+        intended.dispatch_intent = Some(crate::queue::DispatchIntent {
+            run_id: "run-1".to_string(),
+            backend: crate::queue::IntentBackend::Unknown,
+            recorded_at: "1".to_string(),
+            container_id: Some("intent-id".to_string()),
+            container_name: Some("intent-name".to_string()),
+            handover_path: None,
+            extra_container_targets: vec!["intent-extra".to_string()],
+            extra_handover_paths: Vec::new(),
+            revoked_at: None,
+            mode: None,
+        });
+        queue.add(intended, DedupChecks::none(), &live).unwrap();
+        assert!(!dispatcher.resolve_orphan_run(
+            &queue,
+            orphan(&instance, &no_extra, &no_extra),
+            "test"
+        ));
+        assert_eq!(runner.stops.lock().unwrap().len(), 6);
+        assert_eq!(
+            stop_targets(&runner.stops.lock().unwrap()[5]),
+            vec!["intent-extra", "intent-id", "intent-name"]
+        );
+
+        // Both same-run records bearing: the union stays
+        // bearing, never toggles back off.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut both = entry("foo", UpdateKind::Routine);
+        let instance = both.instance.clone();
+        let mut spawn = SpawnRecord::new("run-1", "spawn-id", "spawn-name", "/srv/work/run-1");
+        spawn.extra_container_targets = vec!["spawn-extra".to_string()];
+        both.spawn_record = Some(spawn);
+        both.dispatch_intent = Some(crate::queue::DispatchIntent {
+            run_id: "run-1".to_string(),
+            backend: crate::queue::IntentBackend::Unknown,
+            recorded_at: "1".to_string(),
+            container_id: Some("intent-id".to_string()),
+            container_name: Some("intent-name".to_string()),
+            handover_path: None,
+            extra_container_targets: vec!["intent-extra".to_string()],
+            extra_handover_paths: Vec::new(),
+            revoked_at: None,
+            mode: None,
+        });
+        queue.add(both, DedupChecks::none(), &live).unwrap();
+        assert!(!dispatcher.resolve_orphan_run(
+            &queue,
+            orphan(&instance, &no_extra, &no_extra),
+            "test"
+        ));
+        assert_eq!(runner.stops.lock().unwrap().len(), 7);
+        // Distinct spawn/intent targets union whole in the stop.
+        assert_eq!(
+            stop_targets(&runner.stops.lock().unwrap()[6]),
+            vec![
+                "intent-extra",
+                "intent-id",
+                "intent-name",
+                "spawn-extra",
+                "spawn-id",
+                "spawn-name"
+            ]
+        );
+
+        // Bearing spawn beside a same-run NoSpawn intent with
+        // no intent targets: the intent leg must not overwrite
+        // the spawn's bearing flag.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut mixed = entry("foo", UpdateKind::Routine);
+        let instance = mixed.instance.clone();
+        mixed.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "spawn-id",
+            "spawn-name",
+            "/srv/work/run-1",
+        ));
+        mixed.dispatch_intent = Some(crate::queue::DispatchIntent {
+            run_id: "run-1".to_string(),
+            backend: crate::queue::IntentBackend::NoSpawn,
+            recorded_at: "1".to_string(),
+            container_id: None,
+            container_name: None,
+            handover_path: None,
+            extra_container_targets: Vec::new(),
+            extra_handover_paths: Vec::new(),
+            revoked_at: None,
+            mode: None,
+        });
+        queue.add(mixed, DedupChecks::none(), &live).unwrap();
+        assert!(
+            !dispatcher.resolve_orphan_run(&queue, orphan(&instance, &no_extra, &no_extra), "test"),
+            "NoSpawn intent overwrote the bearing spawn leg"
+        );
+        assert_eq!(runner.stops.lock().unwrap().len(), 8);
+        assert_eq!(
+            stop_targets(&runner.stops.lock().unwrap()[7]),
+            vec!["spawn-id", "spawn-name"]
+        );
+    }
+
+    #[test]
+    fn orphan_extra_handover_paths_join_the_revoke_set() {
+        // A non-empty extra path not already in the set is
+        // revoked beside the derived path: an unrevokable
+        // extra (a directory) keeps the run unresolved. An
+        // empty extra is no path and is skipped, never
+        // revoked as "".
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let runner = RecordingRunner {
+            stops: Mutex::new(Vec::new()),
+        };
+        let dispatcher = Dispatcher::new(&runner, &cfg, &live, false, &gate);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let plain = entry("foo", UpdateKind::Routine);
+        let instance = plain.instance.clone();
+        queue.add(plain, DedupChecks::none(), &live).unwrap();
+        let no_extra: Vec<String> = Vec::new();
+        let empty = vec![String::new()];
+        assert!(dispatcher.resolve_orphan_run(
+            &queue,
+            orphan(&instance, &no_extra, &empty),
+            "test"
+        ));
+        let unrevokable = vec![dir.path().to_string_lossy().into_owned()];
+        assert!(
+            !dispatcher.resolve_orphan_run(
+                &queue,
+                orphan(&instance, &no_extra, &unrevokable),
+                "test"
+            ),
+            "an unrevokable extra handover path must keep the run unresolved"
+        );
+        assert_eq!(runner.stops.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn skip_preserves_filing_beside_synthetic_lock_action_intent() {
+        // Synthetic in-memory lock leg alone: queue loading
+        // migrates a persisted lock intent onto the entry
+        // (next test), so this fixture pins only the lock
+        // branch of the preserve rule, not the older-file
+        // migration path.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let runner = RecordingRunner {
+            stops: Mutex::new(Vec::new()),
+        };
+        let dispatcher = Dispatcher::new(&runner, &cfg, &live, false, &gate);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut held = entry("foo", UpdateKind::Routine);
+        held.pending_filing = Some(pending_filing("foo"));
+        let mut lock = crate::queue::ItemLock::new("worker-1", 1);
+        lock.action_intent = Some("filing".to_string());
+        held.lock = Some(lock);
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        let entry = queue.find("foo").unwrap().clone();
+        let mut report = empty_report();
+        report.cap_remaining = None;
+        dispatcher
+            .skip_entry(
+                &mut queue,
+                &mut report,
+                &entry,
+                Skip {
+                    forge: ForgeKind::Obs.as_str(),
+                    instance: &entry.instance,
+                    outcome: "skipped",
+                    reason: "gate failed".to_string(),
+                    persist: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_some(),
+            "skip cleared filing beside a lock action intent"
+        );
+        assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn skip_preserves_filing_after_legacy_lock_intent_migration() {
+        // Persisted older-file path: loading migrates the
+        // lock-carried intent onto the entry, and a skip then
+        // preserves the pending filing beside the migrated
+        // entry intent.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let text = r#"[{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"1000","updated_at":"1000","pending_filing":{"kind":"submit","source_project":"home:scarabeus_iv:branches:devel:languages:python","source_packages":["foo"],"target_project":"devel:languages:python","description":"Update foo to 2.0","changes_entry":"- Update to 2.0","tree":"0000000000000000000000000000000000000000000000000000000000000000"},"lock":{"locked_by":"worker-1","locked_at":"1000","last_progress_at":"1000","action_intent":"filing"}}]"#;
+        fs::write(&path, text).unwrap();
+        let live = DryRun::new(false);
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let runner = RecordingRunner {
+            stops: Mutex::new(Vec::new()),
+        };
+        let dispatcher = Dispatcher::new(&runner, &cfg, &live, false, &gate);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let entry = queue.find("foo").unwrap().clone();
+        assert_eq!(entry.action_intent.as_deref(), Some("filing"));
+        assert!(entry.lock.as_ref().unwrap().action_intent.is_none());
+        assert!(entry.pending_filing.is_some());
+        let mut report = empty_report();
+        report.cap_remaining = None;
+        dispatcher
+            .skip_entry(
+                &mut queue,
+                &mut report,
+                &entry,
+                Skip {
+                    forge: ForgeKind::Obs.as_str(),
+                    instance: &entry.instance,
+                    outcome: "skipped",
+                    reason: "gate failed".to_string(),
+                    persist: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_some(),
+            "skip cleared filing beside a migrated lock action intent"
+        );
+        assert_eq!(report.skipped, 1);
     }
 }
