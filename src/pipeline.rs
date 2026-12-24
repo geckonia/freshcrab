@@ -1617,6 +1617,7 @@ fn collect_runs(
             config,
             dry_run,
             testing,
+            gate,
             now,
             worker.metrics(),
         )? {
@@ -1761,6 +1762,7 @@ fn escalate_revoked_finished_run(
         config,
         dry_run,
         testing,
+        crate::live_gate::LiveGate::resolve(config, dry_run, testing),
         now,
         metrics,
     )
@@ -2276,6 +2278,7 @@ fn collect_handover_entry(
                     config,
                     dry_run,
                     testing,
+                    crate::live_gate::LiveGate::resolve(config, dry_run, testing),
                     now,
                     worker.metrics(),
                 );
@@ -2425,6 +2428,7 @@ fn collect_handover_entry(
         config,
         dry_run,
         testing,
+        crate::live_gate::LiveGate::resolve(config, dry_run, testing),
         now,
         worker.metrics(),
     )
@@ -2731,6 +2735,7 @@ fn route_collected_outcome(
     config: &Config,
     dry_run: &DryRun,
     testing: bool,
+    gate: crate::live_gate::LiveGate,
     now: u64,
     metrics: Option<&Metrics>,
 ) -> Result<bool, String> {
@@ -3766,6 +3771,7 @@ fn scoped_report_only_drain(
             worker,
             inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(config, dry_run, testing),
         ) {
             Ok(collect) => merge_collect_save_failed(&mut save_failed, Some(&collect)),
             Err(e) => {
@@ -3814,6 +3820,7 @@ pub(crate) fn drain_in_flight(
         testing,
         metrics,
         false,
+        crate::live_gate::LiveGate::resolve(config, dry, testing),
     )
 }
 
@@ -3960,6 +3967,7 @@ fn collect_only(
         &PodmanInspector,
         now_unix(),
         cancellations_only,
+        gate,
     )?;
     Ok(!report.save_failed)
 }
@@ -4857,7 +4865,11 @@ pub fn run_pipeline_once_with_state(
         // Live -> Testing flip binds through the effective
         // gate, so collection holds the result instead of
         // reserving or cap-stopping it.
-        let binding = collect_binding(config, gate, broker_state);
+        let binding = collect_binding(
+            config,
+            crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()),
+            broker_state,
+        );
         let collect_config = &binding.config;
         let collect_result = {
             let _collect_timer = metrics.timer(STAGE_COLLECT);
@@ -5191,13 +5203,17 @@ pub fn run_pipeline_once_with_state(
     // stages.
     let testing_gate =
         crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()).is_testing();
-    let accept_suppressed_testing =
-        testing_gate && matches!(review_stage_ready(stage_config.as_ref(), ReviewStage::Accept), Ok(true));
+    let accept_suppressed_testing = testing_gate
+        && matches!(
+            review_stage_ready(stage_config.as_ref(), ReviewStage::Accept),
+            Ok(true)
+        );
     if accept_suppressed_testing {
         eprintln!("review queue: accept stage skipped: testing suppresses accept");
     }
     let trivial_timer = (!accept_suppressed_testing
-        && crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::Accept).unwrap_or(false))
+        && crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::Accept)
+            .unwrap_or(false))
     .then(|| metrics.timer(STAGE_REVIEW_TRIVIAL));
     match if accept_suppressed_testing {
         Ok(crate::review_queue::AcceptReport::default())
@@ -5288,13 +5304,17 @@ pub fn run_pipeline_once_with_state(
     // here, so the dry-run preview survives toggling
     // testing. The read-only reconcile pass after it still
     // runs.
-    let follow_up_suppressed_testing =
-        testing_gate && matches!(review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp), Ok(true));
+    let follow_up_suppressed_testing = testing_gate
+        && matches!(
+            review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp),
+            Ok(true)
+        );
     if follow_up_suppressed_testing {
         eprintln!("review queue: follow-up stage skipped: testing suppresses follow-up");
     }
     let followup_timer = (!follow_up_suppressed_testing
-        && crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp).unwrap_or(false))
+        && crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp)
+            .unwrap_or(false))
     .then(|| metrics.timer(STAGE_REVIEW_FOLLOWUP));
     match if follow_up_suppressed_testing {
         Ok(crate::review_queue::FollowUpReport::default())
@@ -25220,6 +25240,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&config, &dry, false),
             )
             .unwrap();
             assert_eq!(
@@ -25255,6 +25276,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         // A pending filing is not a filed request: the
@@ -25357,6 +25379,7 @@ pub(crate) mod tests {
             &mut None,
             &test_config(),
             &dry,
+            false,
             &worker,
             &inspector,
             now_unix(),
@@ -25479,6 +25502,7 @@ pub(crate) mod tests {
             &mut None,
             &test_config(),
             &dry,
+            false,
             &worker,
             &inspector,
             now_unix(),
@@ -25504,6 +25528,7 @@ pub(crate) mod tests {
             &mut None,
             &test_config(),
             &dry,
+            false,
             &worker,
             &inspector,
             now_unix(),
@@ -25589,6 +25614,7 @@ pub(crate) mod tests {
                 &mut None,
                 &config,
                 &dry,
+                false,
                 &worker,
                 &inspector,
                 now_unix(),
@@ -25615,6 +25641,7 @@ pub(crate) mod tests {
                 &mut None,
                 &config,
                 &dry,
+                false,
                 &worker,
                 &inspector,
                 now_unix(),
@@ -25677,6 +25704,7 @@ pub(crate) mod tests {
             &mut None,
             &config,
             &dry,
+            false,
             &worker,
             &inspector,
             now_unix(),
@@ -25704,6 +25732,7 @@ pub(crate) mod tests {
             &mut None,
             &config,
             &dry,
+            false,
             &worker,
             &inspector,
             now_unix(),
@@ -25754,6 +25783,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         let stored = queue.find("foo").unwrap();
@@ -25791,6 +25821,7 @@ pub(crate) mod tests {
             &worker,
             &FakeInspector::new(),
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         let stored = queue.find("foo").unwrap();
@@ -25835,6 +25866,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         let stored = queue.find("foo").unwrap();
@@ -25869,6 +25901,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         let stored = queue.find("foo").unwrap();
@@ -26003,6 +26036,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&config, &dry, false),
         )
         .unwrap();
         let stored = queue.find("foo").unwrap();
@@ -26050,6 +26084,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&config, &dry, false),
             )
             .unwrap();
             let stored = queue.find("foo").unwrap();
@@ -26118,6 +26153,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&config, &dry, false),
         )
         .unwrap();
         assert!(
@@ -26161,7 +26197,15 @@ pub(crate) mod tests {
             };
             let now = now_unix() + offset;
             let report = collect_finished_runs(
-                &mut queue, &mut None, &config, &dry, false, &worker, &inspector, now,
+                &mut queue,
+                &mut None,
+                &config,
+                &dry,
+                false,
+                &worker,
+                &inspector,
+                now,
+                crate::live_gate::LiveGate::resolve(&config, &dry, false),
             )
             .unwrap();
             assert!(
@@ -26221,6 +26265,7 @@ pub(crate) mod tests {
             &mut None,
             binding.config.as_ref(),
             &dry,
+            true,
             &worker,
             &inspector,
             now_unix(),
@@ -26272,6 +26317,7 @@ pub(crate) mod tests {
             &mut None,
             binding.config.as_ref(),
             &dry,
+            true,
             &worker,
             &inspector,
             now_unix() + 3600,
@@ -26336,6 +26382,7 @@ pub(crate) mod tests {
                 &mut None,
                 collect_config.as_ref(),
                 &dry,
+                true,
                 &worker,
                 &inspector,
                 now_unix() + 3600,
@@ -26850,6 +26897,7 @@ pub(crate) mod tests {
             &worker,
             &FakeInspector::new(),
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap_err();
         assert!(error.contains("queue save failed"), "{error}");
@@ -27026,6 +27074,7 @@ pub(crate) mod tests {
             &worker,
             inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), dry, false),
         )
         .unwrap();
     }
@@ -27124,6 +27173,7 @@ pub(crate) mod tests {
                 &worker,
                 inspector,
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
             )
             .unwrap();
         };
@@ -27485,6 +27535,7 @@ pub(crate) mod tests {
                 &worker,
                 &FakeInspector::new(),
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
             )
             .unwrap_err();
             assert!(err.contains("sync failed"), "{err}");
@@ -27696,6 +27747,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
             )
             .unwrap();
             drop(queue);
@@ -27812,6 +27864,7 @@ pub(crate) mod tests {
                 &worker,
                 &FakeInspector::new(),
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
             );
             if estimate == 0 {
                 assert!(result.unwrap_err().contains("overflows"));
@@ -27907,6 +27960,7 @@ pub(crate) mod tests {
                     &worker,
                     &inspector,
                     now,
+                    crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
                 )
                 .unwrap();
             };
@@ -27990,6 +28044,7 @@ pub(crate) mod tests {
                     &worker,
                     &FakeInspector::new(),
                     now_unix(),
+                    crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
                 )
             };
             crate::atomic::FAIL_DIR_SYNC.set(Some(store.clone().into()));
@@ -28027,6 +28082,7 @@ pub(crate) mod tests {
                     &worker,
                     &FakeInspector::new(),
                     now_unix(),
+                    crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
                 )
                 .unwrap();
                 assert_eq!(restarted.stage(STAGE_WORKER_RUN).unwrap().count, 1);
@@ -28076,6 +28132,7 @@ pub(crate) mod tests {
                     &worker,
                     &FakeInspector::new(),
                     now_unix(),
+                    crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
                 )
             };
             crate::atomic::FAIL_DIR_SYNC.set(Some(store.clone().into()));
@@ -28187,6 +28244,7 @@ pub(crate) mod tests {
                 &worker,
                 &FakeInspector::new(),
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
             )
             .unwrap_err();
             assert!(err.contains("sync failed"), "{err}");
@@ -28321,6 +28379,7 @@ pub(crate) mod tests {
                         &inspector,
                         now_unix(),
                         true,
+                        crate::live_gate::LiveGate::resolve(&config, &dry, false),
                     )
                     .unwrap();
                 }
@@ -28341,6 +28400,7 @@ pub(crate) mod tests {
                     &worker,
                     &inspector,
                     now_unix(),
+                    crate::live_gate::LiveGate::resolve(&config, &dry, false),
                 )
                 .unwrap();
             }
@@ -28439,6 +28499,7 @@ pub(crate) mod tests {
                         &worker,
                         &inspector,
                         now_unix(),
+                        crate::live_gate::LiveGate::resolve(&config, dry, false),
                     );
                     if let Some(reason) = failure.get() {
                         assert!(result.unwrap_err().contains(reason));
@@ -28486,6 +28547,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&config, &dry, false),
         )
         .unwrap();
         assert_eq!(report.cap_stopped, 1);
@@ -29176,6 +29238,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
             )
             .unwrap();
             let entry = queue.find("foo").unwrap();
@@ -29227,6 +29290,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&test_config(), mode, false),
             )
             .unwrap();
         };
@@ -29292,6 +29356,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), dry, false),
         )
         .unwrap()
     }
@@ -29315,6 +29380,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), dry, false),
         )
         .unwrap()
     }
@@ -29339,6 +29405,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), dry, false),
         )
         .unwrap()
     }
@@ -29548,6 +29615,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert!(inspector.called.get());
@@ -30465,6 +30533,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         // A pending filing is not a filed request: the
@@ -30498,6 +30567,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 1);
@@ -30601,6 +30671,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         let stored = queue.find("foo").unwrap();
@@ -30629,6 +30700,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
@@ -30679,6 +30751,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         // The NO-GO parks for the fix loop: the entry stays
@@ -30750,6 +30823,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 1);
@@ -30789,6 +30863,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 1);
@@ -30845,6 +30920,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix() - 60,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 1);
@@ -31183,6 +31259,7 @@ pub(crate) mod tests {
                     &config,
                     &dry,
                     false,
+                    crate::live_gate::LiveGate::resolve(&config, &dry, false),
                     now_unix(),
                     Some(&metrics),
                 )
@@ -31595,6 +31672,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 1);
@@ -31612,6 +31690,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 0);
@@ -31665,6 +31744,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap_err();
         assert!(
@@ -31707,6 +31787,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 0);
@@ -31778,6 +31859,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap_err();
         assert!(err.contains("routing failed"), "unexpected error: {err}");
@@ -31799,6 +31881,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
             )
             .unwrap();
         }
@@ -31841,6 +31924,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 0);
@@ -31888,6 +31972,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         // A stale lock's time remainder is spent, so the crash
@@ -31934,6 +32019,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 1);
@@ -32861,6 +32947,7 @@ pub(crate) mod tests {
             &crash_worker(&gateway_for_leap_foo(), &DryRunExecutor, &dry),
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         // The original lock's item window has expired.
@@ -33573,6 +33660,7 @@ pub(crate) mod tests {
                     &inspector,
                     now_unix(),
                     true,
+                    crate::live_gate::LiveGate::resolve(&config, &dry, false),
                 )
                 .unwrap();
                 drop(queue);
@@ -33598,6 +33686,7 @@ pub(crate) mod tests {
                         &worker,
                         &inspector,
                         now_unix(),
+                        crate::live_gate::LiveGate::resolve(&config, &dry, false),
                     )
                     .unwrap();
                     drop(queue);
@@ -33684,6 +33773,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             before_downtime,
+            crate::live_gate::LiveGate::resolve(&config, &dry, false),
         )
         .unwrap();
         assert_eq!(observer.spent_in_current_month().0, 0);
@@ -33747,6 +33837,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 silent,
+                crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
             )
             .unwrap();
         }
@@ -33801,6 +33892,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         // A pending filing is not a filed request: the
@@ -33930,6 +34022,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap_err();
         assert!(err.contains("routing failed"), "unexpected error: {err}");
@@ -33959,6 +34052,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap_err();
         assert!(err.contains("routing failed"), "unexpected error: {err}");
@@ -34038,6 +34132,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(
@@ -34105,6 +34200,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(grader.calls.get(), 1, "fresh grader attempted");
@@ -34221,6 +34317,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap_err();
         assert!(err.contains("routing failed"), "unexpected error: {err}");
@@ -34241,6 +34338,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap_err();
         assert!(err.contains("routing failed"), "unexpected error: {err}");
@@ -34271,6 +34369,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert!(
@@ -34414,6 +34513,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&config, &dry, false),
         )
         .unwrap();
         assert_eq!(report.cap_stopped, 1);
@@ -34559,6 +34659,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&config, dry, false),
         )
     }
 
@@ -34671,6 +34772,7 @@ pub(crate) mod tests {
                 &worker,
                 &inspector,
                 now_unix(),
+                crate::live_gate::LiveGate::resolve(&config, &dry, false),
             )
             .unwrap();
             assert_eq!(report.cap_stopped, 1);
@@ -34698,6 +34800,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&config, &dry, false),
         )
         .unwrap();
         assert_eq!(report.cap_stopped, 0);
@@ -34745,6 +34848,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert!(
@@ -34799,6 +34903,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert!(report.outcomes.is_empty());
@@ -34916,6 +35021,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.stuck, 1);
@@ -34945,6 +35051,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         // The same unknown again is attempt 2, past the
@@ -35001,6 +35108,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert!(report.outcomes.is_empty());
@@ -35130,6 +35238,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert_eq!(report.escalated, 6);
@@ -35216,6 +35325,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         {
@@ -35288,6 +35398,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         {
@@ -35361,6 +35472,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         {
@@ -35417,6 +35529,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now,
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert!(report.outcomes.is_empty());
@@ -35493,6 +35606,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert!(
@@ -35548,6 +35662,7 @@ pub(crate) mod tests {
             &worker,
             &inspector,
             now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
         )
         .unwrap();
         assert!(

@@ -1080,7 +1080,7 @@ pub fn authorize_at(
 ) -> Result<(), String> {
     authorize(scope, op)?;
     let effective = crate::live_gate::LiveGate::effective(scope.mode, current);
-    if op.mutating() && !effective.may_act() {
+    if op.mutating() && !effective.may_mutate() {
         return Err(format!(
             "{} refused: the effective gate is {}; mutating OBS operations do not start under a safe gate",
             op.name(),
