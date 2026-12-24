@@ -687,6 +687,158 @@ persistence and no ack/retry, so it never replaces the queue store.
 It is introduced only when work is actually distributed across
 processes or machines.
 
+## Agent backends and the Muse backend
+
+The `agent.backend` config key selects which agent runs a
+dispatched update item (`opencode | muse | external | auto`;
+`src/config.rs`, `AgentBackend`):
+
+- `opencode` (the default) — the daemon spawns the worker
+  container itself and owns its lifecycle. A declared LLM
+  outage never reroutes it.
+- `muse` — the Muse backend. The daemon spawns nothing: it
+  hands the item over through a handover file and a watcher
+  the operator runs claims it (pull model, below). When the
+  backend is declared down — a live handover still
+  `requested` past the claim window with no fresh watcher
+  liveness signal — dispatch falls back to opencode when
+  that path is configured and not itself down, and otherwise
+  refuses live execution (the dry-run executor) so the entry
+  escalates instead of piling another handover onto a dead
+  backend.
+- `external` — a generic external watcher (an
+  `opencode serve` container, or any watcher written
+  against `docs/handover-watcher.md`), handed over the same
+  way, with the same backend-down fallback. The daemon never
+  spawns the watcher, so `external` is explicit-only.
+- `auto` — opencode is the primary; Muse is the fallback
+  when a declared LLM outage marks the opencode backend
+  down. `auto` never selects `external`. When Muse is down
+  too, dispatch refuses like the unconfigured case.
+
+No `agent:` section at all keeps the dry-run executor: live
+mode refuses and dry-run logs the would-do plan.
+
+### The pull model
+
+The Muse and external backends invert the container model:
+the daemon writes `<data-dir>/handover/<run_id>.json`
+carrying the rendered brief, the per-run workdir, and the
+exact completion and verdict paths; the watcher claims the
+file by renaming it to `<run_id>.claimed.json` — the rename
+is the claim, there is no lock file and no second writer —
+runs the worker, and attests the result by transitioning
+the claimed file to `completed` (completion + verdict pair
+on disk) or `failed` (terminal stop, no completion). The
+daemon collects only an attested pair and transitions it to
+`collected`; it transitions to `revoked` when it revokes
+the run. The worker never files: it reports
+`--step file --pending-filing` and carries the filing refs
+in its completion file, and a separate submitter run files
+after the gate-stamp re-check. The full contract — file
+fields, who owns each transition, watcher liveness,
+heartbeat, revoke handling, metering, and the fail-closed
+rules — is `docs/handover-watcher.md`; this section does
+not restate it.
+
+The Muse worker runs on the configured worker host over
+SSH, in a fresh clone there, with no container and no
+`freshcrab` binary on the host (it reports through the
+worktree's cargo run). The external watcher runs
+container-local with tools on PATH. A Muse worker cannot
+meter its own usage — its completion carries `tokens_*`
+and `model` as `null`, the daemon commits the observer's
+estimate, and any reported tokens on a Muse completion
+are refused fail-closed; an external watcher meters its
+own usage when it reports it (null `tokens_*`/`model` are
+accepted when it does not), and the daemon commits the
+metered spend only when reported.
+
+### Trust boundaries
+
+- The worker never files and never writes its own verdict:
+  its completion carries `verdict: null`. Terminal
+  handover states route before the completion is read
+  (`failed` crashes, `collected` and `revoked` park
+  without a heartbeat, `revoked` triage-escalating past
+  the attestation window); the routes below are for a
+  non-terminal claimed run, and a completion
+  carrying a verdict never files: valid in shape with no
+  sidecar and not yet attested (or an attested pair)
+  collect escalates at merge outright — attested
+  `completed` with the sidecar missing crashes stuck
+  before the merge instead — a present readable but
+  unattested sidecar parks first (a malformed one
+  crashes on the read) and escalates only after
+  attestation, past the backstop, or on an invalid
+  `started_at` (a cancelling entry that reached collect
+  — phase resolved completed or failed — or a cancelled
+  entry parks past it without a heartbeat; other
+  cancelling phases divert to cancellation handling or,
+  with no cancellation collection to make, continue with
+  no handling),
+  and an invalid completion
+  crashes stuck before the merge. An independent
+  review agent (the OCR delegate) grades the final diff and
+  writes the verdict sidecar, bound to the run by the
+  expected grader string (`muse-ocr-delegate:<run_id>` for
+  Muse; `{agent.grader_prefix}:{run_id}` for external) and
+  to the completion by the gate-stamp tree. Once attested,
+  collect refuses a sidecar whose grader or tree does not
+  match, so a verdict copied from another run, or grading
+  another tree, escalates instead of filing; unattested,
+  a present sidecar never files — collect parks it,
+  routes it as stuck, or escalates by cause (the routing
+  table in `docs/handover-watcher.md`).
+- The daemon does not file on the worker's claims: it
+  recomputes the gate over the branch content and
+  recaptures the stamp identity at collect, and filing
+  requires stamp identity, freeze pin, and its own
+  capture to agree. A missing or contradictory half of
+  the completion/verdict pair never files: depending on
+  which half and on attestation, collect parks the run,
+  routes it as stuck (respawn or park within the handoff
+  cap and budget), or escalates — the exact routing is
+  the contract in `docs/handover-watcher.md`, not
+  restated here.
+- The credential boundary differs by backend. The opencode
+  container holds no OBS credential: OBS operations go
+  through the daemon broker, scoped to the run's stamped
+  assignment. The Muse worker instead runs on a trusted
+  host and runs `geectl` natively there for branch, build,
+  and commit, with that host's credentials — the boundary
+  there is the brief's never-file rule plus the daemon-side
+  collect checks above, not credential absence. The
+  verdict binding likewise is role separation between two
+  separate agent sessions plus the grader string and tree
+  check, not filesystem containment: a worker that
+  deliberately forges the verdict file defeats it, and the
+  protocol assumes cooperative agents in separate roles
+  (stated in full in `docs/handover-watcher.md`).
+
+### Handover state machine, in short
+
+`requested` (daemon wrote it, unclaimed) → claimed by
+rename → `completed` or `failed` (watcher-attested) →
+`collected` (daemon collected the pair); `revoked` is the
+daemon's terminal override, and a claimed handover may sit
+queued inside the watcher before any worker starts — the
+worker's first progress heartbeat is what proves it
+started. Watcher liveness is a separate per-backend signal
+(`<data-dir>/handover/muse.alive`, external:
+`external.alive`; mtime only): a live
+watcher with no free slot leaves handovers `requested`
+past the claim window and the backend stays up; only a
+stale signal plus an aged `requested` handover declares
+the backend down. Operator recovery for each parked state
+is in `docs/runbook.md` (Muse backend operations).
+
+The Muse backend path as described here is implemented
+and unit-tested, but the M8 end-to-end testing-mode proof
+on this path has not landed yet: treat end-to-end
+behaviour as unproven until that proof exists, and
+correct this section from its evidence when it does.
+
 ## Updater queue
 
 ### Components
