@@ -146,10 +146,11 @@ queues internally, so a claimed handover may sit with no
 worker on it yet. The worker's first progress heartbeat is
 what proves it started. The lock rules still run against a
 claimed run — no progress for 30 minutes reads as stale, and
-a stale claimed run with no completion is crashed and
-escalated by collect, not requeued — so a run queued inside
-the watcher past those limits is escalated like any other
-stalled run.
+a stale claimed run with no completion takes collect's
+crash path — routed as stuck (respawned or parked within
+the handoff cap and budget, escalating only when those are
+spent) — so a run queued inside the watcher past those
+limits is routed like any other stalled run.
 
 ## The completion + verdict pair
 
@@ -170,9 +171,10 @@ file, verbatim), `model` (the grading model, or `null`), `at`
 (nits allowed); a NO-GO carries at least one low.
 
 The watcher marks the handover `completed` only when both
-files are present. A sidecar without a completion, or a
-completion without a sidecar, stays parked — the daemon never
-files on half a pair.
+files are present. The daemon never files on half a pair;
+what collect does with a half pair depends on which half
+is present and on attestation — see the routing table
+below.
 
 ### Sidecar replacement
 
@@ -187,21 +189,57 @@ different tree, replace atomically with `mv` (same dir, so
 the rename is atomic); absent, claim with `ln` (the link
 fails if a verdict appeared between the read and the link,
 so re-read and apply the rules instead of writing over it).
-The daemon binds the verdict to the completion by tree
-anyway: a verdict grading any other tree than the
-completion's gate-stamp tree escalates, so a stale verdict
-can never file.
+Terminal handover states route first, before any
+completion or sidecar is read: `failed` crashes stuck,
+`collected` parks without a heartbeat and never
+escalates or attests, and `revoked` parks without a
+heartbeat and triage-escalates past the attestation
+window (invalid/unreadable completion crashes, vanished
+parks). The tree, grader, own-verdict, and
+missing-verdict routes below apply to a non-terminal
+claimed run. The daemon binds the verdict to the
+completion by tree anyway: a verdict grading any other tree than the
+completion's gate-stamp tree is refused and never files:
+valid in shape and attested, collect escalates at merge;
+unattested with a readable sidecar, it parks with a
+heartbeat until attestation, the backstop, or an
+invalid `started_at` triage escalation
+(cancelling/cancelled parking past it without a
+heartbeat; `revoked` parks without a heartbeat and
+triages past the attestation window); an invalid
+completion or malformed sidecar crashes first (routing
+table below) — so a stale verdict can never file.
 
 ### Grader binding
 
 Collect refuses a sidecar whose `grader` differs from the
-handover file's `expected_grader` — the run escalates
-without a verdict, so a worker forging a GO with a free-form
+expected grader — pinned by the daemon to the run-derived
+`muse-ocr-delegate:<run_id>` for Muse, and taken from the
+handover file's `expected_grader` (validated to name this
+run) for external — so the run never files on it:
+valid in shape and attested, collect escalates at merge;
+unattested with a readable sidecar, it parks with a
+heartbeat until attestation, the backstop, or an
+invalid `started_at` triage escalation
+(cancelling/cancelled parking past it without a
+heartbeat; `revoked` parks without a heartbeat and
+triages past the attestation window); an invalid
+completion or malformed sidecar crashes first (routing
+table below), so a worker forging a GO with a free-form
 grader cannot file on it. The run-id suffix binds the
 verdict to this run; a verdict copied from another run names
 another run id and fails the binding. The daemon binds the
 verdict to the completion by tree anyway (see above), and a
-completion carrying its own verdict is refused outright.
+completion carrying its own verdict never files (valid
+in shape with no sidecar and not yet attested, or an
+attested pair, it escalates at merge; attested
+`completed` with the sidecar missing crashes stuck
+before the merge; a present readable but unattested
+sidecar parks first (a malformed one crashes on the
+read), escalating after attestation, past the backstop,
+or on an invalid `started_at`, cancelling/cancelled
+parking past it without a heartbeat; an invalid one
+crashes stuck before the merge).
 
 The trust model, stated plainly: the binding is role
 separation between two separate agent sessions — the worker
@@ -265,8 +303,13 @@ claimed it). The watcher must notice the revoke and stop the
 worker: close it, mutate nothing further, and report the
 terminal stop. The worker never drops a finished run: when
 the daemon revokes a run that already finished, the watcher
-marks it `completed` instead of dropping it, and the daemon
-escalates it for triage — the verdict cannot be filed
+marks it `completed` instead of dropping it, and the
+attested pair follows normal collection and may still
+file; an unattested finished run escalates for triage
+past the attestation window whatever caused the revoke
+(unless its completion is unreadable or invalid, which
+crashes, or has vanished, which parks) — the verdict
+cannot be filed
 without the watcher's attestation, but the finished work is
 not lost. A handover already `collected` stays parked for
 collect and is never revoked. The daemon deletes the run's
@@ -303,20 +346,100 @@ action-unit model, never at the agent-reported model.
 
 ## Fail-closed rules
 
-- Anything missing or contradictory fails the collection,
-  and the filing never happens: a missing completion, a
-  missing sidecar, an unattested step, a worker-written
-  verdict, a tree mismatch, an unbound grader, a malformed
-  gate tree or branch project, metered tokens a Muse worker
-  cannot have, tokens without a model.
+- Anything missing or contradictory never files. What
+  collect does instead — park, route as stuck (respawn or
+  park within the handoff cap and budget), or escalate —
+  depends on the cause and on attestation. Terminal
+  handover states are checked first: `failed`, `collected`,
+  and `revoked` route by their own rows below whatever
+  halves are present, and an attested `completed` handover
+  missing a half crashes — the completion/sidecar rows
+  between them apply only to a non-terminal claimed run.
+  Completion validation and the sidecar read also precede
+  the merge rows: an invalid completion or a malformed
+  sidecar crashes stuck before any merge escalation, and
+  a malformed sidecar is only read when a completion is
+  present:
+
+  | State at collect | Route |
+  |---|---|
+  | Attested `completed` pair, bindings agree | Normal collection; may file |
+  | Attested pair, valid in shape, grader/tree mismatch, worker-written verdict, or unattested steps | Refused, no filing; escalates at merge |
+  | Valid completion (all steps attested, no own verdict), sidecar missing, not yet attested | Parks with a heartbeat (external: only with a bound `expected_grader` naming this run — an empty or wrong-run grader escalates at merge and never parks); inside `max_run_secs` — completion presence precedes the freshness check, so a stale lock does not crash it; past the backstop or with an invalid `started_at` it escalates for triage (a cancelling/cancelled entry parks past the backstop without a heartbeat); never the crash/stuck route |
+  | Completion present, valid in shape, carrying its own verdict or unattested steps, sidecar missing | Escalates at merge immediately, no filing |
+  | Invalid completion (metered Muse tokens, tokens without a model, malformed), or malformed sidecar with a completion present | Crash path: stuck respawn/park within cap and budget |
+  | Readable sidecar present but unattested (handover not `completed`), completion valid in shape | Parks with a heartbeat inside `max_run_secs` until the watcher attests the pair, whatever verdict or steps the completion carries (an invalid completion or malformed sidecar crashes first, row above); past the backstop or with an invalid `started_at` it escalates for triage (cancelling/cancelled parks without a heartbeat) |
+  | Attested `completed` handover missing a half | Crash path, spawn cleared — producing the missing half afterwards does not re-collect that run |
+  | Completion missing (sidecar presence is never read on this path) | Parks without a heartbeat while the lock is fresh and `started_at` is inside the backstop, or for a live unclaimed request; stale lock, past the backstop, or invalid `started_at` takes the crash/stuck route, with no cancelling park-past-backstop exception |
+  | Claimed, no completion, stale lock or past backstop | Crash path: stuck respawn/park within cap and budget, escalating only when spent |
+  | `failed` handover | Crash path, as above |
+  | `revoked`, watcher-attested `completed` pair | Normal collection; may still file |
+  | `revoked`, no completion sidecar | Parks without a heartbeat; a reclaim-revoked run's spawn clears and requeues after the attestation window (a cancel-revoked run still needs its terminal watcher update) |
+  | `revoked`, unattested completion sidecar | Parks without a heartbeat, spawn kept; past the attestation window, escalates for triage — unless the completion is unreadable or invalid (crash path) or has vanished (parks) |
+  | `collected` | Stays parked for collect, never revoked |
+
+  In handover collect, only the heartbeat parks — no
+  handover path in the spawn record, an unattested
+  sidecar, a merge-parked valid completion awaiting its
+  sidecar, a mixed-union identity collect cannot resolve
+  whole, and a daily-SR-cap-stopped attested
+  ready-to-file pair — heartbeat so reclaim does not
+  clear the spawn while the run may still mutate the
+  branch. The cap park heartbeats at any age for the
+  next collect and never escalates on the park path,
+  cancelling/cancelled included — unless settlement
+  deferral takes it first: a live collect needing
+  journal settlement (external tokens present, or a
+  cancellation collection) with the settlement slot
+  occupied defers without a heartbeat before the cap
+  pre-check runs, as does a token-carrying collect with
+  the observer absent or the tokens unpriceable (a
+  token-less cancellation collection with the
+  settlement slot free reaches the cap pre-check and
+  heartbeats; with the slot occupied it defers). The other four
+  heartbeat inside `max_run_secs`; past the backstop
+  (or with an invalid/unknown `started_at`) they
+  escalate for triage instead, except a
+  cancelling/cancelled entry, which parks without a
+  heartbeat and never escalates on this path. A
+  cancelling entry first goes through cancellation
+  handling before handover collect: an escalated phase
+  routes escalated and never reaches the rows, other
+  unresolved phases continue without a heartbeat
+  (uncertain/NeedsReview past the bound, escalation
+  possible), and a cancelling entry with no cancellation
+  collection to make continues with no handling — but a
+  phase resolving completed or failed falls through to
+  handover collect still cancelling, so the
+  routing-table rows are reached by such a run and its
+  park past the backstop is heartbeat-less, like a
+  cancelled entry's. The other handover-collect parks
+  carry no heartbeat inside the backstop: a fresh
+  missing completion, a live unclaimed request, a
+  `revoked` or `collected` handover, an absent handover
+  file, a settlement-deferred collected outcome, a
+  broker-busy routing deferral (spawn standing, routing
+  deferred), a cancelling entry diverted to
+  cancellation handling, a cancelling entry with no
+  cancellation collection to make (continues with no
+  handling), and a cancellation handover
+  whose identity no longer matches; a missing completion past the backstop
+  routes crash/stuck rather than escalating for triage.
 - An unknown or unterminated brief placeholder fails the
   render instead of spawning a worker with a half-filled
   brief.
 - A heartbeat against a gone lock stops the worker instead
   of continuing on an assignment the daemon no longer holds.
 - A verdict for a tree the review agent did not grade is
-  never written; a missing verdict parks the run, a wrong
-  one files a bogus SR.
+  never written; a missing verdict parks only a valid,
+  fully attested-steps completion — Muse, or external
+  with a bound `expected_grader` naming this run; an
+  external empty or wrong-run grader escalates at merge
+  and never parks, an own-verdict or unattested-steps
+  completion escalates, an attested handover missing
+  its sidecar crashes, and an invalid completion crashes
+  before any of those — and a wrong one files a bogus
+  SR.
 
 ## Review handovers
 

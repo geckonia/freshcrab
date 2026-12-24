@@ -1238,7 +1238,8 @@ in Unix seconds. A report proves neither a successful
 heartbeat write nor a passed gate; an ended run need not have succeeded.
 The worker can stop before filing, for example at the daily SR cap.
 No console replay. Muse and external workers have only the stored
-heartbeat and item history. Hidden tabs stop polling.
+heartbeat and item history. Operating the Muse backend
+is covered in Muse backend operations below. Hidden tabs stop polling.
 
 ## Report progress with `freshcrab heartbeat`
 
@@ -1361,6 +1362,244 @@ and can still collect unrelated work. Restore the queue and budget
 ledger together: replay keys bind the ledger’s own in-file
 identity, so a different ledger restored at the same
 path refuses the queue’s charge receipts instead of reusing them.
+
+## Muse backend operations
+
+The Muse backend hands dispatched items to a watcher the
+operator runs, through handover files; the daemon spawns
+no worker for it. The watcher contract is
+`docs/handover-watcher.md`; this section is the operator
+side: enabling it, what healthy looks like, and recovery
+for each parked state. The same operations apply to the
+`external` backend with its own claim window
+(`agent.external_claim_window_secs`), `external.alive`
+signal, and required `agent.grader_prefix` (config load
+refuses `external` without it). External substitution
+rule for every bullet below: read `backend: external`
+with `external_claim_window_secs` and `grader_prefix`
+where the example shows the Muse fields, `--watcher
+external` and `external.alive` where it shows `--watcher
+muse` and `muse.alive`; other external deltas are noted
+in place.
+
+### Enabling
+
+Select the backend in the `agent:` section of the config:
+
+```yaml
+agent:
+  backend: muse
+  # Optional; default 1200 (20 minutes).
+  muse_claim_window_secs: 1200
+```
+
+- `backend: muse` makes Muse the primary. `backend: auto`
+  keeps opencode primary and falls back to Muse only on a
+  declared LLM outage; `auto` never selects `external`.
+  `auto` carries the full opencode-side load requirements —
+  priced model, container image, workdir root, non-empty
+  `egress_allowlist`, and an opencode command — so
+  `backend: auto` alone refuses config load.
+- A handover-only section needs no model, container image,
+  workdir root, or egress allowlist. Setting those fields
+  with a valid model shape (no whitespace, `:`, or `=`)
+  plus a non-empty `egress_allowlist` configures the
+  opencode fallback used when the Muse backend is declared
+  down; setting them without the allowlist refuses config
+  load. An unpriceable model shape (whitespace, `:`, or
+  `=`) does neither: the section loads handover-only with
+  no fallback and no refusal, so a watcher outage falls
+  through silently — check the model shape if the
+  fallback never engages. With the default `opencode`
+  command those fields also configure the daemon grader,
+  so with nonzero observer action-unit estimates the
+  model must also be priced, or config load refuses
+  instead of configuring the fallback; an explicit
+  non-opencode `command` (the Muse or external watcher
+  shape) leaves the grader unconfigured, and an unpriced
+  model then loads instead of refusing.
+- The claim window (`agent.muse_claim_window_secs`, default
+  20 minutes, minimum 1) is how long a handover may stay
+  `requested` with no fresh watcher liveness signal before
+  the backend is declared down. It is not a worker timeout:
+  the run backstop is `agent.max_run_secs` (default
+  6 hours), past which the daemon revokes the run.
+- The watcher itself is operator-run — the daemon never
+  starts it. Each watcher cycle it reports liveness
+  (`freshcrab --config <config_path> --queue <queue_path>
+  --live heartbeat --watcher muse`, which touches
+  `<data-dir>/handover/muse.alive`; only the mtime is
+  read), claims `requested` handovers by rename, runs the
+  worker and the independent OCR delegate, and attests
+  `completed` or `failed`. If `muse.alive` is not being
+  touched, the backend will be declared down as soon as a
+  handover ages past the claim window.
+
+### What healthy looks like
+
+- `freshcrab status` shows the item `in_progress` with a
+  current step (`branch`, `bump`, `build`, `validate`,
+  `file`) and no stale flag; the worker heartbeats at
+  every step boundary and at least every 10 minutes inside
+  a long step. Muse and external workers have no console
+  replay — the stored heartbeat and item history are the
+  record (see Follow a worker).
+- In `<data-dir>/handover/`: `muse.alive` has a fresh
+  mtime, a claimed run shows as `<run_id>.claimed.json`,
+  and a finished run's handover reads `completed` until
+  the daemon collects it (`collected`). A `requested` file
+  younger than the claim window, or older with a fresh
+  `muse.alive`, is a busy watcher queueing internally, not
+  an outage — the item stays queued with no fallback.
+- The completion carries `verdict: null` and null
+  `tokens_*`/`model` (a Muse worker cannot meter itself;
+  the daemon commits the observer's estimate), and the
+  verdict sidecar names `muse-ocr-delegate:<run_id>` and
+  the completion's gate-stamp tree. External instead
+  carries its metered counts and model when it reports
+  them (null accepted when it does not), and its sidecar
+  grader is `{agent.grader_prefix}:{run_id}`.
+
+### Recovery by parked state
+
+Do not hand-edit handover, completion, or verdict files
+to unpark a run, and never write a verdict for a worker:
+collect binds only the grader string and the gate-stamp
+tree, both readable from the handover and completion,
+so a correctly bound hand-made pair would file — that
+is exactly what the role separation forbids. Restore
+the watcher, or cancel and
+retry the item (see Cancel a worker or retry a cancelled
+update), and let the daemon's reclaim and escalation paths
+run.
+
+- **Unclaimed past the claim window.** With a fresh
+  `muse.alive` this is a full watcher: nothing to do, the
+  item waits. With a stale or absent signal the backend
+  is declared down: new dispatch falls back to opencode
+  when configured and not itself down (a declared LLM
+  outage marks it down, and dispatch then refuses and
+  escalates instead of falling back), otherwise live
+  execution refuses and entries escalate rather than
+  piling onto the dead backend. Fix the watcher (it must claim by rename and
+  touch `muse.alive` every cycle); once liveness is fresh
+  the backend is up again for the next dispatch.
+- **Claimed with no completion.** `claimed` means accepted,
+  not started — the run may be queued inside the watcher.
+  The first progress heartbeat proves it started. No
+  progress for 30 minutes reads as stale; collect routes
+  a stale claimed run with no completion as stuck and
+  respawns or parks it within the handoff cap and budget,
+  escalating only when those are spent, and a lock with no
+  progress is reclaimed once over 1 hour old. Past `max_run_secs` the
+  daemon revokes the run. Operator action: check the
+  watcher and worker; if the worker is gone, let the
+  stale/escalation path run or cancel the item — do not
+  start a replacement by hand.
+- **Completion without verdict (or verdict without
+  completion).** The daemon never files on half a pair.
+  Which route collect takes — park, stuck respawn/park
+  within cap and budget, or escalation — depends on
+  which half is missing and on attestation; the routing
+  table is the contract in `docs/handover-watcher.md`.
+  Operator action depends on the route: for a parked,
+  unattested half pair, restore the watcher/delegate so
+  the missing half is produced against the exact final
+  tree; for an attested-completed handover missing a
+  half collect has already crashed it and cleared the
+  spawn, so producing the missing half does not
+  re-collect that run — let the routing run, then cancel
+  and retry if it escalated. A stale verdict without a
+  completion has not routed yet while the lock and
+  `started_at` are fresh and the pair is unattested:
+  collect parks without reading the sidecar, and
+  producing the completion can still collect the run;
+  attested `completed` with the completion missing
+  crashes and clears the spawn regardless of freshness. Do not hand-write the missing half.
+- **Revoked run.** The daemon wrote `revoked` (cancel,
+  `max_run_secs`, or reclaim); the watcher must stop the
+  worker and report the terminal stop. A watcher-attested
+  `completed` pair after the revoke follows normal
+  collection and may still file; triage escalation is for
+  a finished run the watcher never attested. A claimed
+  handover needs that terminal watcher update — a revoke
+  or a missed heartbeat alone is insufficient — with
+  exceptions that move without it: reclaim-revoked runs
+  without a completion clear the spawn and requeue after
+  the attestation window, and any revoked run (cancel
+  included) with an unattested completion sidecar
+  escalates for triage once that window passes, unless
+  the completion is unreadable or invalid (crash path)
+  or has vanished (parks). If
+  the update never lands, restore the watcher; after
+  `max_run_secs` from a cancel request the item shows
+  **NeedsReview** with exit unconfirmed. The run's build
+  cache is deleted only after the terminal stop is
+  confirmed, but daemon-side cleanup reaches the worker
+  host only with a shared data-dir mount at the same
+  path, so a lingering `target/` under
+  `<data-dir>/worktrees/freshcrab-muse-<run_id>/` does
+  not by itself prove the stop is unconfirmed; external
+  workers clone in a container temp dir and never use
+  that path.
+- **Verdict refused (wrong tree, wrong grader, metered
+  tokens).** Fail-closed without filing: a sidecar
+  grading another tree, a grader other than
+  `muse-ocr-delegate:<run_id>` (external:
+  `{agent.grader_prefix}:{run_id}`), a completion
+  carrying its own verdict, or reported `tokens_*`/`model`
+  on a Muse completion (it cannot meter itself) each
+  refuse; whether collect parks, routes stuck, or
+  escalates depends on the cause and attestation (the
+  contract in `docs/handover-watcher.md`). Before
+  attestation, the delegate re-grading the exact final
+  tree fixes a wrong-tree sidecar; after collect has
+  escalated, cancel and retry the item (a new run).
+  Metered-token reporting belongs to the external
+  backend, whose completion carries its metered counts
+  and model when reported.
+- **Watcher down.** Symptom: `muse.alive` stale, handovers
+  stuck `requested` past the claim window, new dispatch
+  falling back to opencode or refusing. A claimed run
+  with no completion stales and routes as stuck above —
+  respawned or parked within the handoff cap and budget,
+  escalating only when spent — because the daemon cannot
+  tell a dead watcher from a dead worker. A claimed run
+  that did finish moves without a terminal watcher
+  update: an attested pair collects and may file; a
+  valid completion with a missing sidecar parks with a
+  heartbeat only while not yet attested (attested
+  `completed` missing the sidecar crashes) and then
+  escalates past the backstop or on an invalid
+  `started_at` (a cancelling entry that reached collect
+  — phase resolved completed or failed — or a cancelled
+  entry parks past it without a heartbeat, other
+  cancelling phases diverting to cancellation handling
+  or, with no cancellation collection to make,
+  continuing with no handling;
+  external with an unbound
+  grader escalates at merge and never parks); a valid
+  completion with a present readable unattested sidecar
+  parks with a heartbeat the same way — including
+  external with an unbound grader, since that park
+  precedes the grader-binding check (a malformed
+  sidecar crashes on the read, attested or not); an own-verdict or
+  unattested-steps completion with a present readable
+  unattested sidecar parks
+  the same way, escalates at merge at once with no
+  sidecar while unattested, escalates at merge as an
+  attested pair, and crashes attested `completed` with
+  no sidecar; an invalid or metered completion
+  crashes. Restart the watcher; it resumes
+  claiming `requested` files and reporting liveness. A
+  claimed run with no completion that is neither stale
+  nor reclaim-revoked still needs its terminal update
+  before its item moves.
+
+End-to-end behaviour on this path is not yet proven: the
+M8 testing-mode proof has not landed, so treat the first
+live runs as the proof and correct this section from what
+they show.
 
 ## Cancel a worker or retry a cancelled update
 
@@ -1744,7 +1983,8 @@ build stage.
 
 The agent runtime is deployment configuration: it runs outside
 the freshcrab image, in another container or VM, or via the Muse
-backend (which never invokes opencode). The freshcrab worker image
+backend (which never invokes opencode; see Muse backend
+operations above). The freshcrab worker image
 carries the pinned tools only. Build it from the Dockerfile:
 
 ```sh
