@@ -170,6 +170,22 @@ fn handover_parent_and_name(path: &Path) -> Result<(&Path, &str), String> {
     Ok((parent, name))
 }
 
+/// Read and parse a handover-shaped JSON file at `path`:
+/// bounded, symlink-safe read plus parse, labelled `label`
+/// (`handover file` / `review handover file`) in both the
+/// reader and the parse error. The one `read_from` body both
+/// handover types share.
+fn read_handover_from<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> Result<T, WorkdirReadError> {
+    let (parent, name) = handover_parent_and_name(path).map_err(WorkdirReadError::Other)?;
+    let text = read_workdir_file(parent, name, label)?;
+    serde_json::from_str(&text).map_err(|e| {
+        WorkdirReadError::Other(format!("cannot parse {label} {}: {e}", path.display()))
+    })
+}
+
 impl HandoverFile {
     /// Read and parse the handover file at `path`:
     /// the same bounded, symlink-safe read the completion
@@ -180,14 +196,7 @@ impl HandoverFile {
     /// classifies it structurally — collect parks only on
     /// absence (see `read_live`); mark propagates any failure.
     pub fn read_from(path: &Path) -> Result<Self, WorkdirReadError> {
-        let (parent, name) = handover_parent_and_name(path).map_err(WorkdirReadError::Other)?;
-        let text = read_workdir_file(parent, name, "handover file")?;
-        serde_json::from_str(&text).map_err(|e| {
-            WorkdirReadError::Other(format!(
-                "cannot parse handover file {}: {e}",
-                path.display()
-            ))
-        })
+        read_handover_from(path, "handover file")
     }
 
     /// Read the handover file at its live path:
@@ -717,14 +726,7 @@ impl ReviewHandoverFile {
     /// — the file is watcher-written, so a missing, unparsable,
     /// over-cap, or non-regular file fails here.
     pub fn read_from(path: &Path) -> Result<Self, WorkdirReadError> {
-        let (parent, name) = handover_parent_and_name(path).map_err(WorkdirReadError::Other)?;
-        let text = read_workdir_file(parent, name, "review handover file")?;
-        serde_json::from_str(&text).map_err(|e| {
-            WorkdirReadError::Other(format!(
-                "cannot parse review handover file {}: {e}",
-                path.display()
-            ))
-        })
+        read_handover_from(path, "review handover file")
     }
 
     /// Read the live review handover at its path: the watcher

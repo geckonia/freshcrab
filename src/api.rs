@@ -4006,19 +4006,6 @@ fn mutation_token_from(direct: Option<&str>, file: Option<&str>) -> Result<Optio
     }
 }
 
-/// Constant-time token equality over SHA-256 digests, so the
-/// comparison leaks neither length nor prefix.
-fn token_matches(presented: &str, configured: &str) -> bool {
-    use sha2::{Digest, Sha256};
-    let presented = Sha256::digest(presented.as_bytes());
-    let configured = Sha256::digest(configured.as_bytes());
-    presented
-        .iter()
-        .zip(configured.iter())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
-}
-
 /// The loopback-only 403 body, shared by the daemon
 /// handlers and the UI proxy edge so both hops explain the
 /// same refusal the same way.
@@ -4118,7 +4105,8 @@ pub fn mutation_authorized(
     if authorization.is_some() {
         let presented = bearer_token(authorization)?;
         let configured = configured_token?;
-        return token_matches(presented, configured).then_some(MutationAuth::Token);
+        return crate::digest::constant_time_eq(presented.as_bytes(), configured.as_bytes())
+            .then_some(MutationAuth::Token);
     }
     is_loopback_peer(remote).then_some(MutationAuth::Loopback)
 }
@@ -4433,7 +4421,9 @@ fn decision_revision_of(entry: &QueueEntry) -> Option<String> {
 /// displayed question: digest comparison, so a wrong
 /// revision leaks no prefix timing.
 fn decision_binding_matches(presented: &str, entry: &QueueEntry) -> bool {
-    decision_revision_of(entry).is_some_and(|expected| revision_matches(presented, &expected))
+    decision_revision_of(entry).is_some_and(|expected| {
+        crate::digest::constant_time_eq(presented.as_bytes(), expected.as_bytes())
+    })
 }
 
 /// The opaque per-question revision binding an
@@ -4460,20 +4450,9 @@ pub fn review_decision_revision(record: &ReviewRecord) -> Option<String> {
 /// displayed question: digest comparison, so a wrong
 /// revision leaks no prefix timing.
 fn review_decision_binding_matches(presented: &str, record: &ReviewRecord) -> bool {
-    review_decision_revision(record).is_some_and(|expected| revision_matches(presented, &expected))
-}
-
-/// Constant-time revision equality over SHA-256 digests, so
-/// a wrong revision leaks no prefix timing.
-fn revision_matches(presented: &str, expected: &str) -> bool {
-    use sha2::{Digest, Sha256};
-    let presented = Sha256::digest(presented.as_bytes());
-    let expected = Sha256::digest(expected.as_bytes());
-    presented
-        .iter()
-        .zip(expected.iter())
-        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-        == 0
+    review_decision_revision(record).is_some_and(|expected| {
+        crate::digest::constant_time_eq(presented.as_bytes(), expected.as_bytes())
+    })
 }
 
 /// The one binding a decide body carries: exactly one, by

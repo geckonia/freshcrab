@@ -1217,7 +1217,7 @@ impl UiServer {
             auth::cookie_value(request.cookie.as_deref(), auth::LOGIN_CSRF_COOKIE).flatten();
         let auth = self.auth.as_mut().expect("login checked auth");
         let csrf_ok = cookie_token.as_deref().is_some_and(|cookie| {
-            auth::constant_time_eq(cookie.as_bytes(), fields.csrf_token.as_bytes())
+            freshcrab::constant_time_eq(cookie.as_bytes(), fields.csrf_token.as_bytes())
         }) && auth.verify_login_csrf(&fields.csrf_token, SystemTime::now());
         if !csrf_ok {
             // Not a credential failure: the form token is
@@ -1428,13 +1428,13 @@ impl UiServer {
                 session_ids.iter().any(|session_id| {
                     auth.session_csrf(session_id, now)
                         .is_some_and(|csrf_token| {
-                            auth::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
+                            freshcrab::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
                         })
                 }) || (loopback
                     && auth::cookie_value(request.cookie.as_deref(), auth::LOOPBACK_CSRF_COOKIE)
                         .flatten()
                         .is_some_and(|cookie| {
-                            auth::constant_time_eq(presented.as_bytes(), cookie.as_bytes())
+                            freshcrab::constant_time_eq(presented.as_bytes(), cookie.as_bytes())
                                 && auth.verify_loopback_csrf(presented, SystemTime::now())
                         }))
             });
@@ -1801,7 +1801,7 @@ impl UiServer {
             let csrf_ok = match caller {
                 Caller::Session { csrf_token } => {
                     request.csrf_token.as_deref().is_some_and(|presented| {
-                        auth::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
+                        freshcrab::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
                     })
                 }
                 // Loopback mutations prove intent with the
@@ -1813,7 +1813,7 @@ impl UiServer {
                             .flatten();
                     match (request.csrf_token.as_deref(), cookie_token.as_deref()) {
                         (Some(presented), Some(cookie)) => {
-                            auth::constant_time_eq(presented.as_bytes(), cookie.as_bytes())
+                            freshcrab::constant_time_eq(presented.as_bytes(), cookie.as_bytes())
                                 && self.auth.as_ref().is_some_and(|auth| {
                                     auth.verify_loopback_csrf(presented, SystemTime::now())
                                 })

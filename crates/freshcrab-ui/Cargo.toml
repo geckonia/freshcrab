@@ -24,7 +24,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 url = "2"
 clap = { version = "4", features = ["derive"] }
 # Browser password auth (src/auth.rs): argon2id PHC verify and
-# hash generation, cookie parse/build, constant-time compare,
+# hash generation, cookie parse/build,
 # OS randomness for session/CSRF tokens, base64 for Basic
 # credentials and token encoding, SHA-256 for the digest
 # compare, HMAC-SHA256 for the stateless signed login CSRF
@@ -35,7 +35,6 @@ hmac = "0.13"
 cookie = "0.18"
 getrandom = "0.4"
 sha2 = "0.11"
-subtle = "2"
 
 [lints.rust]
 unsafe_code = "forbid"

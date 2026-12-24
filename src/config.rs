@@ -3440,15 +3440,14 @@ pub(crate) fn validate_maintenance_gitea_host(raw: String) -> Result<String, Con
 /// verbatim and request a different resource than the one named (a
 /// front end normalizes a dot segment away even when percent-encoded).
 pub(crate) fn validate_packages(packages: Vec<String>) -> Result<Vec<String>, ConfigError> {
-    for package in &packages {
-        if !valid_package_entry(package) {
-            return Err(ConfigError(format!(
-                "invalid packages entry {shown:?}: expected a valid OBS package name or a qualified repository (project/package, or a nested path)",
-                shown = redact_label_for_error(package)
-            )));
-        }
-    }
-    Ok(packages)
+    validate_string_list(
+        packages,
+        "packages",
+        "a valid OBS package name or a qualified repository (project/package, or a nested path)",
+        false,
+        false,
+        valid_package_entry,
+    )
 }
 
 /// A `packages` entry is a bare package name, or a qualified
@@ -3542,15 +3541,14 @@ pub fn valid_bare_package_name(name: &str) -> bool {
 /// product-only name (`valid_exclusion_entry`, which states
 /// why qualified and project-shaped entries are refused).
 pub(crate) fn validate_exclusions(exclusions: Vec<String>) -> Result<Vec<String>, ConfigError> {
-    for exclusion in &exclusions {
-        if !valid_exclusion_entry(exclusion) {
-            return Err(ConfigError(format!(
-                "invalid exclusions entry {shown:?}: expected a bare package name or a single bug component/product name (no project or repository qualifier)",
-                shown = redact_label_for_error(exclusion)
-            )));
-        }
-    }
-    Ok(exclusions)
+    validate_string_list(
+        exclusions,
+        "exclusions",
+        "a bare package name or a single bug component/product name (no project or repository qualifier)",
+        false,
+        false,
+        valid_exclusion_entry,
+    )
 }
 
 /// Validate the `hygiene_projects` value at config load: every
@@ -3559,15 +3557,14 @@ pub(crate) fn validate_exclusions(exclusions: Vec<String>) -> Result<Vec<String>
 /// the auto-populated sweep; an empty list excludes
 /// nothing.
 pub(crate) fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
-    for project in &projects {
-        if !valid_project_name(project) {
-            return Err(ConfigError(format!(
-                "invalid hygiene_projects entry {shown:?}: expected a valid OBS project name",
-                shown = redact_label_for_error(project)
-            )));
-        }
-    }
-    Ok(projects)
+    validate_string_list(
+        projects,
+        "hygiene_projects",
+        "a valid OBS project name",
+        false,
+        false,
+        valid_project_name,
+    )
 }
 
 /// Validate the `build_cycle_allowlist` value at config load:
@@ -4205,6 +4202,41 @@ impl ForgeEntry {
     }
 }
 
+/// Validate a string list at config load: every entry judged
+/// by `valid`, stored trimmed when `trim` (a padded entry never
+/// matches what the poll compares against) or verbatim when
+/// not, duplicates dropped first-seen when `dedup`. The error
+/// names `label` and the `expected` shape; the shown entry is
+/// redacted. The one list-validator loop the assignee/project/
+/// repo/package/exclusion lists share — each keeps its own
+/// judge, label and storage policy as parameters.
+fn validate_string_list(
+    entries: Vec<String>,
+    label: &str,
+    expected: &str,
+    trim: bool,
+    dedup: bool,
+    valid: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, ConfigError> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in &entries {
+        let judged = if trim { entry.trim() } else { entry.as_str() };
+        if !valid(judged) {
+            return Err(ConfigError(format!(
+                "invalid {label} entry {shown:?}: expected {expected}",
+                shown = redact_label_for_error(entry),
+                label = label,
+                expected = expected
+            )));
+        }
+        let stored = judged.to_string();
+        if !dedup || !out.contains(&stored) {
+            out.push(stored);
+        }
+    }
+    Ok(out)
+}
+
 /// Validate the `bugzilla_assignees` value at config load: every
 /// entry is an assignee email the bugwarden poll selects for.
 /// An entry that is not an email address can never
@@ -4218,18 +4250,14 @@ impl ForgeEntry {
 pub(crate) fn validate_bugzilla_assignees(
     assignees: Vec<String>,
 ) -> Result<Vec<String>, ConfigError> {
-    let mut entries = Vec::new();
-    for assignee in &assignees {
-        let trimmed = assignee.trim();
-        if !is_email_like(trimmed) {
-            return Err(ConfigError(format!(
-                "invalid bugzilla_assignees entry {shown:?}: expected an email address",
-                shown = redact_label_for_error(assignee)
-            )));
-        }
-        entries.push(trimmed.to_string());
-    }
-    Ok(entries)
+    validate_string_list(
+        assignees,
+        "bugzilla_assignees",
+        "an email address",
+        true,
+        false,
+        is_email_like,
+    )
 }
 
 /// The longest JQL the Jira source may execute, in bytes: the
@@ -4391,21 +4419,19 @@ fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
 /// `validate_bugzilla_assignees` with the Jira shape: the
 /// accountId has no `@`, and no email form is accepted.
 pub(crate) fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<String>, ConfigError> {
-    let mut entries = Vec::new();
-    for assignee in &assignees {
-        let trimmed = assignee.trim();
-        let has_metachar = trimmed
-            .chars()
-            .any(|c| c.is_control() || matches!(c, ',' | '(' | ')' | '"' | '\'' | '\\'));
-        if trimmed.is_empty() || !no_whitespace(trimmed) || trimmed.contains('@') || has_metachar {
-            return Err(ConfigError(format!(
-                "invalid jira_assignees entry {shown:?}: expected a Jira accountId (no whitespace, no '@', and no JQL metacharacters — ',', '(', ')', quotes, or backslash)",
-                shown = redact_label_for_error(assignee)
-            )));
-        }
-        entries.push(trimmed.to_string());
-    }
-    Ok(entries)
+    validate_string_list(
+        assignees,
+        "jira_assignees",
+        "a Jira accountId (no whitespace, no '@', and no JQL metacharacters — ',', '(', ')', quotes, or backslash)",
+        true,
+        false,
+        |trimmed| {
+            let has_metachar = trimmed
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ',' | '(' | ')' | '"' | '\'' | '\\'));
+            !trimmed.is_empty() && no_whitespace(trimmed) && !trimmed.contains('@') && !has_metachar
+        },
+    )
 }
 
 /// Validate the `jira_projects` value at config load: every entry
@@ -4417,18 +4443,14 @@ pub(crate) fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<Stri
 /// JQL `project IN`, so it fails here, not as a poll that
 /// silently selects nothing. Entries are trimmed.
 pub(crate) fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
-    let mut entries = Vec::new();
-    for project in &projects {
-        let trimmed = project.trim();
-        if !is_project_key(trimmed) {
-            return Err(ConfigError(format!(
-                "invalid jira_projects entry {shown:?}: expected a Jira project key ([A-Z][A-Z0-9]+)",
-                shown = redact_label_for_error(project)
-            )));
-        }
-        entries.push(trimmed.to_string());
-    }
-    Ok(entries)
+    validate_string_list(
+        projects,
+        "jira_projects",
+        "a Jira project key ([A-Z][A-Z0-9]+)",
+        true,
+        false,
+        is_project_key,
+    )
 }
 
 /// Validate the `jira_base_url` value at config load: the Jira
@@ -4441,28 +4463,45 @@ pub(crate) fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String
 /// explicitly with its own message, like the `forges` check — the
 /// loader never upgrades it to https. A trailing slash is stripped.
 fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
-    let shown = redact_url_for_error(&raw);
-    let base = validate_https_base(&raw).map_err(|error| {
+    validate_bare_https_base(&raw, "jira_base_url", "Jira")
+}
+
+/// Validate a bare-https instance base URL (`jira_base_url` /
+/// `redmine_base_url`): empty is unset; a non-empty value must
+/// be an `https` URL with a bare host — no path, query,
+/// fragment, userinfo, port, backslash, %-encoding, or
+/// whitespace — so the stored value is join-ready for the path
+/// appended to it. `http://` is rejected with its own message;
+/// the loader never upgrades it. A trailing slash is stripped
+/// by `validate_https_base`. `label` names the config key,
+/// `instance` the unnamed-instance wording.
+fn validate_bare_https_base(raw: &str, label: &str, instance: &str) -> Result<String, ConfigError> {
+    let shown = redact_url_for_error(raw);
+    let base = validate_https_base(raw).map_err(|error| {
         let detail = match error {
-            HttpsBaseError::HttpRejected => "expected an https:// URL (http:// is not accepted)",
-            HttpsBaseError::NotHttps => {
-                "expected an https:// URL (or empty to leave the Jira instance unnamed)"
+            HttpsBaseError::HttpRejected => {
+                "expected an https:// URL (http:// is not accepted)".to_string()
             }
-            HttpsBaseError::NotBareHost => {
-                "expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
-            }
+            HttpsBaseError::NotHttps => format!(
+                "expected an https:// URL (or empty to leave the {instance} instance unnamed)",
+                instance = instance
+            ),
+            HttpsBaseError::NotBareHost => "expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)".to_string(),
         };
-        ConfigError(format!("invalid jira_base_url {shown:?}: {detail}"))
+        ConfigError(format!(
+            "invalid {label} {shown:?}: {detail}",
+            label = label
+        ))
     })?;
-    // The Jira base is stricter than a generic https base: a bare
-    // host only — no userinfo, port, backslash, or %-encoding — so
-    // the stored value stays join-ready for the search path. The
-    // shared helper allows those (a forge host may carry a port),
-    // so they are rejected here, with the same message.
+    // Stricter than a generic https base: a bare host only — no
+    // userinfo, port, backslash, or %-encoding. The shared
+    // helper allows those (a forge host may carry a port), so
+    // they are rejected here, with the same message.
     let host = base.strip_prefix("https://").unwrap_or(&base);
     if host.chars().any(|c| matches!(c, '@' | ':' | '\\' | '%')) {
         return Err(ConfigError(format!(
-            "invalid jira_base_url {shown:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
+            "invalid {label} {shown:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)",
+            label = label
         )));
     }
     Ok(base)
@@ -4505,26 +4544,7 @@ pub(crate) fn validate_redmine_assignees(assignees: Vec<String>) -> Result<Vec<u
 /// it to https, and the API key never travels over plain http.
 /// A trailing slash is stripped.
 fn validate_redmine_base_url(raw: String) -> Result<String, ConfigError> {
-    let shown = redact_url_for_error(&raw);
-    let base = validate_https_base(&raw).map_err(|error| {
-        let detail = match error {
-            HttpsBaseError::HttpRejected => "expected an https:// URL (http:// is not accepted)",
-            HttpsBaseError::NotHttps => {
-                "expected an https:// URL (or empty to leave the Redmine instance unnamed)"
-            }
-            HttpsBaseError::NotBareHost => {
-                "expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
-            }
-        };
-        ConfigError(format!("invalid redmine_base_url {shown:?}: {detail}"))
-    })?;
-    let host = base.strip_prefix("https://").unwrap_or(&base);
-    if host.chars().any(|c| matches!(c, '@' | ':' | '\\' | '%')) {
-        return Err(ConfigError(format!(
-            "invalid redmine_base_url {shown:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
-        )));
-    }
-    Ok(base)
+    validate_bare_https_base(&raw, "redmine_base_url", "Redmine")
 }
 
 /// Check the built Jira JQL against `MAX_JIRA_BUILT_JQL_BYTES`
@@ -4559,22 +4579,7 @@ pub(crate) fn validate_github_repos(
     shown_key: &str,
     repos: Vec<String>,
 ) -> Result<Vec<String>, ConfigError> {
-    let mut entries = Vec::new();
-    for repo in &repos {
-        let trimmed = repo.trim();
-        if !is_owner_repo(trimmed) {
-            return Err(ConfigError(format!(
-                "invalid {shown_key} entry {shown:?}: expected owner/repo",
-                shown_key = shown_key,
-                shown = redact_label_for_error(repo)
-            )));
-        }
-        let entry = trimmed.to_string();
-        if !entries.contains(&entry) {
-            entries.push(entry);
-        }
-    }
-    Ok(entries)
+    validate_string_list(repos, shown_key, "owner/repo", true, true, is_owner_repo)
 }
 
 /// Validate the per-host `github_repos_<HOST>` keys at config load:

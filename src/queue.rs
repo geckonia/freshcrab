@@ -16034,13 +16034,7 @@ impl Queue {
         instance: &str,
         intent: DispatchIntent,
     ) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
-        {
-            entry.add_dispatch_intent(intent);
-        }
+        self.add_dispatch_intent_for(package, instance, intent);
     }
 
     /// Reclaim locks that are old and stale (see

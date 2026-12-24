@@ -22,7 +22,6 @@ use argon2::{Algorithm, Argon2, Params, PasswordHash, Version};
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
-use subtle::ConstantTimeEq as _;
 
 /// Session cookie name.
 pub const SESSION_COOKIE: &str = "freshcrab_session";
@@ -560,15 +559,6 @@ fn validate_password_hash(phc: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Constant-time equality over SHA-256 digests, so the
-/// comparison leaks neither length nor prefix.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use sha2::Digest as _;
-    let a = Sha256::digest(a);
-    let b = Sha256::digest(b);
-    a.ct_eq(&b).into()
-}
-
 /// A fresh 256-bit random token, base64url without padding.
 fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
@@ -923,7 +913,7 @@ impl AuthState {
             freshcrab::api::audit_log(auth_audit_line(peer, "credential check locked"));
             return Err(VerifyError::Locked(retry));
         }
-        let user_ok = constant_time_eq(user.as_bytes(), self.config.user.as_bytes());
+        let user_ok = freshcrab::constant_time_eq(user.as_bytes(), self.config.user.as_bytes());
         let parsed = PasswordHash::new(&self.config.password_hash)
             .expect("the configured hash was validated at startup");
         let password_ok = Argon2::default().verify_password(password, &parsed).is_ok();
