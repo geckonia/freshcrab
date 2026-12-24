@@ -1113,8 +1113,23 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   every path that leaves a container behind — timeout,
   inspect error, exit — kills/removes it, with cleanup
   failures logged and the container named for manual
-  removal (`podman rm --force <id>`; no spawn record owns a
-  grader container). Target-side staging verifies against
+  removal (`podman rm --force <id>`). The container's
+  identity (run id, name, and id once launched) persists in
+  a record beside the staging workdir, written before the
+  spawn and cleared only once the container's disposition
+  is confirmed: a daemon crash after launch leaves the
+  record, and startup/per-cycle recovery reconciles exactly
+  the recorded containers — a same-named successor with a
+  different id is unrelated and untouched. The grade bound
+  is the smaller of 30 minutes and `agent.max_run_secs`, so
+  collect never blocks past the configured worker backstop
+  for the grader. A container backend (`opencode`/`auto`)
+  whose command is not opencode itself (a wrapper, a path
+  not ending in `opencode`) fails config load, since the
+  grader drives the opencode CLI on that command; grader
+  settlement (spend, attribution row, reservation release)
+  lands in one observer save, so a failed write commits
+  nothing and no retry charges twice. Target-side staging verifies against
   the base listing like the branch side verifies against
   the stamped listing: an unverified target fails closed,
   snapshot, allowlisted or deleted text content that is binary (NUL bytes)

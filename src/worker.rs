@@ -5292,7 +5292,11 @@ impl<'a> Worker<'a> {
                 continue;
             }
             let base_hash = base_files.as_ref().and_then(|base| base.get(name));
-            if base_hash == Some(listed) {
+            // Two `-` placeholders are not an unchanged file:
+            // neither side carries a verifiable digest, so the
+            // file names itself unstaged below instead of
+            // comparing equal and vanishing from the evidence.
+            if listed != "-" && base_hash == Some(listed) {
                 continue;
             }
             let change = if base_hash.is_some() {
@@ -11746,8 +11750,30 @@ mod tests {
                 ),
             }
         }
+        // Extra file with no verifiable hash on either side:
+        // two `-` placeholders never read as unchanged — the
+        // file names itself in `unstaged_changes`.
+        let stamped = BTreeMap::from([("foo.dat".to_string(), "-".to_string())]);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.source_files_by_key.insert(
+            (target.0.to_string(), target.1.to_string()),
+            BTreeMap::from([("foo.dat".to_string(), "-".to_string())]),
+        );
+        let staged = stage(&gateway, &stamped)
+            .expect("no auth error")
+            .expect("unverifiable extra file stages as unstaged, not unchanged");
+        assert!(
+            staged
+                .unstaged_changes
+                .iter()
+                .any(|line| line.contains("foo.dat")),
+            "two missing hashes name the file unstaged: {:?}",
+            staged.unstaged_changes
+        );
+        assert!(!staged.extra_local.contains_key("foo.dat"));
         // Changed non-allowlist file, over-budget target:
         // named unstaged.
+        let stamped = BTreeMap::from([("foo.dat".to_string(), obs_content_md5("new data"))]);
         let big = "x".repeat(2 * 1024 * 1024 + 1);
         let mut gateway = gateway_for_foo("1.9", false);
         can(&mut gateway, branch, "foo.dat", "new data");
