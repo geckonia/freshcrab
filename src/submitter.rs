@@ -12499,7 +12499,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.file_submit = Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade",
         ));
         let filing = submit_filing(tree);
         assert!(
@@ -12530,7 +12530,7 @@ mod tests {
         let mut gateway = forward_filing_gateway();
         gateway.file_forward = Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "refusing to submit devel:languages:python/foo to openSUSE:Factory: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            "refusing to submit devel:languages:python/foo to openSUSE:Factory: error: version-downgrade: foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade",
         ));
         gateway.file_forward_refusal_rule = Some("version-downgrade".to_string());
         let candidate = ForwardCandidate {
@@ -14332,7 +14332,7 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade",
         ));
         gateway.file_submit_refusal_rule = Some("version-downgrade".to_string());
         gateway
@@ -14702,7 +14702,7 @@ mod tests {
         let mut gateway = forward_filing_gateway();
         gateway.file_forward = Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "refusing to submit devel:languages:python/foo to openSUSE:Factory: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+            "refusing to submit devel:languages:python/foo to openSUSE:Factory: error: version-downgrade: foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade",
         ));
         gateway.file_forward_refusal_rule = Some("version-downgrade".to_string());
         gateway

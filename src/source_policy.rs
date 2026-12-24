@@ -458,6 +458,7 @@ impl CommittedFiles for ListingCommitted<'_> {
 /// Per-URL download size cap for the gate's URL enforce leg,
 /// in bytes. A download past it warns in the validator and
 /// never proves the comparison.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const SOURCE_URL_MAX_BYTES: u64 = 1 << 30;
 
 /// Aggregate bounds for one gate URL enforce run: a spec
@@ -465,8 +466,11 @@ const SOURCE_URL_MAX_BYTES: u64 = 1 << 30;
 /// unboundedly in count, time, or bytes. Past a bound the
 /// remaining downloads read too-large, which the gate reads
 /// Unknown — unproven, never a pass.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const SOURCE_URL_MAX_URLS: usize = 32;
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const SOURCE_URL_TOTAL_BYTES: u64 = 2 << 30;
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const SOURCE_URL_TOTAL_SECS: u64 = 600;
 
 /// The production URL downloader for the gate's URL enforce
@@ -475,9 +479,11 @@ const SOURCE_URL_TOTAL_SECS: u64 = 600;
 /// global timeout and the size cap. A failed fetch is
 /// unreachable, which the validator refuses; the mechanism
 /// itself never errors the gate run.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 pub struct SystemUrlDownloader;
 
 /// The shared system URL downloader.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 pub static SYSTEM_URL_DOWNLOADER: SystemUrlDownloader = SystemUrlDownloader;
 
 impl UrlDownloader for SystemUrlDownloader {
@@ -519,6 +525,7 @@ impl UrlDownloader for SystemUrlDownloader {
 /// resolving inward, and de-facto internal naming beyond
 /// the enumerated suffixes, are the egress proxy's
 /// judgement, not this check's.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 fn host_is_internal(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return true;
@@ -596,6 +603,7 @@ fn host_is_internal(url: &str) -> bool {
 /// `192.0.0.0/24` below; the terminated `192.88.99.0/24`
 /// relay space around the blocked relay address is
 /// ordinary public space again.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const IPV4_SPECIAL_USE: &[(u32, u32)] = &[
     (0x0000_0000, 8),  // 0.0.0.0/8 this-host
     (0x0a00_0000, 8),  // 10.0.0.0/8 private
@@ -616,8 +624,10 @@ const IPV4_SPECIAL_USE: &[(u32, u32)] = &[
 
 /// Globally reachable anycasts inside a blocked IPv4
 /// prefix: PCP anycast and TURN anycast in `192.0.0.0/24`.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const IPV4_FETCHABLE_EXCEPTIONS: &[(u32, u32)] = &[(0xc000_0009, 32), (0xc000_000a, 32)];
 
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 fn ipv4_is_internal(ip: std::net::Ipv4Addr) -> bool {
     let bits = u32::from(ip);
     let matches = |table: &[(u32, u32)]| {
@@ -642,6 +652,7 @@ fn ipv4_is_internal(ip: std::net::Ipv4Addr) -> bool {
 /// block below.
 /// An IPv4-mapped/compatible address judges as the IPv4
 /// address it carries, before this table.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const IPV6_SPECIAL_USE: &[(u128, u32)] = &[
     (0x0000_0000_0000_0000_0000_0000_0000_0000, 128), // ::/128 unspecified
     (0x0000_0000_0000_0000_0000_0000_0000_0001, 128), // ::1/128 loopback
@@ -663,6 +674,7 @@ const IPV6_SPECIAL_USE: &[(u128, u32)] = &[
 
 /// Globally reachable entries inside the blocked
 /// `2001::/23` block: the anycast addresses, AMT, AS112.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const IPV6_FETCHABLE_EXCEPTIONS: &[(u128, u32)] = &[
     (0x2001_0001_0000_0000_0000_0000_0000_0001, 128), // 2001:1::1
     (0x2001_0001_0000_0000_0000_0000_0000_0002, 128), // 2001:1::2
@@ -671,6 +683,7 @@ const IPV6_FETCHABLE_EXCEPTIONS: &[(u128, u32)] = &[
     (0x2001_0004_0112_0000_0000_0000_0000_0000, 48),  // 2001:4:112::/48 AS112
 ];
 
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 fn ipv6_is_internal(ip: std::net::Ipv6Addr) -> bool {
     if let Some(mapped) = ip.to_ipv4() {
         return ipv4_is_internal(mapped);
@@ -701,6 +714,7 @@ fn ipv6_is_internal(ip: std::net::Ipv6Addr) -> bool {
 /// beside gzip is judged on the decoded bytes alone), and
 /// any other content encoding ureq leaves visible is
 /// unreachable.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 fn download_url(url: &str, cap: u64, deadline: std::time::Instant) -> (ServiceUrlOutcome, u64) {
     let mut current = url.to_string();
     for _hop in 0..=5 {

@@ -17176,6 +17176,8 @@ impl Queue {
     }
 
     /// Stamp the gate run on the entry for `package`/`instance`:
+    /// the RPM sub-record is set by the gate run itself when its
+    /// proven source-binaries scan passes (see record_gate_run);
     /// in dry-run records the would-do and mutates the shadow
     /// preview. Returns Stamped, Dropped (run RED), or
     /// LeftUntouched (not proven, or no entry).
