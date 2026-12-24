@@ -507,36 +507,107 @@ mod tests {
         assert!(err.contains("bound"), "{err}");
     }
 
-    #[test]
-    fn resolve_maintainer_scope_intersects_with_factory() {
-        let http = crate::http::FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"2\"><package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package><package name=\"outside\" project=\"devel:outside\"><title>Outside</title></package></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/devel:foo/foo/_meta",
-                "<package name=\"foo\" project=\"devel:foo\"><person userid=\"bob\" role=\"maintainer\"/></package>",
-            )
-            .with(
-                "https://api.opensuse.org/source/devel:outside/outside/_meta",
-                "<package name=\"outside\" project=\"devel:outside\"><person userid=\"bob\" role=\"maintainer\"/></package>",
-            )
+    /// The OBS membership search for `bob`, canned by every
+    /// maintainer-scope fixture.
+    const BOB_SEARCH: &str = "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0";
+
+    /// Canned OBS routes for the maintainer-scope tests: no
+    /// groups, and the membership search answering `search`.
+    fn maintainer_http(search: &str) -> crate::http::FakeHttpClient {
+        crate::http::FakeHttpClient::new()
+            .with("https://api.opensuse.org/group", "<directory></directory>")
+            .with(BOB_SEARCH, search)
+    }
+
+    /// The OBS-maintained fixture: `bob` maintains `foo` (in
+    /// Factory) and `outside` (not in Factory).
+    fn obs_maintained_http() -> crate::http::FakeHttpClient {
+        maintainer_http(
+            "<collection matches=\"2\"><package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package><package name=\"outside\" project=\"devel:outside\"><title>Outside</title></package></collection>",
+        )
+        .with(
+            "https://api.opensuse.org/source/devel:foo/foo/_meta",
+            "<package name=\"foo\" project=\"devel:foo\"><person userid=\"bob\" role=\"maintainer\"/></package>",
+        )
+        .with(
+            "https://api.opensuse.org/source/devel:outside/outside/_meta",
+            "<package name=\"outside\" project=\"devel:outside\"><person userid=\"bob\" role=\"maintainer\"/></package>",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory",
+            "<directory><entry name=\"foo\"/></directory>",
+        )
+    }
+
+    /// The git-leg fixture: no OBS memberships, Factory holds
+    /// `factory_entries`, the devel mapping is
+    /// `devel_packages`, and each `(package, devel project,
+    /// devel package)` in `factory_metas` gets its Factory
+    /// `_meta` devel pointer. Each test adds its project-meta
+    /// and maintainership routes on top: those are the
+    /// variable under test and stay at the call site.
+    fn git_scope_http(
+        factory_entries: &str,
+        devel_packages: &str,
+        factory_metas: &[(&str, &str, &str)],
+    ) -> crate::http::FakeHttpClient {
+        let mut http = maintainer_http("<collection matches=\"0\"></collection>")
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"foo\"/></directory>",
+                &format!("<directory>{factory_entries}</directory>"),
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                devel_packages,
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        for (package, devel_project, devel_package) in factory_metas {
+            http = http.with(
+                &crate::test_support::obs_file_url(
+                    geectl::obs::OBS_API_BASE,
+                    "openSUSE:Factory",
+                    package,
+                    "_meta",
+                ),
+                &format!(
+                    "<package name=\"{package}\" project=\"openSUSE:Factory\"><devel project=\"{devel_project}\" package=\"{devel_package}\"/></package>"
+                ),
+            );
+        }
+        http
+    }
+
+    /// Resolve `bob`'s scope over `http`, building the OBS,
+    /// Factory and (when `gitea_base` is given) Gitea clients
+    /// over it.
+    fn resolve_scope(
+        http: &crate::http::FakeHttpClient,
+        gitea_base: Option<&str>,
+        gitea_error: Option<&str>,
+        login: &str,
+    ) -> Result<(MaintainerScope, Vec<String>), String> {
+        let obs = crate::test_support::test_obs_client_as(http, "bob");
         let factory = crate::factory::FactoryClient::new(&obs);
+        let gitea = gitea_base.map(|base| {
+            geectl::gitea::GiteaClient::with_base(
+                http,
+                base,
+                geectl::auth::Credentials::Bearer {
+                    token: "token".to_string(),
+                },
+            )
+            .unwrap()
+        });
+        resolve_maintainer_scope(&factory, &obs, gitea.as_ref(), gitea_error, login)
+    }
+
+    #[test]
+    fn resolve_maintainer_scope_intersects_with_factory() {
+        let http = obs_maintained_http();
         // `outside` is maintained but not in Factory: the scope
         // keeps only what the sweep can check. No Gitea client
         // here, so the git leg records its leg-level failure and
         // the OBS packages still resolve.
-        let (scope, _) = resolve_maintainer_scope(&factory, &obs, None, None, "bob").unwrap();
+        let (scope, _) = resolve_scope(&http, None, None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["foo".to_string()]);
         assert_eq!(scope.git_failures.len(), 1);
         assert!(scope.git_failures[0].project.contains("no Gitea client"));
@@ -552,11 +623,11 @@ mod tests {
         // login" must not fail validation — a single character
         // and a whitespace-only login are the invalid ones.
         assert!(
-            resolve_maintainer_scope(&factory, &obs, None, None, "a").is_err(),
+            resolve_scope(&http, None, None, "a").is_err(),
             "a single-character login must not resolve"
         );
         assert!(
-            resolve_maintainer_scope(&factory, &obs, None, None, "  ").is_err(),
+            resolve_scope(&http, None, None, "  ").is_err(),
             "a whitespace-only login must not resolve"
         );
     }
@@ -565,18 +636,9 @@ mod tests {
     fn maintainer_scope_lookup_auth_failure_carries_marker() {
         for (status, marker) in [(401, true), (500, false)] {
             let http = crate::http::FakeHttpClient::new()
-                .with(
-                    "https://api.opensuse.org/group",
-                    "<directory></directory>",
-                )
-                .with_status(
-                    "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                    status,
-                    "nope",
-                );
-            let obs = crate::test_support::test_obs_client_as(&http, "bob");
-            let factory = crate::factory::FactoryClient::new(&obs);
-            let err = resolve_maintainer_scope(&factory, &obs, None, None, "bob").unwrap_err();
+                .with("https://api.opensuse.org/group", "<directory></directory>")
+                .with_status(BOB_SEARCH, status, "nope");
+            let err = resolve_scope(&http, None, None, "bob").unwrap_err();
             assert_eq!(
                 err.contains(crate::error::AUTH_REJECTED_MARKER),
                 marker,
@@ -591,32 +653,9 @@ mod tests {
     /// caller threaded in, not the no-token wording.
     #[test]
     fn maintainer_scope_build_error_beats_no_token_wording() {
-        let http = crate::http::FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"2\"><package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package><package name=\"outside\" project=\"devel:outside\"><title>Outside</title></package></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/devel:foo/foo/_meta",
-                "<package name=\"foo\" project=\"devel:foo\"><person userid=\"bob\" role=\"maintainer\"/></package>",
-            )
-            .with(
-                "https://api.opensuse.org/source/devel:outside/outside/_meta",
-                "<package name=\"outside\" project=\"devel:outside\"><person userid=\"bob\" role=\"maintainer\"/></package>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"foo\"/></directory>",
-            );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let factory = crate::factory::FactoryClient::new(&obs);
-        let (scope, _) = resolve_maintainer_scope(
-            &factory,
-            &obs,
+        let http = obs_maintained_http();
+        let (scope, _) = resolve_scope(
+            &http,
             None,
             Some("cannot build the Gitea client: boom"),
             "bob",
@@ -645,30 +684,11 @@ mod tests {
     /// `_maintainership.json` names `bob` for it.
     #[test]
     fn maintainer_scope_includes_git_maintained_packages() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
-                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[("bar", "devel:bar", "bar")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
@@ -677,18 +697,8 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "fake-token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["bar".to_string()]);
         assert!(scope.git_failures.is_empty());
     }
@@ -698,26 +708,11 @@ mod tests {
     /// partial, never empty, and never a loud error.
     #[test]
     fn maintainer_scope_records_failed_git_read() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
@@ -727,18 +722,8 @@ mod tests {
                 500,
                 "boom",
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "fake-token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
         assert_eq!(scope.git_failures.len(), 1);
         assert_eq!(scope.git_failures[0].project, "devel:bar");
@@ -750,30 +735,11 @@ mod tests {
     /// scope even though no person entry names him.
     #[test]
     fn maintainer_scope_expands_git_groups() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
-                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[("bar", "devel:bar", "bar")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
@@ -786,18 +752,8 @@ mod tests {
                 "https://api.opensuse.org/group/team",
                 "<group name=\"team\"><person userid=\"bob\"/></group>",
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "fake-token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["bar".to_string()]);
         assert!(scope.git_failures.is_empty());
     }
@@ -808,42 +764,17 @@ mod tests {
     /// is the exact drop mode #730 fixes.
     #[test]
     fn maintainer_scope_fails_unparsable_scmsync_url() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/onlyone</scmsync></project>",
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
         assert_eq!(scope.git_failures.len(), 1);
         assert_eq!(scope.git_failures[0].project, "devel:bar");
@@ -859,43 +790,13 @@ mod tests {
     /// git scope cannot be determined.
     #[test]
     fn maintainer_scope_fails_project_meta_read_error() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
-            .with_status(
-                "https://api.opensuse.org/source/devel:bar/_meta",
-                500,
-                "boom",
-            );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
+        let http = git_scope_http("<entry name=\"bar\"/>", "bar devel:bar\n", &[]).with_status(
+            "https://api.opensuse.org/source/devel:bar/_meta",
+            500,
+            "boom",
+        );
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
         assert_eq!(scope.git_failures.len(), 1);
         assert_eq!(scope.git_failures[0].project, "devel:bar");
@@ -906,42 +807,17 @@ mod tests {
     /// a 404 would read as "no file" and silently drop the leg.
     #[test]
     fn maintainer_scope_fails_scmsync_host_mismatch() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://other.example.com",
-            Credentials::Bearer {
-                token: "token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://other.example.com"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
         assert_eq!(scope.git_failures.len(), 1);
         assert_eq!(scope.git_failures[0].project, "devel:bar");
@@ -958,30 +834,11 @@ mod tests {
     /// on a host mismatch.
     #[test]
     fn maintainer_scope_matches_scmsync_host_case_insensitively() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
-                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[("bar", "devel:bar", "bar")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://SRC.OPENSUSE.ORG/devel:bar/bar</scmsync></project>",
@@ -990,18 +847,8 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["bar".to_string()]);
         assert!(scope.git_failures.is_empty());
     }
@@ -1015,42 +862,17 @@ mod tests {
     /// and nothing was fetched over plain http at all.
     #[test]
     fn maintainer_scope_fails_scmsync_scheme_mismatch() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>http://src.opensuse.org:80/devel:bar/bar</scmsync></project>",
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "test-token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
         assert_eq!(scope.git_failures.len(), 1);
         assert_eq!(scope.git_failures[0].project, "devel:bar");
@@ -1082,30 +904,11 @@ mod tests {
     /// on `https://forge`, so the leg reads through it.
     #[test]
     fn maintainer_scope_matches_scmsync_default_https_port() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
-                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[("bar", "devel:bar", "bar")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org:443/devel:bar/bar</scmsync></project>",
@@ -1114,18 +917,8 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "test-token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["bar".to_string()]);
         assert!(scope.git_failures.is_empty());
     }
@@ -1135,30 +928,11 @@ mod tests {
     /// so its `missing` group is never expanded.
     #[test]
     fn maintainer_scope_ignores_group_on_unmapped_package() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
-                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[("bar", "devel:bar", "bar")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
@@ -1167,18 +941,8 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}, "other": {"users": [], "groups": ["missing"]}}}"#,
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["bar".to_string()]);
         assert!(scope.git_failures.is_empty());
     }
@@ -1189,30 +953,11 @@ mod tests {
     /// file could name it — and only `bar` is mapped here.
     #[test]
     fn maintainer_scope_excludes_unmapped_package_from_file() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/><entry name=\"other\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
-                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/><entry name=\"other\"/>",
+            "bar devel:bar\n",
+            &[("bar", "devel:bar", "bar")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
@@ -1221,18 +966,8 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}, "other": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "token".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["bar".to_string()]);
         assert!(scope.git_failures.is_empty());
     }
@@ -1242,30 +977,11 @@ mod tests {
     /// the scope names `old`, the Factory name, never `new`.
     #[test]
     fn maintainer_scope_maps_renamed_package_back_to_factory() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"old\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "old devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/old/_meta",
-                "<package name=\"old\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"new\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"old\"/>",
+            "old devel:bar\n",
+            &[("old", "devel:bar", "new")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
@@ -1274,18 +990,8 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"new": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["old".to_string()]);
         assert!(scope.git_failures.is_empty());
     }
@@ -1297,34 +1003,11 @@ mod tests {
     /// is read for the other's package.
     #[test]
     fn maintainer_scope_groups_packages_by_their_own_repo() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar1\"/><entry name=\"bar2\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar1 devel:bar\nbar2 devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
-                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
-                "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar1\"/><entry name=\"bar2\"/>",
+            "bar1 devel:bar\nbar2 devel:bar\n",
+            &[("bar1", "devel:bar", "bar1"), ("bar2", "devel:bar", "bar2")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title></project>",
@@ -1345,18 +1028,8 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/two/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar2": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["bar1".to_string(), "bar2".to_string()]);
         assert!(scope.git_failures.is_empty());
     }
@@ -1367,34 +1040,11 @@ mod tests {
     /// read fails — `bar` stays in scope, `bar2` is partial.
     #[test]
     fn maintainer_scope_group_failure_keeps_direct_matches() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/><entry name=\"bar2\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\nbar2 devel:bar\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
-                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
-                "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/><entry name=\"bar2\"/>",
+            "bar devel:bar\nbar2 devel:bar\n",
+            &[("bar", "devel:bar", "bar"), ("bar2", "devel:bar", "bar2")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
@@ -1408,18 +1058,8 @@ mod tests {
                 500,
                 "boom",
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert_eq!(scope.packages, vec!["bar".to_string()]);
         assert_eq!(scope.git_failures.len(), 1);
         assert_eq!(scope.git_failures[0].project, "devel:bar");
@@ -1431,42 +1071,17 @@ mod tests {
     /// JSON warning may carry the secret or the token.
     #[test]
     fn maintainer_scope_unparsable_url_names_no_credentials() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar devel:bar\n",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar\"/>",
+            "bar devel:bar\n",
+            &[],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://user:secret@src.opensuse.org/onlyone?token=abc123</scmsync></project>",
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
         assert_eq!(scope.git_failures.len(), 1);
         assert!(
@@ -1488,50 +1103,21 @@ mod tests {
     /// the package, never the raw URL.
     #[test]
     fn maintainer_scope_unparsable_package_url_names_no_credentials() {
-        use crate::http::FakeHttpClient;
-        use geectl::auth::Credentials;
-        use geectl::gitea::GiteaClient;
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/group",
-                "<directory></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
-                "<collection matches=\"0\"></collection>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory",
-                "<directory><entry name=\"bar1\"/></directory>",
-            )
-            .with(
-                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
-                "bar1 devel:bar\n",
-            )
+        let http = git_scope_http(
+            "<entry name=\"bar1\"/>",
+            "bar1 devel:bar\n",
+            &[("bar1", "devel:bar", "bar1")],
+        )
             .with(
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title></project>",
             )
             .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
-                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
-            )
-            .with(
                 "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
                 "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://user:secret@src.opensuse.org/onlyone?token=abc123\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
             );
-        let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let gitea = GiteaClient::with_base(
-            &http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "t".to_string(),
-            },
-        )
-        .unwrap();
-        let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) =
-            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+            resolve_scope(&http, Some("https://src.opensuse.org"), None, "bob").unwrap();
         assert!(scope.packages.is_empty());
         assert_eq!(scope.git_failures.len(), 1);
         assert!(
