@@ -1018,27 +1018,31 @@ pub fn stop_spawn_backend_agnostic(spawn: &SpawnRecord) -> bool {
         spawn.container_name.as_deref(),
         &spawn.extra_container_targets,
     );
-    if stopped {
-        // A confirmed stop clears the run: it authorizes no
-        // further OBS operation and drops its log receiver.
-        // An unconfirmed stop keeps both beside the record.
-        // The broker quiesce is part of confirmation: a
-        // mutation still executing reports unconfirmed, so
-        // orphan resolution keeps the record for the retry.
-        // The egress proxy stops either way: cutting the
-        // worker's egress never waits on the broker.
-        let broker_quiesced = crate::worker_broker::abandon(&spawn.run_id);
-        crate::worker_egress::abandon(&spawn.run_id);
-        if !broker_quiesced {
-            eprintln!(
-                "orphan stop: broker operation for run {} still in flight; keeping the record",
-                spawn.run_id
-            );
-            return false;
-        }
-        crate::worker_log::abandon(&spawn.run_id);
+    // Only a confirmed stop clears the run: an unconfirmed
+    // kill keeps the broker and the log receiver beside the
+    // record.
+    stopped && confirm_stopped_run(&spawn.run_id)
+}
+
+/// Post-kill confirmation shared by both stop paths: cut
+/// egress whether or not the broker quiesces (cutting the
+/// worker's egress never waits on the broker), require
+/// broker quiescence, and only then drop the log receiver
+/// and confirm the stop. An unconfirmed quiesce keeps the
+/// receiver and reports unconfirmed, so the caller keeps
+/// the record for the retry instead of clearing beside a
+/// mutation still landing.
+fn confirm_stopped_run(run_id: &str) -> bool {
+    let broker_quiesced = crate::worker_broker::abandon(run_id);
+    crate::worker_egress::abandon(run_id);
+    if !broker_quiesced {
+        eprintln!(
+            "orphan stop: broker operation for run {run_id} still in flight; keeping the record"
+        );
+        return false;
     }
-    stopped
+    crate::worker_log::abandon(run_id);
+    true
 }
 
 /// A stub inspector for tests that reclaim without spawning: no
@@ -2618,19 +2622,7 @@ impl UpdateExecutor for LiveExecutor {
         // collect/reclaim, which still reads its step reports,
         // and the possibly-live run keeps its authorization
         // until its record actually clears.
-        if stopped {
-            let broker_quiesced = crate::worker_broker::abandon(&spawn.run_id);
-            crate::worker_egress::abandon(&spawn.run_id);
-            if !broker_quiesced {
-                eprintln!(
-                    "orphan stop: broker operation for run {} still in flight; keeping the record",
-                    spawn.run_id
-                );
-                return false;
-            }
-            crate::worker_log::abandon(&spawn.run_id);
-        }
-        stopped
+        stopped && confirm_stopped_run(&spawn.run_id)
     }
 }
 

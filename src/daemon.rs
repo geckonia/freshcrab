@@ -293,6 +293,19 @@ impl AuthBreaker {
                     "broker auth latch bound to a rotated credential: released, probe stands"
                 );
             }
+            AuthLatchSync::MirroredRejected { epoch } => {
+                // The mirror is this breaker's own trip
+                // installed in the latch: record the epoch so
+                // the next sync reads it as seen, and never
+                // re-trip (refreshing the probe interval) on
+                // it. The final latch refuses the current
+                // credential, so the log says that, not that a
+                // probe stands.
+                self.seen_latch_epoch = epoch;
+                eprintln!(
+                    "broker auth latch mirrored from the tripped breaker: current credential refused"
+                );
+            }
             AuthLatchSync::CurrentRejected { epoch }
                 if epoch != self.seen_latch_epoch
                     || self.tripped_fingerprint() != Some(fingerprint) =>
@@ -10393,6 +10406,41 @@ mod tests {
         assert!(
             breaker.blocks(probe_at, FP).is_none(),
             "mirror refreshed the trip"
+        );
+    }
+
+    #[test]
+    fn broker_auth_latch_mirror_over_stale_latch_does_not_refresh() {
+        // The breaker tripped on FP; a stale latch bound to
+        // the rotated-away generation stands in the state.
+        // Syncing FP mirrors the trip over the stale latch:
+        // the final latch refuses FP, and the mirror is the
+        // breaker's own trip, so the probe interval is not
+        // refreshed.
+        let state = Arc::new(crate::worker_broker::BrokerState::default());
+        let stamp = state.set_credential_generation(FP, None);
+        state.trip_auth_latch_for(Some(FP_OTHER));
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(1000, FP, "rejected".to_string());
+        let probe_at = 1000 + AUTH_BREAKER_PROBE_SECONDS;
+        breaker.sync_broker_auth_latch(&state, probe_at, FP, stamp);
+        assert!(state.auth_latched(), "mirrored rejection not latched");
+        assert!(
+            breaker.blocks(probe_at, FP).is_none(),
+            "mirror over a stale latch refreshed the trip"
+        );
+        // The mirrored epoch reads as seen on the next sync.
+        breaker.sync_broker_auth_latch(
+            &state,
+            probe_at + AUTH_BREAKER_PROBE_SECONDS - 1,
+            FP,
+            stamp,
+        );
+        assert!(
+            breaker
+                .blocks(probe_at + AUTH_BREAKER_PROBE_SECONDS, FP)
+                .is_none(),
+            "mirrored rejection re-tripped on the next sync"
         );
     }
 
