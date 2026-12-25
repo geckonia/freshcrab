@@ -567,6 +567,7 @@ dependencies = [
  "libc",
  "md5",
  "noyalib",
+ "opensuse-source-validator",
  "pep440_rs",
  "percent-encoding",
  "regex",

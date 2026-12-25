@@ -3461,7 +3461,8 @@ fn post_failure_ambiguous(err: &FilingError) -> bool {
         | ErrorKind::TooManyRepositories
         | ErrorKind::MaintainedProductWrite
         | ErrorKind::ScmsyncFedTarget
-        | ErrorKind::DevelProjectWrite => false,
+        | ErrorKind::DevelProjectWrite
+        | ErrorKind::DerivedDirectoryRedirected => false,
     }
 }
 
