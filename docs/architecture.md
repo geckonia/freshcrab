@@ -315,16 +315,28 @@ flowchart TD
 - Testing mode holds filings instead of filing them: the dispatcher
   runs past the daily SR cap, the worker hands its filing over, and
   the submitter holds the direct filing (the entry carries a
-  `testing` mark, so a later live run holds it again — a held
-  filing never files itself) and
+  `testing` mark, so a later live run holds it again) and
   holds the forward evaluations (the records stay DUE, no verdict
-  is stamped, no retry is set). The held-then-live forward path:
-  a forward held in a testing run is evaluated again from the
-  forge in the next live run — the record's DUE verdict stands,
-  the live evaluation decides fresh, and a DUE with proof files
-  then. A held direct filing has no such path: it is held again
-  in every live run and never re-evaluated for filing. Its mark
-  clears only when the filing is dropped. A dropped filing is
+  is stamped, no retry is set). A held filing is released by a
+  human testing-review approval bound to the exact held tree:
+  `freshcrab decide` (or the dashboard decision form) with
+  fingerprint `testing-review:<tree>` and decision `approve`
+  releases the submitter to file it on the next cycle, after the
+  usual gate-stamp, pin, dedup, and cap re-checks; a fingerprint
+  for another tree approves nothing, and any non-`approve`
+  decision is feedback that declines that tree and resumes the
+  worker from it. A held forward releases the same way on its
+  record's testing-review fingerprint, and a forward held in a
+  testing run is also evaluated again from the forge in the next
+  live run — the record's DUE verdict stands, the live
+  evaluation decides fresh, and a DUE with proof files then.
+  Graduation is the standing exemption: after the configured
+  consecutive clean-GO streak (`testing_graduate_after`, default
+  one) a human confirms with fingerprint
+  `testing-graduation:<package>`, and the graduated package then
+  files live in testing runs — unless its current tree was
+  declined, which holds even a graduated package. Eligibility
+  alone never graduates a package. A dropped filing is
   rebuilt by the worker when the entry runs again, and a live
   run files the fresh filing.
 - The autoforward gate's first leg reads maintainership from both
@@ -396,20 +408,25 @@ flowchart TD
   allowance stays usable later in the month, and on the last
   day the allowance is exactly what remains. The initial setup
   is 'unlimited' by default.
-- The recorded spend is the estimate, not metered usage: nothing
-  measures the worker's brief or tool output, and the dispatcher
-  commits the configured action-unit estimate as the spend. The
-  metering seam is `commit`'s `actual` argument — the estimate
-  today, the metered actual once the live executor reports one.
+- Spend records in two steps. The dispatcher commits the
+  configured action-unit estimate for the dispatched unit. At
+  collect, a completion that reports metered usage (the opencode container
+  and an external watcher that meters itself) records only the
+  overshoot over that estimate in the ledger, priced at the
+  estimate's model, never the agent-reported model, with the full
+  metered split in the per-package/per-step attribution rows; a
+  run under its estimate records no extra ledger spend. A Muse
+  completion reports no metered usage (null `tokens_*`/`model`,
+  refused fail-closed otherwise) and a crash has no validated
+  completion, so in both cases the estimate stands. An external
+  session with no dispatch estimate records its full metered
+  split through `freshcrab record-tokens` instead.
 - The observer's pacing counts the worker's brief and tool output
   as spend: the brief is bounded and a worker hands back a short
   report, not a transcript. The brief is `worker/brief.md`,
   under the 48 KB playbook cap; the report is the structured
   execution return and the heartbeat refs, never free text, and
-  the step names are fixed. The recorded spend is the configured
-  action-unit estimate until the live executor reports metered
-  actuals; the metering seam is `Observer::commit`'s `actual`
-  argument.
+  the step names are fixed.
   'Unlimited' is never the live acting
   default: a queue goes live only with a finite budget configured —
   unlimited is valid only for report-only and dry-run — and a live
@@ -918,12 +935,20 @@ correct this section from its evidence when it does.
    resumes dispatch.
 3. **Dispatcher** (`src/dispatcher.rs`). Picks pending entries
    (security first, respecting the concurrency limit and the daily SR
-   cap) and drives one worker per package. Applies the outcome to the
-   queue status (`done` when the SR was filed or the update was already
-   handled, `escalated` when a human must look, unchanged in the
-   shadow preview when the run was a dry-run plan) and saves the
-   queue in the selected namespace. Runs only when
-   `report_only` is false.
+   cap) and drives one worker per package. A live dispatch to a
+   configured agent backend returns `Execution::Started`: the entry stays `in_progress`, parked with
+   its lock and spawn record held and counted against concurrency,
+   while the agent backend runs the steps asynchronously. Each
+   cycle collects finished runs (`collect_finished_runs`) before
+   reclaim: collect validates the completion and verdict, re-runs
+   the exact-tree gate, and routes the outcome — a pending filing
+   for the submitter, a stuck handoff for re-spawn, or an
+   escalation. The submitter, not the worker, files; the entry
+   reaches `done` when the submitter files or the update was
+   already handled. `escalated` parks for a human, and a dry-run
+   plan leaves the live queue unchanged (the preview lives in the
+   shadow namespace). The dispatcher saves the queue in the
+   selected namespace and runs only when `report_only` is false.
 4. **Worker** (`src/worker.rs`). For one queue entry: resolves the
    devel project, re-checks the deduplication rules (fail-closed),
    resolves the branch project (the per-submission subproject
@@ -933,8 +958,11 @@ correct this section from its evidence when it does.
    entry, the SR description) enforcing the changelog rules (a security
    entry must name its CVE), builds the SR payload
    (geectl's `SrPayload` — validated, well-formed OBS request XML),
-   executes the update through the executor, and files the SR to the
-   devel project via geectl. A Leap entry takes the maintenance
+   and executes the update through the executor. The worker never
+   files: collect records a completed run's filing as the entry's
+   pending filing, and the submitter files the SR to the devel
+   project via geectl after the gate-stamp re-check (or holds it
+   in testing mode). A Leap entry takes the maintenance
    path instead, routed by release: for 15.6 the maintained instances
    are listed, the incident payload is built from the matching
    instance (source package is the branch package name), and the
@@ -958,12 +986,23 @@ correct this section from its evidence when it does.
    both maintenance arms, escalating drift or a missing
    repository naming the gap however settled the cells read,
    before the 1:1 judge. The executor
-   is the `UpdateExecutor` trait: the dry-run executor logs the plan
-   and returns `Planned`; the live executor performs the branch, bump,
-   spec-cleaner, OBS build, rpmcrab and audit, following
-   `worker/brief.md`, and an SR is filed only on a plan that was
-   executed. Escalates to a human on build failure, unfixable
-   findings, a spec logic change, or a conflicting SR.
+   is the `UpdateExecutor` trait (`src/worker.rs`), selected per
+   dispatch from the `agent:` config (`src/pipeline.rs`): with no
+   `agent:` section, or a handover backend declared down with no
+   opencode fallback, the dry-run executor logs the plan, returns
+   `Planned` in dry-run, and refuses in live mode so the entry
+   escalates. The opencode `LiveExecutor` (`src/live_executor.rs`)
+   spawns the agent in its worker container and returns
+   `Execution::Started`; the Muse and external
+   `HandoverExecutor` (`src/handover.rs`) writes the handover file
+   and returns `Started` the same way. The agent performs the
+   branch, bump, spec-cleaner, OBS build, rpmcrab and audit steps
+   following `worker/brief.md` and reports a completion file; it
+   never files. Collect validates that completion against the
+   verdict and the daemon's own gate recomputation before any
+   filing reaches the submitter. Escalates to a human on build
+   failure, unfixable findings, a spec logic change, or a
+   conflicting SR.
 
 ### Progress signal
 
@@ -978,13 +1017,15 @@ report with no new content is still a heartbeat and refreshes
 fields are serde-defaulted, and a lock without them reads as no
 step reached, no refs, content as old as the lock.
 
-The producer is the executor: it reports at every step boundary
-and at least every 10 minutes inside a long step, through
-`Queue::heartbeat_entry` and `ReviewQueue::heartbeat_record`
-(step and refs alongside the timestamp). In-process the shipped
-`DryRunExecutor` calls the store method directly at each step it
-logs; the live executor reports per step through the same call.
-The CLI is the contract surface the live executor programs
+The live producer is the spawned agent: the brief has it report
+at every step boundary and at least every 10 minutes inside a
+long step, landing through `Queue::heartbeat_entry_for` and
+`ReviewQueue::heartbeat_record` (step and refs alongside the
+timestamp). The dry-run executor spawns no agent, but it still
+reports each would-do step (`branch`, `bump`, `build`,
+`validate`) in-process through the same heartbeat surface, so a
+dry run records would-do heartbeats in the shadow preview. The
+CLI is the contract surface the agent programs
 against: `freshcrab heartbeat <package-or-reference>` with
 `--step` (one of `branch`, `bump`, `build`, `validate`, `file`,
 `comment`, `request-changes`, `accept`, `follow-up`),
@@ -2275,6 +2316,14 @@ crates/
                        resolution, dedup re-check, branch project, update
                        plan (.changes entry + SR description, CVE rules),
                        the executor trait + DryRunExecutor
+  live_executor.rs     the opencode executor: spawns the agent worker
+                       container, returns Execution::Started
+  handover.rs          the Muse/external executor: writes the handover
+                       file, returns Execution::Started
+  pipeline.rs          the pipeline pass: collect finished runs, reclaim,
+                       dispatch, submitter
+  submitter.rs         files pending filings after the gate-stamp
+                       re-check; holds them in testing mode
 worker/
   brief.md             agent brief for the update worker (the live
                        executor)
@@ -2292,6 +2341,7 @@ tests/
   fixtures/            canned Repology / Anitya / PyPI / Distrowatch / spec
 docs/
   architecture.md      this file
+  handover-watcher.md  the Muse/external watcher contract
   leap-and-cve.md      Leap + CVE validation design
   review-queue.md      reviewer queue design
   runbook.md           run the container, configure the package set, pause, read the queue
