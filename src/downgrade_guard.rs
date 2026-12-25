@@ -491,10 +491,10 @@ fn affected_specs(
     affected
 }
 
-/// One authorized spec whose filed version is lower: the
-/// exact spec and EVR pair a registry downgrade
-/// error names, so a consumer suppresses that error only
-/// for its own authorized spec and preserves a sibling's.
+/// One authorized affected spec: the exact spec and EVR
+/// pair a registry downgrade error names, so a consumer
+/// suppresses that error only for its own authorized
+/// spec and preserves a sibling's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedDowngradeSpec {
     pub file: String,
@@ -502,9 +502,13 @@ pub struct AuthorizedDowngradeSpec {
     pub target_evr: String,
 }
 
-/// The authorized version-lower specs between the two
-/// sets: plain downgrades and epoch-bump siblings alike,
-/// each named by its own recorded entry.
+/// The authorized affected specs between the two sets:
+/// plain downgrades (version-, release-only and
+/// epoch-drop alike) and epoch-bump siblings, each named
+/// by its own recorded entry. `affected_specs` already
+/// yields only those shapes, so no version filter here:
+/// a release-only or epoch-drop downgrade is waivable
+/// exactly like a version downgrade.
 pub fn authorized_downgrade_specs(
     new_files: &[(String, String)],
     base_files: Option<&[(String, String)]>,
@@ -518,10 +522,7 @@ pub fn authorized_downgrade_specs(
     };
     affected_specs(new_files, base_files, package, target, overrides)
         .into_iter()
-        .filter(|spec| {
-            spec.authorized
-                && compare_versions(&spec.filed.version, &spec.current.version) == Ordering::Less
-        })
+        .filter(|spec| spec.authorized)
         .map(|spec| AuthorizedDowngradeSpec {
             file: spec.file,
             filed_evr: spec.filed.to_string(),
