@@ -2943,10 +2943,10 @@ impl FakeObsGateway {
                 no_recorded_devel: None,
             })),
             Ok(None) => Ok(None),
-            Err(e) => Err(crate::obs_gateway::FilingError {
-                error: e.clone(),
-                validator_refusal_rule: refusal_rule,
-            }),
+            Err(e) => Err(crate::obs_gateway::FilingError::refusal(
+                e.clone(),
+                refusal_rule.map(String::into_boxed_str),
+            )),
         }
     }
 
