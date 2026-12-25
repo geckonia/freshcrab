@@ -1197,14 +1197,27 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         if !arch_in_cell(&cell.arch, &surv.pkg.arch) || malformed_identity(surv.pkg) {
             continue;
         }
-        let name_relation = output_bases.iter().any(|base| {
-            surv.pkg.name == *base
-                || surv
-                    .pkg
-                    .name
-                    .strip_prefix(base)
-                    .is_some_and(|rest| rest.len() > 1 && rest.starts_with('-'))
-        });
+        // Derived subpackage names are not all `<base>-*`:
+        // `libfoo1`, `libfoo-devel`, `python3-foo` and
+        // `foo1` all derive from source `foo`. A hyphen
+        // segment of the survivor name, with a `lib` prefix
+        // stripped, naming the base or the base plus a
+        // digit suffix is the same plausible relation;
+        // the EVR/pin bound below keeps it from binding
+        // unrelated survivors.
+        let derived_name = |name: &str, base: &str| {
+            name == base
+                || name.split('-').any(|segment| {
+                    let segment = segment.strip_prefix("lib").unwrap_or(segment);
+                    segment == base
+                        || segment.strip_prefix(base).is_some_and(|rest| {
+                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                        })
+                })
+        };
+        let name_relation = output_bases
+            .iter()
+            .any(|base| derived_name(&surv.pkg.name, base));
         let pin_to_old = surv.requires.iter().any(|req| {
             req.op == Some(CapOp::Equal)
                 && output_bases.contains(req.name.as_str())
@@ -3736,6 +3749,22 @@ mod tests {
             vec![pkg("foo", "1.0-1"), tools, old_lib],
         );
         assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        // Conventional derived names derive from the source
+        // without the `<base>-` shape: libfoo1 and
+        // python3-foo at the replaced EVR are plausible
+        // dropped outputs the same way.
+        for derived in ["libfoo1", "libfoo-devel", "python3-foo", "foo1"] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec![derived.to_string()];
+            let result = outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![pkg("foo", "1.0-1"), pkg(derived, "1.0-1"), user],
+            );
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{derived}: {result:?}"
+            );
+        }
         // An output with an unrelated name bound only by the
         // old build pinning it at its EVR: sole satisfaction
         // of a dependent is still unproven.

@@ -5962,12 +5962,13 @@ mod tests {
         // `unrelated` adds a Source: entry resolving to no
         // committed file: a blocking source-files error
         // beside the downgrade finding.
-        let http_for = |unrelated: bool| {
+        let http_for = |unrelated: bool, filed_spec: &str, target_spec: &str| {
             let source_spec = if unrelated {
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nRelease: 0\nSource0: foo-1.0.tar.gz\n%changelog\n"
+                format!("{filed_spec}Source0: foo-1.0.tar.gz\n%changelog\n")
             } else {
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nRelease: 0\n%changelog\n"
+                format!("{filed_spec}%changelog\n")
             };
+            let target_spec = format!("{target_spec}%changelog\n");
             FakeHttpClient::new()
                 .with(
                     &forward_guard_search_url(),
@@ -5983,7 +5984,7 @@ mod tests {
                 )
                 .with(
                     "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
-                    source_spec,
+                    &source_spec,
                 )
                 .with(
                     "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
@@ -5995,7 +5996,7 @@ mod tests {
                 )
                 .with(
                     "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nRelease: 0\n%changelog\n",
+                    &target_spec,
                 )
                 .with(
                     "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
@@ -6034,70 +6035,94 @@ mod tests {
                     "<builddepinfo/>",
                 )
         };
-        let entry = DowngradeOverride {
-            package: "foo".to_string(),
-            target_project: "devel:languages:python".to_string(),
-            filed_evr: "1.0-0".to_string(),
-            target_evr: "2.0-0".to_string(),
-            decided_by: "tom".to_string(),
-            reason: "bad upstream release".to_string(),
-        };
-        let payload = SrPayload::new(
-            "home:scarabeus_iv",
-            "foo",
-            "devel:languages:python",
-            "foo",
-            "Downgrade foo to 1.0",
-            "- Downgrade to 1.0.",
-            &[],
-        )
-        .unwrap();
-        for forward in [false, true] {
-            let file = |unrelated: bool, waived: bool| {
-                let http = http_for(unrelated);
-                let obs = crate::test_support::test_obs_client(&http);
-                let gateway = GeectlObsGateway::new(&obs);
-                let gateway = if waived {
-                    gateway.with_downgrade_overrides(std::slice::from_ref(&entry))
-                } else {
-                    gateway
-                };
-                let dry = DryRun::new(true);
-                if forward {
-                    gateway.file_forward(&payload, &dry)
-                } else {
-                    gateway.file_submit(&payload, &dry)
-                }
+        // Version, release-only and epoch-drop downgrades
+        // are all waivable: the waiver list must not filter
+        // to version-lower alone.
+        for (filed_spec, target_spec, filed_evr, target_evr) in [
+            (
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nRelease: 0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nRelease: 0\n",
+                "1.0-0",
+                "2.0-0",
+            ),
+            (
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nRelease: 0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nRelease: 1\n",
+                "2.0-0",
+                "2.0-1",
+            ),
+            (
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nRelease: 0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nEpoch: 1\nVersion: 1.0\nRelease: 0\n",
+                "2.0-0",
+                "1:1.0-0",
+            ),
+        ] {
+            let entry = DowngradeOverride {
+                package: "foo".to_string(),
+                target_project: "devel:languages:python".to_string(),
+                filed_evr: filed_evr.to_string(),
+                target_evr: target_evr.to_string(),
+                decided_by: "tom".to_string(),
+                reason: "bad upstream release".to_string(),
             };
-            // Authorized downgrade alone: files.
-            assert_eq!(
-                file(false, true).unwrap(),
-                None,
-                "forward={forward}: authorized downgrade must file"
-            );
-            // No waiver entry: the downgrade refuses.
-            let refused = file(false, false).unwrap_err();
-            assert_eq!(
-                refused.validator_refusal_rule.as_deref(),
-                Some("version-downgrade"),
-                "forward={forward}: {refused:?}"
-            );
-            // Authorized downgrade beside an unrelated
-            // blocking error: refuses on the unrelated
-            // error, never demoted by the waiver.
-            let refused = file(true, true).unwrap_err();
-            assert_eq!(
-                refused.validator_refusal_rule.as_deref(),
-                Some("source-entry-unresolved"),
-                "forward={forward}: {refused:?}"
-            );
-            assert!(
-                refused
-                    .error
-                    .to_string()
-                    .contains("source-entry-unresolved"),
-                "forward={forward}: {refused:?}"
-            );
+            let payload = SrPayload::new(
+                "home:scarabeus_iv",
+                "foo",
+                "devel:languages:python",
+                "foo",
+                "Downgrade foo to 1.0",
+                "- Downgrade to 1.0.",
+                &[],
+            )
+            .unwrap();
+            for forward in [false, true] {
+                let file = |unrelated: bool, waived: bool| {
+                    let http = http_for(unrelated, filed_spec, target_spec);
+                    let obs = crate::test_support::test_obs_client(&http);
+                    let gateway = GeectlObsGateway::new(&obs);
+                    let gateway = if waived {
+                        gateway.with_downgrade_overrides(std::slice::from_ref(&entry))
+                    } else {
+                        gateway
+                    };
+                    let dry = DryRun::new(true);
+                    if forward {
+                        gateway.file_forward(&payload, &dry)
+                    } else {
+                        gateway.file_submit(&payload, &dry)
+                    }
+                };
+                // Authorized downgrade alone: files.
+                assert_eq!(
+                    file(false, true).unwrap(),
+                    None,
+                    "forward={forward}: authorized downgrade must file"
+                );
+                // No waiver entry: the downgrade refuses.
+                let refused = file(false, false).unwrap_err();
+                assert_eq!(
+                    refused.validator_refusal_rule.as_deref(),
+                    Some("version-downgrade"),
+                    "forward={forward}: {refused:?}"
+                );
+                // Authorized downgrade beside an unrelated
+                // blocking error: refuses on the unrelated
+                // error, never demoted by the waiver.
+                let refused = file(true, true).unwrap_err();
+                assert_eq!(
+                    refused.validator_refusal_rule.as_deref(),
+                    Some("source-entry-unresolved"),
+                    "forward={forward}: {refused:?}"
+                );
+                assert!(
+                    refused
+                        .error
+                        .to_string()
+                        .contains("source-entry-unresolved"),
+                    "forward={forward} {filed_evr} vs {target_evr}: {refused:?}"
+                );
+            }
         }
     }
 
