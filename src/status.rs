@@ -8753,4 +8753,147 @@ mod tests {
         assert_eq!(on_disk["month"], past_key);
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
     }
+
+    #[test]
+    fn verdict_state_and_reasons_read_true() {
+        // The accessors report the construction: no reasons is
+        // `ok` with an empty reason list, reasons are
+        // `degraded` with exactly those reasons, deduplicated.
+        let ok = StatusVerdict::from_reasons(Vec::new());
+        assert_eq!(ok.state(), "ok");
+        assert!(ok.reasons().is_empty());
+        assert!(!ok.degraded());
+        let reason = DegradedReason {
+            source: "queue".to_string(),
+            path: Some("/tmp/q.json".to_string()),
+            detail: "missing".to_string(),
+        };
+        let degraded = StatusVerdict::from_reasons(vec![reason.clone(), reason.clone()]);
+        assert_eq!(degraded.state(), "degraded");
+        assert_eq!(degraded.reasons(), [reason]);
+        assert!(degraded.degraded());
+    }
+
+    #[test]
+    fn config_warning_last_good_names_last_good_config() {
+        // The daemon API surface keeps serving the last good
+        // config, so its warning names that, never the
+        // defaults; no error is no warning. The error text is
+        // stripped onto one line like every status surface.
+        assert_eq!(StatusData::config_warning_last_good_for(None), None);
+        assert_eq!(
+            StatusData::config_warning_last_good_for(Some("bad\nconfig")),
+            Some("config unreadable: badconfig (showing last good config)".to_string())
+        );
+    }
+
+    #[test]
+    fn orphan_intents_reconciles_unnamed_run_claim() {
+        // A provisional unnamed claim records its run on the
+        // lock: that run's intent is the current assignment's
+        // own and reconciles away, while a different run's
+        // intent beside the same lock is a distinct orphan.
+        let entry = |run: &str| {
+            let mut entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            let mut lock = ItemLock::new("worker-1", 1000);
+            lock.unnamed_run = Some(crate::queue::UnnamedRun {
+                id: "run-unnamed".to_string(),
+                at: 1000,
+            });
+            entry.lock = Some(lock);
+            entry.dispatch_intent = Some(crate::queue::DispatchIntent::new(run, "900"));
+            entry
+        };
+        let runs = |entry: &QueueEntry| {
+            orphan_intents(entry, true)
+                .iter()
+                .map(|intent| intent.run_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(runs(&entry("run-unnamed")).is_empty());
+        assert_eq!(runs(&entry("run-other")), ["run-other"]);
+    }
+
+    #[test]
+    fn run_status_row_limit_caps_live_rows() {
+        // The caller's row limit reaches the live view: three
+        // open rows at limit 2 render two, announcing the cut,
+        // never the default limit's three.
+        let search_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let mut http = FakeHttpClient::new();
+        let mut collection = String::from("<collection matches=\"3\">");
+        for id in 1..=3u64 {
+            collection.push_str(&format!(
+                "<request creator=\"freshcrab\" id=\"{id}\">\
+  <action type=\"submit\">\
+    <source package=\"foo\" project=\"home:alice\" />\
+    <target package=\"foo\" project=\"openSUSE:Factory\" />\
+  </action>\
+  <state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"alice\" />\
+</request>"
+            ));
+            let show = format!(
+                "<request creator=\"freshcrab\" id=\"{id}\">\
+  <action type=\"submit\">\
+    <source package=\"foo\" project=\"home:alice\" rev=\"3\" />\
+    <target package=\"foo\" project=\"openSUSE:Factory\" />\
+  </action>\
+  <state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"alice\" />\
+</request>"
+            );
+            http = http.with(
+                &format!("https://api.opensuse.org/request/{id}?withhistory=1"),
+                &show,
+            );
+        }
+        collection.push_str("</collection>");
+        http = http
+            .with(search_url, &collection)
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"10\" mtime=\"1700000000\"/></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo?rev=3",
+                "<directory name=\"foo\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"22222222222222222222222222222222\" size=\"10\" mtime=\"1600000000\"/></directory>",
+            );
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "default".to_string(),
+                alias_configured: false,
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: Some(geectl::auth::Credentials::Signature {
+                    username: "freshcrab".to_string(),
+                    key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+                }),
+                gitea_credentials: None,
+                obs_descriptor: None,
+                gitea_descriptor: None,
+                obs_error: None,
+                devel_gitea_credentials: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            2,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== default (https://api.opensuse.org): 2 of 3 shown"),
+            "view was: {view}"
+        );
+    }
 }
