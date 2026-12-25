@@ -834,7 +834,7 @@ the backend down. Operator recovery for each parked state
 is in `docs/runbook.md` (Muse backend operations).
 
 The Muse backend collect path is proven chained in
-testing mode by muse_handover_e2e_requested_claim_complete_collect_archive:
+testing mode by muse_handover_e2e_requested_claim_complete_collect:
 requested, claim rename, completion with null tokens,
 verdict sidecar, attested collect to pending, and a
 no-op recollect, with wrong-tree and no-verdict
