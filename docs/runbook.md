@@ -1073,11 +1073,11 @@ Dry-run is the default, like the one-shot path: the daemon polls and plans but f
 
 The mode boundary: a config reload may move only toward safe, never away from it. `dry_run`, `report_only`, `kill_switch`, and `testing` may turn on on reload but not off; the review stages may turn off but not on. The daemon loop and the API share one boundary, so a safe window either side observes binds both, however the file flips between a cycle and a request. Once a reload has moved toward safe, a later edit cannot move back — going live, leaving report-only, lifting the kill switch, ending testing, or enabling a review stage takes a restart, where the startup config and the explicit flag/env overrides are the deliberate choice. A refused flip is logged (`config reload refused to move away from safe mode …`) and the effective mode is served in the API config view (`mode`, `report_only`, `testing`, `dry_run`, `kill_switch`, `config_error`; `dry_run` labels the snapshot namespace, `mode` the operating gate, so a dry-on reload over a live store serves `dry_run: false` with `mode: dry-run` until the restart into the shadow namespace). Changing the observer budget caps (`token_cap`, `money_cap_micros`), prices, or the action-unit estimate is picked up on the next cycle, like other config changes. `budget_file` needs a restart: the ledger file is fixed at startup, so switching files mid-run would split the month's spend across two ledgers. Other config changes — forges, priorities, poll interval, review-action caps — are picked up on the next cycle.
 
-Each dispatched action unit also reserves observer budget before the worker runs, and commits its estimated spend when the unit finishes — so the budget covers the work, not just the per-cycle headroom probe. The estimate comes from the `observer:` section: `action_unit_model` (the model the unit runs on, priced under `prices`) plus `action_unit_estimate_input_tokens` / `action_unit_estimate_output_tokens` (the tokens one unit is estimated to cost). A nonzero estimate needs a priced model, or the config fails at load. The `prices:` values are hand-written by the lab, copied from the provider's published pricing page — there is no price table in the repo, no provider fetch, and no default price. A nonzero spend for a model with no price fails at cost time as well; zero-token records cost nothing and need no price. With no estimate configured the reservations are still taken, but hold nothing and record no spend.
+Each dispatched action unit also reserves observer budget before the worker runs and commits the configured estimate for the dispatched unit; when collect later validates a completion that reports metered usage (opencode, or an external watcher that meters itself), only the overshoot over the estimate is added to the ledger, priced at the estimate's model, with the full metered split in the attribution rows. A Muse completion reports no metered usage and a crash has no validated completion, so the estimate stands in both cases. The budget therefore covers the work, not just the per-cycle headroom probe. The estimate comes from the `observer:` section: `action_unit_model` (the model the unit runs on, priced under `prices`) plus `action_unit_estimate_input_tokens` / `action_unit_estimate_output_tokens` (the tokens one unit is estimated to cost). A nonzero estimate needs a priced model, or the config fails at load. The `prices:` values are hand-written by the lab, copied from the provider's published pricing page — there is no price table in the repo, no provider fetch, and no default price. A nonzero spend for a model with no price fails at cost time as well; zero-token records cost nothing and need no price. With no estimate configured the reservations are still taken, but hold nothing and record no estimate spend; a metered completion still records its overshoot over the zero estimate when a priced action-unit model is configured, and otherwise logs the pricing failure and records nothing.
 
 Today's allowance is the remaining month budget over the days remaining in the month, today included, with the division remainder dealt to today — quiet days leave their budget usable later in the month, and on the last day the allowance is exactly what remains. The reservation is one flat estimate for every unit, held on a 1-hour lease; if the lease runs out while a unit works, `commit` finds no reservation — expired holds are pruned first, silently — and fails with "no such reservation", recording no spend, and the dispatcher stops the batch. A unit already running when the budget runs out is never interrupted: its spend is recorded even past the cap, and the daemon finishes on the next check with the overage named in the exhaustion reason (`month token budget spent: <spent> of <cap> tokens accounted for`).
 
-The money control has no `freshcrab status` section: the observer enforces the caps, and the only spend the operator sees is the daemon's exhaustion note (`budget exhausted (<reason>): daemon finishing`) when the month budget runs out.
+The observer enforces the caps; `freshcrab status` and the web UI budget panel show the recorded spend and the per-package/per-step attribution rows, and the daemon names the overage in its exhaustion note (`budget exhausted (<reason>): daemon finishing`) when the month budget runs out.
 
 ```yaml
 observer:
@@ -1203,15 +1203,25 @@ entry through the worker, and prints the dispatch report as JSON:
   "filed": 0,
   "planned": 2,
   "skipped": 0,
-  "escalated": 0,
   "cap_stopped": 0,
+  "escalated": 0,
+  "save_failed": false,
+  "stuck": 0,
+  "parked": 0,
+  "held": 0,
   "cap_remaining": 20,
+  "dispatch_by_forge": {
+    "obs/default": { "dispatched": 2, "skipped": 0, "cap_stopped": 0 }
+  },
   "outcomes": [
     {
       "package": "foo",
+      "forge": "obs",
+      "instance": "default",
       "outcome": "planned",
       "reason": "dry-run: plan logged, nothing filed",
-      "sr_id": null
+      "sr_id": null,
+      "forward": false
     }
   ]
 }
@@ -1219,18 +1229,35 @@ entry through the worker, and prints the dispatch report as JSON:
 
 In dry-run (the default) every entry is `planned`: the plan and the
 exact SR payload are logged to stderr, nothing is filed, and the queue
-entry stays `pending`. In live mode the worker files the SR
-(`POST /request?cmd=create`) and the entry is marked `done` with the
-request id — once the live executor exists. The live executor is the
-remaining work: live mode refuses to file (the update steps were not
-performed) and the entry escalates instead. The branch project
+entry stays `pending`. In live mode the `agent:` config selects the
+backend (see Muse backend operations below for the handover
+backends): the opencode executor spawns the agent worker container,
+the Muse and external executors write a handover file for the
+operator's watcher, and either way dispatch returns `started` — the
+entry stays `in_progress`, parked with its lock and spawn record
+held, counted in `parked` and against `concurrency`. Later cycles
+collect the finished run before reclaim, validate its completion
+and verdict against the daemon's gate recomputation, and record a
+pending filing; the worker never files. The submitter files the SR
+(`POST /request?cmd=create`) after the gate-stamp re-check — or
+holds it in testing mode, counted in `held` — and only then is the
+entry marked `done` with the request id. With no `agent:` section,
+or a handover backend declared down with no opencode fallback, the
+dry-run executor refuses live execution and the entry escalates
+instead of running unexecuted steps. The branch project
 derives from the acting OBS login (`home:{username}`) the
 Signature credential carries; a set `home_project` must name
-that same login, another user's home refuses. Without a branch
-project, live filing escalates and dry-run planning notes the gap.
+that same login, another user's home refuses. Without a resolved
+branch project, a live spawn fails closed and dry-run planning
+notes the gap.
 
-Durability: every run starts by resetting entries stranded in
-`in_progress` by a crashed earlier run back to `pending`, and a filed
+Durability: an entry with a live spawn record is never reset by a
+restart — the next cycle re-attaches through the record (container
+inspect for opencode, the handover file for Muse and external),
+collects a finished run before reclaim, and reclaim kills the
+recorded container or revokes the handover before clearing a stale
+spawn. Only `in_progress` entries with no spawn record are reset
+back to `pending` at startup. A filed
 SR is saved to the queue file immediately (not only at the end of the
 batch). An escalated entry is parked with its reason and timestamp in
 `queue.json` — it stays parked until a newer upstream version arrives,
@@ -1241,6 +1268,38 @@ The daily SR cap counts SRs filed in the local queue file only;
 filings from another host fall outside the cap.
 
 Dispatch needs a complete reviewer-discovery record on the filing instance: the gate fails closed on any unknown item, any leg that is not Known, and any leg that drops rows. The discovery polls every open request on the instance and classifies each against the queued packages, so requests whose target names no package — delete requests targeting a bare project, and similar — read UNKNOWN and block dispatch, and a large open-request set can exceed the row and detail budgets derived from the queued-package count. The Gitea arm needs a token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE); without one its leg reads UNKNOWN and blocks dispatch the same way.
+
+## Decide an escalation or a testing hold
+
+```sh
+freshcrab --live decide <package> --fingerprint <fingerprint> \
+  --decision <decision> --decided-by <who> [--instance <instance>]
+```
+
+`decide` is dry-run by default and records in the shadow preview;
+`--live` goes before `decide` to write live. `--instance` names the
+entry when a package exists on several instances (`--instance ''`
+is the default instance); without it an ambiguous package refuses.
+The dashboard decision form records the same decisions.
+
+- **Escalated entry.** Use the fingerprint recorded on the entry's
+  handoff. The decision is attached to the entry, which returns to
+  `pending` and resumes from the unknown step on the next dispatch.
+- **Testing-held filing.** Use fingerprint `testing-review:<tree>`
+  for the held filing's tree (the forward record's testing-review
+  fingerprint for a held forward), as shown for the item, with
+  `--decision approve`: the submitter files the held filing on the
+  next cycle, after the gate-stamp, pin, dedup, and cap re-checks.
+  A fingerprint for another tree approves nothing. Any other
+  decision text declines that tree and is feedback the worker
+  resumes from on the next dispatch; it holds the filing even for
+  a graduated package.
+- **Graduation.** After the configured consecutive clean-GO streak
+  (`testing_graduate_after`, default one), `--fingerprint
+  testing-graduation:<package> --decision approve` graduates the
+  package: it then files live in testing runs, unless its current
+  tree was declined. Eligibility alone never graduates a package,
+  and a graduation decision never releases an unreviewed filing.
 
 ## Follow a worker
 
@@ -1286,7 +1345,7 @@ is covered in Muse backend operations below. Hidden tabs stop polling.
 
 ## Report progress with `freshcrab heartbeat`
 
-The live executor reports progress on the item it holds while it
+The spawned agent reports progress on the item it holds while it
 works it: `freshcrab heartbeat <package-or-reference>` with
 `--step` (one of `branch`, `bump`, `build`, `validate`, `file`,
 `comment`, `request-changes`, `accept`, `follow-up`),
@@ -2009,7 +2068,7 @@ The agent invokes the tools by name:
 |---|---|---|
 | `rpmcrab` | the linter | `rpmcrab --format json <rpm>` — target 0 errors / 0 warnings; the `summary.metrics` object rides the completion file |
 | `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
-| `geectl` | the OBS client | `geectl branch branch-package`, `geectl local-build build`, `geectl commit`, `geectl request file` |
+| `geectl` | the OBS client | branch, build, and commit — through the daemon broker (`freshcrab worker-obs …`) in the opencode container, which holds no OBS credential, and through the geectl equivalents on a trusted Muse/external host; the worker never files (`geectl request file` is the submitter's, daemon-side) |
 | `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
 | opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.10.2) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
 
