@@ -30,9 +30,9 @@
 //! residual.
 
 use crate::validate::{generated_entry, has_suffix_ignore_case};
-use opensuse_source_validator::error::Error as ValidatorError;
 use geectl::local_build::{ServiceUrlOutcome, UrlDownloader};
 use geectl::validators::{CommittedFiles, EffectivePackage};
+use opensuse_source_validator::error::Error as ValidatorError;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The `_service` modes a submission may carry. Any other
