@@ -30418,26 +30418,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn muse_handover_e2e_requested_claim_complete_collect() {
-        // M8 proof chained on one run: requested -> watcher claim
-        // rename (duplicate claim fails) -> completion (null
-        // tokens) + verdict sidecar -> watcher attests completed
-        // -> daemon collect -> pending, spawn/lock cleared,
-        // handover collected -> second collect is a no-op.
+    fn muse_handover_collector_integration_simulated_watcher_collect() {
+        // Collector integration test, not end-to-end: the
+        // fixture simulates the watcher output itself (claim
+        // rename, completion with null tokens, verdict
+        // sidecar, completed attestation), so no watcher logic
+        // runs here. What is chained on one run is the daemon
+        // collector over those simulated states: requested ->
+        // claimed -> unattested park -> attested collect ->
+        // pending, spawn/lock cleared, handover collected ->
+        // second collect is a no-op. A live daemon with a real
+        // watcher remains operator proof.
         let (dir, mut queue, dry, workdir, completion, verdict) =
-            muse_valid_setup("m8-e2e", HANDOVER_STATE_REQUESTED, false);
+            muse_valid_setup("m8-collector-integration", HANDOVER_STATE_REQUESTED, false);
         queue.set_status("foo", "in_progress", &dry).unwrap();
         assert!(completion.tokens_input.is_none() && completion.model.is_none());
         let requested = dir.join("handover").join("run-1.json");
         let claimed = dir.join("handover").join("run-1.claimed.json");
         std::fs::rename(&requested, &claimed).unwrap();
-        assert!(std::fs::rename(&requested, &claimed).is_err());
         write_muse_completion(&workdir, &completion);
         // No verdict yet, unattested: collect parks, no filing.
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.filed, 0);
         assert_eq!(report.escalated, 0);
         assert_eq!(report.stuck, 0);
+        assert!(report.outcomes.is_empty(), "{:?}", report.outcomes);
         assert!(queue.find("foo").unwrap().pending_filing.is_none());
         assert!(queue.find("foo").unwrap().spawn_record.is_some());
         write_muse_verdict(&workdir, &verdict);
@@ -30445,22 +30450,23 @@ pub(crate) mod tests {
         handover.state = "completed".to_string();
         std::fs::write(&claimed, serde_json::to_string(&handover).unwrap()).unwrap();
         let report = muse_collect(&mut queue, &dry, &mut None);
-        assert!(
-            report
-                .outcomes
-                .iter()
-                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
-        );
+        assert_eq!(report.outcomes.len(), 1, "{:?}", report.outcomes);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "pending");
         assert!(stored.spawn_record.is_none() && stored.lock.is_none());
-        assert!(stored.pending_filing.is_some());
+        let filing_before = stored.pending_filing.clone();
+        assert!(filing_before.is_some());
         assert_eq!(read_muse_handover(&claimed).state, HANDOVER_STATE_COLLECTED);
+        // No-op recollect, sensitive to a repeated outcome or a
+        // replaced filing: neither may appear.
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.filed, 0);
         assert_eq!(report.escalated, 0);
         assert_eq!(report.stuck, 0);
-        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        assert!(report.outcomes.is_empty(), "{:?}", report.outcomes);
+        assert_eq!(queue.find("foo").unwrap().pending_filing, filing_before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -30479,6 +30485,9 @@ pub(crate) mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.stuck, 1);
         assert_eq!(report.escalated, 0);
+        assert_eq!(report.outcomes.len(), 1, "{:?}", report.outcomes);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "stuck");
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "pending");
         assert!(stored.spawn_record.is_none());

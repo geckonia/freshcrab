@@ -1639,11 +1639,13 @@ run.
   nor reclaim-revoked still needs its terminal update
   before its item moves.
 
-The chained handover test proves the collect path in
-testing mode (requested, claim, completion, verdict,
-collect, no-op recollect). A live daemon run with a
-real watcher remains operator proof; correct this
-section from live evidence as it differs.
+The chained handover collector integration test
+covers the collect path in testing mode over simulated
+watcher output (requested, claimed, completion,
+verdict, collect, no-op recollect); no watcher logic
+runs in it. A live daemon run with a real watcher
+remains operator proof; correct this section from
+live evidence as it differs.
 
 ## Cancel a worker or retry a cancelled update
 
