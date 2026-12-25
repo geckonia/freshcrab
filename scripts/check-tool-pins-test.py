@@ -296,6 +296,57 @@ try:
 finally:
     pins.fetch_json = saved_fetch
 
+# Spelling validation fails closed: a pin value spelled
+# non-canonically (missing/extra prefix or suffix, leading
+# zeros) names a different image tag than the registry version
+# it compares equal to, and a near-miss pin name (typo'd suffix,
+# lowercase, hyphenated) is a dead line an operator can edit
+# believing it bumped. Both fail, write-free, in the compose
+# env and in Dockerfile/quadlet ARGs alike.
+for label, compose in (
+    ("freshcrab missing v", COMPOSE_ENV.replace("FRESHCRAB_VERSION=v0.1.4", "FRESHCRAB_VERSION=0.1.4")),
+    ("bugwarden extra v", COMPOSE_ENV.replace("BUGWARDEN_VERSION=0.9.0", "BUGWARDEN_VERSION=v0.9.0")),
+    ("ruprogress extra v", COMPOSE_ENV.replace("RUPROGRESS_VERSION=0.13.0", "RUPROGRESS_VERSION=v0.13.0")),
+    ("caddy missing alpine", COMPOSE_ENV.replace("CADDY_VERSION=2.10.2-alpine", "CADDY_VERSION=2.10.2")),
+    ("compose leading zero", COMPOSE_ENV.replace("BUGWARDEN_VERSION=0.9.0", "BUGWARDEN_VERSION=0.09.0")),
+    ("compose typo name", COMPOSE_ENV + "FRESHCRAB_VERZION=v9.9.9\n"),
+    ("compose plural name", COMPOSE_ENV + "FRESHCRAB_VERSIONS=v9.9.9\n"),
+    ("compose lowercase name", COMPOSE_ENV + "freshcrab_version=v9.9.9\n"),
+    ("compose hyphen name", COMPOSE_ENV + "FRESHCRAB-VERSION=v9.9.9\n"),
+    ("compose uppercase export", COMPOSE_ENV + "EXPORT FRESHCRAB_VERSION=v9.9.9\n"),
+):
+    rc, docker, quad, env = run_fix(LATEST, compose=compose)
+    check(f"{label} compose spelling fails", rc == 1, f"rc={rc}")
+    check(
+        f"{label} compose spelling write-free",
+        docker == DOCKERFILE and quad == QUADLET and env == compose,
+    )
+for label, dockerfile, quadlet in (
+    ("arg leading zero", DOCKERFILE.replace("ARG GEECTL_VERSION=0.4.1", "ARG GEECTL_VERSION=0.04.1"), QUADLET),
+    ("arg typo name", DOCKERFILE + "ARG GEECTL_VERZION=9.9.9\n", QUADLET),
+    ("arg plural name", DOCKERFILE + "ARG GEECTL_VERSIONS=9.9.9\n", QUADLET),
+    ("arg lowercase name", DOCKERFILE + "ARG geectl_version=9.9.9\n", QUADLET),
+    ("quadlet typo name", DOCKERFILE, QUADLET + "ARG RPMCRAB_VERZION=9.9.9\n"),
+):
+    rc, docker, quad, env = run_fix(LATEST, dockerfile=dockerfile, quadlet=quadlet)
+    check(f"{label} spelling fails", rc == 1, f"rc={rc}")
+    check(
+        f"{label} spelling write-free",
+        docker == dockerfile and quad == quadlet and env == COMPOSE_ENV,
+    )
+
+# A non-canonical registry spelling is never pinned verbatim.
+rc, docker, quad, env = run_fix(dict(LATEST, geectl="0.04.2"))
+check("registry leading zero fails", rc == 1, f"rc={rc}")
+check("registry leading zero write-free", docker == DOCKERFILE and quad == QUADLET and env == COMPOSE_ENV)
+
+# Non-pin compose assignments are not pins and pass untouched.
+rc, docker, quad, env = run_fix(
+    LATEST,
+    compose=COMPOSE_ENV + "COMPOSE_PROFILES=core\nFRESHCRAB_UI_PORT=8080\n",
+)
+check("non-pin compose vars pass", rc == 0, f"rc={rc}")
+
 check("bad argv", pins.main(["--bogus"]) == 2)
 
 if FAILURES:
