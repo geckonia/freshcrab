@@ -44,10 +44,46 @@ COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 """
 
 
-def run(tmp, workflow=WORKFLOW, dockerfile=DOCKERFILE):
+QUADLET_WORKFLOW = """\
+on:
+  pull_request:
+    paths:
+      - contrib/quadlet/**
+      - .dockerignore
+      - .containerignore
+      - contrib/quadlet/Containerfile.dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - src/**
+      - worker/**
+      - .github/workflows/quadlet-image.yml
+  push:
+    branches:
+      - main
+    paths:
+      - contrib/quadlet/**
+      - .dockerignore
+      - .containerignore
+      - contrib/quadlet/Containerfile.dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - src/**
+      - worker/**
+      - .github/workflows/quadlet-image.yml
+"""
+
+
+def run(tmp, workflow=WORKFLOW, dockerfile=DOCKERFILE,
+        quadlet=QUADLET_WORKFLOW):
     env = dict(os.environ)
     env["IMAGE_WORKFLOW_YML"] = os.path.join(tmp, "docker-image.yml")
     env["IMAGE_DOCKERFILE"] = os.path.join(tmp, "Dockerfile")
+    env["QUADLET_WORKFLOW_YML"] = os.path.join(tmp, "quadlet-image.yml")
+    with open(env["QUADLET_WORKFLOW_YML"], "w",
+              encoding="utf-8") as handle:
+        handle.write(quadlet)
     with open(env["IMAGE_WORKFLOW_YML"], "w", encoding="utf-8") as handle:
         handle.write(workflow)
     with open(env["IMAGE_DOCKERFILE"], "w", encoding="utf-8") as handle:
@@ -89,6 +125,19 @@ def main():
         # Aligned lists covering every COPY source pass; the
         # --from copy is not a build-context input.
         expect("aligned", run(tmp), 0)
+        # Quadlet: worker/** in only one list, or in neither,
+        # skips the image check for a worker-only change that
+        # alters the embedded brief/templates.
+        expect("quadlet worker push-only", run(
+            tmp, quadlet=QUADLET_WORKFLOW.replace(
+                "      - worker/**\n"
+                "      - .github/workflows/quadlet-image.yml\n",
+                "      - .github/workflows/quadlet-image.yml\n", 1)),
+            1, "only in push: ['worker/**']")
+        expect("quadlet worker missing", run(
+            tmp, quadlet=QUADLET_WORKFLOW.replace(
+                "      - worker/**\n", "")),
+            1, "worker/** missing from the quadlet path lists")
         # An input in only one list is the drift this check exists
         # for: the other event would skip the image build. The
         # drifted path is not independently required, so only the

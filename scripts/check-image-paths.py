@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when the image workflow's two path lists drift apart.
+"""Fail when an image workflow's two path lists drift apart.
 
 .github/workflows/docker-image.yml names the image inputs twice:
 the pull_request trigger's `paths` list and the dorny/paths-filter
@@ -9,7 +9,14 @@ lists must stay identical, and every source the Dockerfile copies
 from the build context must be covered by them, or a change to an
 uncovered input silently skips the image build on one event.
 
-Overrides for tests: IMAGE_WORKFLOW_YML, IMAGE_DOCKERFILE.
+.github/workflows/quadlet-image.yml names its inputs twice too
+(the pull_request and push `paths` lists); they must stay
+identical and keep covering the compile inputs, worker/** among
+them: the daemon embeds worker/brief.md and the templates with
+include_str!, so a worker-only change alters the shipped binary.
+
+Overrides for tests: IMAGE_WORKFLOW_YML, IMAGE_DOCKERFILE,
+QUADLET_WORKFLOW_YML.
 """
 
 import os
@@ -17,6 +24,7 @@ import re
 import sys
 
 WORKFLOW = ".github/workflows/docker-image.yml"
+QUADLET_WORKFLOW = ".github/workflows/quadlet-image.yml"
 
 
 def fail(message):
@@ -63,6 +71,34 @@ def list_after(lines, header):
     if not items:
         return None, "empty"
     return items, None
+
+
+def lists_after(lines, header):
+    """Every `- item` list under a header, in order.
+
+    The quadlet workflow carries two `paths:` headers (pull_request
+    and push); each list is read with the same rules list_after
+    applies to a single one. Returns (lists, problem).
+    """
+    headers = [index for index, line in enumerate(lines)
+               if re.match(header, line)]
+    lists = []
+    for start in headers:
+        items = []
+        indent = None
+        for following in lines[start + 1:]:
+            if not following.strip() or following.lstrip().startswith("#"):
+                continue
+            match = re.match(r"^(\s*)-\s+(.+?)\s*$", following)
+            if match and (indent is None or match.group(1) == indent):
+                indent = match.group(1)
+                items.append(unquote(strip_comment(match.group(2))))
+                continue
+            break
+        if not items:
+            return None, "empty"
+        lists.append(items)
+    return lists, None
 
 
 def strip_comment(value):
@@ -210,6 +246,53 @@ def main():
             return fail(
                 f"{workflow_path}: {required} missing from the image "
                 "path lists; a change to it would not rebuild the image")
+    return check_quadlet()
+
+
+def check_quadlet():
+    """The quadlet workflow's pull_request/push path lists."""
+    workflow_path = os.environ.get("QUADLET_WORKFLOW_YML",
+                                   QUADLET_WORKFLOW)
+    try:
+        with open(workflow_path, encoding="utf-8") as handle:
+            workflow = handle.read()
+    except (OSError, UnicodeDecodeError) as error:
+        return fail(f"could not read input: {error}")
+    lists, problem = lists_after(workflow.splitlines(),
+                                 r"^    paths:\s*(#.*)?$")
+    if lists is None:
+        return fail(f"{workflow_path}: {problem} quadlet paths list")
+    if len(lists) != 2:
+        return fail(
+            f"{workflow_path}: expected pull_request and push paths "
+            f"lists, found {len(lists)}")
+    pull_request, push = lists
+    if len(pull_request) != len(set(pull_request)) or \
+            len(push) != len(set(push)):
+        return fail(f"{workflow_path}: duplicate entries in a "
+                    "quadlet path list")
+    if set(pull_request) != set(push):
+        only_pr = sorted(set(pull_request) - set(push))
+        only_push = sorted(set(push) - set(pull_request))
+        return fail(
+            f"{workflow_path}: pull_request paths and push paths "
+            f"differ; only in pull_request: {only_pr}; "
+            f"only in push: {only_push}")
+    bad = unsupported(pull_request)
+    if bad:
+        return fail(
+            f"{workflow_path}: quadlet path patterns this check "
+            f"cannot evaluate: {bad}")
+    for required in ("contrib/quadlet/**", ".dockerignore", ".containerignore",
+                     "contrib/quadlet/Containerfile.dockerignore",
+                     "Cargo.toml",
+                     "Cargo.lock", "crates/**", "src/**",
+                     "worker/**", QUADLET_WORKFLOW):
+        if required not in pull_request:
+            return fail(
+                f"{workflow_path}: {required} missing from the "
+                "quadlet path lists; a change to it would not "
+                "rebuild the quadlet image")
     return 0
 
 

@@ -2443,7 +2443,7 @@ mod tests {
             ),
             (
                 "RUN",
-                "zypper --non-interactive refresh && zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust && zypper clean --all",
+                "zypper --non-interactive refresh && zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust openssh-clients && zypper clean --all",
             ),
             ("WORKDIR", "/src"),
             ("COPY", ". ."),
@@ -2463,6 +2463,14 @@ mod tests {
             (
                 "COPY",
                 "--from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/bin/ssh-keygen /usr/bin/ssh-keygen",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libcrypto.so.3 /usr/lib64/libcrypto.so.3",
             ),
             ("ENTRYPOINT", "[\"/usr/local/bin/freshcrab\"]"),
             (
@@ -4008,6 +4016,11 @@ mod tests {
                 (
                     "Service",
                     "ExecStart",
+                    "/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig\"",
+                ),
+                (
+                    "Service",
+                    "ExecStart",
                     "/usr/bin/podman tag localhost/freshcrab:candidate localhost/freshcrab:latest",
                 ),
                 (
@@ -4063,6 +4076,10 @@ mod tests {
             service.replace(
                 "ExecStart=/usr/bin/podman run --rm localhost/freshcrab:candidate --version
 ",
+                "",
+            ),
+            service.replace(
+                "ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig\"\n",
                 "",
             ),
         ] {

@@ -222,6 +222,7 @@ RUN set -euo pipefail; \
     GEECTL_ACTUAL="${GEECTL_ACTUAL%%$'\n'*}"; \
     [ "${GEECTL_ACTUAL}" = "geectl ${GEECTL_VERSION}" ] || { echo "worker image: geectl version '${GEECTL_ACTUAL}' != pinned ${GEECTL_VERSION}" >&2; exit 1; }; \
     geectl --help >/dev/null || { echo "worker image: geectl --help failed" >&2; exit 1; }; \
+    { set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; } || { echo "worker image: ssh-keygen offline signing failed" >&2; exit 1; }; \
     rpmcrab --help >/dev/null || { echo "worker image: rpmcrab --help failed" >&2; exit 1; }; \
     printf '%s\n' 'Name:           smoke' 'Version:        1.0' 'Release:        0' 'Summary:        Smoke package' 'License:        MIT' 'BuildArch:      noarch' '' '%description' 'Smoke.' '' '%prep' '' '%build' '' '%install' '' '%files' '' '%changelog' > /tmp/spec-cleaner-smoke.spec; \
     spec-cleaner -i --remove-groups --suse-copyright /tmp/spec-cleaner-smoke.spec >/dev/null || { echo "worker image: spec-cleaner full mode failed on a real spec" >&2; exit 1; }; \
