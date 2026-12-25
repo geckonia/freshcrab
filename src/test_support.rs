@@ -3423,6 +3423,7 @@ impl ObsGateway for FakeObsGateway {
             arch: "x86_64".to_string(),
             complete: true,
             judged: true,
+            target_identity: None,
             candidate: vec![binary("2.0-1")],
             target: vec![binary("1.0-1")],
         }])

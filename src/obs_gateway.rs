@@ -2433,8 +2433,42 @@ fn repo_cell(
         arch: cell.arch,
         complete: cell.complete,
         judged: cell.judged,
+        target_identity: Some(snapshot_identity(cell.target_identity)),
         candidate: cell.candidate.into_iter().map(binary_package).collect(),
         target: cell.target.into_iter().map(binary_package).collect(),
+    }
+}
+
+/// One geectl snapshot identity as the judge's cache key:
+/// project, repository, arch and every serving source
+/// with its repomd revision and verified primary/filelists
+/// checksums, carried whole so a changed snapshot can
+/// never judge against a stale cached index.
+fn snapshot_identity(
+    identity: geectl::obs::RepoSnapshotIdentity,
+) -> crate::installcheck::SnapshotIdentity {
+    crate::installcheck::SnapshotIdentity {
+        project: identity.project,
+        repository: identity.repository,
+        arch: identity.arch,
+        sources: identity
+            .sources
+            .into_iter()
+            .map(|source| crate::installcheck::SnapshotSource {
+                url: source.url,
+                arch: source.arch,
+                archfilter: source.archfilter,
+                repomd_revision: source.repomd_revision,
+                primary_checksum: crate::installcheck::SnapshotChecksum {
+                    algorithm: source.primary_checksum.algorithm,
+                    value: source.primary_checksum.value,
+                },
+                filelists_checksum: crate::installcheck::SnapshotChecksum {
+                    algorithm: source.filelists_checksum.algorithm,
+                    value: source.filelists_checksum.value,
+                },
+            })
+            .collect(),
     }
 }
 
@@ -7604,6 +7638,22 @@ mod workflow_reviewers_tests {
         assert_eq!(file.mode.as_deref(), Some("100644"));
         assert_eq!(file.owner.as_deref(), Some("root"));
         assert_eq!(cell.target.len(), 3, "{cell:?}");
+        let identity = cell.target_identity.as_ref().expect("identity carried");
+        assert_eq!(identity.project, "openSUSE:Tumbleweed");
+        assert_eq!(identity.repository, "standard");
+        assert_eq!(identity.arch, "x86_64");
+        assert_eq!(identity.sources.len(), 1, "{identity:?}");
+        assert_eq!(
+            identity.sources[0].url,
+            "https://download.example.com/tumbleweed/repo/oss"
+        );
+        assert_eq!(
+            identity.sources[0].repomd_revision.as_deref(),
+            Some("1700000000")
+        );
+        assert_eq!(identity.sources[0].primary_checksum.algorithm, "sha512");
+        assert_eq!(identity.sources[0].filelists_checksum.algorithm, "sha512");
+        assert!(!identity.sources[0].primary_checksum.value.is_empty());
         assert!(crate::installcheck::snapshot_bound(
             &cells,
             "openSUSE:Tumbleweed",
