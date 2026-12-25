@@ -1198,22 +1198,48 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             continue;
         }
         // Derived subpackage names are not all `<base>-*`:
-        // `libfoo1`, `libfoo-devel`, `python3-foo` and
-        // `foo1` all derive from source `foo`. A hyphen
-        // segment of the survivor name, with a `lib` prefix
-        // stripped, naming the base or the base plus a
-        // digit suffix is the same plausible relation;
-        // the EVR/pin bound below keeps it from binding
-        // unrelated survivors.
+        // `libfoo1`, `libfoo1_0`, `libfoo-devel`,
+        // `python3-foo` and `foo1` derive from source
+        // `foo`; `libgtk-3-0` from `gtk3`, `libglib-2_0-0`
+        // from `glib2`, `python3-requests-devel` from
+        // candidate `python3-requests`. Judge the whole
+        // name against each base: the `<base>-*` prefix, a
+        // hyphen segment naming the base (lib-stripped,
+        // digit suffix allowed), and the separator-free
+        // form where the base carries only a digit suffix
+        // (`gtk30` over `gtk3`). The EVR/pin bound below
+        // keeps it from binding unrelated survivors;
+        // `foobar`/`foo2bar` derive from nothing here.
         let derived_name = |name: &str, base: &str| {
-            name == base
-                || name.split('-').any(|segment| {
-                    let segment = segment.strip_prefix("lib").unwrap_or(segment);
-                    segment == base
-                        || segment.strip_prefix(base).is_some_and(|rest| {
-                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
-                        })
-                })
+            if name == base
+                || name
+                    .strip_prefix(base)
+                    .is_some_and(|rest| rest.len() > 1 && rest.starts_with('-'))
+            {
+                return true;
+            }
+            if name.split('-').any(|segment| {
+                let segment = segment.strip_prefix("lib").unwrap_or(segment);
+                segment == base
+                    || segment.strip_prefix(base).is_some_and(|rest| {
+                        !rest.is_empty()
+                            && rest
+                                .trim_start_matches('_')
+                                .chars()
+                                .all(|c| c.is_ascii_digit())
+                            && rest.chars().any(|c| c.is_ascii_digit())
+                    })
+            }) {
+                return true;
+            }
+            let normalized = |text: &str| -> String {
+                text.chars().filter(|c| *c != '-' && *c != '_').collect()
+            };
+            let name_norm = normalized(name.strip_prefix("lib").unwrap_or(name));
+            let base_norm = normalized(base.strip_prefix("lib").unwrap_or(base));
+            name_norm
+                .strip_prefix(&base_norm)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
         };
         let name_relation = output_bases
             .iter()
@@ -3753,7 +3779,16 @@ mod tests {
         // without the `<base>-` shape: libfoo1 and
         // python3-foo at the replaced EVR are plausible
         // dropped outputs the same way.
-        for derived in ["libfoo1", "libfoo-devel", "python3-foo", "foo1"] {
+        for derived in [
+            "libfoo1",
+            "libfoo-devel",
+            "python3-foo",
+            "foo1",
+            "libfoo1_0",
+            "libfoo_1",
+            "foo1_0",
+            "libfoo2_1",
+        ] {
             let mut user = pkg("user", "1.0-1");
             user.requires = vec![derived.to_string()];
             let result = outcome(
@@ -3763,6 +3798,48 @@ mod tests {
             assert!(
                 matches!(result, CheckOutcome::Unknown { .. }),
                 "{derived}: {result:?}"
+            );
+        }
+        // Hyphenated and digit-carrying bases derive the
+        // same way: python3-requests-devel from the
+        // candidate, foo-bar1/libfoo-bar1 from foo-bar,
+        // libgtk-3-0 from gtk3, libglib-2_0-0 from glib2.
+        for (candidate_name, derived) in [
+            ("python3-requests", "python3-requests-devel"),
+            ("foo-bar", "foo-bar1"),
+            ("foo-bar", "libfoo-bar1"),
+            ("gtk3", "libgtk-3-0"),
+            ("glib2", "libglib-2_0-0"),
+        ] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec![derived.to_string()];
+            let result = outcome(
+                vec![pkg(candidate_name, "2.0-1")],
+                vec![pkg(candidate_name, "1.0-1"), pkg(derived, "1.0-1"), user],
+            );
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{candidate_name} / {derived}: {result:?}"
+            );
+        }
+        // False-positive bounds: a name merely containing
+        // the base letters derives from nothing.
+        for unrelated in [
+            "libbar1",
+            "foobar",
+            "foo2bar",
+            "libfoo2bar",
+            "python3-foobar",
+        ] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec![unrelated.to_string()];
+            assert_eq!(
+                outcome(
+                    vec![pkg("foo", "2.0-1")],
+                    vec![pkg("foo", "1.0-1"), pkg(unrelated, "1.0-1"), user],
+                ),
+                CheckOutcome::Pass,
+                "{unrelated}"
             );
         }
         // An output with an unrelated name bound only by the
