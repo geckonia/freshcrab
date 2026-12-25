@@ -833,13 +833,17 @@ stale signal plus an aged `requested` handover declares
 the backend down. Operator recovery for each parked state
 is in `docs/runbook.md` (Muse backend operations).
 
-The Muse backend collect path is proven chained in
-testing mode by muse_handover_e2e_requested_claim_complete_collect:
-requested, claim rename, completion with null tokens,
-verdict sidecar, attested collect to pending, and a
-no-op recollect, with wrong-tree and no-verdict
-negatives. No live OBS writes. A live daemon run with
-a real watcher remains operator proof.
+The Muse backend collector is covered chained in
+testing mode by
+muse_handover_collector_integration_simulated_watcher_collect:
+a collector integration test whose fixture simulates
+the watcher output (claim rename, completion with null
+tokens, verdict sidecar, completed attestation), then
+the daemon collector parks unattested, collects to
+pending, and recollects as a no-op, with wrong-tree
+and no-verdict negatives. No watcher logic runs in
+that test and there are no live OBS writes. A live
+daemon run with a real watcher remains operator proof.
 
 ## Updater queue
 
