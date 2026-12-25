@@ -1232,9 +1232,10 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             for start in 0..segments.len() {
                 for end in start + 1..=segments.len() {
                     let mut window = segments[start..end].join("-");
-                    if start == 0
-                        && let Some(stripped) = window.strip_prefix("lib")
-                    {
+                    // `lib` strips from the window's first
+                    // segment wherever it sits:
+                    // `mingw64-libfoo`, `python3-libfoo-bar`.
+                    if let Some(stripped) = window.strip_prefix("lib") {
                         window = stripped.to_string();
                     }
                     if window == base
@@ -3857,6 +3858,26 @@ mod tests {
             ("gtk3", "libgtk-3-devel"),
             ("glib2", "libglib-2_0-devel"),
             ("python3-requests", "libpython3-requests"),
+        ] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec![derived.to_string()];
+            let result = outcome(
+                vec![pkg(candidate_name, "2.0-1")],
+                vec![pkg(candidate_name, "1.0-1"), pkg(derived, "1.0-1"), user],
+            );
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{candidate_name} / {derived}: {result:?}"
+            );
+        }
+        for (candidate_name, derived) in [
+            ("foo", "mingw64-libfoo"),
+            ("foo", "mingw64-libfoo1"),
+            ("foo", "python3-libfoo"),
+            ("foo", "something-libfoo-devel"),
+            ("foo-bar", "python3-libfoo-bar"),
+            ("foo-bar", "mingw64-libfoo-bar-devel"),
+            ("bar", "x-libbar-devel"),
         ] {
             let mut user = pkg("user", "1.0-1");
             user.requires = vec![derived.to_string()];
