@@ -309,6 +309,7 @@ for label, compose in (
     ("ruprogress extra v", COMPOSE_ENV.replace("RUPROGRESS_VERSION=0.13.0", "RUPROGRESS_VERSION=v0.13.0")),
     ("caddy missing alpine", COMPOSE_ENV.replace("CADDY_VERSION=2.10.2-alpine", "CADDY_VERSION=2.10.2")),
     ("compose leading zero", COMPOSE_ENV.replace("BUGWARDEN_VERSION=0.9.0", "BUGWARDEN_VERSION=0.09.0")),
+    ("compose width-equal", COMPOSE_ENV.replace("BUGWARDEN_VERSION=0.9.0", "BUGWARDEN_VERSION=0.9")),
     ("compose typo name", COMPOSE_ENV + "FRESHCRAB_VERZION=v9.9.9\n"),
     ("compose plural name", COMPOSE_ENV + "FRESHCRAB_VERSIONS=v9.9.9\n"),
     ("compose lowercase name", COMPOSE_ENV + "freshcrab_version=v9.9.9\n"),
@@ -323,6 +324,7 @@ for label, compose in (
     )
 for label, dockerfile, quadlet in (
     ("arg leading zero", DOCKERFILE.replace("ARG GEECTL_VERSION=0.4.1", "ARG GEECTL_VERSION=0.04.1"), QUADLET),
+    ("arg width-equal", DOCKERFILE.replace("ARG GEECTL_VERSION=0.4.1", "ARG GEECTL_VERSION=0.4.2.0"), QUADLET),
     ("arg typo name", DOCKERFILE + "ARG GEECTL_VERZION=9.9.9\n", QUADLET),
     ("arg plural name", DOCKERFILE + "ARG GEECTL_VERSIONS=9.9.9\n", QUADLET),
     ("arg lowercase name", DOCKERFILE + "ARG geectl_version=9.9.9\n", QUADLET),

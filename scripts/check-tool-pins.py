@@ -341,6 +341,15 @@ def main(argv=None):
             )
             continue
         action = pin_action(pinned, current)
+        if action == "ok" and pinned != current:
+            # Width-equal (0.4.2.0 vs 0.4.2) orders equal but
+            # names a different release than the registry latest.
+            failures.append(
+                f"{label}: ARG {arg}={pinned} orders equal to"
+                f" registry latest {current} but is not spelled"
+                " as it; spell the pin exactly as the registry does"
+            )
+            continue
         if action == "ok":
             print(f"ok: {label} pinned {pinned}, registry latest {current}")
         elif action == "ahead":
@@ -442,6 +451,13 @@ def main(argv=None):
             )
             continue
         action = pin_action(bare(pinned), current)
+        if action == "ok" and bare(pinned) != current:
+            failures.append(
+                f"{label}: {var}={pinned} orders equal to registry"
+                f" latest {current} but is not spelled as it;"
+                f" spell the pin {spelled(current)}"
+            )
+            continue
         if action == "ok":
             print(f"ok: {label} pinned {pinned}, registry latest {current}")
         elif action == "ahead":
