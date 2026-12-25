@@ -30,7 +30,7 @@
 //! residual.
 
 use crate::validate::{generated_entry, has_suffix_ignore_case};
-use geectl::error::GeectlError;
+use opensuse_source_validator::error::Error as ValidatorError;
 use geectl::local_build::{ServiceUrlOutcome, UrlDownloader};
 use geectl::validators::{CommittedFiles, EffectivePackage};
 use std::collections::{BTreeMap, BTreeSet};
@@ -439,7 +439,7 @@ fn is_md5_digest(value: &str) -> bool {
 }
 
 impl CommittedFiles for ListingCommitted<'_> {
-    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+    fn md5(&self, name: &str) -> Result<Option<String>, ValidatorError> {
         if let Some(hash) = self.listing.get(name).filter(|hash| is_md5_digest(hash)) {
             return Ok(Some(hash.to_ascii_lowercase()));
         }
@@ -491,7 +491,7 @@ impl UrlDownloader for SystemUrlDownloader {
         &self,
         _workdir: &std::path::Path,
         urls: &[String],
-    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+    ) -> Result<Vec<ServiceUrlOutcome>, ValidatorError> {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(SOURCE_URL_TOTAL_SECS);
         let mut total_bytes = 0u64;
@@ -828,7 +828,7 @@ impl UrlDownloader for TooLargeUrlDownloader {
         &self,
         _workdir: &std::path::Path,
         urls: &[String],
-    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+    ) -> Result<Vec<ServiceUrlOutcome>, ValidatorError> {
         Ok(urls.iter().map(|_| ServiceUrlOutcome::TooLarge).collect())
     }
 }
