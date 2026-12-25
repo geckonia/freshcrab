@@ -6,12 +6,16 @@ Type=oneshot
 # Rebuild the image from the operator's checkout once, smoke the
 # candidate, then restart both units on it. --pull=always refreshes
 # the rolling Tumbleweed builder when the registry has moved; the
-# digest-pinned runtime stays exact. A failed smoke leaves the
-# running image tagged latest and the units untouched.
+# digest-pinned runtime stays exact. The smokes cover both
+# binaries and offline SSH signing with a disposable key (geectl
+# Signature auth shells out to ssh-keygen in this image). A failed
+# smoke leaves the running image tagged latest and the units
+# untouched.
 # %h/src/freshcrab is the checkout the operator keeps; the
 # Containerfile lives with these units (see README.md).
 ExecStart=/usr/bin/podman build --pull=always -t localhost/freshcrab:candidate --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab
 ExecStart=/usr/bin/podman run --rm localhost/freshcrab:candidate --version
 ExecStart=/usr/bin/podman run --rm --entrypoint /usr/local/bin/freshcrab-ui localhost/freshcrab:candidate --version
+ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c "set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig"
 ExecStart=/usr/bin/podman tag localhost/freshcrab:candidate localhost/freshcrab:latest
 ExecStart=/usr/bin/systemctl --user try-restart freshcrab.service freshcrab-ui.service

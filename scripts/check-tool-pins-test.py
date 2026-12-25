@@ -29,6 +29,19 @@ def check(name, condition, detail=""):
         print(f"FAIL: {name} {detail}")
 
 
+def asserting_docker_hub_tag_latest(image, suffix):
+    assert (image, suffix) == ("library/caddy", "-alpine"), (image, suffix)
+    return LATEST["caddy"]
+
+
+def asserting_base_digest_latest(image, tag):
+    assert (image, tag) == (
+        "registry.opensuse.org/opensuse/bci/bci-minimal",
+        "latest",
+    ), (image, tag)
+    return LATEST["digest"]
+
+
 # Version ordering: behind bumps, ahead skips, equal ok, and any
 # shape that is not dotted-numeric fails closed as unknown.
 check("behind", pins.pin_action("0.4.1", "0.4.2") == "bump")
@@ -85,8 +98,25 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET, compose=COMPOSE_ENV)
         pins.crates_latest = lambda crate: latest[crate]
         pins.pypi_latest = lambda package: latest[package]
         pins.npm_latest = lambda package: latest[package]
-        pins.base_digest_latest = lambda image, tag: latest["digest"]
-        pins.docker_hub_tag_latest = lambda image, suffix: latest["caddy"]
+        def base_digest_latest(image, tag):
+            # The quadlet runtime lookup must name exactly this
+            # repository and tag: a lookup against any other
+            # repository must not pass as a fresh pin.
+            assert (image, tag) == (
+                "registry.opensuse.org/opensuse/bci/bci-minimal",
+                "latest",
+            ), (image, tag)
+            return latest["digest"]
+
+        pins.base_digest_latest = base_digest_latest
+        def docker_hub_tag_latest(image, suffix):
+            assert (image, suffix) == ("library/caddy", "-alpine"), (
+                image,
+                suffix,
+            )
+            return latest["caddy"]
+
+        pins.docker_hub_tag_latest = docker_hub_tag_latest
         try:
             rc = pins.main(["--fix"])
         finally:
@@ -119,7 +149,13 @@ check("geectl bumped", "ARG GEECTL_VERSION=0.4.2" in docker)
 check("rpmcrab ahead untouched", "ARG RPMCRAB_VERSION=0.4.7" in docker)
 check("ocr bumped", "ARG OPEN_CODE_REVIEW_VERSION=1.15.0" in docker)
 check("bare ARG untouched", "\nARG GEECTL_VERSION\n" in docker)
-check("digest bumped", "sha256:" + "b" * 64 in quad)
+check(
+    "digest bumped",
+    "FROM registry.opensuse.org/opensuse/bci/bci-minimal:latest@sha256:"
+    + "b" * 64
+    + "\n"
+    in quad,
+)
 check("quadlet rolling builder untouched", "opensuse/tumbleweed:latest AS build" in quad)
 check("rolling base untouched", "opensuse/tumbleweed:latest" in docker)
 check("compose freshcrab bumped", "FRESHCRAB_VERSION=v0.2.1" in compose)
@@ -170,8 +206,8 @@ with tempfile.TemporaryDirectory() as tmp:
     pins.crates_latest = boom
     pins.pypi_latest = lambda package: LATEST[package]
     pins.npm_latest = lambda package: LATEST[package]
-    pins.base_digest_latest = lambda image, tag: LATEST["digest"]
-    pins.docker_hub_tag_latest = lambda image, suffix: LATEST["caddy"]
+    pins.base_digest_latest = asserting_base_digest_latest
+    pins.docker_hub_tag_latest = asserting_docker_hub_tag_latest
     try:
         rc = pins.main(["--fix"])
     finally:
@@ -209,8 +245,8 @@ with tempfile.TemporaryDirectory() as tmp:
     pins.crates_latest = lambda crate: LATEST[crate]
     pins.pypi_latest = lambda package: LATEST[package]
     pins.npm_latest = lambda package: LATEST[package]
-    pins.base_digest_latest = lambda image, tag: LATEST["digest"]
-    pins.docker_hub_tag_latest = lambda image, suffix: LATEST["caddy"]
+    pins.base_digest_latest = asserting_base_digest_latest
+    pins.docker_hub_tag_latest = asserting_docker_hub_tag_latest
     try:
         rc = pins.main([])
     finally:

@@ -6,7 +6,15 @@
 # webpki-roots), never read from a system store, so the runtime
 # image ships no CA certificates. The daemon builds nothing
 # locally — packages build in OBS — so no build root, no compiler,
-# and no sandbox tooling ships here.
+# and no sandbox tooling ships here. The one external tool the
+# daemon shells out to is `ssh-keygen`: geectl's Signature auth
+# signs with it, and the Quadlet deployment is SSH-only, so the
+# runtime copies it (and libcrypto, the one library in its
+# closure BCI minimal lacks — libselinux, libpcre2,
+# libjitterentropy, libz and glibc already ship there) from the
+# build stage. The CI workflow and the update service smoke
+# offline signing with a disposable key in the final image, so
+# a closure change fails the smoke instead of OBS login.
 #
 # The Quadlet units build this file locally. The build stage
 # uses the rolling openSUSE Tumbleweed base, like the root
@@ -18,7 +26,7 @@
 # freshness failing on a stale one (scripts/check-tool-pins.py).
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
 RUN zypper --non-interactive refresh && \
-    zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust \
+    zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust openssh-clients \
     && zypper clean --all
 WORKDIR /src
 COPY . .
@@ -34,6 +42,8 @@ FROM registry.opensuse.org/opensuse/bci/bci-minimal:latest@sha256:33a7533a53e3b0
 WORKDIR /var/lib/freshcrab
 COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab
 COPY --from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
+COPY --from=build /usr/bin/ssh-keygen /usr/bin/ssh-keygen
+COPY --from=build /usr/lib64/libcrypto.so.3 /usr/lib64/libcrypto.so.3
 ENTRYPOINT ["/usr/local/bin/freshcrab"]
 # Default args: the daemon, with the queue store named in the
 # state volume and the review ruleset in the config volume. The

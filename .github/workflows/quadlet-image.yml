@@ -1,27 +1,38 @@
-# Build the quadlet image and smoke both binaries in the final
-# image. A runtime digest bump (tool-pin-bump) or Containerfile
-# change must prove the shipped image starts, not just that the
-# pin spelling is fresh.
+# Build the quadlet image and smoke both binaries and offline
+# SSH signing in the final image. A runtime digest bump
+# (tool-pin-bump) or Containerfile change must prove the shipped
+# image starts and can sign (geectl Signature auth shells out
+# to ssh-keygen), not just that the pin spelling is fresh.
+# worker/** is an input: the daemon embeds worker/brief.md and
+# the spawn/delegate templates with include_str!.
 name: Build quadlet image
 
 on:
   pull_request:
     paths:
       - contrib/quadlet/**
+      - .dockerignore
+      - .containerignore
+      - contrib/quadlet/Containerfile.dockerignore
       - Cargo.toml
       - Cargo.lock
       - crates/**
       - src/**
+      - worker/**
       - .github/workflows/quadlet-image.yml
   push:
     branches:
       - main
     paths:
       - contrib/quadlet/**
+      - .dockerignore
+      - .containerignore
+      - contrib/quadlet/Containerfile.dockerignore
       - Cargo.toml
       - Cargo.lock
       - crates/**
       - src/**
+      - worker/**
       - .github/workflows/quadlet-image.yml
 
 permissions:
@@ -39,9 +50,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Buildx with a dedicated layer-cache scope, loaded into
+      # the local daemon for the smoke steps. pull stays on:
+      # the Tumbleweed builder floats on latest and must
+      # refresh like the update service's --pull=always, which
+      # the shared docker-build action cannot express (no pull
+      # input), so this job pins build-push-action directly at
+      # the same versions the shared action pins. Pull requests
+      # restore the cache without writing a generation main
+      # cannot read; only main pushes export it.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build quadlet image
-        run: docker build --pull -t freshcrab-quadlet:ci -f contrib/quadlet/Containerfile .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: contrib/quadlet/Containerfile
+          tags: freshcrab-quadlet:ci
+          pull: true
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=freshcrab-quadlet
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=freshcrab-quadlet,ignore-error=true' || '' }}
       - name: Smoke final image
         run: |
           docker run --rm freshcrab-quadlet:ci --version
           docker run --rm --entrypoint /usr/local/bin/freshcrab-ui freshcrab-quadlet:ci --version
+          docker run --rm --entrypoint /bin/sh freshcrab-quadlet:ci -c "set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig"
