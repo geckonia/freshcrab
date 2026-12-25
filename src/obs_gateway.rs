@@ -384,6 +384,15 @@ enum FilingErrorOutcome {
     /// finding: the id is unknown, but the escalation
     /// signal must not be lost to a retry/adoption.
     FiledUnwaivedUnknown,
+    /// The forced filing landed beside a foreign duplicate
+    /// (geectl's `FiledForeignDuplicate`) carrying an
+    /// unwaived finding: the exact id still reconciles
+    /// through the foreign-duplicate arm, and this reason
+    /// (the unwaived findings and the revoke instruction)
+    /// rides that reconciliation — durably on the retained
+    /// intent when the id cannot yet be recovered — instead
+    /// of dropping at the duplicate branch.
+    FiledUnwaivedForeignDuplicate(Box<str>),
 }
 
 impl FilingError {
@@ -426,6 +435,17 @@ impl FilingError {
         }
     }
 
+    /// A forced filing that landed beside a foreign
+    /// duplicate with an unwaived finding demoted: the
+    /// exact id reconciles as a filed-foreign duplicate,
+    /// carrying `reason` through that reconciliation.
+    pub fn filed_unwaived_foreign_duplicate(error: GeectlError, reason: Box<str>) -> Self {
+        Self {
+            error,
+            outcome: FilingErrorOutcome::FiledUnwaivedForeignDuplicate(reason),
+        }
+    }
+
     pub fn filed_unwaived_unknown_landing(&self) -> bool {
         matches!(self.outcome, FilingErrorOutcome::FiledUnwaivedUnknown)
     }
@@ -433,6 +453,15 @@ impl FilingError {
     pub fn validator_refusal_rule(&self) -> Option<&str> {
         match &self.outcome {
             FilingErrorOutcome::ValidatorRefusal(rule) => Some(rule),
+            _ => None,
+        }
+    }
+
+    /// The unwaived reason a filed-foreign-duplicate
+    /// landing carries through reconciliation, if any.
+    pub fn unwaived_foreign_duplicate_reason(&self) -> Option<&str> {
+        match &self.outcome {
+            FilingErrorOutcome::FiledUnwaivedForeignDuplicate(reason) => Some(reason),
             _ => None,
         }
     }
@@ -1418,6 +1447,86 @@ fn ambiguous_filing_error(error: &GeectlError) -> bool {
     )
 }
 
+/// Whether `error` is an actual validator refusal: geectl
+/// refuses validator errors as `InvalidInput` /
+/// `ValidationFailed` before the create POST, so only those
+/// kinds prove nothing landed. Any other error carrying
+/// findings — a warning beside a timed-out create, an auth
+/// or read failure beside the authorized downgrade — is not
+/// a refusal, and assigning it a refusal rule would clear
+/// the durable intent over a possible landing.
+fn is_validator_refusal(error: &GeectlError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidInput | ErrorKind::ValidationFailed
+    )
+}
+
+/// The refusal rule a failed filing carries: the first
+/// error finding's rule, but only for an actual validator
+/// refusal (see `is_validator_refusal`).
+fn filing_refusal_rule_for(
+    error: &GeectlError,
+    findings: &[geectl::validators::Finding],
+) -> Option<Box<str>> {
+    if is_validator_refusal(error) {
+        filing_refusal_rule(findings)
+    } else {
+        None
+    }
+}
+
+/// Map a forced attempt's error carrying unwaived findings
+/// to the filing error the submitter acts on. Dry-run cannot
+/// land, so it refuses naming the findings. A
+/// filed-foreign-duplicate landed beside a foreign request:
+/// the unwaived reason and revoke instruction ride the
+/// foreign-duplicate reconciliation. An ambiguous failure
+/// may have landed demoted: escalate, id unknown. Anything
+/// else is a proven refusal or a failure that never landed,
+/// keeping its shape (and a refusal rule only for an actual
+/// validator refusal).
+fn forced_unwaived_error(
+    error: GeectlError,
+    unwaived: &[&geectl::validators::Finding],
+    forced_findings: &[geectl::validators::Finding],
+    live: bool,
+) -> FilingError {
+    if !live {
+        return FilingError::refusal(
+            GeectlError::new(
+                error.kind(),
+                format!(
+                    "{error}; downgrade waiver dry-run refused: {}",
+                    unwaived_reason(unwaived)
+                ),
+            ),
+            Some(primary_unwaived(unwaived).rule.into()),
+        );
+    }
+    if error.kind() == ErrorKind::FiledForeignDuplicate {
+        let reason = format!(
+            "downgrade waiver forced filing landed with {}; revoke it",
+            unwaived_reason(unwaived)
+        );
+        return FilingError::filed_unwaived_foreign_duplicate(
+            GeectlError::new(error.kind(), format!("{error}; {reason}")),
+            reason.into_boxed_str(),
+        );
+    }
+    if ambiguous_filing_error(&error) {
+        return FilingError::filed_unwaived_unknown(GeectlError::new(
+            error.kind(),
+            format!(
+                "{error}; downgrade waiver forced filing may have landed with {}; check and revoke it",
+                unwaived_reason(unwaived)
+            ),
+        ));
+    }
+    let rule = filing_refusal_rule_for(&error, forced_findings);
+    FilingError::refusal(error, rule)
+}
+
 impl<'a> GeectlObsGateway<'a> {
     pub fn new(obs: &'a SshObsClient<'a>) -> Self {
         GeectlObsGateway {
@@ -1618,8 +1727,9 @@ impl<'a> GeectlObsGateway<'a> {
             if !waivable {
                 surface_filing_warnings(&findings, payload, &result);
                 dry_run.merge_plan(&plan);
-                return result
-                    .map_err(|error| FilingError::refusal(error, filing_refusal_rule(&findings)));
+                return result.map_err(|error| {
+                    FilingError::refusal(error.clone(), filing_refusal_rule_for(&error, &findings))
+                });
             }
             let specs = waiver.as_deref().unwrap_or_default();
             // Bracket the retry: a waiver recomputed after
@@ -1637,7 +1747,7 @@ impl<'a> GeectlObsGateway<'a> {
                                 "{error}; downgrade waiver bracket: waiver no longer authorizes the same specs (source or target moved after the refusal)"
                             ),
                         ),
-                        filing_refusal_rule(&findings),
+                        filing_refusal_rule_for(&error, &findings),
                     )
                 });
             }
@@ -1650,7 +1760,10 @@ impl<'a> GeectlObsGateway<'a> {
                 surface_filing_warnings(&bracket_findings, payload, &bracket_result);
                 dry_run.merge_plan(&bracket_plan);
                 return bracket_result.map_err(|error| {
-                    FilingError::refusal(error, filing_refusal_rule(&bracket_findings))
+                    FilingError::refusal(
+                        error.clone(),
+                        filing_refusal_rule_for(&error, &bracket_findings),
+                    )
                 });
             }
             let bracket_unwaived = unwaived_forced_findings(&findings, &bracket_findings, specs);
@@ -1663,7 +1776,18 @@ impl<'a> GeectlObsGateway<'a> {
                 && refusal_is_only_authorized_downgrade(&bracket_findings, specs)
                 && bracket_unwaived.is_empty();
             if !bracket_clean {
-                let rule = if bracket_unwaived.is_empty() {
+                // A refusal rule only for an actual validator
+                // refusal: a new warning beside a bracket
+                // attempt that passed validation and timed out
+                // on the create POST may have landed, so the
+                // intent must stay unresolved for exact
+                // reconciliation instead of clearing as a
+                // proven refusal.
+                let bracket_refused =
+                    matches!(&bracket_result, Err(error) if is_validator_refusal(error));
+                let rule = if !bracket_refused {
+                    None
+                } else if bracket_unwaived.is_empty() {
                     filing_refusal_rule(&bracket_findings)
                 } else {
                     Some(primary_unwaived(&bracket_unwaived).rule.into())
@@ -1678,9 +1802,14 @@ impl<'a> GeectlObsGateway<'a> {
                                 format!(
                                     "{error}; downgrade waiver bracket refused: bracket attempt did not refuse on the authorized downgrade alone"
                                 )
-                            } else {
+                            } else if is_validator_refusal(&error) {
                                 format!(
                                     "{error}; downgrade waiver bracket refused: {}",
+                                    unwaived_reason(&bracket_unwaived)
+                                )
+                            } else {
+                                format!(
+                                    "{error}; downgrade waiver bracket attempt failed with {}; the filing may have landed and must reconcile before any retry",
                                     unwaived_reason(&bracket_unwaived)
                                 )
                             },
@@ -1729,30 +1858,11 @@ impl<'a> GeectlObsGateway<'a> {
             // never a retry whose adoption loses the signal.
             // A proven pre-create refusal keeps its shape.
             result.map_err(|error| {
-                if !unwaived.is_empty() && !dry_run.live() {
-                    // Dry-run cannot land: refuse naming the
-                    // findings, never a may-have-filed
-                    // escalation for a filing never made.
-                    FilingError::refusal(
-                        GeectlError::new(
-                            error.kind(),
-                            format!(
-                                "{error}; downgrade waiver dry-run refused: {}",
-                                unwaived_reason(&unwaived)
-                            ),
-                        ),
-                        Some(primary_unwaived(&unwaived).rule.into()),
-                    )
-                } else if !unwaived.is_empty() && ambiguous_filing_error(&error) {
-                    FilingError::filed_unwaived_unknown(GeectlError::new(
-                        error.kind(),
-                        format!(
-                            "{error}; downgrade waiver forced filing may have landed with {}; check and revoke it",
-                            unwaived_reason(&unwaived)
-                        ),
-                    ))
+                if unwaived.is_empty() {
+                    let rule = filing_refusal_rule_for(&error, &forced_findings);
+                    FilingError::refusal(error, rule)
                 } else {
-                    FilingError::refusal(error, filing_refusal_rule(&forced_findings))
+                    forced_unwaived_error(error, &unwaived, &forced_findings, dry_run.live())
                 }
             })
         })
@@ -6461,6 +6571,292 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Live waiver outcomes past the bracket: a bracket
+    /// attempt that passes validation with a new warning and
+    /// then fails ambiguously on the create POST carries no
+    /// refusal rule (the intent must reconcile, never clear
+    /// as a proven refusal), and a forced attempt carrying a
+    /// new unwaived finding escalates with the filed id when
+    /// the create returns one and as an unknown landing when
+    /// it fails ambiguously — one create POST either way,
+    /// never a repeat.
+    #[test]
+    fn downgrade_waiver_live_bracket_and_forced_outcomes() {
+        const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Downgrade to 1.0 (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+        const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+        fn directory_xml(project: &str, package: &str) -> String {
+            format!(
+                "<directory name=\"{project}/{package}\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"{package}.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"{package}.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>"
+            )
+        }
+        let filed_spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nRelease: 0\n";
+        let target_spec = "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nRelease: 0\n";
+        let http_for = |source_spec: &str, target_spec: &str| {
+            FakeHttpClient::new()
+                .with(
+                    &forward_guard_search_url(),
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=action%5Bsource%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20source%2F%40package%3D%27foo%27%20and%20target%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20target%2F%40package%3D%27foo%27%5D%20and%20%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27%20and%20action%5Bsource%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20source%2F%40package%3D%27foo%27%20and%20target%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20target%2F%40package%3D%27foo%27%5D",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                    &directory_xml("home:scarabeus_iv", "foo"),
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                    source_spec,
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
+                    CHANGES_NEW,
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:languages:python/foo",
+                    &directory_xml("devel:languages:python", "foo"),
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                    target_spec,
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                    CHANGES_BASE,
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27maintenance_incident%27%20and%20action%5Bsource%2F%40package%3D%27foo.openSUSE_Leap_15.6_Update%27%20and%20target%2F%40project%3D%27openSUSE%3AMaintenance%27%5D",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27change_devel%27%20and%20action%5Btarget%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20target%2F%40package%3D%27foo%27%5D",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27delete%27%20and%20action%5Btarget%2F%40project%3D%27home%3Ascarabeus_iv%27%5D",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20devel%2F%40package%3D%27foo%27",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                    "foo devel:languages:python\n",
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                    "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/x86_64/_builddepinfo?view=revpkgnames&package=foo",
+                    "<builddepinfo/>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/aarch64/_builddepinfo?view=revpkgnames&package=foo",
+                    "<builddepinfo/>",
+                )
+        };
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "devel:languages:python".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        let payload = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Downgrade foo to 1.0",
+            "- Downgrade to 1.0.",
+            &[],
+        )
+        .unwrap();
+        let clean_source = format!("{filed_spec}%changelog\n");
+        let clean_target = format!("{target_spec}%changelog\n");
+        // Bracket passes validation with a new warning, then
+        // the create POST fails ambiguously: the target moves
+        // between the quiet waiver recompute and the bracket
+        // validator read (downgrade gone, a copyright holder
+        // the source drops), so the bracket attempt files
+        // unforced and the create answer is a server error.
+        let moved_target = "# Copyright (c) 2016 Ioda-Net\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nRelease: 0\n%changelog\n";
+        let http = http_for(&clean_source, &clean_target)
+            .with_sequence(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                &[
+                    clean_target.as_str(),
+                    clean_target.as_str(),
+                    clean_target.as_str(),
+                    moved_target,
+                ],
+            )
+            .with_post_status(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                500,
+                "boom",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway =
+            GeectlObsGateway::new(&obs).with_downgrade_overrides(std::slice::from_ref(&entry));
+        let refused = gateway
+            .file_submit(&payload, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(
+            refused.validator_refusal_rule(),
+            None,
+            "a new warning beside an ambiguous create is no refusal: {refused:?}"
+        );
+        assert!(
+            refused
+                .error
+                .to_string()
+                .contains("copyright-holder-removed"),
+            "{refused:?}"
+        );
+        assert!(
+            refused.error.to_string().contains("must reconcile"),
+            "{refused:?}"
+        );
+        assert_eq!(http.posted().len(), 1, "one create POST, never a repeat");
+        // Forced attempt with a new unwaived finding: the
+        // source moves between the bracket and forced reads
+        // (an unresolved Source: the force demotes). A
+        // returned id records with the revoke escalation; an
+        // ambiguous create escalates as an unknown landing.
+        let moved_source = format!("{filed_spec}Source0: foo-1.0.tar.gz\n%changelog\n");
+        for (status, body) in [
+            (
+                200,
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            ),
+            (500, "boom"),
+        ] {
+            let http = http_for(&clean_source, &clean_target)
+                .with_sequence(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                    &[
+                        clean_source.as_str(),
+                        clean_source.as_str(),
+                        clean_source.as_str(),
+                        clean_source.as_str(),
+                        moved_source.as_str(),
+                    ],
+                )
+                .with_post_status(
+                    "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                    status,
+                    body,
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway =
+                GeectlObsGateway::new(&obs).with_downgrade_overrides(std::slice::from_ref(&entry));
+            let refused = gateway
+                .file_submit(&payload, &DryRun::new(false))
+                .unwrap_err();
+            assert!(
+                refused
+                    .error
+                    .to_string()
+                    .contains("source-entry-unresolved"),
+                "status {status}: {refused:?}"
+            );
+            assert!(
+                refused.error.to_string().contains("revoke"),
+                "status {status}: {refused:?}"
+            );
+            assert_eq!(refused.validator_refusal_rule(), None, "status {status}");
+            if status == 200 {
+                assert_eq!(refused.filed_id(), Some("1400001"), "{refused:?}");
+                assert!(!refused.filed_unwaived_unknown_landing());
+            } else {
+                assert_eq!(refused.filed_id(), None, "{refused:?}");
+                assert!(refused.filed_unwaived_unknown_landing(), "{refused:?}");
+            }
+            assert_eq!(http.posted().len(), 1, "status {status}: one create POST");
+        }
+    }
+
+    /// The forced-error mapping preserves the unwaived reason
+    /// through a filed-foreign-duplicate landing, and only an
+    /// actual validator refusal carries a refusal rule.
+    #[test]
+    fn forced_unwaived_error_preserves_reason_by_kind() {
+        use geectl::validators::Finding;
+        let unwaived = Finding::warning(
+            "source-entry-unresolved",
+            "Source0 resolves to no committed file".to_string(),
+        );
+        let forced = vec![unwaived.clone()];
+        let unwaived_refs: Vec<&Finding> = forced.iter().collect();
+        let foreign = forced_unwaived_error(
+            GeectlError::new(
+                ErrorKind::FiledForeignDuplicate,
+                "filed submit request 1005: duplicates foreign open submit request 1003",
+            ),
+            &unwaived_refs,
+            &forced,
+            true,
+        );
+        assert_eq!(foreign.error.kind(), ErrorKind::FiledForeignDuplicate);
+        let reason = foreign
+            .unwaived_foreign_duplicate_reason()
+            .expect("unwaived reason rides the foreign duplicate");
+        assert!(reason.contains("source-entry-unresolved"), "{reason}");
+        assert!(reason.contains("revoke"), "{reason}");
+        assert!(foreign.error.to_string().contains("revoke"), "{foreign:?}");
+        assert_eq!(foreign.validator_refusal_rule(), None);
+        // A timed-out forced create is an unknown landing,
+        // never a refusal.
+        let timed_out = forced_unwaived_error(
+            GeectlError::new(ErrorKind::Timeout, "create timed out"),
+            &unwaived_refs,
+            &forced,
+            true,
+        );
+        assert!(timed_out.filed_unwaived_unknown_landing());
+        assert_eq!(timed_out.validator_refusal_rule(), None);
+        // An actual validator refusal keeps its rule, keyed
+        // on the error finding.
+        let error_finding = Finding::error(
+            "source-entry-unresolved",
+            "Source0 resolves to no committed file".to_string(),
+        );
+        let forced = vec![error_finding];
+        let unwaived_refs: Vec<&Finding> = forced.iter().collect();
+        let refused = forced_unwaived_error(
+            GeectlError::new(ErrorKind::InvalidInput, "validator refused"),
+            &unwaived_refs,
+            &forced,
+            true,
+        );
+        assert_eq!(
+            refused.validator_refusal_rule(),
+            Some("source-entry-unresolved")
+        );
+        // A non-refusal error carrying findings carries no
+        // rule at all.
+        assert_eq!(
+            filing_refusal_rule_for(
+                &GeectlError::new(ErrorKind::Timeout, "create timed out"),
+                &forced
+            ),
+            None
+        );
     }
 
     /// The waiver matcher names only the authorized

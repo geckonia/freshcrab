@@ -2498,6 +2498,7 @@ fn recorded_exact_id(ids: &[String]) -> String {
 /// without it would lose the cap count and filed evidence.
 /// Multiple exact open requests record one exact id
 /// ([`recorded_exact_id`]) and escalate naming them all.
+#[allow(clippy::too_many_arguments)]
 fn filed_foreign_outcome(
     queue: &mut Queue,
     entry: &QueueEntry,
@@ -2505,12 +2506,22 @@ fn filed_foreign_outcome(
     package: &str,
     what: &str,
     err: &GeectlError,
+    unwaived_reason: Option<&str>,
     dry_run: &DryRun,
 ) -> FileOutcome {
+    // An unwaived finding demoted by the downgrade waiver
+    // rides this reconciliation: its reason and revoke
+    // instruction append to every outcome below and record
+    // on the retained intent when the exact id cannot yet
+    // be recovered, so the later adoption escalates with it.
+    let unwaived_suffix = match unwaived_reason {
+        Some(reason) => format!("; {reason}"),
+        None => String::new(),
+    };
     match exact {
         Ok(ExactOpenSr::Adopted(id)) => FileOutcome::FiledForeign {
             reason: format!(
-                "{what} filed for {package} as {id} but a foreign duplicate stands next to it: {err}"
+                "{what} filed for {package} as {id} but a foreign duplicate stands next to it: {err}{unwaived_suffix}"
             ),
             filed_id: Some(id),
         },
@@ -2522,7 +2533,7 @@ fn filed_foreign_outcome(
                 // says recording, never filed-as — the filing
                 // error in the same reason may name another id.
                 reason: format!(
-                    "{what} filed for {package} but a foreign duplicate stands next to it; multiple exact open requests ({}); recording {recorded} as filed (which exact request this filing landed is undecidable): {err}",
+                    "{what} filed for {package} but a foreign duplicate stands next to it; multiple exact open requests ({}); recording {recorded} as filed (which exact request this filing landed is undecidable): {err}{unwaived_suffix}",
                     ids.join(", ")
                 ),
                 filed_id: Some(recorded),
@@ -2531,10 +2542,15 @@ fn filed_foreign_outcome(
         Ok(ExactOpenSr::None) => {
             // The duplicate condition rides the retained intent
             // until adoption records the id and escalates.
-            queue.note_foreign_duplicate_intent_for(&entry.package, &entry.instance, dry_run);
+            queue.note_foreign_duplicate_intent_with_reason_for(
+                &entry.package,
+                &entry.instance,
+                unwaived_reason,
+                dry_run,
+            );
             FileOutcome::Retryable {
                 reason: format!(
-                    "{what} filed for {package} but a foreign duplicate stands next to it and no exact open request could be reconciled yet: {err}"
+                    "{what} filed for {package} but a foreign duplicate stands next to it and no exact open request could be reconciled yet: {err}{unwaived_suffix}"
                 ),
                 validator_refusal_rule: None,
                 reached_post: true,
@@ -2542,7 +2558,12 @@ fn filed_foreign_outcome(
             }
         }
         Err(lookup_err) => {
-            queue.note_foreign_duplicate_intent_for(&entry.package, &entry.instance, dry_run);
+            queue.note_foreign_duplicate_intent_with_reason_for(
+                &entry.package,
+                &entry.instance,
+                unwaived_reason,
+                dry_run,
+            );
             if is_auth_error(&lookup_err) {
                 return FileOutcome::AuthFailed {
                     forge: "OBS",
@@ -2551,7 +2572,7 @@ fn filed_foreign_outcome(
             }
             FileOutcome::Retryable {
                 reason: format!(
-                    "cannot reconcile the filed {what} for {package}: {lookup_err} (filing error: {err})"
+                    "cannot reconcile the filed {what} for {package}: {lookup_err} (filing error: {err}){unwaived_suffix}"
                 ),
                 validator_refusal_rule: None,
                 reached_post: true,
@@ -2699,6 +2720,7 @@ fn file_submit(
                     &entry.package,
                     "submit request",
                     &err.error().error,
+                    err.error().unwaived_foreign_duplicate_reason(),
                     dry_run,
                 );
             }
@@ -3374,9 +3396,13 @@ fn map_filing_error(
         // The arms intercept this before the map to reconcile
         // the exact filed id; reaching the map means no exact
         // lookup exists for the arm (Gitea), so no id records.
+        let unwaived_suffix = match err.unwaived_foreign_duplicate_reason() {
+            Some(reason) => format!("; {reason}"),
+            None => String::new(),
+        };
         return FileOutcome::FiledForeign {
             reason: format!(
-                "{duplicate_what} filed for {package} but a foreign duplicate stands next to it: {}",
+                "{duplicate_what} filed for {package} but a foreign duplicate stands next to it: {}{unwaived_suffix}",
                 err.error
             ),
             filed_id: None,
@@ -5268,39 +5294,35 @@ fn evaluate_forward_for_record(
         match exact {
             Ok(ExactOpenSr::Adopted(id)) => {
                 let marked = intent_escalates_on_reconcile(&intent);
-                if decision.filing == ForwardFiling::File && !marked {
-                    // DUE re-files the changed tree: the landed
-                    // exact filing records its filed decision
-                    // (the cap count `file_forward`'s cap check
-                    // then reads) without the self-filed mark
-                    // or cooldown — the re-POST records its own,
-                    // and a cooldown here would strand its
-                    // retry behind the old filing's day.
-                    record_forward_filed_decision(queue, candidate, &id, dry_run)?;
+                // DUE re-files the changed tree: the landed
+                // exact filing records its filed decision
+                // (the cap count `file_forward`'s cap check
+                // then reads) without the self-filed mark
+                // or cooldown — the re-POST records its own,
+                // and a cooldown here would strand its
+                // retry behind the old filing's day.
+                let mark = if decision.filing == ForwardFiling::File && !marked {
+                    ForwardFiledMark::DecisionOnly
                 } else {
-                    record_reconciled_forward(queue, candidate, &id, dry_run)?;
-                }
+                    ForwardFiledMark::Reconciled
+                };
                 if marked {
                     // The intent carries the foreign-duplicate
-                    // condition: the exact id and cap count
-                    // recorded above, and the duplicate beside
-                    // it escalates instead of reconciling clean
-                    // or re-filing over it.
+                    // condition (and any unwaived reason recorded
+                    // on it): the exact id, cap count and the
+                    // duplicate escalation stage into one save,
+                    // so a crash cannot leave an ordinary filed
+                    // record with the escalation lost.
                     let reason = format!(
                         "forward for {} filed as {id} but a foreign duplicate stands next to it; unreconciled action intent: {intent}",
                         candidate.package
                     );
-                    let mut reviews = ReviewQueue::new(queue);
-                    reviews.escalate(
-                        &candidate.instance,
-                        &candidate.reference,
-                        &reason,
-                        None,
-                        &candidate.fingerprint,
-                    );
-                    save_reviews(&mut reviews, dry_run)?;
+                    let reason =
+                        stage_forward_filed(queue, candidate, &id, mark, Some(reason), dry_run)?
+                            .expect("escalation reason staged");
                     return Ok(ForwardOutcome::Escalated(reason));
                 }
+                stage_forward_filed(queue, candidate, &id, mark, None, dry_run)?;
                 reconciled_note = Some(format!(
                     "unreconciled action intent reconciled as exact forward {id}: {intent}"
                 ));
@@ -5313,26 +5335,22 @@ fn evaluate_forward_for_record(
                 // of consuming the intent with no filed record
                 // — the submit-residue rule.
                 let recorded = recorded_exact_id(&ids);
-                if decision.filing == ForwardFiling::File {
-                    record_forward_filed_decision(queue, candidate, &recorded, dry_run)?;
+                let mark = if decision.filing == ForwardFiling::File {
+                    ForwardFiledMark::DecisionOnly
                 } else {
-                    record_reconciled_forward(queue, candidate, &recorded, dry_run)?;
-                }
+                    ForwardFiledMark::Reconciled
+                };
                 let reason = format!(
                     "forward {} for {}: multiple exact forwards ({}); recording {recorded} as filed (which exact forward this filing landed is undecidable); unreconciled action intent: {intent}",
                     decision.verdict.as_str(),
                     candidate.package,
                     ids.join(", ")
                 );
-                let mut reviews = ReviewQueue::new(queue);
-                reviews.escalate(
-                    &candidate.instance,
-                    &candidate.reference,
-                    &reason,
-                    None,
-                    &candidate.fingerprint,
-                );
-                save_reviews(&mut reviews, dry_run)?;
+                // Id, decision and escalation in one save, as
+                // the marked-adopted arm above.
+                let reason =
+                    stage_forward_filed(queue, candidate, &recorded, mark, Some(reason), dry_run)?
+                        .expect("escalation reason staged");
                 return Ok(ForwardOutcome::Escalated(reason));
             }
             Ok(ExactOpenSr::None) => {
@@ -6700,69 +6718,115 @@ fn escalate_forward(
     Ok(ForwardOutcome::Escalated(reason))
 }
 
-/// Record the filed decision for a reconciled exact forward:
-/// the audit trail of what landed where, and a cap-count leg
-/// beside the review record's durable mark. A decision for the
-/// same (instance_key, id) already in the ledger is not recorded
-/// again: the DUE reconcile can re-read the same exact filing
-/// on a later cycle (the re-POST cap-stopped, the intent still
-/// standing), and re-recording would re-date the filing into
-/// that cycle's cap day. The save propagates: a lost save
-/// loses the cap count the reconcile just proved.
-fn record_forward_filed_decision(
-    queue: &mut Queue,
-    candidate: &ForwardCandidate,
-    id: &str,
-    dry_run: &DryRun,
-) -> Result<(), GeectlError> {
-    let recorded = queue.decisions().iter().any(|decision| {
-        decision.decision == "filed"
-            && decision.landed_id.as_deref() == Some(id)
-            && instance_key(&decision.instance) == instance_key(&candidate.instance)
-    });
-    if recorded {
-        return Ok(());
-    }
-    queue.record_decision(
-        DecisionRecord {
-            package: candidate.package.clone(),
-            decision: "filed".to_string(),
-            landed_id: Some(id.to_string()),
-            at: now_iso(),
-            instance: candidate.instance.clone(),
-        },
-        dry_run,
-    );
-    queue.save(dry_run).map_err(|err| {
-        store_error(&format!(
-            "cannot save the queue after reconciling the forward for {}: {err}",
-            candidate.package
-        ))
-    })
+/// How a landed forward records on the review record:
+/// the filed path (verdict spent), an exact reconcile
+/// (verdict observed, intent cleared with the id), or the
+/// filed decision alone (the DUE re-file records no mark
+/// or cooldown for the filing it is about to supersede).
+#[derive(Clone, Copy)]
+enum ForwardFiledMark {
+    Filed,
+    Reconciled,
+    DecisionOnly,
 }
 
-/// Record a reconciled exact forward on the review record
-/// (self-filed id, cap count, cooldown, intent cleared) and
-/// its filed decision: the one recording rule the ambiguous
-/// reconcile's verdicts share.
-fn record_reconciled_forward(
+/// Stage a landed forward's filed id, its filed decision
+/// and — when the landing escalates (an unwaived finding, a
+/// foreign duplicate, an ambiguous exact reconcile) — the
+/// escalation reason, then persist all of it in ONE save.
+/// `record_self_filed` clears the pending intent, so saving
+/// it before the escalation is staged would leave, on a
+/// crash or a failed second save, an apparently ordinary
+/// successful filing with the revoke/duplicate instruction
+/// lost. Staging first means the first durable save either
+/// carries the id and the escalation together or neither,
+/// and the intent still stands for reconciliation. Returns
+/// the escalation reason as recorded (a standing intent it
+/// consumes is named in it, like `escalate_forward`).
+fn stage_forward_filed(
     queue: &mut Queue,
     candidate: &ForwardCandidate,
     id: &str,
+    mark: ForwardFiledMark,
+    escalate_reason: Option<String>,
     dry_run: &DryRun,
-) -> Result<(), GeectlError> {
+) -> Result<Option<String>, GeectlError> {
+    let reason = escalate_reason.map(|reason| {
+        if reason.contains("unreconciled action intent:") {
+            reason
+        } else {
+            match ReviewQueue::new(queue).action_intent(&candidate.instance, &candidate.reference) {
+                Some(intent) => format!("{reason}; unreconciled action intent: {intent}"),
+                None => reason,
+            }
+        }
+    });
     {
         let mut reviews = ReviewQueue::new(queue);
-        reviews.record_self_filed_reconciled(
-            &candidate.instance,
-            &candidate.reference,
-            id,
-            now_unix(),
+        match mark {
+            ForwardFiledMark::Filed => {
+                reviews.record_self_filed(
+                    &candidate.instance,
+                    &candidate.reference,
+                    id,
+                    now_unix(),
+                    dry_run,
+                );
+            }
+            ForwardFiledMark::Reconciled => {
+                reviews.record_self_filed_reconciled(
+                    &candidate.instance,
+                    &candidate.reference,
+                    id,
+                    now_unix(),
+                    dry_run,
+                );
+            }
+            ForwardFiledMark::DecisionOnly => {}
+        }
+        if let Some(reason) = &reason {
+            reviews.escalate(
+                &candidate.instance,
+                &candidate.reference,
+                reason,
+                None,
+                &candidate.fingerprint,
+            );
+        }
+        // Write back without saving: the decision below and
+        // this record land in the one save that follows.
+        reviews.write_back();
+    }
+    // A fresh filing always records its decision: two
+    // forwards filed in one run are two cap/audit entries
+    // even when they land under one id. Only a reconcile
+    // re-reading an exact filing dedups against the ledger,
+    // so it cannot re-date that filing into a later cap day.
+    let recorded = !matches!(mark, ForwardFiledMark::Filed)
+        && queue.decisions().iter().any(|decision| {
+            decision.decision == "filed"
+                && decision.landed_id.as_deref() == Some(id)
+                && instance_key(&decision.instance) == instance_key(&candidate.instance)
+        });
+    if !recorded {
+        queue.record_decision(
+            DecisionRecord {
+                package: candidate.package.clone(),
+                decision: "filed".to_string(),
+                landed_id: Some(id.to_string()),
+                at: now_iso(),
+                instance: candidate.instance.clone(),
+            },
             dry_run,
         );
-        save_reviews(&mut reviews, dry_run)?;
     }
-    record_forward_filed_decision(queue, candidate, id, dry_run)
+    queue.save(dry_run).map_err(|err| {
+        store_error(&format!(
+            "cannot save the queue after forwarding {}: {err}",
+            candidate.package
+        ))
+    })?;
+    Ok(reason)
 }
 
 /// The forward that is exactly this filing in one of `states`,
@@ -7079,40 +7143,23 @@ fn file_forward(
     // guard, so a forward never files through it.
     match gateway.file_forward(&payload, dry_run) {
         Ok(Some(filed)) => {
-            let mut reviews = ReviewQueue::new(queue);
-            reviews.record_self_filed(
-                &candidate.instance,
-                &candidate.reference,
-                &filed.id,
-                now_unix(),
-                dry_run,
-            );
-            save_reviews(&mut reviews, dry_run)?;
             // A filed forward counts toward the daily SR cap like a
             // direct filing: the count reads the durable mark
-            // `record_self_filed` just wrote on the review record,
+            // `record_self_filed` writes on the review record,
             // so a flooded decision ledger cannot drain it out of
-            // the count. The `filed` decision below stays as the
-            // audit trail of what landed where. The save
-            // propagates: a lost save loses the filed decision,
+            // the count. The `filed` decision stays as the
+            // audit trail of what landed where. Both stage into
+            // one save: a lost save loses the filed decision,
             // the `srs_filed_today` count, and the cooldown, so
             // the same forward would refile next cycle.
-            queue.record_decision(
-                DecisionRecord {
-                    package: candidate.package.clone(),
-                    decision: "filed".to_string(),
-                    landed_id: Some(filed.id.clone()),
-                    at: now_iso(),
-                    instance: candidate.instance.clone(),
-                },
+            stage_forward_filed(
+                queue,
+                candidate,
+                &filed.id,
+                ForwardFiledMark::Filed,
+                None,
                 dry_run,
-            );
-            queue.save(dry_run).map_err(|err| {
-                store_error(&format!(
-                    "cannot save the queue after forwarding {}: {err}",
-                    candidate.package
-                ))
-            })?;
+            )?;
             eprintln!(
                 "submitter: forwarded {} to Factory as {}",
                 candidate.package, filed.id
@@ -7149,42 +7196,35 @@ fn file_forward(
                 // self-filed) and escalate for a human to
                 // revoke it, never a retry.
                 let filed_id = filed_id.to_string();
-                let mut reviews = ReviewQueue::new(queue);
-                reviews.record_self_filed(
-                    &candidate.instance,
-                    &candidate.reference,
-                    &filed_id,
-                    now_unix(),
-                    dry_run,
-                );
-                save_reviews(&mut reviews, dry_run)?;
-                queue.record_decision(
-                    DecisionRecord {
-                        package: candidate.package.clone(),
-                        decision: "filed".to_string(),
-                        landed_id: Some(filed_id.clone()),
-                        at: now_iso(),
-                        instance: candidate.instance.clone(),
-                    },
-                    dry_run,
-                );
-                queue.save(dry_run).map_err(|err| {
-                    store_error(&format!(
-                        "cannot save the queue after forwarding {}: {err}",
-                        candidate.package
-                    ))
-                })?;
-                return escalate_forward(
+                // The filed id and the revoke escalation stage
+                // together before the first durable save: a
+                // crash between them must not leave an
+                // apparently ordinary successful filing.
+                let reason = stage_forward_filed(
                     queue,
                     candidate,
-                    format!(
+                    &filed_id,
+                    ForwardFiledMark::Filed,
+                    Some(format!(
                         "forward for {} filed as {filed_id} with an unwaived finding demoted by the downgrade waiver; revoke it: {geectl_err}",
                         candidate.package
-                    ),
+                    )),
                     dry_run,
-                );
+                )?
+                .expect("escalation reason staged");
+                return Ok(ForwardOutcome::Escalated(reason));
             }
             if is_filed_foreign_duplicate(geectl_err) {
+                // An unwaived finding demoted by the waiver
+                // rides this reconciliation: its reason and
+                // revoke instruction append to every escalation
+                // below and record on the retained intent when
+                // the exact id cannot yet be recovered.
+                let unwaived_reason = err.unwaived_foreign_duplicate_reason();
+                let unwaived_suffix = match unwaived_reason {
+                    Some(reason) => format!("; {reason}"),
+                    None => String::new(),
+                };
                 // The forward filed, but a foreign open duplicate
                 // stands next to it: reconcile the exact filed id
                 // and record it (cap count, self-filed mark)
@@ -7226,7 +7266,7 @@ fn file_forward(
                         let (id, reason) = match exact {
                             ExactOpenSr::Adopted(id) => {
                                 let reason = format!(
-                                    "forward for {} filed as {id} but a foreign duplicate stands next to it: {geectl_err}",
+                                    "forward for {} filed as {id} but a foreign duplicate stands next to it: {geectl_err}{unwaived_suffix}",
                                     candidate.package
                                 );
                                 (id, reason)
@@ -7238,7 +7278,7 @@ fn file_forward(
                                 // forward this filing landed as
                                 // is undecidable.
                                 let reason = format!(
-                                    "forward for {} filed but a foreign duplicate stands next to it; multiple exact open forwards ({}); recording {recorded} as filed (which exact forward this filing landed is undecidable): {geectl_err}",
+                                    "forward for {} filed but a foreign duplicate stands next to it; multiple exact open forwards ({}); recording {recorded} as filed (which exact forward this filing landed is undecidable): {geectl_err}{unwaived_suffix}",
                                     candidate.package,
                                     ids.join(", ")
                                 );
@@ -7246,53 +7286,39 @@ fn file_forward(
                             }
                             ExactOpenSr::None => {
                                 let reason = format!(
-                                    "forward for {} filed but a foreign duplicate stands next to it and no exact open forward could be reconciled yet: {geectl_err}",
+                                    "forward for {} filed but a foreign duplicate stands next to it and no exact open forward could be reconciled yet: {geectl_err}{unwaived_suffix}",
                                     candidate.package
                                 );
                                 // The duplicate condition rides the
                                 // retained intent until adoption
                                 // records the id and escalates.
-                                ReviewQueue::new(queue).note_forward_foreign_duplicate(
+                                ReviewQueue::new(queue).note_forward_foreign_duplicate_with_reason(
                                     &candidate.instance,
                                     &candidate.reference,
+                                    unwaived_reason,
                                     dry_run,
                                 );
                                 set_submitter_retry(queue, candidate, &reason, dry_run)?;
                                 return Ok(ForwardOutcome::Skipped(reason));
                             }
                         };
-                        let mut reviews = ReviewQueue::new(queue);
-                        reviews.record_self_filed(
-                            &candidate.instance,
-                            &candidate.reference,
+                        let reason = stage_forward_filed(
+                            queue,
+                            candidate,
                             &id,
-                            now_unix(),
+                            ForwardFiledMark::Filed,
+                            Some(reason),
                             dry_run,
-                        );
-                        save_reviews(&mut reviews, dry_run)?;
-                        queue.record_decision(
-                            DecisionRecord {
-                                package: candidate.package.clone(),
-                                decision: "filed".to_string(),
-                                landed_id: Some(id.clone()),
-                                at: now_iso(),
-                                instance: candidate.instance.clone(),
-                            },
-                            dry_run,
-                        );
-                        queue.save(dry_run).map_err(|err| {
-                            store_error(&format!(
-                                "cannot save the queue after forwarding {}: {err}",
-                                candidate.package
-                            ))
-                        })?;
-                        return escalate_forward(queue, candidate, reason, dry_run);
+                        )?
+                        .expect("escalation reason staged");
+                        return Ok(ForwardOutcome::Escalated(reason));
                     }
                     Err(lookup_err) => {
                         let mut reviews = ReviewQueue::new(queue);
-                        reviews.note_forward_foreign_duplicate(
+                        reviews.note_forward_foreign_duplicate_with_reason(
                             &candidate.instance,
                             &candidate.reference,
+                            unwaived_reason,
                             dry_run,
                         );
                         if is_auth_error(&lookup_err) {
@@ -7301,7 +7327,7 @@ fn file_forward(
                         }
                         drop(reviews);
                         let reason = format!(
-                            "cannot reconcile the filed forward for {}: {lookup_err} (filing error: {geectl_err})",
+                            "cannot reconcile the filed forward for {}: {lookup_err} (filing error: {geectl_err}){unwaived_suffix}",
                             candidate.package
                         );
                         set_submitter_retry(queue, candidate, &reason, dry_run)?;
@@ -20109,8 +20135,16 @@ mod tests {
         seed(&mut queue, "");
         let mut candidate = refusal_candidate();
         candidate.instance = "other".to_string();
-        record_forward_filed_decision(&mut queue, &candidate, "1005", &dry)
-            .expect("record decision");
+        stage_forward_filed(
+            &mut queue,
+            &candidate,
+            "1005",
+            ForwardFiledMark::DecisionOnly,
+            None,
+            &dry,
+        )
+        .map(|_| ())
+        .expect("record decision");
         assert_eq!(queue.decisions().len(), 2, "other instance records its own");
         assert_eq!(queue.srs_filed_today(), 1, "the cap counts it today");
         // "default" decision, unlabeled candidate: the same
@@ -20119,16 +20153,32 @@ mod tests {
         seed(&mut queue, "default");
         let mut candidate = refusal_candidate();
         candidate.instance = String::new();
-        record_forward_filed_decision(&mut queue, &candidate, "1005", &dry)
-            .expect("record decision");
+        stage_forward_filed(
+            &mut queue,
+            &candidate,
+            "1005",
+            ForwardFiledMark::DecisionOnly,
+            None,
+            &dry,
+        )
+        .map(|_| ())
+        .expect("record decision");
         assert_eq!(queue.decisions().len(), 1, "same instance dedups");
         assert_eq!(queue.srs_filed_today(), 0, "no re-dated duplicate");
         // Legacy "" decision, "default" candidate: the same
         // (instance, id) the other way round.
         let mut queue = test_queue();
         seed(&mut queue, "");
-        record_forward_filed_decision(&mut queue, &refusal_candidate(), "1005", &dry)
-            .expect("record decision");
+        stage_forward_filed(
+            &mut queue,
+            &refusal_candidate(),
+            "1005",
+            ForwardFiledMark::DecisionOnly,
+            None,
+            &dry,
+        )
+        .map(|_| ())
+        .expect("record decision");
         assert_eq!(
             queue.decisions().len(),
             1,
@@ -22902,6 +22952,364 @@ Update foo to 2.0</description>
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn forward_forced_unwaived_id_and_unknown_escalate_without_repeat_post() {
+        // A live forced attempt carrying a new unwaived
+        // finding, through the submitter: a returned filing
+        // id records (self-filed, cap) with a durable revoke
+        // escalation, and an ambiguous transport failure
+        // escalates durably with no id claimed. Neither
+        // repeats the POST.
+        let dry = live();
+        for (filing_error, expected_id) in [
+            (
+                crate::obs_gateway::FilingError::filed_unwaived(
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        "downgrade waiver forced request 1005 with unwaived findings [source-entry-unresolved: Source0 resolves to no committed file]; revoke it",
+                    ),
+                    "1005".into(),
+                ),
+                Some("1005"),
+            ),
+            (
+                crate::obs_gateway::FilingError::filed_unwaived_unknown(GeectlError::new(
+                    ErrorKind::Timeout,
+                    "create timed out; downgrade waiver forced filing may have landed with unwaived findings [source-entry-unresolved: Source0 resolves to no committed file]; check and revoke it",
+                )),
+                None,
+            ),
+        ] {
+            let mut queue = test_queue();
+            queue.reviews_mut().push(forward_record());
+            let mut gateway = forward_filing_gateway();
+            gateway.file_forward_filing_error = Some(filing_error);
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                Some("default"),
+                &dry,
+                false,
+            )
+            .expect("submitter run");
+            assert_eq!(
+                gateway.file_forward_payloads().len(),
+                1,
+                "no repeat POST: {:?}",
+                report.outcomes
+            );
+            assert_eq!(report.forwards_filed, 0);
+            assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+            let record = queue
+                .reviews()
+                .iter()
+                .find(|record| record.reference == "obs:1001")
+                .expect("record");
+            let reason = record.escalation_reason.as_deref().expect("escalated");
+            assert!(reason.contains("source-entry-unresolved"), "{reason}");
+            assert!(reason.contains("revoke"), "{reason}");
+            assert_eq!(record.self_filed_id.as_deref(), expected_id, "{reason}");
+            assert_eq!(record.self_filed, expected_id.is_some());
+            assert!(record.pending_action_intent.is_none(), "{reason}");
+            assert_eq!(record.submitter_retry_after, None);
+            if expected_id.is_some() {
+                assert_eq!(queue.srs_filed_today(), 1, "the cap counts the landing");
+            }
+        }
+    }
+
+    #[test]
+    fn forward_forced_unwaived_foreign_duplicate_preserves_reason() {
+        // The forced filing landed beside a foreign duplicate
+        // with an unwaived finding: exact reconciliation
+        // records the id and the escalation carries the
+        // unwaived reason and revoke instruction; when the
+        // exact id cannot yet be recovered, both ride the
+        // retained intent instead of dropping.
+        let dry = live();
+        let unwaived_reason = "downgrade waiver forced filing landed with unwaived findings [source-entry-unresolved: Source0 resolves to no committed file]; revoke it";
+        let filing_error = || {
+            crate::obs_gateway::FilingError::filed_unwaived_foreign_duplicate(
+                GeectlError::new(
+                    ErrorKind::FiledForeignDuplicate,
+                    format!(
+                        "filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; {unwaived_reason}"
+                    ),
+                ),
+                unwaived_reason.into(),
+            )
+        };
+        // Exact id recovered.
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward_filing_error = Some(filing_error());
+        gateway.search_requests = Ok(vec![
+            parse_request(
+                r#"<request id="1005" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="new" who="alice" when="2026-12-02T00:00:00" />
+  <description>Forwarded request #1001 from alice
+
+Update foo to 2.0</description>
+</request>"#,
+            )
+            .expect("parse exact forward"),
+        ]);
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(gateway.file_forward_payloads().len(), 1);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
+        let reason = record.escalation_reason.as_deref().expect("escalated");
+        assert!(reason.contains("foreign duplicate"), "{reason}");
+        assert!(reason.contains("source-entry-unresolved"), "{reason}");
+        assert!(reason.contains("revoke it"), "{reason}");
+        // Exact id not yet recoverable: the reason rides the
+        // retained intent, marked for reconcile escalation.
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward_filing_error = Some(filing_error());
+        gateway.search_requests = Ok(Vec::new());
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(gateway.file_forward_payloads().len(), 1);
+        assert_eq!(report.forwards_skipped, 1, "{:?}", report.outcomes);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert!(!record.self_filed);
+        let intent = record
+            .pending_action_intent
+            .as_deref()
+            .expect("intent retained for reconciliation");
+        assert!(intent.contains("source-entry-unresolved"), "{intent}");
+        assert!(intent.contains("revoke it"), "{intent}");
+        assert!(
+            crate::queue::intent_escalates_on_reconcile(intent),
+            "{intent}"
+        );
+    }
+
+    #[test]
+    fn submit_forced_unwaived_foreign_duplicate_reason_rides_intent() {
+        // The direct-submit sibling: the exact id cannot yet
+        // be recovered, so the unwaived reason and revoke
+        // instruction record on the retained filing intent
+        // and the outcome stays unresolved for reconciliation
+        // before any re-POST.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        let unwaived_reason = "downgrade waiver forced filing landed with unwaived findings [source-entry-unresolved: Source0 resolves to no committed file]; revoke it";
+        gateway.file_submit_filing_error = Some(
+            crate::obs_gateway::FilingError::filed_unwaived_foreign_duplicate(
+                GeectlError::new(
+                    ErrorKind::FiledForeignDuplicate,
+                    format!(
+                        "filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; {unwaived_reason}"
+                    ),
+                ),
+                unwaived_reason.into(),
+            ),
+        );
+        gateway.open_requests_for_package = Ok(Vec::new());
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(gateway.file_submit_payloads.borrow().len(), 1);
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 0, "{:?}", report.outcomes);
+        let entry = queue.find("foo").expect("entry");
+        let intent = entry
+            .action_intent
+            .as_deref()
+            .expect("intent retained for reconciliation");
+        assert!(intent.contains("source-entry-unresolved"), "{intent}");
+        assert!(intent.contains("revoke it"), "{intent}");
+        assert!(
+            crate::queue::intent_escalates_on_reconcile(intent),
+            "{intent}"
+        );
+        assert!(
+            report.outcomes[0].reason.contains("revoke it"),
+            "{:?}",
+            report.outcomes
+        );
+    }
+
+    #[test]
+    fn stage_forward_filed_persists_id_and_escalation_together() {
+        // Recovery at the staging boundary: the first durable
+        // save carries the filed id and the escalation
+        // together, and a failed save leaves neither — the
+        // intent still stands instead of an apparently
+        // ordinary successful filing.
+        let dry = live();
+        let candidate = ForwardCandidate {
+            factory_package: "foo".into(),
+            mapping: MappingCheck::Unconfirmed,
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: None,
+            fingerprint: "fp-1".to_string(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        };
+        let setup = |path: &str| {
+            let mut queue = Queue::open(path).unwrap();
+            let mut record = forward_record();
+            record.pending_action_intent = Some("file forward for foo".to_string());
+            queue.reviews_mut().push(record);
+            queue.save(&dry).unwrap();
+            queue
+        };
+        // Successful save: id, decision and escalation together.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json").to_str().unwrap().to_string();
+        let mut queue = setup(&path);
+        let reason = stage_forward_filed(
+            &mut queue,
+            &candidate,
+            "1005",
+            ForwardFiledMark::Filed,
+            Some("forward for foo filed as 1005 with an unwaived finding; revoke it".to_string()),
+            &dry,
+        )
+        .expect("stage saves")
+        .expect("reason staged");
+        assert!(reason.contains("file forward for foo"), "{reason}");
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        let record = queue.find_review("default", "obs:1001").expect("record");
+        assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
+        assert!(
+            record
+                .escalation_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("revoke it")),
+            "{:?}",
+            record.escalation_reason
+        );
+        assert!(record.pending_action_intent.is_none());
+        assert_eq!(queue.decisions().len(), 1);
+        drop(queue);
+        // Failed save: neither the id nor the escalation is
+        // durable, and the intent still stands.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json").to_str().unwrap().to_string();
+        let mut queue = setup(&path);
+        let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o555);
+        }
+        std::fs::set_permissions(dir.path(), perms).unwrap();
+        let result = stage_forward_filed(
+            &mut queue,
+            &candidate,
+            "1005",
+            ForwardFiledMark::Filed,
+            Some("forward for foo filed as 1005 with an unwaived finding; revoke it".to_string()),
+            &dry,
+        );
+        let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o755);
+        }
+        std::fs::set_permissions(dir.path(), perms).unwrap();
+        assert!(result.is_err(), "the staged save must fail read-only");
+        drop(queue);
+        let queue = Queue::open(&path).unwrap();
+        let record = queue.find_review("default", "obs:1001").expect("record");
+        assert_eq!(record.self_filed_id, None);
+        assert!(!record.self_filed);
+        assert_eq!(record.escalation_reason, None);
+        assert_eq!(
+            record.pending_action_intent.as_deref(),
+            Some("file forward for foo")
+        );
+        assert!(queue.decisions().is_empty());
+    }
+
+    #[test]
+    fn forward_bracket_ambiguous_create_retains_intent_for_reconciliation() {
+        // The bracket attempt passed validation with a new
+        // warning and the create POST failed ambiguously:
+        // no refusal rule, so the intent stays unresolved
+        // and the next cycle reconciles exactly before any
+        // re-POST instead of clearing as a proven refusal.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward = Err(GeectlError::new(
+            ErrorKind::Timeout,
+            "create timed out; downgrade waiver bracket attempt failed with unwaived findings [copyright-holder-removed: holder dropped]; the filing may have landed and must reconcile before any retry",
+        ));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(gateway.file_forward_payloads().len(), 1);
+        assert_eq!(report.escalated, 0, "{:?}", report.outcomes);
+        assert_eq!(report.forwards_skipped, 1, "{:?}", report.outcomes);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert!(
+            record.pending_action_intent.is_some(),
+            "intent retained for exact reconciliation"
+        );
+        assert!(!record.self_filed);
+        assert_eq!(record.escalation_reason, None);
     }
 
     #[test]
