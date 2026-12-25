@@ -1532,8 +1532,8 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   is indexed once per snapshot identity (repomd revision
   plus primary/filelists checksums): capabilities parsed
   once, provides name-indexed, owned files in a
-  dir-interned sorted array, cached bounded by judged
-  cell count. A candidate path or file requirement is a
+  dir-interned sorted array, cached bounded (four
+  resident indexes, least-recently-used evicted). A candidate path or file requirement is a
   lookup in that index, exemption checks run on hit
   owners only, and an identity that does not bind the
   cell or names a snapshot neither cached nor supplied

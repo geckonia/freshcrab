@@ -174,7 +174,8 @@
 //! and basename interned, one compact entry per file), so
 //! a candidate file or file requirement is a binary-search
 //! lookup and exemption checks run on hit owners only.
-//! Indexes are cached bounded by judged cell count; a
+//! Indexes are cached bounded (four resident, least-
+//! recently-used evicted); a
 //! later submission naming the same identity judges
 //! against the cached index, and a cell naming an identity
 //! with no cached index and no supplied target reads
@@ -1738,6 +1739,9 @@ struct SnapshotCacheInner {
     entries: Vec<Arc<TargetIndex>>,
     /// Identities with a build in flight outside the lock.
     building: Vec<SnapshotIdentity>,
+    /// Most builds ever in flight at once, for tests.
+    #[cfg(test)]
+    max_building: usize,
     builds: u64,
     hits: u64,
 }
@@ -1768,6 +1772,8 @@ impl SnapshotCache {
             inner: Mutex::new(SnapshotCacheInner {
                 entries: Vec::new(),
                 building: Vec::new(),
+                #[cfg(test)]
+                max_building: 0,
                 builds: 0,
                 hits: 0,
             }),
@@ -1785,6 +1791,12 @@ impl SnapshotCache {
     pub fn stats(&self) -> (u64, u64, usize) {
         let inner = self.lock();
         (inner.builds, inner.hits, inner.entries.len())
+    }
+
+    /// Most index builds ever in flight at once, for tests.
+    #[cfg(test)]
+    pub fn max_concurrent_builds(&self) -> usize {
+        self.lock().max_building
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SnapshotCacheInner> {
@@ -1835,7 +1847,23 @@ impl SnapshotCache {
                 if target.is_empty() {
                     return None;
                 }
+                if inner.building.len() >= MAX_CACHED_SNAPSHOTS {
+                    // Distinct identities in flight are
+                    // bounded by the resident cap too: a
+                    // roll across judged cells waits for a
+                    // build slot instead of piling up
+                    // transient whole-distro indexes.
+                    inner = self
+                        .built
+                        .wait(inner)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
                 inner.building.push(identity.clone());
+                #[cfg(test)]
+                {
+                    inner.max_building = inner.max_building.max(inner.building.len());
+                }
                 guard.identity = Some(identity.clone());
                 break;
             }
@@ -5324,10 +5352,51 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_distinct_identities_bound_in_flight_builds() {
+        // A snapshot roll across judged cells names more
+        // distinct identities than stay resident: in-flight
+        // builds are bounded by the same cap, so transient
+        // whole-distro indexes cannot pile up unbounded
+        // beside the resident ones.
+        let cache = std::sync::Arc::new(SnapshotCache::new());
+        let target: Vec<BinaryPackage> = (0..2_000)
+            .map(|at| {
+                let mut binary = pkg(&format!("pkg{at}"), "1.0-1");
+                binary.files = (0..20)
+                    .map(|file_at| file(&format!("/usr/lib64/pkg{at}/file{file_at}")))
+                    .collect();
+                binary
+            })
+            .collect();
+        let threads: Vec<_> = (0..8)
+            .map(|at| {
+                let cache = cache.clone();
+                let mut judged = cell(vec![pkg("pkg0", "2.0-1")], target.clone());
+                judged.target_identity = Some(identity(&format!("distinct-{at}")));
+                std::thread::spawn(move || {
+                    installcheck_outcome_with_cache(Some(std::slice::from_ref(&judged)), &cache)
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().expect("judge thread"), CheckOutcome::Pass);
+        }
+        let (builds, _hits, resident) = cache.stats();
+        assert_eq!((builds, resident), (8, MAX_CACHED_SNAPSHOTS));
+        assert!(
+            cache.max_concurrent_builds() <= MAX_CACHED_SNAPSHOTS,
+            "max in-flight builds {} exceeds resident cap",
+            cache.max_concurrent_builds()
+        );
+    }
+
+    #[test]
     #[ignore = "whole-distro scale measurement, run on demand"]
     fn snapshot_index_scale_measurement() {
         // Synthetic whole-distro shape: 30k binaries,
-        // 150 files each under shared directories. Build
+        // 150 files each under a directory per binary,
+        // shared basenames, no per-file metadata (the
+        // repodata shape). Build
         // once, then judge candidate lookups against the
         // cached index; timings and index bytes print for
         // gate evidence.
