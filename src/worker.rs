@@ -7794,8 +7794,9 @@ fn grader_text_file(name: &str) -> bool {
 
 /// The plain spec/changes names in a branch listing: every
 /// text file the daemon snapshot must carry for the gate view
-/// to be complete, plus the `_service` definition whose modes
-/// the source-policy judge reads. Service-generated entries
+/// to be complete, plus the `_service` definition and
+/// `baselibs.conf`, whose bytes the source-policy judge
+/// reads. Service-generated entries
 /// stay out — a generated spec/changes has no committed bytes
 /// to read, and the gate reads Unknown over it rather than
 /// judging a namesake.
@@ -7803,7 +7804,9 @@ fn listing_text_files(listing: &BTreeMap<String, String>) -> Vec<String> {
     listing
         .keys()
         .filter(|name| {
-            name.as_str() == "_service" || (!name.starts_with("_service:") && is_text_file(name))
+            name.as_str() == "_service"
+                || name.as_str() == "baselibs.conf"
+                || (!name.starts_with("_service:") && is_text_file(name))
         })
         .cloned()
         .collect()
@@ -8096,6 +8099,34 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         )
+    }
+
+    #[test]
+    fn listing_text_files_carries_baselibs_and_service_bytes() {
+        // The snapshot reads every byte the source-policy
+        // judge judges: plain spec/changes, the _service
+        // definition, and baselibs.conf. Generated entries
+        // and tarballs carry no committed text to read.
+        let listing: BTreeMap<String, String> = [
+            "foo.spec",
+            "foo.changes",
+            "_service",
+            "baselibs.conf",
+            "foo-2.0.tar.gz",
+            "_service:tar_scm:bar.spec",
+        ]
+        .iter()
+        .map(|name| (name.to_string(), "a".repeat(32)))
+        .collect();
+        assert_eq!(
+            listing_text_files(&listing),
+            vec![
+                "_service".to_string(),
+                "baselibs.conf".to_string(),
+                "foo.changes".to_string(),
+                "foo.spec".to_string(),
+            ]
+        );
     }
 
     #[test]
