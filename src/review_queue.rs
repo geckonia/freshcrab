@@ -2479,12 +2479,27 @@ fn registry_downgrade_error_authorized(
     message: &str,
     authorized_specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
 ) -> bool {
+    // The validator spells an explicit epoch in the EVR
+    // it renders, zero included; the guard omits a zero
+    // epoch. Both spellings of the same pair match, as
+    // in the filing waiver matcher.
+    let variants = |evr: &str| {
+        if evr.contains(':') {
+            vec![evr.to_string()]
+        } else {
+            vec![evr.to_string(), format!("0:{evr}")]
+        }
+    };
     authorized_specs.iter().any(|spec| {
-        message
-            == format!(
-                "{}: filed EVR {} is older than {} in the target — a downgrade",
-                spec.file, spec.filed_evr, spec.target_evr
-            )
+        variants(&spec.filed_evr).iter().any(|filed| {
+            variants(&spec.target_evr).iter().any(|target| {
+                message
+                    == format!(
+                        "{}: filed EVR {filed} is older than {target} in the target — a downgrade",
+                        spec.file
+                    )
+            })
+        })
     })
 }
 
@@ -39100,6 +39115,11 @@ mod tests {
         }];
         assert!(registry_downgrade_error_authorized(
             "foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target — a downgrade",
+            &authorized
+        ));
+        // Explicit zero epoch spelling of the same pair.
+        assert!(registry_downgrade_error_authorized(
+            "foo.spec: filed EVR 0:1.0-0 is older than 0:2.0-0 in the target — a downgrade",
             &authorized
         ));
         assert!(!registry_downgrade_error_authorized(
