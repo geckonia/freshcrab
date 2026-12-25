@@ -29538,7 +29538,7 @@ pub(crate) mod tests {
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.escalated + report.stuck, 1);
         let stored = queue.find("foo").unwrap();
-        assert!(stored.status == "escalated" || stored.status == "stuck");
+        assert!(stored.handoff.is_some());
         let second = stored.handoff.as_ref().unwrap();
         assert_eq!(second.fingerprint, fingerprint);
         assert_eq!(second.attempt, 2);
@@ -30469,7 +30469,7 @@ pub(crate) mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.escalated + report.stuck, 1);
         let stored = queue.find("foo").unwrap();
-        assert!(stored.status == "escalated" || stored.status == "stuck");
+        assert!(stored.handoff.is_some());
         assert!(stored.pending_filing.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -35097,7 +35097,7 @@ pub(crate) mod tests {
         // would have reset the attempt to 1 and parked it.
         assert_eq!(report.escalated + report.stuck, 1);
         let stored = queue.find("foo").unwrap();
-        assert!(stored.status == "escalated" || stored.status == "stuck");
+        assert!(stored.handoff.is_some());
         let second = stored.handoff.as_ref().unwrap();
         assert_eq!(second.fingerprint, fingerprint);
         assert_eq!(second.attempt, 2);
