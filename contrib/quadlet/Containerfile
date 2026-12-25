@@ -8,17 +8,23 @@
 # locally — packages build in OBS — so no build root, no compiler,
 # and no sandbox tooling ships here.
 #
-# The Quadlet units build this file locally. Base images are
-# digest-pinned (bookworm is a fixed release; the rolling
-# Tumbleweed base in the root Dockerfile floats).
-# tool-pin-bump bumps moved digests; freshness fails on a stale
-# digest (scripts/check-tool-pins.py).
-FROM docker.io/library/rust:1.100-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
+# The Quadlet units build this file locally. The build stage
+# uses the rolling openSUSE Tumbleweed base, like the root
+# Dockerfile: it floats on latest with no digest pin (a digest
+# would freeze a rolling snapshot and rot). The runtime stage
+# is openSUSE BCI minimal (bci-micro lacks libgcc_s, which the
+# binaries link): far less surface than full Tumbleweed, and
+# digest-pinned with tool-pin-bump bumping moved digests and
+# freshness failing on a stale one (scripts/check-tool-pins.py).
+FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
+RUN zypper --non-interactive refresh && \
+    zypper --non-interactive install --no-recommends cargo cmake rust \
+    && zypper clean --all
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p freshcrab -p freshcrab-ui
 
-FROM docker.io/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+FROM registry.opensuse.org/opensuse/bci/bci-minimal:latest@sha256:33a7533a53e3b0d489df152c19366183f8b1f7a5842d6073653cd579705776c8
 # The unit runs ReadOnly and names the queue store and review
 # ruleset absolutely; the state beside the queue file (queue
 # lock, budget ledger, auth-breaker state, comparison cache,

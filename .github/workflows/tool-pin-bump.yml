@@ -1,7 +1,8 @@
 # Bump every tool pin to its registry latest.
 #
 # Dependabot cannot see the Dockerfile tool-version ARGs, the
-# compose .env.example image pins or the quadlet digest pins.
+# compose .env.example image pins or the quadlet runtime
+# digest pin.
 # Weekly, `scripts/check-tool-pins.py --fix`
 # rewrites pins behind their registry and this opens a PR. Pins
 # ahead of their registry are skipped, never downgraded. Nothing

@@ -2340,22 +2340,35 @@ mod tests {
     }
 
     /// A `FROM` value with its digest pin validated and
-    /// removed: base images are pinned by digest and the pin
-    /// is bumped automatically, so the shape check pins the
-    /// image, tag, and stage alias, and requires a well-formed
-    /// `sha256:` digest without pinning its value. An unpinned
-    /// or malformed `FROM` is an error, never a spelling that
-    /// can match the digest-free expectation.
+    /// removed: the runtime base is pinned by digest and the
+    /// pin is bumped automatically, so the shape check pins
+    /// the image, tag, and stage alias, and requires a
+    /// well-formed `sha256:` digest without pinning its value.
+    /// The rolling Tumbleweed build base floats on `latest`
+    /// with no digest (a digest would freeze a snapshot); a
+    /// digest on it is drift. An unpinned or malformed `FROM`
+    /// otherwise is an error, never a spelling that can match
+    /// the digest-free expectation.
     fn normalized_from(value: &str) -> Result<String, String> {
         let mut parts = value.splitn(2, char::is_whitespace);
         let image = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default().trim();
-        let Some((image, digest)) = image.split_once("@sha256:") else {
-            return Err(format!("Containerfile FROM is not digest-pinned: {value}"));
+        let image = if image == "registry.opensuse.org/opensuse/tumbleweed:latest" {
+            image
+        } else {
+            let Some((image, digest)) = image.split_once("@sha256:") else {
+                return Err(format!("Containerfile FROM is not digest-pinned: {value}"));
+            };
+            if image == "registry.opensuse.org/opensuse/tumbleweed:latest" {
+                return Err(format!(
+                    "Containerfile rolling FROM must not be digest-pinned: {value}"
+                ));
+            }
+            if image.is_empty() || !crate::digest::is_lower_hex_digest(digest, 64) {
+                return Err(format!("Containerfile FROM digest is malformed: {value}"));
+            }
+            image
         };
-        if image.is_empty() || !crate::digest::is_lower_hex_digest(digest, 64) {
-            return Err(format!("Containerfile FROM digest is malformed: {value}"));
-        }
         // `AS` and the stage alias are case-insensitive in the
         // builder; normalize both so a respelling is the same
         // stage, while any other trailing text drifts as-is.
@@ -2426,7 +2439,11 @@ mod tests {
         let expected: Vec<(&str, &str)> = vec![
             (
                 "FROM",
-                "docker.io/library/rust:1.100-slim-bookworm AS build",
+                "registry.opensuse.org/opensuse/tumbleweed:latest AS build",
+            ),
+            (
+                "RUN",
+                "zypper --non-interactive refresh && zypper --non-interactive install --no-recommends cargo cmake rust && zypper clean --all",
             ),
             ("WORKDIR", "/src"),
             ("COPY", ". ."),
@@ -2434,7 +2451,10 @@ mod tests {
                 "RUN",
                 "cargo build --release --locked -p freshcrab -p freshcrab-ui",
             ),
-            ("FROM", "docker.io/library/debian:bookworm-slim"),
+            (
+                "FROM",
+                "registry.opensuse.org/opensuse/bci/bci-minimal:latest",
+            ),
             ("WORKDIR", "/var/lib/freshcrab"),
             (
                 "COPY",
@@ -3581,8 +3601,8 @@ mod tests {
         // provisioning are rejected, not just missing lines.
         for mutated in [
             containerfile.replace(
-                "FROM docker.io/library/debian:bookworm-slim",
-                "FROM docker.io/library/debian:evil",
+                "FROM registry.opensuse.org/opensuse/bci/bci-minimal:latest",
+                "FROM registry.opensuse.org/opensuse/bci/bci-minimal:evil",
             ),
             containerfile.replace("@sha256:", "@sha256:zz"),
             containerfile.replace(
@@ -3656,25 +3676,25 @@ mod tests {
             );
         }
 
-        // Removing either FROM digest pin entirely is drift: the
-        // shape expectations are digest-free, so an unpinned FROM
-        // must not normalize to the expected spelling.
+        // Removing the runtime FROM digest pin entirely is
+        // drift: the shape expectations are digest-free, so an
+        // unpinned FROM must not normalize to the expected
+        // spelling. Pinning the rolling build base is drift
+        // the other way.
         let remove_pin = |text: &str, from_prefix: &str| -> String {
             let start = text.find(from_prefix).unwrap();
             let pin = text[start..].find("@sha256:").unwrap() + start;
             format!("{}{}", &text[..pin], &text[pin + "@sha256:".len() + 64..])
         };
-        for prefix in [
-            "FROM docker.io/library/rust:",
-            "FROM docker.io/library/debian:",
-        ] {
-            let mutated = remove_pin(&containerfile, prefix);
-            assert_ne!(mutated, containerfile, "pin removal did not apply");
-            assert!(
-                check_containerfile_shape(&mutated).is_err(),
-                "unpinned FROM accepted: {prefix}"
-            );
-        }
+        let mutated = remove_pin(
+            &containerfile,
+            "FROM registry.opensuse.org/opensuse/bci/bci-minimal:",
+        );
+        assert_ne!(mutated, containerfile, "pin removal did not apply");
+        assert!(
+            check_containerfile_shape(&mutated).is_err(),
+            "unpinned runtime FROM accepted"
+        );
         // The first digest hex digit uppercased is malformed for
         // every pin value, so the mutation survives a pin bump.
         let uppercase_digest = |text: &str| -> String {
@@ -3684,8 +3704,12 @@ mod tests {
         for mutated in [
             uppercase_digest(&containerfile),
             containerfile.replace(
-                "FROM docker.io/library/debian:",
-                "FROM --platform=linux/amd64 docker.io/library/debian:",
+                "FROM registry.opensuse.org/opensuse/bci/bci-minimal:",
+                "FROM --platform=linux/amd64 registry.opensuse.org/opensuse/bci/bci-minimal:",
+            ),
+            containerfile.replace(
+                "opensuse/tumbleweed:latest AS build",
+                "opensuse/tumbleweed:latest@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS build",
             ),
             containerfile.replace("CMD [", "CMD=["),
             format!("{containerfile};CMD [\"evil\"]\n"),
@@ -3864,7 +3888,7 @@ mod tests {
         assert!(
             runtime_stage(&crlf)
                 .unwrap()
-                .starts_with("FROM docker.io/library/debian:"),
+                .starts_with("FROM registry.opensuse.org/opensuse/bci/bci-minimal:"),
             "CRLF runtime stage shifted: {:?}",
             &runtime_stage(&crlf).unwrap()[..64.min(runtime_stage(&crlf).unwrap().len())]
         );
@@ -3969,7 +3993,22 @@ mod tests {
                 (
                     "Service",
                     "ExecStart",
-                    "/usr/bin/podman build -t localhost/freshcrab:latest --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab",
+                    "/usr/bin/podman build --pull=always -t localhost/freshcrab:candidate --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab",
+                ),
+                (
+                    "Service",
+                    "ExecStart",
+                    "/usr/bin/podman run --rm localhost/freshcrab:candidate --version",
+                ),
+                (
+                    "Service",
+                    "ExecStart",
+                    "/usr/bin/podman run --rm --entrypoint /usr/local/bin/freshcrab-ui localhost/freshcrab:candidate --version",
+                ),
+                (
+                    "Service",
+                    "ExecStart",
+                    "/usr/bin/podman tag localhost/freshcrab:candidate localhost/freshcrab:latest",
                 ),
                 (
                     "Service",
@@ -4020,6 +4059,12 @@ mod tests {
             format!("{service}\n[Install]\nWantedBy=default.target\n"),
             service.replace("Description=Update the freshcrab image", "Description=evil"),
             service.replace("Type=oneshot", "Type oneshot"),
+            service.replace("--pull=always ", ""),
+            service.replace(
+                "ExecStart=/usr/bin/podman run --rm localhost/freshcrab:candidate --version
+",
+                "",
+            ),
         ] {
             assert_ne!(mutated, service, "update service mutation did not apply");
             assert!(
