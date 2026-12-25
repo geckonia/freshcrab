@@ -5674,7 +5674,7 @@ fn forward_input_for_project(
     // unknown beside it: the refusal is already decided.
     // An authorized downgrade forwards as the recorded
     // decision landing, logged with who and why.
-    let factory_files_older = if in_factory && devel_exists {
+    let (factory_files_older, factory_downgrade_reason) = if in_factory && devel_exists {
         let read_specs = |project: &str,
                           package: &str,
                           files: &BTreeMap<String, String>|
@@ -5712,21 +5712,26 @@ fn forward_input_for_project(
             downgrade_overrides,
         );
         if !judgement.downgrades.is_empty() {
-            eprintln!(
-                "forward: {package} not forwarded: {}",
-                judgement.downgrades.join("; ")
-            );
-            false
+            // The refusal reason travels in the returned
+            // input, not only to stderr: the IN-FACTORY
+            // verdict's reason must name the downgrade, not
+            // claim Factory's files are current.
+            let reason = judgement.downgrades.join("; ");
+            eprintln!("forward: {package} not forwarded: {reason}");
+            (false, Some(reason))
         } else if !judgement.unknowns.is_empty() {
             return Err(unreadable_spec_evr(devel_project, devel_package));
         } else {
             for allowed in &judgement.allowed {
                 eprintln!("forward: {allowed}");
             }
-            !judgement.newer.is_empty() || !judgement.allowed.is_empty()
+            (
+                !judgement.newer.is_empty() || !judgement.allowed.is_empty(),
+                None,
+            )
         }
     } else {
-        false
+        (false, None)
     };
     // The devel relation: the lookup says which project and
     // package are Factory's devel pair for the package. The full
@@ -5883,6 +5888,7 @@ fn forward_input_for_project(
             devel_exists,
             in_factory,
             factory_files_older,
+            factory_downgrade_reason,
             devel,
             link_exception,
             owners,
@@ -5914,6 +5920,7 @@ fn forward_input_for_project(
         devel_exists,
         in_factory,
         factory_files_older,
+        factory_downgrade_reason,
         devel,
         link_exception,
         owners,
@@ -6084,6 +6091,7 @@ fn build_forward_input_with_role(
     devel_exists: bool,
     in_factory: bool,
     factory_files_older: bool,
+    factory_downgrade_reason: Option<String>,
     devel: DevelRelation,
     link_exception: bool,
     mut owners: Vec<Owner>,
@@ -6268,6 +6276,7 @@ fn build_forward_input_with_role(
         package_exists: devel_exists,
         in_factory,
         factory_files_older,
+        factory_downgrade_reason,
         // The first devel revision's source history, for
         // new-to-Factory forwards: a failed log or show read is
         // an error, never UNKNOWN and never a guess. A gone devel
@@ -12770,6 +12779,7 @@ mod tests {
                 true,
                 true,
                 true,
+                None,
                 DevelRelation::FactoryDevel,
                 false,
                 Vec::new(),
@@ -12838,6 +12848,7 @@ mod tests {
                 true,
                 true,
                 true,
+                None,
                 DevelRelation::FactoryDevel,
                 false,
                 owners,
@@ -12958,6 +12969,7 @@ mod tests {
                 true,
                 true,
                 true,
+                None,
                 DevelRelation::FactoryDevel,
                 false,
                 owners,
@@ -13027,6 +13039,7 @@ mod tests {
                 true,
                 true,
                 true,
+                None,
                 DevelRelation::FactoryDevel,
                 false,
                 Vec::new(),
@@ -13359,6 +13372,78 @@ mod tests {
                 &[],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn forward_downgrade_reason_travels_in_the_returned_input() {
+        // A proven downgrade refuses the forward: the
+        // returned input carries the reason, so the
+        // IN-FACTORY verdict explains the downgrade instead
+        // of claiming Factory's files are current. Current
+        // files carry no downgrade reason.
+        let spec =
+            |name: &str, version: &str| format!("Name: {name}\nVersion: {version}\nRelease: 0\n");
+        let build = |devel_version: &str, factory_version: &str| {
+            let mut gateway = forward_gateway();
+            for (project, version) in [
+                ("devel:languages:python", devel_version),
+                ("openSUSE:Factory", factory_version),
+            ] {
+                gateway.source_files_by_key.insert(
+                    (project.to_string(), "foo".to_string()),
+                    [(
+                        "foo.spec".to_string(),
+                        "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+                    )]
+                    .into(),
+                );
+                gateway.source_file_by_key.insert(
+                    (
+                        project.to_string(),
+                        "foo".to_string(),
+                        "foo.spec".to_string(),
+                    ),
+                    spec("foo", version),
+                );
+            }
+            forward_input_for_package(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                "foo",
+                "alice",
+                &[],
+            )
+            .expect("forward input")
+            .expect("judgeable")
+            .forward
+        };
+        let input = build("1.0", "2.0");
+        assert!(!input.factory_files_older);
+        let reason = input
+            .factory_downgrade_reason
+            .as_deref()
+            .expect("downgrade reason preserved");
+        assert!(reason.contains("foo.spec"), "reason: {reason}");
+        assert!(reason.contains("1.0-0"), "reason: {reason}");
+        assert!(reason.contains("2.0-0"), "reason: {reason}");
+        assert_eq!(
+            crate::forward::decide_forward(&input),
+            ForwardVerdict::InFactory
+        );
+        let explained = forward_reason(&input);
+        assert!(explained.contains("downgrade"), "reason: {explained}");
+        assert!(!explained.contains("current files"), "reason: {explained}");
+        // Tied files: current, no downgrade reason, and the
+        // reason says so.
+        let input = build("2.0", "2.0");
+        assert!(!input.factory_files_older);
+        assert_eq!(input.factory_downgrade_reason, None);
+        assert!(
+            forward_reason(&input).contains("current files"),
+            "reason: {}",
+            forward_reason(&input)
         );
     }
 

@@ -2884,13 +2884,40 @@ fn resolve_instance_obs_client<'a>(
     }
 }
 
+/// Whether a config stands at `config_path`, from its
+/// `symlink_metadata` result: only a `NotFound` on the
+/// optional default path reads absent (no overrides); an
+/// explicitly named config that does not exist fails, and
+/// every other metadata error — permission, a path through
+/// a non-directory — surfaces with the path and cause
+/// instead of reading as absence and silently judging
+/// without the decisions the config may carry.
+fn forward_check_config_present(
+    config_path: &str,
+    config_explicit: bool,
+    metadata: std::io::Result<std::fs::Metadata>,
+) -> Result<bool, String> {
+    match metadata {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if config_explicit {
+                Err(format!("config {config_path} does not exist"))
+            } else {
+                Ok(false)
+            }
+        }
+        Err(e) => Err(format!("cannot stat config {config_path}: {e}")),
+    }
+}
+
 /// The recorded intentional-downgrade decisions for
 /// `forward-check`, when a config stands at the named path:
 /// the check judges the same forward the daemon would. No
 /// config at the default path means no override; an
-/// explicitly named config that does not exist, or a config
-/// that fails to load, fails the check instead of silently
-/// judging without its decisions. `symlink_metadata`, not
+/// explicitly named config that does not exist, a config
+/// path that cannot be stat'ed, or a config that fails to
+/// load, fails the check instead of silently judging
+/// without its decisions. `symlink_metadata`, not
 /// `exists()`: a dangling symlink at the config path is a
 /// broken config the daemon would fail to load, not an
 /// absent one to judge without.
@@ -2898,10 +2925,11 @@ fn forward_check_downgrade_overrides(
     config_path: &str,
     config_explicit: bool,
 ) -> Result<Vec<freshcrab::config::DowngradeOverride>, String> {
-    let config_present = std::fs::symlink_metadata(config_path).is_ok();
-    if config_explicit && !config_present {
-        return Err(format!("config {config_path} does not exist"));
-    }
+    let config_present = forward_check_config_present(
+        config_path,
+        config_explicit,
+        std::fs::symlink_metadata(config_path),
+    )?;
     if config_present {
         load_config(config_path)
             .map(|config| config.downgrade_overrides)
@@ -3694,6 +3722,45 @@ mod tests {
         let invalid = dir.path().join("invalid.yaml");
         std::fs::write(&invalid, "downgrade_overrides: null\n").unwrap();
         assert!(forward_check_downgrade_overrides(invalid.to_str().unwrap(), false).is_err());
+    }
+
+    #[test]
+    fn forward_check_config_metadata_errors_surface() {
+        // Only NotFound on the optional default path reads
+        // absent. A permission or other metadata error
+        // surfaces with path and cause on either path, and
+        // an explicit NotFound still fails.
+        let not_found = || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such file",
+            ))
+        };
+        assert_eq!(
+            forward_check_config_present("config.yaml", false, not_found()),
+            Ok(false)
+        );
+        assert!(forward_check_config_present("config.yaml", true, not_found()).is_err());
+        for explicit in [false, true] {
+            let denied = Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied",
+            ));
+            let err = forward_check_config_present("config.yaml", explicit, denied)
+                .expect_err("permission error surfaces");
+            assert!(err.contains("config.yaml"), "err: {err}");
+            assert!(err.contains("permission denied"), "err: {err}");
+        }
+        // Through the real filesystem: a config path under a
+        // regular file cannot be stat'ed and must not read
+        // as the absent default.
+        let dir = freshcrab::test_support::test_tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let under_file = file.join("config.yaml");
+        let err = forward_check_downgrade_overrides(under_file.to_str().unwrap(), false)
+            .expect_err("stat error surfaces");
+        assert!(err.contains("cannot stat config"), "err: {err}");
     }
 
     #[test]

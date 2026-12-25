@@ -22,12 +22,15 @@
 //! macro-bearing `Name:` — is an unknown, never a pass.
 //!
 //! The gate downloader fetches spec-named URLs in the
-//! daemon, so literal internal hosts and internal naming
-//! are never fetched, on the first hop or any redirect.
-//! A public name resolving inward, and de-facto internal
-//! naming beyond the enumerated suffixes, are not judged
-//! here: that is the egress proxy's call, the named
-//! residual.
+//! daemon itself, so it carries the outbound boundary
+//! itself rather than relying on a filtering egress proxy
+//! the daemon may not sit behind: literal internal hosts
+//! and internal naming are never fetched, a public name
+//! is resolved here and the whole answer is refused when
+//! any resolved address is internal, and the connection
+//! goes only to the judged addresses — on the first hop
+//! and on every redirect, with no environment proxy in
+//! between. Resolution failure fails closed.
 
 use crate::validate::{generated_entry, has_suffix_ignore_case};
 use geectl::local_build::{ServiceUrlOutcome, UrlDownloader};
@@ -162,7 +165,13 @@ fn judge_service_file(
     if !names.contains("_service") {
         return Some(BTreeSet::new());
     }
-    let Some(text) = contents.get("_service").filter(|text| !text.is_empty()) else {
+    // Absence from the contents map is the unread mark: the
+    // callers read `_service` whenever the listing names it
+    // (the review grading's validator content names and the
+    // daemon snapshot's text files both carry it), so a
+    // present empty string is a verified zero-byte file —
+    // malformed XML below, never an unread unknown.
+    let Some(text) = contents.get("_service") else {
         verdict.unknown("the _service bytes were not read, so its modes are unjudged".to_string());
         return None;
     };
@@ -360,22 +369,67 @@ fn judge_name_target(
             .and_then(|effective| text_stem(effective, suffix))
             .is_some_and(|stem| git_normalize(stem).eq_ignore_ascii_case(&git_normalize(target)))
     };
+    // A generated entry whose output basename stem-matches
+    // could supply the stem when the defined services are
+    // unknown (the `_service` bytes unread or malformed):
+    // `effective` drops it for want of a definition, but
+    // that is unjudged, never a proven missing stem. A
+    // defined set that excludes its service, and any
+    // generated entry in a git tree, stays proven stray
+    // with no stem evidence.
+    let possible_generated_stem = |suffix: &str| {
+        kind == ListingKind::Obs
+            && defined.is_none()
+            && names.iter().any(|name| {
+                generated_entry(name).is_some_and(|(_service, file)| {
+                    text_stem(file, suffix).is_some_and(|stem| {
+                        git_normalize(stem).eq_ignore_ascii_case(&git_normalize(target))
+                    })
+                })
+            })
+    };
     let stem_specs: Vec<&String> = names
         .iter()
         .filter(|name| stem_matches(name, ".spec"))
         .collect();
     if stem_specs.is_empty() {
-        verdict.finding(
-            "spec-target-mismatch",
-            format!("no {target}.spec in the submission; a package submitted as {target} carries its stem spec"),
-        );
+        if possible_generated_stem(".spec") {
+            verdict.unknown(format!(
+                "no plain {target}.spec in the submission, and a generated {target}.spec could supply the stem spec but the defined services are unknown, so the stem spec is unjudged"
+            ));
+            // A changes stem no entry could supply is still
+            // proven missing beside the unjudged spec.
+            if !names.iter().any(|name| stem_matches(name, ".changes")) {
+                if possible_generated_stem(".changes") {
+                    verdict.unknown(format!(
+                        "no plain {target}.changes in the submission, and a generated {target}.changes could supply the stem changes file but the defined services are unknown, so the stem changes file is unjudged"
+                    ));
+                } else {
+                    verdict.finding(
+                        "changes-target-mismatch",
+                        format!("no {target}.changes in the submission; a package submitted as {target} carries its stem changes file"),
+                    );
+                }
+            }
+        } else {
+            verdict.finding(
+                "spec-target-mismatch",
+                format!("no {target}.spec in the submission; a package submitted as {target} carries its stem spec"),
+            );
+        }
         return;
     }
     if !names.iter().any(|name| stem_matches(name, ".changes")) {
-        verdict.finding(
-            "changes-target-mismatch",
-            format!("no {target}.changes in the submission; a package submitted as {target} carries its stem changes file"),
-        );
+        if possible_generated_stem(".changes") {
+            verdict.unknown(format!(
+                "no plain {target}.changes in the submission, and a generated {target}.changes could supply the stem changes file but the defined services are unknown, so the stem changes file is unjudged"
+            ));
+        } else {
+            verdict.finding(
+                "changes-target-mismatch",
+                format!("no {target}.changes in the submission; a package submitted as {target} carries its stem changes file"),
+            );
+        }
     }
     // Every stem spelling judges: case-variant duplicates
     // (`foo.spec` beside `Foo.SPEC`) each carry a Name the
@@ -440,10 +494,17 @@ fn is_md5_digest(value: &str) -> bool {
 
 impl CommittedFiles for ListingCommitted<'_> {
     fn md5(&self, name: &str) -> Result<Option<String>, ValidatorError> {
-        if let Some(hash) = self.listing.get(name).filter(|hash| is_md5_digest(hash)) {
-            return Ok(Some(hash.to_ascii_lowercase()));
+        // A plain entry present with no md5 digest (the `-`
+        // no-hash mark, a git blob SHA) commits the name
+        // with no md5 to compare: the generated namesake's
+        // digest is a different file's bytes and must not
+        // stand in for it. Only an absent plain entry
+        // resolves through the generated entry.
+        match self.listing.get(name) {
+            Some(hash) if is_md5_digest(hash) => Ok(Some(hash.to_ascii_lowercase())),
+            Some(_) => Ok(None),
+            None => Ok(self.generated_md5(name)),
         }
-        Ok(self.generated_md5(name))
     }
 
     fn contains(&self, name: &str) -> bool {
@@ -521,15 +582,20 @@ impl UrlDownloader for SystemUrlDownloader {
 /// Whether a URL host is internal: a non-global IP literal
 /// or internal naming. The gate fetches spec-named URLs in
 /// the daemon, so a submission naming an internal address
-/// is unreachable here, never fetched. A public name
-/// resolving inward, and de-facto internal naming beyond
-/// the enumerated suffixes, are the egress proxy's
-/// judgement, not this check's.
+/// is unreachable here, never fetched. This judges the
+/// name as spelled; the resolver below judges where a
+/// public name actually resolves, and refuses the whole
+/// answer when any address is internal. A non-http(s)
+/// scheme is refused here too: the downloader speaks
+/// http(s) only, on the first hop and every redirect.
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 fn host_is_internal(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return true;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
+    }
     let Some(host) = parsed.host_str() else {
         return true;
     };
@@ -702,11 +768,131 @@ fn ipv6_is_internal(ip: std::net::Ipv6Addr) -> bool {
     matches(IPV6_SPECIAL_USE) && !matches(IPV6_FETCHABLE_EXCEPTIONS)
 }
 
+/// Whether a resolved address is internal, by the same
+/// special-use tables a literal host judges by: a name
+/// resolving to an address a literal spelling would refuse
+/// is refused the same way.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn ip_is_internal(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => ipv4_is_internal(ip),
+        std::net::IpAddr::V6(ip) => ipv6_is_internal(ip),
+    }
+}
+
+/// Judge one DNS answer for the downloader: an empty answer
+/// refuses, and any internal address refuses the whole
+/// answer, so a public name cannot smuggle an internal
+/// address in beside a public one (the worker egress
+/// proxy's rule, enforced here for the daemon itself).
+/// The returned addresses, deduplicated, are the only ones
+/// the connection may go to; the name is never re-resolved
+/// at connect time.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn judge_resolved_addresses(
+    resolved: Vec<std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    if resolved.is_empty() {
+        return Err("the host resolved to no address".to_string());
+    }
+    if let Some(addr) = resolved.iter().find(|addr| ip_is_internal(addr.ip())) {
+        return Err(format!(
+            "the host resolved to internal address {}; refusing the whole answer",
+            addr.ip()
+        ));
+    }
+    let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+    for addr in resolved {
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    Ok(addrs)
+}
+
+/// The downloader's resolver: the daemon-side boundary the
+/// fetch cannot skip. It resolves the name itself (bounded
+/// by the fetch deadline and the process-wide resolver
+/// thread cap, `crate::bounded_net`), judges the whole
+/// answer with [`judge_resolved_addresses`], and hands
+/// ureq only the judged addresses, so the connection is
+/// pinned to them and a second, inward answer at connect
+/// time is never consulted. A literal address judges by
+/// the same tables. Every failure — no answer, an internal
+/// address in the answer, a resolution error or timeout —
+/// fails closed as an unreachable download. Built per hop
+/// beside the agent, so a redirect target resolves and
+/// judges exactly like the first hop.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+#[derive(Debug)]
+struct PublicOnlyResolver {
+    deadline: std::time::Instant,
+}
+
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+impl ureq::unversioned::resolver::Resolver for PublicOnlyResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let authority = uri.authority().ok_or(ureq::Error::HostNotFound)?;
+        let port = authority
+            .port_u16()
+            .or_else(|| match uri.scheme_str() {
+                Some("http") => Some(80),
+                Some("https") => Some(443),
+                _ => None,
+            })
+            .ok_or(ureq::Error::HostNotFound)?;
+        let host = authority.host();
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host);
+        let resolved = if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
+            vec![std::net::SocketAddr::new(ip, port)]
+        } else {
+            let host = host.to_string();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            crate::bounded_net::resolve_bounded(
+                &format!("{host}:{port}"),
+                self.deadline,
+                &stop,
+                move || {
+                    std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+                        .map(|addrs| addrs.collect::<Vec<_>>())
+                },
+            )
+            .map_err(ureq::Error::Io)?
+        };
+        let judged = judge_resolved_addresses(resolved).map_err(|reason| {
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ))
+        })?;
+        let mut addrs = self.empty();
+        for addr in judged {
+            // The whole answer judged above; past ureq's
+            // address cap the extra judged addresses drop.
+            let _ = addrs.try_push(addr);
+        }
+        Ok(addrs)
+    }
+}
+
 /// One URL fetch judged as a download outcome, with the
 /// bytes actually read (counted toward the aggregate bound
 /// whatever the outcome). Redirects follow by hand, at most
-/// five hops, and every hop passes the internal-host check:
-/// a public URL cannot bounce the daemon inward. Identity
+/// five hops, and every hop passes the internal-host check
+/// and resolves through [`PublicOnlyResolver`]: a public
+/// URL cannot bounce the daemon inward, by name, by
+/// redirect, or by a DNS answer pointing inward. No
+/// environment proxy is consulted — the daemon enforces
+/// the boundary itself, and a fetch that cannot prove its
+/// destination public is unreachable. Identity
 /// encoding is requested; an exact `gzip` content
 /// encoding is decoded by ureq to the file bytes the md5
 /// judges (the size cap counts decoded bytes; ureq strips
@@ -728,11 +914,20 @@ fn download_url(url: &str, cap: u64, deadline: std::time::Instant) -> (ServiceUr
         if remaining.is_zero() {
             return (ServiceUrlOutcome::TooLarge, 0);
         }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .timeout_global(Some(remaining))
             .max_redirects(0)
-            .build()
-            .into();
+            // No proxy from the environment: a proxy would
+            // resolve the target itself, past the resolver
+            // boundary below, and its absence must not turn
+            // the fetch into an unjudged direct one either.
+            .proxy(None)
+            .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            PublicOnlyResolver { deadline },
+        );
         let response = agent
             .get(&current)
             .header("Accept-Encoding", "identity")
@@ -1230,9 +1425,19 @@ mod tests {
 
     #[test]
     fn empty_service_file_and_duplicate_stem_specs_judge() {
+        // A verified zero-byte `_service` (present in the
+        // contents map, empty) is malformed XML, a proven
+        // policy violation — never the unread unknown an
+        // absent entry reads.
         let (mut names, mut contents) = clean_view();
         names.insert("_service".to_string());
         contents.insert("_service".to_string(), String::new());
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
+        assert_eq!(verdict.findings[0].rule, "service-file-malformed");
+        assert!(verdict.unknowns.is_empty(), "{verdict:?}");
+        // Absent bytes beside the same listing stay unknown.
+        contents.remove("_service");
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
         assert!(verdict.findings.is_empty(), "{verdict:?}");
         assert_eq!(verdict.unknowns.len(), 1, "{verdict:?}");
@@ -1285,5 +1490,168 @@ mod tests {
         assert!(committed.contains("_service"));
         assert!(!committed.contains("missing.tar.gz"));
         assert_eq!(committed.md5("missing.tar.gz").unwrap(), None);
+    }
+
+    #[test]
+    fn unread_service_definitions_leave_generated_stem_unjudged() {
+        // The `_service` bytes unread: a generated foo.spec
+        // and foo.changes could supply both stems if their
+        // service is defined, so neither stem is a proven
+        // missing-stem error.
+        let names = name_set(&[
+            "_service",
+            "_service:obs_scm:foo.spec",
+            "_service:obs_scm:foo.changes",
+        ]);
+        let contents = content_map(&[]);
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(verdict.findings.is_empty(), "{verdict:?}");
+        assert!(
+            verdict
+                .unknowns
+                .iter()
+                .any(|unknown| unknown.contains("stem spec is unjudged")),
+            "{verdict:?}"
+        );
+        assert!(
+            verdict
+                .unknowns
+                .iter()
+                .any(|unknown| unknown.contains("stem changes file is unjudged")),
+            "{verdict:?}"
+        );
+        // No generated entry could supply the foo stem: the
+        // missing stem is proven beside the unread service.
+        let names = name_set(&[
+            "_service",
+            "_service:obs_scm:bar.spec",
+            "_service:obs_scm:bar.changes",
+        ]);
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "spec-target-mismatch"),
+            "{verdict:?}"
+        );
+        // A malformed `_service` proves its own finding; the
+        // generated stem beside it is still unjudged, never
+        // a second proven missing stem.
+        let names = name_set(&[
+            "_service",
+            "_service:obs_scm:foo.spec",
+            "_service:obs_scm:foo.changes",
+        ]);
+        let contents = content_map(&[("_service", "<services><service")]);
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
+        assert_eq!(verdict.findings[0].rule, "service-file-malformed");
+    }
+
+    #[test]
+    fn unread_service_definitions_leave_generated_changes_unjudged() {
+        // Plain stem spec read and matching, the stem
+        // changes only as generated output, definitions
+        // unread: the changes stem is unjudged.
+        let names = name_set(&["_service", "foo.spec", "_service:obs_scm:foo.changes"]);
+        let contents = content_map(&[("foo.spec", "Name: foo\nVersion: 2.0\n")]);
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(verdict.findings.is_empty(), "{verdict:?}");
+        assert!(
+            verdict
+                .unknowns
+                .iter()
+                .any(|unknown| unknown.contains("stem changes file is unjudged")),
+            "{verdict:?}"
+        );
+        // No changes entry anywhere: proven missing even
+        // beside the unread service definitions.
+        let names = name_set(&["_service", "foo.spec"]);
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "changes-target-mismatch"),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn listing_committed_plain_entry_without_md5_never_reads_generated_namesake() {
+        // A plain entry present with the `-` no-hash mark
+        // (or a git blob SHA) commits no md5: the generated
+        // namesake's digest must not stand in for it.
+        for plain in ["-".to_string(), "d".repeat(40)] {
+            let listing = BTreeMap::from([
+                ("foo-2.0.tar.gz".to_string(), plain),
+                (
+                    "_service:download_files:foo-2.0.tar.gz".to_string(),
+                    "c".repeat(32),
+                ),
+            ]);
+            let committed = ListingCommitted { listing: &listing };
+            assert_eq!(committed.md5("foo-2.0.tar.gz").unwrap(), None);
+            assert!(committed.contains("foo-2.0.tar.gz"));
+        }
+    }
+
+    #[test]
+    fn resolved_addresses_judge_the_whole_answer() {
+        let addr = |text: &str| text.parse::<std::net::SocketAddr>().unwrap();
+        // Empty and mixed answers refuse whole.
+        assert!(judge_resolved_addresses(Vec::new()).is_err());
+        assert!(
+            judge_resolved_addresses(vec![addr("93.184.216.34:443"), addr("10.0.0.5:443")])
+                .is_err()
+        );
+        assert!(
+            judge_resolved_addresses(vec![addr("[2606:4700:4700::1111]:443"), addr("[::1]:443")])
+                .is_err()
+        );
+        // An all-public answer passes, deduplicated.
+        assert_eq!(
+            judge_resolved_addresses(vec![
+                addr("93.184.216.34:443"),
+                addr("93.184.216.34:443"),
+                addr("[2606:4700:4700::1111]:443"),
+            ])
+            .unwrap(),
+            vec![
+                addr("93.184.216.34:443"),
+                addr("[2606:4700:4700::1111]:443")
+            ]
+        );
+    }
+
+    #[test]
+    fn public_only_resolver_refuses_internal_literals() {
+        use ureq::unversioned::resolver::Resolver as _;
+        let resolver = PublicOnlyResolver {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let config = ureq::Agent::config_builder().proxy(None).build();
+        let resolve = |uri: &str| {
+            resolver.resolve(
+                &uri.parse::<ureq::http::Uri>().unwrap(),
+                &config,
+                ureq::unversioned::transport::NextTimeout::default(),
+            )
+        };
+        // A literal internal destination refuses in the
+        // resolver itself, redirect hop or first hop alike.
+        assert!(resolve("http://127.0.0.1/foo.tar.gz").is_err());
+        assert!(resolve("http://[::1]/foo.tar.gz").is_err());
+        assert!(resolve("https://192.168.1.1/foo.tar.gz").is_err());
+        // A public literal resolves to exactly itself.
+        let addrs = resolve("https://93.184.216.34/foo.tar.gz").unwrap();
+        assert_eq!(
+            addrs.iter().collect::<Vec<_>>(),
+            vec![&"93.184.216.34:443".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        // Non-http(s) schemes never fetch.
+        assert!(host_is_internal("ftp://example.org/foo.tar.gz"));
+        assert!(host_is_internal("file:///etc/passwd"));
     }
 }

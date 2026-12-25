@@ -2378,8 +2378,13 @@ pub struct BinaryAbi {
 /// soname grammar: `name.so.N`, with an optional
 /// symbol-version qualifier and an optional bitness
 /// qualifier (`libfoo.so.1`, `libfoo.so.1()(64bit)`,
-/// `libfoo.so.1(V1)(64bit)`), or the unversioned
-/// `name.so()(64bit)` / `name.so()(32bit)`. Qualifiers are
+/// `libfoo.so.1(V1)(64bit)`), or the unversioned runtime
+/// `name.so()(64bit)` / `name.so()(32bit)` /
+/// `name.so(V1)(64bit)` / `name.so(V1)`. The library
+/// marker is the final `.so` before any qualifiers, so a
+/// stem may itself carry `.so` (`libfoo.socket.so.1()(64bit)`
+/// is the `libfoo.socket` library, not a `libfoo` soname
+/// with a `cket` tail). Qualifiers are
 /// kept as recorded: stripping them would collapse
 /// distinct ABI. Everything else names no soname: a path
 /// provide (`/usr/lib64/libfoo.so.1`, a plugin path), a
@@ -2394,9 +2399,14 @@ pub(crate) fn judged_soname(provide: &str) -> Option<String> {
     if token.contains('/') {
         return None;
     }
-    let (name, rest) = token.split_once(".so")?;
+    // Final `.so` marker in the pre-qualifier base: a stem
+    // carrying `.so` (`libfoo.socket.so.1`) keeps its whole
+    // name, and a qualifier can never supply the marker.
+    let base = token.split('(').next()?;
+    let marker = base.rfind(".so")?;
+    let name = &base[..marker];
+    let rest = &token[marker + ".so".len()..];
     if name.is_empty()
-        || name.contains(".so")
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
@@ -2438,11 +2448,19 @@ pub(crate) fn judged_soname(provide: &str) -> Option<String> {
         return None;
     }
     if version.is_empty() {
-        // Unversioned: only `name.so()(64bit)` (or 32bit)
-        // is a soname provide; a bare `name.so` is a devel
-        // symlink or plugin file.
-        return matches!(groups.as_slice(), ["", group] if bitness(group))
-            .then(|| token.to_string());
+        // Unversioned runtime: `name.so()(64bit)` (or
+        // 32bit), or a symbol-qualified `name.so(V1)(64bit)`
+        // / `name.so(V1)` -- dropping the symbol version is
+        // an ABI removal even with no soname suffix. A bare
+        // `name.so` stays excluded: it is a devel symlink
+        // or plugin file, not a runtime provide.
+        let runtime = match groups.as_slice() {
+            ["", group] => bitness(group),
+            [group] => symbol_version(group),
+            [version_group, group] => symbol_version(version_group) && bitness(group),
+            _ => false,
+        };
+        return runtime.then(|| token.to_string());
     }
     // Versioned: `.N` with a numeric dotted version.
     let digits = version.strip_prefix('.')?;
@@ -2496,9 +2514,10 @@ fn arch_qualifier_covers(qualifier: &str, arch: &str) -> bool {
 /// followed by one operator and bound (`libfoo1 < 2.0`).
 /// Anything else — trailing tokens, a rich dependency, a
 /// malformed qualifier, a non-RPM operator — covers
-/// nothing. The bound judges by RPM dependency semantics
-/// ([`crate::version::compare_dependency_evr`]): a
-/// component the bound does not name is not compared. An
+/// nothing. The bound judges by RPM dependency overlap
+/// ([`crate::version::compare_dependency_evr`]): the epoch
+/// always compares (absent is 0 on both sides), and the
+/// release compares only when both sides name it. An
 /// entry whose constraint cannot be judged (no previous
 /// EVR, malformed bound) covers nothing.
 fn obsoletes_entry_covers(entry: &str, previous: &BinaryAbi) -> bool {
@@ -2671,12 +2690,16 @@ pub fn soname_abi_outcome(
 }
 
 /// A soname's stem and version suffix: `libfoo` and `1` for
-/// `libfoo.so.1()(64bit)`, `libfoo` and the empty suffix for
+/// `libfoo.so.1()(64bit)`, `libfoo.socket` and `1` for
+/// `libfoo.socket.so.1()(64bit)` (the final `.so` before
+/// qualifiers is the library marker, as in
+/// [`judged_soname`]), `libfoo` and the empty suffix for
 /// the unversioned `libfoo.so()(64bit)`. `None` for a
 /// spelling with no `.so` stem to compare.
 fn soname_stem_suffix(soname: &str) -> Option<(&str, &str)> {
     let base = soname.split('(').next()?;
-    let (stem, rest) = base.split_once(".so")?;
+    let marker = base.rfind(".so")?;
+    let (stem, rest) = (&base[..marker], &base[marker + ".so".len()..]);
     if stem.is_empty() {
         return None;
     }
@@ -2943,25 +2966,10 @@ pub fn daemon_gate_outcomes(
     // per-package Pass over the branch package proves nothing
     // about them, so it reads Unknown naming them. A Fail on
     // the branch package's exact bytes stays Fail.
-    let guard_siblings = |outcome: CheckOutcome| {
-        if evidence.sibling_packages.is_empty() || matches!(outcome, CheckOutcome::Fail { .. }) {
-            outcome
-        } else {
-            CheckOutcome::Unknown {
-                reason: format!(
-                    "filing names sibling source packages the daemon gate did not judge: {}",
-                    evidence.sibling_packages.join(", ")
-                ),
-            }
-        }
-    };
+    let guard_siblings =
+        |outcome: CheckOutcome| guard_siblings_outcome(outcome, evidence.sibling_packages);
     let guard_leg = |leg: &LegEvidence, check: GateCheck| {
-        let mut outcome = leg.gate_outcome(check);
-        outcome.outcome = guard_siblings(outcome.outcome);
-        if outcome.outcome != CheckOutcome::Pass {
-            outcome.evidence_digest = None;
-        }
-        outcome
+        guarded_leg_outcome(leg, check, evidence.sibling_packages)
     };
     let build = guard_siblings(evidence.build);
     let spec_cleaner = guard_siblings(spec_cleaner);
@@ -3132,6 +3140,57 @@ pub fn daemon_gate_outcomes(
             guard_siblings(evidence.installcheck),
         ),
     ]
+}
+
+/// A per-package outcome judged against the filing's sibling
+/// source packages: a non-Fail outcome over the branch
+/// package alone proves nothing about unjudged siblings and
+/// reads Unknown naming them; a Fail on the branch
+/// package's exact bytes stays Fail.
+fn guard_siblings_outcome(outcome: CheckOutcome, sibling_packages: &[String]) -> CheckOutcome {
+    if sibling_packages.is_empty() || matches!(outcome, CheckOutcome::Fail { .. }) {
+        outcome
+    } else {
+        CheckOutcome::Unknown {
+            reason: format!(
+                "filing names sibling source packages the daemon gate did not judge: {}",
+                sibling_packages.join(", ")
+            ),
+        }
+    }
+}
+
+/// One evidence-bound leg as a gate outcome, sibling-guarded
+/// like every per-package leg: a sibling filing's Pass reads
+/// Unknown and carries no digest, a Fail stays Fail.
+fn guarded_leg_outcome(
+    leg: &LegEvidence,
+    check: GateCheck,
+    sibling_packages: &[String],
+) -> GateOutcome {
+    let mut outcome = leg.gate_outcome(check);
+    outcome.outcome = guard_siblings_outcome(outcome.outcome, sibling_packages);
+    if outcome.outcome != CheckOutcome::Pass {
+        outcome.evidence_digest = None;
+    }
+    outcome
+}
+
+/// The `adversarial-audit` outcome for a grader leg decided
+/// after the other gate outcomes were computed: the caller
+/// computes the non-grader outcomes exactly once (the source
+/// leg's URL downloads spend a fresh budget per computation,
+/// and a second computation could change the evidence after
+/// the decision to spend on grading), then replaces the
+/// placeholder adversarial entry with this outcome — the
+/// same sibling-guarded conversion [`daemon_gate_outcomes`]
+/// applies, so the replaced entry is the one a single
+/// computation with the final leg would have produced.
+pub fn daemon_adversarial_outcome(
+    adversarial: &LegEvidence,
+    sibling_packages: &[String],
+) -> GateOutcome {
+    guarded_leg_outcome(adversarial, GateCheck::AdversarialAudit, sibling_packages)
 }
 
 /// Why a pool PR may not open: the skill's refusal set, plus the
@@ -6560,17 +6619,28 @@ mod tests {
     }
 
     #[test]
-    fn soname_abi_obsoletes_partial_evr_bound_compares_named_components() {
-        // (previous EVR, bound entry, covers)
+    fn soname_abi_obsoletes_bound_judges_by_dependency_overlap() {
+        // (previous EVR, bound entry, covers). Epoch always
+        // compares (absent is 0), so an epoch-bearing
+        // previous binary earns no credit from an epoch-less
+        // bound it exceeds -- the old named-components pins
+        // (`3:1.0-5` = `1.0`, `5:1.0-1` = `1.0-1`) covered.
+        // Release compares only when both sides name it.
         for (evr, entry, covers) in [
             ("2.0-1", "libfoo1 <= 2.0", true),
             ("2.0-1", "libfoo1 < 2.0", false),
             ("1.0-5", "libfoo1 = 1.0", true),
-            ("3:1.0-5", "libfoo1 = 1.0", true),
+            ("3:2.0-1", "libfoo1 <= 2.0", false),
+            ("1:2.0-1", "libfoo1 < 3.0", false),
+            ("3:1.0-5", "libfoo1 = 1.0", false),
+            ("0:2.0-1", "libfoo1 <= 2.0", true),
             ("2:1.0-5", "libfoo1 = 2:1.0", true),
             ("3:1.0-1", "libfoo1 = 2:1.0", false),
-            ("5:1.0-1", "libfoo1 = 1.0-1", true),
+            ("5:1.0-1", "libfoo1 = 1.0-1", false),
+            ("2.0", "libfoo1 = 2.0-1", true),
+            ("2.0-1", "libfoo1 = 2.0", true),
             ("1.0-2", "libfoo1 = 1.0-1", false),
+            ("1.0-1", "libfoo1 = 1.0-2", false),
             ("2.0-1", "libfoo1 <= 2.0-0", false),
             ("2.0-1", "libfoo1 < 3.0", true),
         ] {
@@ -6592,6 +6662,75 @@ mod tests {
                 "{entry:?} against previous {evr}: {outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn soname_grammar_final_marker_and_symbol_qualified_unversioned() {
+        // A stem carrying `.so` keeps its whole name: the
+        // final `.so` before qualifiers is the marker.
+        for provide in [
+            "libfoo.socket.so.1()(64bit)",
+            "libfoo.socket.so.1",
+            "libfoo.socket.so(V1)(64bit)",
+            // Unversioned runtime, symbol-qualified: the
+            // symbol version is judged ABI surface.
+            "libfoo.so(V1)(64bit)",
+            "libfoo.so(V1)",
+            "libfoo.so()(64bit)",
+            "libfoo.so.1(V1)(64bit)",
+        ] {
+            assert_eq!(
+                judged_soname(provide).as_deref(),
+                Some(provide),
+                "{provide:?} is a soname"
+            );
+        }
+        for provide in [
+            // Bare devel symlink / plugin file, `.so` stem
+            // or not.
+            "libfoo.so",
+            "libfoo.socket.so",
+            "libfoo.socket.so.txt",
+            "libfoo.so.txt.1",
+            "libfoo.so()",
+            "libfoo.so(64bit)",
+        ] {
+            assert_eq!(judged_soname(provide), None, "{provide:?} is no soname");
+        }
+        // Dropping either shape is a judged removal: the
+        // candidate keeping only the unqualified
+        // `libfoo.so()(64bit)` does not cover the dropped
+        // `libfoo.socket.so.1()(64bit)` or the dropped
+        // symbol version `libfoo.so(V1)(64bit)`.
+        let previous = vec![abi(
+            "libfoo1",
+            &["libfoo.socket.so.1()(64bit)", "libfoo.so(V1)(64bit)"],
+            &[],
+        )];
+        let candidate = vec![abi("libfoo1", &["libfoo.so()(64bit)"], &[])];
+        let outcome = soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&candidate), &[]);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason }
+                if reason.contains("libfoo.socket.so.1()(64bit)")
+                    && reason.contains("libfoo.so(V1)(64bit)")),
+            "{outcome:?}"
+        );
+        // The `.so`-stem library still bumps as one stem: a
+        // greater suffix under a version update covers.
+        let previous = vec![abi_evr(
+            "libfoo1",
+            &["libfoo.socket.so.1()(64bit)"],
+            Some("1.9-1"),
+        )];
+        let candidate = vec![abi_evr(
+            "libfoo1",
+            &["libfoo.socket.so.2()(64bit)"],
+            Some("2.0-1"),
+        )];
+        assert_eq!(
+            soname_abi_outcome(&PreviousAbi::Surface(previous), Some(&candidate), &[]),
+            CheckOutcome::Pass
+        );
     }
 
     #[test]
@@ -8522,6 +8661,58 @@ mod tests {
             matches!(outcome, CheckOutcome::Fail { ref reason } if reason.contains("service-mode-not-allowed")),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn daemon_adversarial_outcome_replaces_the_placeholder_entry() {
+        // Outcomes computed once with the pending placeholder,
+        // the decided grader leg replacing that one entry, are
+        // the outcomes a single computation with the final leg
+        // produces — sibling guard included: a sibling filing's
+        // grader GO reads Unknown with no digest, its NO-GO
+        // stays Fail.
+        let (listing, local) = clean_listing_and_snapshot();
+        let placeholder = LegEvidence::grader_unavailable("daemon grader pending".to_string());
+        let mut outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            &placeholder,
+            &spec_notices_leg(),
+        );
+        let slot = outcomes
+            .iter_mut()
+            .find(|outcome| outcome.check == GateCheck::AdversarialAudit)
+            .unwrap();
+        *slot = daemon_adversarial_outcome(&daemon_go_leg(), &[]);
+        assert_eq!(
+            outcomes,
+            daemon_gate_outcomes(
+                daemon_evidence(
+                    &listing,
+                    Some(&local),
+                    CheckOutcome::Pass,
+                    CheckOutcome::Pass,
+                ),
+                &daemon_go_leg(),
+                &spec_notices_leg(),
+            )
+        );
+        let siblings = vec!["bar".to_string()];
+        let go = daemon_adversarial_outcome(&daemon_go_leg(), &siblings);
+        assert!(
+            matches!(&go.outcome, CheckOutcome::Unknown { reason } if reason.contains("bar")),
+            "{go:?}"
+        );
+        assert_eq!(go.evidence_digest, None);
+        let no_go = daemon_adversarial_outcome(
+            &LegEvidence::daemon_no_go("e".repeat(64), "finding".to_string()),
+            &siblings,
+        );
+        assert!(no_go.outcome.is_fail(), "{no_go:?}");
     }
 
     #[test]

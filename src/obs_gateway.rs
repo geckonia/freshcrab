@@ -254,6 +254,15 @@ pub(crate) fn ownership_outcome_for_owners(
         }
     }
     let mut person_cache: BTreeMap<String, PersonLookup> = BTreeMap::new();
+    // The acting login is known live by authentication, so it
+    // seeds the shared person cache: a group whose only
+    // member is that holder is live without a whois read,
+    // exactly as the direct holder below needs none. Without
+    // the seed, an unavailable whois left such a group
+    // unread beside a direct holder already proven live.
+    if let Some(login) = acting_login {
+        person_cache.insert(login.to_string(), PersonLookup::Active);
+    }
     let mut group_cache: BTreeMap<String, GroupLookup> = BTreeMap::new();
     let mut read_role = |wanted: &str| -> Result<Vec<OwnershipHolder>, GeectlError> {
         let mut holders = Vec::new();
@@ -677,12 +686,15 @@ pub trait ObsGateway {
     /// over the arches both sides share — and absent from
     /// every read cell of an existing project it is a new
     /// package (`None`). On the candidate side every named
-    /// cell was judged settled-succeeded, so absence from
-    /// any named cell is partial evidence, an error. Every
-    /// other missing-evidence shape — a listing read that
-    /// fails for any reason but confirmed absence included
-    /// — is an error, so the leg reads Unknown, never
-    /// Pass. Source RPMs (`.src.rpm`, `.nosrc.rpm`) are
+    /// cell was judged settled-succeeded, so absence,
+    /// emptiness or an unread listing/fileinfo in a named
+    /// cell is partial evidence: the readable cells'
+    /// surface still returns, and the caller names every
+    /// settled arch it lacks Unknown beside it, so a
+    /// proven loss on a readable arch dominates. On the
+    /// previous side an unread cell is an error, never a
+    /// partial surface that could prove a false loss; an
+    /// auth failure propagates on either side. Source RPMs (`.src.rpm`, `.nosrc.rpm`) are
     /// never part of the surface: only installed binary
     /// RPMs carry ABI, and a requested candidate cell whose
     /// listing is present but carries zero installed
@@ -710,8 +722,11 @@ pub trait ObsGateway {
     /// evidence, or an RPM file name does not parse — the
     /// duplicated-binaries leg then reads Unknown unless a
     /// duplicate is already proven. Cells outside the judged
-    /// scope neither complete nor incomplete the set. A failed
-    /// read is an error, never an empty set.
+    /// scope neither complete nor incomplete the set. A
+    /// succeeded cell whose listing cannot be read likewise
+    /// incompletes the set beside the readable cells' rows,
+    /// never discarding them; only an auth failure (or the
+    /// build-results read itself) is an error.
     fn candidate_binaries(
         &self,
         project: &str,
@@ -1112,26 +1127,29 @@ pub struct GeectlObsGateway<'a> {
     obs_url: Option<String>,
     /// The operator's recorded intentional-downgrade
     /// decisions: a filing whose exact package, target, and
-    /// EVR pair one names files through the registry forced
-    /// (see `downgrade_force`), so the filing-time
-    /// version-only validator does not refuse what the gate
-    /// already allowed on the recorded decision. Empty
-    /// forces nothing.
+    /// EVR pair one names earns a waiver scoped to that
+    /// downgrade's own validator findings (see
+    /// `downgrade_waiver`), so the filing-time version-only
+    /// validator does not refuse what the gate already
+    /// allowed on the recorded decision — and no other
+    /// finding is waived with it. Empty waives nothing.
     downgrade_overrides: Vec<DowngradeOverride>,
 }
 
-/// The filing-force wiring over any gateway: read the
+/// The downgrade-waiver wiring over any gateway: read the
 /// source specs at the payload's pinned revision (listing
 /// and content) and the target specs current, then judge
-/// the pure decision. Any read failure, or a pinned
-/// revision that does not parse, forces nothing.
-fn downgrade_force_for(
+/// the pure decision. `Some(specs)` names every authorized
+/// version-lower spec, the exact findings the waiver may
+/// cover; any read failure, or a pinned revision that does
+/// not parse, waives nothing.
+fn downgrade_waiver_for(
     gateway: &dyn ObsGateway,
     downgrade_overrides: &[DowngradeOverride],
     payload: &SrPayload,
-) -> bool {
+) -> Option<Vec<crate::downgrade_guard::AuthorizedDowngradeSpec>> {
     if downgrade_overrides.is_empty() {
-        return false;
+        return None;
     }
     let read_specs = |project: &str, package: &str, rev: Option<RevisionSpec>| {
         let listing = match &rev {
@@ -1153,37 +1171,111 @@ fn downgrade_force_for(
     let source_rev = match payload.source_rev() {
         Some(rev) => match RevisionSpec::parse(rev) {
             Ok(rev) => Some(rev),
-            Err(_) => return false,
+            Err(_) => return None,
         },
         None => None,
     };
-    let Some(source) = read_specs(
+    let source = read_specs(
         payload.source_project(),
         payload.source_package(),
         source_rev,
-    ) else {
-        return false;
-    };
-    let Some(target) = read_specs(payload.target_project(), payload.target_package(), None) else {
-        return false;
-    };
-    match crate::downgrade_guard::filing_force_authorized(
+    )?;
+    let target = read_specs(payload.target_project(), payload.target_package(), None)?;
+    let message = crate::downgrade_guard::filing_force_authorized(
         &source,
         &target,
         payload.target_package(),
         payload.target_project(),
         downgrade_overrides,
-    ) {
-        Some(message) => {
-            eprintln!(
-                "filing {} to {} on a recorded downgrade decision: {message}",
-                payload.target_package(),
-                payload.target_project(),
-            );
-            true
+    )?;
+    eprintln!(
+        "filing {} to {} on a recorded downgrade decision: {message}",
+        payload.target_package(),
+        payload.target_project(),
+    );
+    Some(crate::downgrade_guard::authorized_downgrade_specs(
+        &source,
+        Some(&target),
+        Some(payload.target_package()),
+        Some(payload.target_project()),
+        downgrade_overrides,
+    ))
+}
+
+/// The version an EVR spelling names: epoch and release
+/// stripped. An RPM version carries no `-`, so the first
+/// dash opens the release.
+fn evr_version(evr: &str) -> &str {
+    let without_epoch = match evr.split_once(':') {
+        Some((epoch, rest)) if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) => {
+            rest
         }
-        None => false,
-    }
+        _ => evr,
+    };
+    without_epoch.split('-').next().unwrap_or(without_epoch)
+}
+
+/// Whether one validator error finding is exactly an
+/// authorized downgrade's own finding: the
+/// `version-downgrade` refusal naming an authorized spec's
+/// filed/target EVR pair, or the changelog
+/// `upstream-releases` OLDER refusal naming its versions.
+/// The same rules' other errors — a macro or missing
+/// version, an invalid epoch, a missing release, a
+/// changelog range problem — are not the downgrade and
+/// never match. Matching is the validator's exact message
+/// shape, so a reworded finding fails closed (the filing
+/// refuses) instead of waiving by rule alone.
+fn authorized_downgrade_finding(
+    finding: &geectl::validators::Finding,
+    specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
+) -> bool {
+    // The validator spells an explicit epoch in the EVR it
+    // renders, zero included; the guard's EVR omits a zero
+    // epoch. Both spellings of the same pair match.
+    let variants = |evr: &str| {
+        if evr.contains(':') {
+            vec![evr.to_string()]
+        } else {
+            vec![evr.to_string(), format!("0:{evr}")]
+        }
+    };
+    specs.iter().any(|spec| match finding.rule {
+        "version-downgrade" => variants(&spec.filed_evr).iter().any(|filed| {
+            variants(&spec.target_evr).iter().any(|target| {
+                finding.message
+                    == format!(
+                        "{}: filed EVR {filed} is older than {target} in the target \u{2014} a downgrade",
+                        spec.file
+                    )
+            })
+        }),
+        "upstream-releases" => {
+            finding.message
+                == format!(
+                    "{} here is older than {} in the target: a downgrade, or a checkout the target has moved past",
+                    evr_version(&spec.filed_evr),
+                    evr_version(&spec.target_evr)
+                )
+        }
+        _ => false,
+    })
+}
+
+/// Whether a refused filing's error findings are only the
+/// authorized downgrade's own: at least one error, and
+/// every error an authorized finding. A refusal carrying
+/// any unrelated error — source-url mechanism included —
+/// is not waived.
+fn refusal_is_only_authorized_downgrade(
+    findings: &[geectl::validators::Finding],
+    specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
+) -> bool {
+    let mut errors = findings
+        .iter()
+        .filter(|finding| finding.severity == geectl::validators::Severity::Error)
+        .peekable();
+    errors.peek().is_some() && errors.all(|finding| authorized_downgrade_finding(finding, specs))
 }
 
 impl<'a> GeectlObsGateway<'a> {
@@ -1282,26 +1374,85 @@ impl<'a> GeectlObsGateway<'a> {
         self
     }
 
-    /// Whether this filing is the exact downgrade (or
-    /// epoch-bump version-lower sibling) a recorded entry
-    /// authorizes: package, target project, and both EVRs
-    /// read live from the source (at its pinned revision)
-    /// and target specs, judged by the shared guard. Only
-    /// then does the filing run the geectl registry forced:
-    /// geectl has no per-rule allow, and its version-only
-    /// downgrade validator plus changelog older-version rule
-    /// would otherwise refuse at filing what the gate allowed
-    /// on the recorded decision. Forcing downgrades every
-    /// registry error to a surfaced warning for this one
-    /// filing, source-urls included: those errors surface as
-    /// warnings on this one filing. The source specs are
-    /// read at the payload's pinned revision (listing and
+    /// The authorized version-lower specs of this filing,
+    /// when it is the exact downgrade (or epoch-bump
+    /// version-lower sibling) a recorded entry authorizes:
+    /// package, target project, and both EVRs read live from
+    /// the source (at its pinned revision) and target specs,
+    /// judged by the shared guard. The source specs are read
+    /// at the payload's pinned revision (listing and
     /// content); the target reads current, as the filing's
     /// own reads do. Any read failure, or a pinned revision
-    /// that does not parse, forces nothing — the registry
+    /// that does not parse, waives nothing — the registry
     /// then refuses as it always has, fail-closed.
-    fn downgrade_force(&self, payload: &SrPayload) -> bool {
-        downgrade_force_for(self, &self.downgrade_overrides, payload)
+    fn downgrade_waiver(
+        &self,
+        payload: &SrPayload,
+    ) -> Option<Vec<crate::downgrade_guard::AuthorizedDowngradeSpec>> {
+        downgrade_waiver_for(self, &self.downgrade_overrides, payload)
+    }
+
+    /// File one submit/forward payload with the downgrade
+    /// waiver scoped to the authorized findings. geectl and
+    /// the validator offer only registry-wide force, which
+    /// demotes every error — source-url mechanism included —
+    /// so the filing first runs unforced: it files as-is
+    /// when no downgrade finding fires, and only a refusal
+    /// whose every error finding is the authorized
+    /// downgrade's own retries forced, where the demoted
+    /// findings surface as warnings. A refusal carrying any
+    /// unrelated error stands, exactly as an unwaived
+    /// filing's would. The refused first attempt files
+    /// nothing: geectl runs the validator check before the
+    /// create POST and supersedes only after it.
+    fn file_with_scoped_downgrade_waiver(
+        &self,
+        payload: &SrPayload,
+        dry_run: &DryRun,
+        file: impl Fn(&SrFiling<'_>) -> Result<Option<FiledRequest>, GeectlError>,
+    ) -> Result<Option<FiledRequest>, FilingError> {
+        guarded_filing(|| {
+            let waiver = self.downgrade_waiver(payload);
+            // One attempt, reduced to owned evidence: the
+            // validator findings, the dry-run plan lines and
+            // the result. The filing object borrows its
+            // dry-run guard, so neither leaves the attempt.
+            let attempt = |force: bool| {
+                let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+                let filing = SrFiling::new(
+                    self.obs.as_obs(),
+                    &geectl_dry,
+                    geectl::validators::ValidatorRegistry::new().with_force(force),
+                );
+                let result = file(&filing);
+                (
+                    filing.validator_report().findings,
+                    geectl_dry.plan(),
+                    result,
+                )
+            };
+            let (findings, plan, result) = attempt(false);
+            let (findings, plan, result) = match (&waiver, &result) {
+                (Some(specs), Err(_)) if refusal_is_only_authorized_downgrade(&findings, specs) => {
+                    attempt(true)
+                }
+                _ => (findings, plan, result),
+            };
+            // The filing went through (live, or planned in
+            // dry-run): surface its warning-severity
+            // findings, which nothing else reads — on the
+            // forced retry the waived downgrade findings
+            // ride as warnings and surface here. A failed
+            // filing returns its error with the refusal rule
+            // the findings name, if any; the refusal is the
+            // signal, and no warning is surfaced from it.
+            surface_filing_warnings(&findings, payload, &result);
+            dry_run.merge_plan(&plan);
+            result.map_err(|error| FilingError {
+                validator_refusal_rule: filing_refusal_rule(&findings),
+                error,
+            })
+        })
     }
 
     /// Pin the OBS API URL the gateway's own client was built
@@ -1988,22 +2139,20 @@ fn filing_warning_lines(
 /// refusal on an error finding names its rule; any other failure
 /// carries no rule, and the streak resets (fail-closed toward
 /// retry, never escalation).
-fn filing_refusal_rule(filing: &SrFiling<'_>) -> Option<String> {
-    filing
-        .validator_report()
-        .findings
+fn filing_refusal_rule(findings: &[geectl::validators::Finding]) -> Option<String> {
+    findings
         .iter()
         .find(|finding| finding.severity == geectl::validators::Severity::Error)
         .map(|finding| finding.rule.to_string())
 }
 
 fn surface_filing_warnings<E>(
-    filing: &SrFiling<'_>,
+    findings: &[geectl::validators::Finding],
     payload: &SrPayload,
     result: &Result<Option<FiledRequest>, E>,
 ) -> Vec<String> {
     let lines = if result.is_ok() {
-        filing_warning_lines(payload, &filing.validator_report().findings)
+        filing_warning_lines(payload, findings)
     } else {
         Vec::new()
     };
@@ -2049,45 +2198,37 @@ struct BinaryAbiCellCounts {
 /// per-cell listings: absent from every read cell is
 /// `None` (a new package on the previous side, no surface
 /// on the candidate side); absent from some cells is the
-/// present cells' surface on the previous side
-/// (`requested` false — the package is not carried on the
-/// absent arches, and the judge compares the arches both
-/// sides carry) but partial evidence, an error, on the
-/// candidate side, where every requested cell was judged
-/// settled-succeeded and must list its binaries. A cell
-/// whose listing is present but carries zero installed
-/// binaries (an empty listing, or source
+/// present cells' surface on both sides. On the previous
+/// side (`requested` false) the package is not carried on
+/// the absent arches, and the judge compares the arches
+/// both sides carry. On the candidate side every requested
+/// cell was judged settled-succeeded, so a missing or
+/// empty cell is partial evidence — but the readable
+/// cells' rows still stand: the worker names every settled
+/// arch the surface lacks as Unknown beside the judged
+/// surface, so a proven soname loss on a readable arch
+/// dominates instead of the whole read collapsing to
+/// Unknown. A cell whose listing is present but carries
+/// zero installed binaries (an empty listing, or source
 /// RPMs only) counts absent on the candidate side, the
 /// same partial evidence as a `NotFound` listing; on the
 /// previous side it is a present package with no binaries
 /// to judge against — the empty surface, never `None`'s
 /// new-package Pass.
 fn binary_abi_surface(
-    project: &str,
-    package: &str,
-    repository: &str,
     requested: bool,
     counts: BinaryAbiCellCounts,
     surface: Vec<BinaryAbi>,
-) -> Result<Option<Vec<BinaryAbi>>, GeectlError> {
+) -> Option<Vec<BinaryAbi>> {
     let absent_cells = if requested {
         counts.absent + counts.empty
     } else {
         counts.absent
     };
     if absent_cells == counts.read {
-        return Ok(None);
+        return None;
     }
-    if requested && absent_cells > 0 {
-        return Err(GeectlError::new(
-            ErrorKind::InternalError,
-            format!(
-                "package {package} is absent from {absent_cells} of {} requested architecture cells in {project}/{repository}: partial evidence",
-                counts.read
-            ),
-        ));
-    }
-    Ok(Some(surface))
+    Some(surface)
 }
 
 /// The architecture cells one `binary_abi` read lists: the
@@ -2139,7 +2280,13 @@ fn binary_abi_arches(
 /// fail-closed shape) and skips no repository state. A judged
 /// excluded/disabled package status is not built there by
 /// design and neither completes nor incompletes the set.
-/// Foreign-project cells earn no credit.
+/// Foreign-project cells earn no credit. A skipped
+/// repository row (disabled, broken or excluded repository
+/// state, devel context) vanishes alone, but beside a
+/// retained row of the same repository/arch/package — in
+/// either order — it conflicts, the build waiter's
+/// duplicate discipline: the succeeded row is not trusted
+/// over contradictory evidence and the set is incomplete.
 fn candidate_cells(
     results: &BuildResults,
     project: &str,
@@ -2161,21 +2308,47 @@ fn candidate_cells(
     let mut seen: std::collections::BTreeMap<(String, String, String), (String, bool, String)> =
         std::collections::BTreeMap::new();
     let mut conflicted: BTreeSet<(String, String, String)> = BTreeSet::new();
+    // Identities a skipped repository row named with no
+    // retained row yet: alone it vanishes, but a retained
+    // row of the same identity arriving later conflicts
+    // with it instead of standing on the surviving half.
+    let mut skipped: BTreeSet<(String, String, String)> = BTreeSet::new();
     for cell in &results.results {
         if cell.project != project {
             continue;
         }
-        let judged = match context {
-            ValidationContext::Devel => {
-                scope.judged(&cell.project, &cell.repository, &cell.arch)
-                    && !is_off(&cell.code)
-                    && !repository_carries_no_evidence(&cell.code)
-            }
+        let in_scope = match context {
+            ValidationContext::Devel => scope.judged(&cell.project, &cell.repository, &cell.arch),
             ValidationContext::Maintenance => {
                 specified_repository.is_none_or(|specified| cell.repository == specified)
             }
         };
-        if !judged {
+        if !in_scope {
+            continue;
+        }
+        // A disabled/broken/excluded repository row is
+        // skipped evidence, reconciled against retained
+        // rows of the same identity before either is
+        // trusted — never filtered away before the
+        // duplicate check, which hid the conflict.
+        if matches!(context, ValidationContext::Devel)
+            && (is_off(&cell.code) || repository_carries_no_evidence(&cell.code))
+        {
+            for status in &cell.statuses {
+                if flavor_suffix(&status.package, package).is_none() {
+                    continue;
+                }
+                let key = (
+                    cell.repository.clone(),
+                    cell.arch.clone(),
+                    status.package.clone(),
+                );
+                if seen.contains_key(&key) {
+                    conflicted.insert(key.clone());
+                    complete = false;
+                }
+                skipped.insert(key);
+            }
             continue;
         }
         let mut matched = false;
@@ -2194,6 +2367,10 @@ fn candidate_cells(
             // unsettled-repository duplicate of a clean settled
             // cell is conflicting evidence, never first-wins.
             let evidence = (status.code.clone(), cell.dirty, cell.code.clone());
+            if skipped.contains(&key) {
+                conflicted.insert(key.clone());
+                complete = false;
+            }
             match seen.get(&key) {
                 Some(previous) if *previous != evidence => {
                     conflicted.insert(key);
@@ -2498,22 +2675,38 @@ impl ObsGateway for GeectlObsGateway<'_> {
             }
             let requested = arches.is_some();
             let read_arches = binary_abi_arches(project, repository, &repo.arch, arches)?;
-            let mut surface = Vec::new();
+            let mut surface: Vec<BinaryAbi> = Vec::new();
             let mut absent_cells = 0usize;
             let mut empty_cells = 0usize;
-            for arch in &read_arches {
+            'cells: for arch in &read_arches {
                 // Confirmed absence from this cell is
-                // counted and distinguished below from
-                // unread evidence, which stays an error.
-                let Some(binaries) = binary_listing(self.obs.list_binaries(
+                // counted and distinguished below. An unread
+                // cell on the candidate side counts absent
+                // the same way: the readable cells' surface
+                // stands and the worker names this arch
+                // partial, so a proven loss elsewhere is
+                // not discarded with it. On the previous
+                // side an unread cell stays an error — a
+                // partial previous surface could prove a
+                // loss the unread arch never made. An auth
+                // failure propagates on either side.
+                let binaries = match binary_listing(self.obs.list_binaries(
                     project,
                     Some(package),
                     repository,
                     arch,
-                ))?
-                else {
-                    absent_cells += 1;
-                    continue;
+                )) {
+                    Ok(Some(binaries)) => binaries,
+                    Ok(None) => {
+                        absent_cells += 1;
+                        continue;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    Err(_) if requested => {
+                        absent_cells += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 };
                 let installed: Vec<_> = binaries
                     .iter()
@@ -2527,15 +2720,40 @@ impl ObsGateway for GeectlObsGateway<'_> {
                     empty_cells += 1;
                 }
                 for binary in installed {
-                    let info = self.obs.fileinfo(
+                    // A fileinfo read that fails (or names
+                    // no package) on the candidate side
+                    // unreads the whole arch cell: its rows
+                    // leave the surface and the cell counts
+                    // absent, so the worker names the arch
+                    // partial beside the readable arches
+                    // instead of the read discarding them.
+                    // Keeping the arch's other rows would
+                    // hide the gap — no missing-arch signal
+                    // would stand. Previous side and auth
+                    // failures stay errors, as above.
+                    let info = match self.obs.fileinfo(
                         project,
                         package,
                         repository,
                         arch,
                         &binary.name,
                         false,
-                    )?;
+                    ) {
+                        Ok(info) => info,
+                        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                        Err(_) if requested => {
+                            surface.retain(|row| row.arch != *arch);
+                            absent_cells += 1;
+                            continue 'cells;
+                        }
+                        Err(e) => return Err(e),
+                    };
                     let Some(name) = info.name else {
+                        if requested {
+                            surface.retain(|row| row.arch != *arch);
+                            absent_cells += 1;
+                            continue 'cells;
+                        }
                         return Err(GeectlError::new(
                             ErrorKind::InternalError,
                             format!("fileinfo for {} carries no package name", binary.name),
@@ -2561,10 +2779,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                     });
                 }
             }
-            binary_abi_surface(
-                project,
-                package,
-                repository,
+            Ok(binary_abi_surface(
                 requested,
                 BinaryAbiCellCounts {
                     absent: absent_cells,
@@ -2572,7 +2787,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                     read: read_arches.len(),
                 },
                 surface,
-            )
+            ))
         })
     }
 
@@ -2619,9 +2834,26 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 candidate_cells(&results, project, package, context, specified_repository);
             let mut binaries = BTreeSet::new();
             for (repository, arch, cell_package) in cells {
+                // A cell whose listing cannot be read
+                // incompletes the set; it never discards
+                // the readable cells beside it — a
+                // duplicate proven on those still fails,
+                // and only the unproven remainder reads
+                // Unknown. An auth failure propagates: the
+                // run stops instead of judging on partial
+                // evidence under a rejected credential.
                 let files =
-                    self.obs
-                        .list_binaries(project, Some(&cell_package), &repository, &arch)?;
+                    match self
+                        .obs
+                        .list_binaries(project, Some(&cell_package), &repository, &arch)
+                    {
+                        Ok(files) => files,
+                        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                        Err(_) => {
+                            complete = false;
+                            continue;
+                        }
+                    };
                 // A succeeded cell yielding no installable RPM
                 // is absent candidate evidence, not an empty
                 // output to pass over.
@@ -2902,28 +3134,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         payload: &SrPayload,
         dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, FilingError> {
-        guarded_filing(|| {
-            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-            let filing = SrFiling::new(
-                self.obs.as_obs(),
-                &geectl_dry,
-                geectl::validators::ValidatorRegistry::new()
-                    .with_force(self.downgrade_force(payload)),
-            );
-            let result = filing.file(payload);
-            // The filing went through (live, or planned in dry-run):
-            // surface its warning-severity findings, which nothing
-            // else reads — error findings refuse the filing inside
-            // geectl, so only warnings can reach here. A failed filing
-            // returns its error with the refusal rule the report
-            // names, if any; the refusal is the signal.
-            surface_filing_warnings(&filing, payload, &result);
-            dry_run.merge_plan(&geectl_dry.plan());
-            result.map_err(|error| FilingError {
-                validator_refusal_rule: filing_refusal_rule(&filing),
-                error,
-            })
-        })
+        self.file_with_scoped_downgrade_waiver(payload, dry_run, |filing| filing.file(payload))
     }
 
     fn file_forward(
@@ -2931,31 +3142,13 @@ impl ObsGateway for GeectlObsGateway<'_> {
         payload: &SrPayload,
         dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, FilingError> {
-        guarded_filing(|| {
-            // The forward entry point, not the plain submit: its
-            // supersede is scoped to the payload's hop, and a foreign
-            // open forward for the same hop is refused live, naming
-            // the open request. The dry-run handling is the same.
-            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-            let filing = SrFiling::new(
-                self.obs.as_obs(),
-                &geectl_dry,
-                geectl::validators::ValidatorRegistry::new()
-                    .with_force(self.downgrade_force(payload)),
-            );
-            let result = filing.file_forward(payload);
-            // The forward files through the same registry as the
-            // submit: surface its warnings the same way, or the
-            // forward path drops the signal the submit path keeps.
-            // Errors still refuse inside geectl and are never
-            // double-surfaced. A failed forward returns its error
-            // with the refusal rule the report names, if any.
-            surface_filing_warnings(&filing, payload, &result);
-            dry_run.merge_plan(&geectl_dry.plan());
-            result.map_err(|error| FilingError {
-                validator_refusal_rule: filing_refusal_rule(&filing),
-                error,
-            })
+        // The forward entry point, not the plain submit: its
+        // supersede is scoped to the payload's hop, and a
+        // foreign open forward for the same hop is refused
+        // live, naming the open request. The scoped-waiver
+        // and dry-run handling are the same.
+        self.file_with_scoped_downgrade_waiver(payload, dry_run, |filing| {
+            filing.file_forward(payload)
         })
     }
 
@@ -3252,6 +3445,46 @@ mod tests {
     }
 
     #[test]
+    fn acting_login_seeds_group_liveness_without_a_whois_read() {
+        // The acting login is known live by authentication:
+        // a group whose only member is that holder is live
+        // even when whois is unavailable, exactly as the
+        // direct holder needs no read. Without the acting
+        // login the same group is unread, never live.
+        let role = |name: &str, role: &str| NamedRole {
+            name: name.to_string(),
+            role: role.to_string(),
+            email: None,
+            realname: None,
+        };
+        let owners = vec![Owner {
+            root_project: "openSUSE:Factory".to_string(),
+            project: "devel:languages:python".to_string(),
+            package: Some("foo".to_string()),
+            persons: Vec::new(),
+            groups: vec![role("team", "bugowner"), role("team", "maintainer")],
+        }];
+        let mut gateway = FakeObsGateway::new();
+        gateway.group_members = Ok(vec!["alice".to_string()]);
+        gateway.persons.insert(
+            "alice".to_string(),
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "whois unavailable",
+            )),
+        );
+        assert_eq!(
+            ownership_outcome_for_owners(&gateway, &owners, "foo", Some("alice")).unwrap(),
+            CheckOutcome::Pass
+        );
+        assert_eq!(gateway.person_calls.get(), 0, "seeded cache reads no whois");
+        assert!(matches!(
+            ownership_outcome_for_owners(&gateway, &owners, "foo", None).unwrap(),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
     fn judged_soname_strict_grammar() {
         for provide in [
             "libfoo.so.1",
@@ -3262,6 +3495,8 @@ mod tests {
             "libfoo.so.1.2.3()(64bit)",
             "libfoo.so()(64bit)",
             "libfoo.so()(32bit)",
+            "libfoo.so(V1)(64bit)",
+            "libfoo.socket.so.1()(64bit)",
             "libstdc++.so.6()(64bit)",
             "libpython3.11.so.1.0()(64bit)",
             "libfoo.so.1()(64bit) = 2.0-1",
@@ -3278,7 +3513,6 @@ mod tests {
             "/usr/lib64/foo/plugins/bar.so",
             "libfoo.so",
             "libfoo.so()",
-            "libfoo.so(V1)(64bit)",
             "libfoo.so.1()",
             "libfoo.so.1(64bit)(V1)",
             "libfoo.so.1()(64bit)extra",
@@ -3383,7 +3617,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_abi_surface_mixed_previous_listing_judges_present_arches() {
+    fn binary_abi_surface_mixed_listing_judges_present_arches() {
         let surface = vec![crate::gates::BinaryAbi {
             name: "libfoo1".to_string(),
             sonames: vec!["libfoo.so.1()(64bit)".to_string()],
@@ -3391,52 +3625,33 @@ mod tests {
             evr: Some("1.0-1".to_string()),
             arch: "x86_64".to_string(),
         }];
-        // Previous side: binaries on one declared arch,
-        // confirmed absence on another — the present
-        // surface is judged over the common arches, never
-        // Unread for the absent arch alone.
-        assert_eq!(
-            super::binary_abi_surface(
-                "openSUSE:Factory",
-                "foo",
-                "standard",
-                false,
-                super::BinaryAbiCellCounts {
-                    absent: 1,
-                    empty: 0,
-                    read: 2,
-                },
-                surface.clone(),
-            )
-            .unwrap(),
-            Some(surface.clone())
-        );
-        // Candidate side: every requested cell was judged
-        // settled-succeeded, so a mixed listing is partial
-        // evidence and stays an error.
-        assert!(
-            super::binary_abi_surface(
-                "home:alice:branches:foo-2.0",
-                "foo",
-                "openSUSE_Factory",
-                true,
-                super::BinaryAbiCellCounts {
-                    absent: 1,
-                    empty: 0,
-                    read: 2,
-                },
-                surface.clone(),
-            )
-            .is_err()
-        );
+        // Binaries on one arch, confirmed absence on
+        // another: the present surface is judged on both
+        // sides. Previous side, the package is not carried
+        // on the absent arch; candidate side, the readable
+        // rows stand and the worker names the missing
+        // settled arch Unknown beside them, so a proven
+        // loss on the readable arch is never discarded
+        // with the partial cell.
+        for requested in [false, true] {
+            assert_eq!(
+                super::binary_abi_surface(
+                    requested,
+                    super::BinaryAbiCellCounts {
+                        absent: 1,
+                        empty: 0,
+                        read: 2,
+                    },
+                    surface.clone(),
+                ),
+                Some(surface.clone())
+            );
+        }
         // Absent from every read cell is `None` on both
         // sides; present everywhere is the surface.
         for requested in [false, true] {
             assert_eq!(
                 super::binary_abi_surface(
-                    "openSUSE:Factory",
-                    "foo",
-                    "standard",
                     requested,
                     super::BinaryAbiCellCounts {
                         absent: 2,
@@ -3444,15 +3659,11 @@ mod tests {
                         read: 2,
                     },
                     Vec::new(),
-                )
-                .unwrap(),
+                ),
                 None
             );
             assert_eq!(
                 super::binary_abi_surface(
-                    "openSUSE:Factory",
-                    "foo",
-                    "standard",
                     requested,
                     super::BinaryAbiCellCounts {
                         absent: 0,
@@ -3460,15 +3671,14 @@ mod tests {
                         read: 2,
                     },
                     surface.clone(),
-                )
-                .unwrap(),
+                ),
                 Some(surface.clone())
             );
         }
     }
 
     #[test]
-    fn binary_abi_surface_zero_installed_requested_cell_is_partial() {
+    fn binary_abi_surface_zero_installed_requested_cell_keeps_readable_rows() {
         let surface = vec![crate::gates::BinaryAbi {
             name: "libfoo1".to_string(),
             sonames: vec!["libfoo.so.1()(64bit)".to_string()],
@@ -3479,13 +3689,11 @@ mod tests {
         // Candidate side: a requested settled cell whose
         // listing is present but carries zero installed
         // binaries (empty, or source RPMs only) counts
-        // absent — partial evidence beside a present arch,
-        // no surface when every requested cell is empty.
-        assert!(
+        // absent beside the readable arch's rows, which
+        // still return; no surface when every requested
+        // cell is empty or absent.
+        assert_eq!(
             super::binary_abi_surface(
-                "home:alice:branches:foo-2.0",
-                "foo",
-                "openSUSE_Factory",
                 true,
                 super::BinaryAbiCellCounts {
                     absent: 0,
@@ -3493,14 +3701,11 @@ mod tests {
                     read: 2,
                 },
                 surface.clone(),
-            )
-            .is_err()
+            ),
+            Some(surface.clone())
         );
         assert_eq!(
             super::binary_abi_surface(
-                "home:alice:branches:foo-2.0",
-                "foo",
-                "openSUSE_Factory",
                 true,
                 super::BinaryAbiCellCounts {
                     absent: 0,
@@ -3508,15 +3713,11 @@ mod tests {
                     read: 2,
                 },
                 Vec::new(),
-            )
-            .unwrap(),
+            ),
             None
         );
         assert_eq!(
             super::binary_abi_surface(
-                "home:alice:branches:foo-2.0",
-                "foo",
-                "openSUSE_Factory",
                 true,
                 super::BinaryAbiCellCounts {
                     absent: 1,
@@ -3524,8 +3725,7 @@ mod tests {
                     read: 2,
                 },
                 Vec::new(),
-            )
-            .unwrap(),
+            ),
             None
         );
         // Previous side: a present-but-empty cell is a
@@ -3534,9 +3734,6 @@ mod tests {
         // beside a present arch's surface.
         assert_eq!(
             super::binary_abi_surface(
-                "openSUSE:Factory",
-                "foo",
-                "standard",
                 false,
                 super::BinaryAbiCellCounts {
                     absent: 0,
@@ -3544,15 +3741,11 @@ mod tests {
                     read: 2,
                 },
                 Vec::new(),
-            )
-            .unwrap(),
+            ),
             Some(Vec::new())
         );
         assert_eq!(
             super::binary_abi_surface(
-                "openSUSE:Factory",
-                "foo",
-                "standard",
                 false,
                 super::BinaryAbiCellCounts {
                     absent: 1,
@@ -3560,26 +3753,100 @@ mod tests {
                     read: 2,
                 },
                 Vec::new(),
-            )
-            .unwrap(),
+            ),
             Some(Vec::new())
         );
         assert_eq!(
             super::binary_abi_surface(
-                "openSUSE:Factory",
-                "foo",
-                "standard",
                 false,
                 super::BinaryAbiCellCounts {
-                    absent: 0,
+                    absent: 1,
                     empty: 1,
                     read: 2,
                 },
                 surface.clone(),
-            )
-            .unwrap(),
+            ),
             Some(surface)
         );
+    }
+
+    /// The production `binary_abi` adapter over fake HTTP:
+    /// a requested arch that is absent, empty or unread
+    /// keeps the readable arch's rows (the worker judges
+    /// them and names the missing arch Unknown), an auth
+    /// failure propagates, and an unread previous-side cell
+    /// stays an error instead of a partial surface.
+    #[test]
+    fn binary_abi_adapter_keeps_readable_arches_beside_a_partial_cell() {
+        use crate::http::FakeHttpClient;
+        let meta = "<project name=\"home:alice\"><repository name=\"openSUSE_Factory\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>";
+        let read = |aarch64: FakeHttpClient, arches: Option<&BTreeSet<String>>| {
+            let http = aarch64
+                .with(
+                    "https://api.opensuse.org/source/home:alice/_meta",
+                    meta,
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:alice/openSUSE_Factory/x86_64/foo",
+                    "<binarylist><binary filename=\"libfoo1-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/></binarylist>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:alice/openSUSE_Factory/x86_64/foo/libfoo1-1.0-1.x86_64.rpm?view=fileinfo",
+                    "<fileinfo filename=\"libfoo1-1.0-1.x86_64.rpm\"><name>libfoo1</name><version>1.0</version><release>1</release><provides>libfoo.so.1()(64bit)</provides></fileinfo>",
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            gateway.binary_abi("home:alice", "foo", "openSUSE_Factory", arches)
+        };
+        let settled: BTreeSet<String> = ["x86_64".to_string(), "aarch64".to_string()]
+            .into_iter()
+            .collect();
+        let aarch64_listing =
+            "https://api.opensuse.org/build/home:alice/openSUSE_Factory/aarch64/foo";
+        // Absent, empty and unread requested cells alike:
+        // the x86_64 row survives.
+        for http in [
+            FakeHttpClient::new().with_status(aarch64_listing, 404, "no such package"),
+            FakeHttpClient::new().with(aarch64_listing, "<binarylist></binarylist>"),
+            FakeHttpClient::new().with_status(aarch64_listing, 500, "boom"),
+        ] {
+            let surface = read(http, Some(&settled)).unwrap().unwrap();
+            assert_eq!(surface.len(), 1, "{surface:?}");
+            assert_eq!(surface[0].arch, "x86_64");
+            assert_eq!(surface[0].sonames, vec!["libfoo.so.1()(64bit)".to_string()]);
+        }
+        // An unread fileinfo unreads its arch the same way:
+        // aarch64 lists a binary whose fileinfo fails, and
+        // only the x86_64 row returns.
+        let http = FakeHttpClient::new()
+            .with(
+                aarch64_listing,
+                "<binarylist><binary filename=\"libfoo1-1.0-1.aarch64.rpm\" size=\"10\" mtime=\"1\"/></binarylist>",
+            )
+            .with_status(
+                "https://api.opensuse.org/build/home:alice/openSUSE_Factory/aarch64/foo/libfoo1-1.0-1.aarch64.rpm?view=fileinfo",
+                500,
+                "boom",
+            );
+        let surface = read(http, Some(&settled)).unwrap().unwrap();
+        assert_eq!(surface.len(), 1, "{surface:?}");
+        assert_eq!(surface[0].arch, "x86_64");
+        // Previous side: an unread cell is an error, never
+        // the partial surface.
+        let err = read(
+            FakeHttpClient::new().with_status(aarch64_listing, 500, "boom"),
+            None,
+        )
+        .unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::AuthFailed);
+        // Auth failure propagates on the candidate side.
+        let err = read(
+            FakeHttpClient::new().with_status(aarch64_listing, 401, "unauthorized"),
+            Some(&settled),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let _ = crate::error::take_auth_rejection();
     }
 
     #[test]
@@ -5593,7 +5860,7 @@ mod tests {
     /// error-severity findings never render (they refuse inside
     /// geectl).
     #[test]
-    fn downgrade_force_wiring_reads_source_at_the_pin() {
+    fn downgrade_waiver_wiring_reads_source_at_the_pin() {
         // The gateway wiring behind the pure decision: the
         // source specs read at the payload's pinned revision,
         // the target current; a failed read or a bad
@@ -5639,26 +5906,23 @@ mod tests {
             gateway
         };
         let gw = gateway();
-        assert!(downgrade_force_for(
-            &gw,
-            std::slice::from_ref(&entry),
-            &payload
-        ));
+        let waiver = downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload)
+            .expect("authorized downgrade waives");
+        assert_eq!(waiver.len(), 1);
+        assert_eq!(waiver[0].file, "foo.spec");
+        assert_eq!(waiver[0].filed_evr, "1.0-0");
+        assert_eq!(waiver[0].target_evr, "2.0-0");
         // Source content read at the pin, target current.
         assert_eq!(
             gw.source_file_revs.borrow().as_slice(),
             [Some("7".to_string()), None]
         );
-        // No entry, wrong pair: no force.
-        assert!(!downgrade_force_for(&gw, &[], &payload));
+        // No entry, wrong pair: no waiver.
+        assert!(downgrade_waiver_for(&gw, &[], &payload).is_none());
         let mut wrong = entry.clone();
         wrong.filed_evr = "0.9-0".to_string();
-        assert!(!downgrade_force_for(
-            &gw,
-            std::slice::from_ref(&wrong),
-            &payload
-        ));
-        // Source listing at the pin fails: no force.
+        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&wrong), &payload).is_none());
+        // Source listing at the pin fails: no waiver.
         let mut gw = gateway();
         gw.source_files_at_rev_err_by_key.insert(
             (
@@ -5668,21 +5932,246 @@ mod tests {
             ),
             GeectlError::new(ErrorKind::ServerError, "boom"),
         );
-        assert!(!downgrade_force_for(
-            &gw,
-            std::slice::from_ref(&entry),
-            &payload
-        ));
-        // Target read fails: no force.
+        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload).is_none());
+        // Target read fails: no waiver.
         let mut gw = gateway();
         gw.source_files_err_by_key.insert(
             ("devel:languages:python".to_string(), "foo".to_string()),
             GeectlError::new(ErrorKind::ServerError, "boom"),
         );
-        assert!(!downgrade_force_for(
-            &gw,
-            std::slice::from_ref(&entry),
-            &payload
+        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload).is_none());
+    }
+
+    /// The downgrade waiver is scoped to the authorized
+    /// findings in both filing paths: an authorized
+    /// downgrade alone files (dry-run), the same downgrade
+    /// beside an unrelated blocking validator error refuses
+    /// with that error's rule — registry-wide force never
+    /// demotes it. The unrelated error is an unresolved
+    /// `Source:` entry; without the waiver entry the
+    /// downgrade itself refuses.
+    #[test]
+    fn downgrade_waiver_scopes_force_to_authorized_findings_both_paths() {
+        const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Downgrade to 1.0 (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+        const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+        fn directory_xml(project: &str, package: &str) -> String {
+            format!(
+                "<directory name=\"{project}/{package}\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"{package}.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"{package}.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>"
+            )
+        }
+        // `unrelated` adds a Source: entry resolving to no
+        // committed file: a blocking source-files error
+        // beside the downgrade finding.
+        let http_for = |unrelated: bool| {
+            let source_spec = if unrelated {
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nRelease: 0\nSource0: foo-1.0.tar.gz\n%changelog\n"
+            } else {
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nRelease: 0\n%changelog\n"
+            };
+            FakeHttpClient::new()
+                .with(
+                    &forward_guard_search_url(),
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                    &directory_xml("home:scarabeus_iv", "foo"),
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                    source_spec,
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
+                    CHANGES_NEW,
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:languages:python/foo",
+                    &directory_xml("devel:languages:python", "foo"),
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nRelease: 0\n%changelog\n",
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                    CHANGES_BASE,
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27maintenance_incident%27%20and%20action%5Bsource%2F%40package%3D%27foo.openSUSE_Leap_15.6_Update%27%20and%20target%2F%40project%3D%27openSUSE%3AMaintenance%27%5D",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27change_devel%27%20and%20action%5Btarget%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20target%2F%40package%3D%27foo%27%5D",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27delete%27%20and%20action%5Btarget%2F%40project%3D%27home%3Ascarabeus_iv%27%5D",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20devel%2F%40package%3D%27foo%27",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                    "foo devel:languages:python\n",
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                    "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/x86_64/_builddepinfo?view=revpkgnames&package=foo",
+                    "<builddepinfo/>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/aarch64/_builddepinfo?view=revpkgnames&package=foo",
+                    "<builddepinfo/>",
+                )
+        };
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "devel:languages:python".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        let payload = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Downgrade foo to 1.0",
+            "- Downgrade to 1.0.",
+            &[],
+        )
+        .unwrap();
+        for forward in [false, true] {
+            let file = |unrelated: bool, waived: bool| {
+                let http = http_for(unrelated);
+                let obs = crate::test_support::test_obs_client(&http);
+                let gateway = GeectlObsGateway::new(&obs);
+                let gateway = if waived {
+                    gateway.with_downgrade_overrides(std::slice::from_ref(&entry))
+                } else {
+                    gateway
+                };
+                let dry = DryRun::new(true);
+                if forward {
+                    gateway.file_forward(&payload, &dry)
+                } else {
+                    gateway.file_submit(&payload, &dry)
+                }
+            };
+            // Authorized downgrade alone: files.
+            assert_eq!(
+                file(false, true).unwrap(),
+                None,
+                "forward={forward}: authorized downgrade must file"
+            );
+            // No waiver entry: the downgrade refuses.
+            let refused = file(false, false).unwrap_err();
+            assert_eq!(
+                refused.validator_refusal_rule.as_deref(),
+                Some("version-downgrade"),
+                "forward={forward}: {refused:?}"
+            );
+            // Authorized downgrade beside an unrelated
+            // blocking error: refuses on the unrelated
+            // error, never demoted by the waiver.
+            let refused = file(true, true).unwrap_err();
+            assert_eq!(
+                refused.validator_refusal_rule.as_deref(),
+                Some("source-entry-unresolved"),
+                "forward={forward}: {refused:?}"
+            );
+            assert!(
+                refused
+                    .error
+                    .to_string()
+                    .contains("source-entry-unresolved"),
+                "forward={forward}: {refused:?}"
+            );
+        }
+    }
+
+    /// The waiver matcher names only the authorized
+    /// downgrade's own findings: the same rules' other
+    /// errors, and a downgrade finding for another EVR
+    /// pair, never match.
+    #[test]
+    fn authorized_downgrade_finding_matches_only_the_authorized_pair() {
+        use geectl::validators::Finding;
+        let specs = vec![crate::downgrade_guard::AuthorizedDowngradeSpec {
+            file: "foo.spec".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+        }];
+        for (rule, message, expected) in [
+            (
+                "version-downgrade",
+                "foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target \u{2014} a downgrade",
+                true,
+            ),
+            (
+                "version-downgrade",
+                "foo.spec: filed EVR 0:1.0-0 is older than 0:2.0-0 in the target \u{2014} a downgrade",
+                true,
+            ),
+            (
+                "version-downgrade",
+                "foo.spec: filed EVR 0.9-0 is older than 2.0-0 in the target \u{2014} a downgrade",
+                false,
+            ),
+            (
+                "version-downgrade",
+                "foo.spec: cannot compare versions: the filed Version \"%{version}\" contains a macro, so no ordering exists",
+                false,
+            ),
+            (
+                "upstream-releases",
+                "1.0 here is older than 2.0 in the target: a downgrade, or a checkout the target has moved past",
+                true,
+            ),
+            (
+                "upstream-releases",
+                "1.0 here is older than 3.0 in the target: a downgrade, or a checkout the target has moved past",
+                false,
+            ),
+            ("source-url-mechanism", "download failed", false),
+        ] {
+            let finding = Finding::error(rule, message.to_string());
+            assert_eq!(
+                authorized_downgrade_finding(&finding, &specs),
+                expected,
+                "{rule}: {message}"
+            );
+            assert_eq!(
+                refusal_is_only_authorized_downgrade(std::slice::from_ref(&finding), &specs),
+                expected,
+                "{rule}: {message}"
+            );
+        }
+        // No error at all is not a waivable refusal, and a
+        // warning beside the authorized error does not
+        // block the waiver.
+        assert!(!refusal_is_only_authorized_downgrade(&[], &specs));
+        assert!(refusal_is_only_authorized_downgrade(
+            &[
+                Finding::warning("copyright-holder-removed", "holder dropped".to_string()),
+                Finding::error(
+                    "version-downgrade",
+                    "foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target \u{2014} a downgrade"
+                        .to_string(),
+                ),
+            ],
+            &specs
         ));
     }
 
@@ -5873,7 +6362,7 @@ mod tests {
         let result = filing.file_forward(&payload);
         assert!(result.is_ok());
         assert_eq!(
-            surface_filing_warnings(&filing, &payload, &result),
+            surface_filing_warnings(&filing.validator_findings(), &payload, &result),
             vec![
                 "validator warning filing home:scarabeus_iv:foo -> devel:languages:python: warning: copyright-holder-removed: foo.spec: base copyright holder \"# Copyright (c) 2016 Ioda-Net S\u{00e0}rl \u{2026} Bruno Friedmann\" has no line in the new spec"
                     .to_string(),
@@ -5882,7 +6371,7 @@ mod tests {
         let err: Result<Option<FiledRequest>, GeectlError> =
             Err(GeectlError::new(geectl::error::ErrorKind::NotFound, "gone"));
         assert_eq!(
-            surface_filing_warnings(&filing, &payload, &err),
+            surface_filing_warnings(&filing.validator_findings(), &payload, &err),
             Vec::<String>::new()
         );
     }
@@ -6676,6 +7165,451 @@ mod workflow_reviewers_tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
     }
 
+    /// A succeeded cell whose binary listing cannot be read
+    /// incompletes the candidate set beside the readable
+    /// cells' rows — a duplicate proven on those still
+    /// fails instead of the whole read collapsing to
+    /// Unknown — while an auth failure propagates.
+    #[test]
+    fn candidate_binaries_unread_cell_keeps_readable_rows() {
+        use super::{CheckOutcome, ErrorKind, GeectlObsGateway, ObsGateway};
+        use crate::http::FakeHttpClient;
+        let results = "<resultlist state=\"abc\"><result project=\"home:alice:branches:foo\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result><result project=\"home:alice:branches:foo\" repository=\"openSUSE_Factory\" arch=\"aarch64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>";
+        let read = |aarch64_status: u16| {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/build/home:alice:branches:foo/_result?package=foo&multibuild=1",
+                    results,
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:alice:branches:foo/openSUSE_Factory/x86_64/foo",
+                    "<binarylist><binary filename=\"libfoo1-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/></binarylist>",
+                )
+                .with_status(
+                    "https://api.opensuse.org/build/home:alice:branches:foo/openSUSE_Factory/aarch64/foo",
+                    aarch64_status,
+                    "boom",
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            gateway.candidate_binaries(
+                "home:alice:branches:foo",
+                "foo",
+                crate::scope::ValidationContext::Devel,
+                None,
+            )
+        };
+        let partial = read(500).unwrap();
+        assert!(!partial.complete, "{partial:?}");
+        assert_eq!(partial.binaries.len(), 1, "{partial:?}");
+        assert_eq!(partial.binaries[0].name, "libfoo1");
+        // The readable rows still prove a foreign duplicate.
+        let outcome = crate::duplicated_binaries::duplicated_binaries_outcome(
+            &["foo".to_string()],
+            Some(&partial),
+            &crate::duplicated_binaries::RepoListing::Partial(vec![
+                crate::duplicated_binaries::PublishedBinaryRow {
+                    name: "libfoo1".to_string(),
+                    arch: "x86_64".to_string(),
+                    source: Some("bar".to_string()),
+                },
+            ]),
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { .. }),
+            "proven foreign producer must fail on partial evidence: {outcome:?}"
+        );
+        let err = read(401).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    /// The production installcheck adapter through fake
+    /// HTTP: geectl's merged-repo read (candidate results,
+    /// listing, fileinfo, RPM header download, target
+    /// repodata) converted by the gateway must keep the
+    /// source binding and completeness the judge keys on —
+    /// a source producing only a differently named binary
+    /// still binds, the clean snapshot passes, and a cell
+    /// that lost completeness or judged scope reads
+    /// Unknown, never Pass. The byte bodies (RPM header,
+    /// zstd primary) ride a wrapper over the fake: the
+    /// canned-body fake serves text only.
+    #[test]
+    fn merged_repo_cells_adapter_binds_source_and_passes_clean() {
+        use super::{BTreeMap, CheckOutcome, ErrorKind, GeectlError, GeectlObsGateway, ObsGateway};
+        use crate::http::FakeHttpClient;
+        use sha2::Digest as _;
+
+        struct ByteFake {
+            inner: FakeHttpClient,
+            bytes: BTreeMap<String, Vec<u8>>,
+        }
+        impl ByteFake {
+            fn serve_file(&self, url: &str, path: &std::path::Path) -> Result<u64, GeectlError> {
+                let body = self.bytes.get(url).ok_or_else(|| {
+                    GeectlError::new(ErrorKind::NotFound, format!("no canned bytes for {url}"))
+                })?;
+                std::fs::write(path, body).map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("write {}: {e}", path.display()),
+                    )
+                })?;
+                Ok(body.len() as u64)
+            }
+        }
+        impl geectl::http::HttpClient for ByteFake {
+            fn get(&self, url: &str) -> Result<String, GeectlError> {
+                self.inner.get(url)
+            }
+            fn get_with(
+                &self,
+                url: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.get_with(url, credentials)
+            }
+            fn get_bytes(
+                &self,
+                url: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<Vec<u8>, GeectlError> {
+                match self.bytes.get(url) {
+                    Some(body) => Ok(body.clone()),
+                    None => self.inner.get_bytes(url, credentials),
+                }
+            }
+            fn get_to_file(
+                &self,
+                url: &str,
+                credentials: &geectl::auth::Credentials,
+                path: &std::path::Path,
+            ) -> Result<u64, GeectlError> {
+                if self.bytes.contains_key(url) {
+                    self.serve_file(url, path)
+                } else {
+                    self.inner.get_to_file(url, credentials, path)
+                }
+            }
+            fn get_to_file_capped(
+                &self,
+                url: &str,
+                _credentials: &geectl::auth::Credentials,
+                path: &std::path::Path,
+                _max_bytes: u64,
+            ) -> Result<u64, GeectlError> {
+                self.serve_file(url, path)
+            }
+            fn get_to_file_mirror(
+                &self,
+                url: &str,
+                _credentials: &geectl::auth::Credentials,
+                path: &std::path::Path,
+                _max_bytes: u64,
+            ) -> Result<u64, GeectlError> {
+                self.serve_file(url, path)
+            }
+            fn post(
+                &self,
+                url: &str,
+                body: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.post(url, body, credentials)
+            }
+            fn post_json(&self, url: &str, body: &str) -> Result<String, GeectlError> {
+                self.inner.post_json(url, body)
+            }
+            fn post_json_with(
+                &self,
+                url: &str,
+                body: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.post_json_with(url, body, credentials)
+            }
+            fn put_json_with(
+                &self,
+                url: &str,
+                body: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.put_json_with(url, body, credentials)
+            }
+            fn patch_json_with(
+                &self,
+                url: &str,
+                body: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.patch_json_with(url, body, credentials)
+            }
+            fn post_text(
+                &self,
+                url: &str,
+                body: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.post_text(url, body, credentials)
+            }
+            fn put(
+                &self,
+                url: &str,
+                body: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.put(url, body, credentials)
+            }
+            fn put_file(
+                &self,
+                url: &str,
+                body: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.put_file(url, body, credentials)
+            }
+            fn delete(
+                &self,
+                url: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.delete(url, credentials)
+            }
+            fn delete_json_with(
+                &self,
+                url: &str,
+                body: &str,
+                credentials: &geectl::auth::Credentials,
+            ) -> Result<String, GeectlError> {
+                self.inner.delete_json_with(url, body, credentials)
+            }
+        }
+
+        // A minimal RPM: lead, empty signature header, main
+        // header with identity, provides and file tags.
+        fn candidate_rpm() -> Vec<u8> {
+            let mut store: Vec<u8> = Vec::new();
+            let mut entries: Vec<(u32, u32, u32, u32)> = Vec::new();
+            fn put_string(
+                store: &mut Vec<u8>,
+                entries: &mut Vec<(u32, u32, u32, u32)>,
+                tag: u32,
+                value: &str,
+            ) {
+                let offset = store.len() as u32;
+                store.extend_from_slice(value.as_bytes());
+                store.push(0);
+                entries.push((tag, 6, offset, 1));
+            }
+            fn put_array(
+                store: &mut Vec<u8>,
+                entries: &mut Vec<(u32, u32, u32, u32)>,
+                tag: u32,
+                values: &[&str],
+            ) {
+                let offset = store.len() as u32;
+                for value in values {
+                    store.extend_from_slice(value.as_bytes());
+                    store.push(0);
+                }
+                entries.push((tag, 8, offset, values.len() as u32));
+            }
+            put_string(&mut store, &mut entries, 1000, "libfoo1");
+            put_string(&mut store, &mut entries, 1001, "1.0");
+            put_string(&mut store, &mut entries, 1002, "1");
+            put_string(&mut store, &mut entries, 1022, "x86_64");
+            put_array(
+                &mut store,
+                &mut entries,
+                1047,
+                &["libfoo1", "libfoo.so.1()(64bit)"],
+            );
+            put_array(&mut store, &mut entries, 1117, &["libfoo.so.1", "libfoo"]);
+            put_array(&mut store, &mut entries, 1118, &["/usr/lib64/"]);
+            // DIRINDEXES (int32), FILEMODES (int16), FILEFLAGS (int32).
+            while !store.len().is_multiple_of(4) {
+                store.push(0);
+            }
+            let offset = store.len() as u32;
+            for index in [0i32, 0] {
+                store.extend_from_slice(&index.to_be_bytes());
+            }
+            entries.push((1116, 4, offset, 2));
+            let offset = store.len() as u32;
+            for mode in [0o100644u16, 0o040755] {
+                store.extend_from_slice(&(mode as i16).to_be_bytes());
+            }
+            entries.push((1030, 3, offset, 2));
+            while !store.len().is_multiple_of(4) {
+                store.push(0);
+            }
+            let offset = store.len() as u32;
+            for flag in [0i32, 0] {
+                store.extend_from_slice(&flag.to_be_bytes());
+            }
+            entries.push((1037, 4, offset, 2));
+            put_array(&mut store, &mut entries, 1036, &["", ""]);
+            put_array(&mut store, &mut entries, 1039, &["root", "root"]);
+            put_array(&mut store, &mut entries, 1040, &["root", "root"]);
+            put_array(&mut store, &mut entries, 1035, &["aaa111", ""]);
+            let write_header =
+                |out: &mut Vec<u8>, entries: &[(u32, u32, u32, u32)], store: &[u8]| {
+                    out.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+                    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+                    out.extend_from_slice(&(store.len() as u32).to_be_bytes());
+                    for (tag, typ, offset, count) in entries {
+                        out.extend_from_slice(&tag.to_be_bytes());
+                        out.extend_from_slice(&typ.to_be_bytes());
+                        out.extend_from_slice(&offset.to_be_bytes());
+                        out.extend_from_slice(&count.to_be_bytes());
+                    }
+                    out.extend_from_slice(store);
+                };
+            let mut out = vec![0xed, 0xab, 0xee, 0xdb];
+            out.resize(96, 0);
+            write_header(&mut out, &[], &[]);
+            write_header(&mut out, &entries, &store);
+            out.extend_from_slice(&[0u8; 8]);
+            out
+        }
+
+        let primary = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\" packages=\"3\">",
+            "<package type=\"rpm\"><name>libfoo1</name><arch>x86_64</arch>",
+            "<version epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
+            "<checksum type=\"sha256\" pkgid=\"YES\">aaa</checksum>",
+            "<location href=\"x86_64/libfoo1-0.9-1.x86_64.rpm\"/>",
+            "<format><rpm:provides><rpm:entry name=\"libfoo1\" flags=\"EQ\" epoch=\"0\" ver=\"0.9\" rel=\"1\"/><rpm:entry name=\"libfoo.so.1()(64bit)\"/></rpm:provides>",
+            "<file>/usr/lib64/libfoo.so.1</file></format></package>",
+            "<package type=\"rpm\"><name>glibc</name><arch>x86_64</arch>",
+            "<version epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
+            "<checksum type=\"sha256\" pkgid=\"YES\">bbb</checksum>",
+            "<location href=\"x86_64/glibc-2.40-1.x86_64.rpm\"/>",
+            "<format><rpm:provides><rpm:entry name=\"glibc\" flags=\"EQ\" epoch=\"0\" ver=\"2.40\" rel=\"1\"/><rpm:entry name=\"libc.so.6()(64bit)\"/></rpm:provides></format></package>",
+            "<package type=\"rpm\"><name>bar</name><arch>x86_64</arch>",
+            "<version epoch=\"0\" ver=\"3.0\" rel=\"1\"/>",
+            "<checksum type=\"sha256\" pkgid=\"YES\">ccc</checksum>",
+            "<location href=\"x86_64/bar-3.0-1.x86_64.rpm\"/>",
+            "<format><rpm:provides><rpm:entry name=\"bar\" flags=\"EQ\" epoch=\"0\" ver=\"3.0\" rel=\"1\"/></rpm:provides>",
+            "<rpm:requires><rpm:entry name=\"libfoo.so.1()(64bit)\"/></rpm:requires></format></package>",
+            "</metadata>"
+        );
+        let filelists = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<filelists xmlns=\"http://linux.duke.edu/metadata/filelists\" packages=\"3\">",
+            "<package pkgid=\"aaa\" name=\"libfoo1\" arch=\"x86_64\"><version epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
+            "<file>/usr/lib64/libfoo.so.1</file></package>",
+            "<package pkgid=\"bbb\" name=\"glibc\" arch=\"x86_64\"><version epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
+            "<file>/usr/lib64/libc.so.6</file></package>",
+            "<package pkgid=\"ccc\" name=\"bar\" arch=\"x86_64\"><version epoch=\"0\" ver=\"3.0\" rel=\"1\"/>",
+            "<file>/usr/bin/bar</file></package>",
+            "</filelists>"
+        );
+        let primary_zst = zstd::stream::encode_all(primary.as_bytes(), 3).unwrap();
+        let sha512 = |bytes: &[u8]| {
+            sha2::Sha512::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let repomd = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><revision>1700000000</revision><data type=\"primary\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-primary.xml.zst\"/><size>{}</size></data><data type=\"filelists\"><checksum type=\"sha512\">{}</checksum><location href=\"repodata/abc-filelists.xml\"/><size>{}</size></data></repomd>",
+            sha512(&primary_zst),
+            primary_zst.len(),
+            sha512(filelists.as_bytes()),
+            filelists.len()
+        );
+        let base = "https://download.example.com/tumbleweed/repo/oss";
+        let http = ByteFake {
+            inner: FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/build/home:alice/_result?package=foo&multibuild=1&locallink=1",
+                    "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:alice/standard/x86_64/foo",
+                    "<binarylist><binary filename=\"libfoo1-1.0-1.x86_64.rpm\" size=\"1000\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/home:alice/standard/x86_64/foo/libfoo1-1.0-1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                    "<fileinfo filename=\"libfoo1-1.0-1.x86_64.rpm\"><name>libfoo1</name><version>1.0</version><release>1</release><arch>x86_64</arch><provides>libfoo1 = 1.0-1</provides><provides>libfoo.so.1()(64bit)</provides><requires>libc.so.6()(64bit)</requires><filelist>/usr/lib64/libfoo.so.1</filelist><filelist>/usr/lib64/libfoo</filelist></fileinfo>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                    "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><path project=\"openSUSE:Tumbleweed\" repository=\"dod\"/><arch>x86_64</arch></repository><repository name=\"dod\"><download arch=\"x86_64\" url=\"https://download.example.com/tumbleweed/repo/oss\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+                ),
+            bytes: BTreeMap::from([
+                (
+                    "https://api.opensuse.org/build/home:alice/standard/x86_64/foo/libfoo1-1.0-1.x86_64.rpm"
+                        .to_string(),
+                    candidate_rpm(),
+                ),
+                (format!("{base}/repodata/repomd.xml"), repomd.into_bytes()),
+                (format!("{base}/repodata/abc-primary.xml.zst"), primary_zst),
+                (
+                    format!("{base}/repodata/abc-filelists.xml"),
+                    filelists.as_bytes().to_vec(),
+                ),
+            ]),
+        };
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let cells = gateway
+            .merged_repo_cells("home:alice", "foo", "openSUSE:Tumbleweed")
+            .unwrap();
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        let cell = &cells[0];
+        // Source binding is the queried source, not a binary
+        // name: foo produces only libfoo1 here.
+        assert_eq!(cell.project, "openSUSE:Tumbleweed");
+        assert_eq!(cell.source_package, "foo");
+        assert_eq!(cell.repository, "standard");
+        assert_eq!(cell.arch, "x86_64");
+        assert!(cell.complete, "completeness carried whole: {cell:?}");
+        assert!(cell.judged, "judged scope carried whole: {cell:?}");
+        assert_eq!(cell.candidate.len(), 1, "{cell:?}");
+        assert_eq!(cell.candidate[0].name, "libfoo1");
+        assert_eq!(cell.candidate[0].evr, "1.0-1");
+        let file = &cell.candidate[0].files[0];
+        assert_eq!(file.path, "/usr/lib64/libfoo.so.1");
+        assert!(!file.is_dir && !file.ghost, "{file:?}");
+        assert_eq!(file.digest.as_deref(), Some("aaa111"));
+        assert_eq!(file.mode.as_deref(), Some("100644"));
+        assert_eq!(file.owner.as_deref(), Some("root"));
+        assert_eq!(cell.target.len(), 3, "{cell:?}");
+        assert!(crate::installcheck::snapshot_bound(
+            &cells,
+            "openSUSE:Tumbleweed",
+            "foo"
+        ));
+        assert_eq!(
+            crate::installcheck::installcheck_outcome(Some(&cells)),
+            CheckOutcome::Pass
+        );
+        // Lost completeness or judged scope must fail: the
+        // same converted cell, either flag dropped, reads
+        // Unknown and unbound, never the clean Pass above.
+        let mut incomplete = cells.clone();
+        incomplete[0].complete = false;
+        assert!(matches!(
+            crate::installcheck::installcheck_outcome(Some(&incomplete)),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut unjudged = cells.clone();
+        unjudged[0].judged = false;
+        assert!(!crate::installcheck::snapshot_bound(
+            &unjudged,
+            "openSUSE:Tumbleweed",
+            "foo"
+        ));
+        assert!(matches!(
+            crate::installcheck::installcheck_outcome(Some(&unjudged)),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
     #[test]
     fn candidate_cells_judge_only_the_build_legs_scope() {
         use super::{BuildResults, candidate_cells};
@@ -6935,6 +7869,96 @@ mod workflow_reviewers_tests {
                 None,
             );
             assert!(!complete, "{results:?}");
+        }
+        // A skipped repository row (disabled, broken or
+        // excluded repository state) beside a succeeded row
+        // of the same repository/arch/package conflicts in
+        // either order: the succeeded cell is not trusted
+        // and the set is incomplete. Alone on another arch
+        // it vanishes and the succeeded cell stands complete.
+        for skipped_code in ["disabled", "broken", "excluded"] {
+            for results in [
+                vec![
+                    cell(
+                        "openSUSE_Factory",
+                        "x86_64",
+                        "published",
+                        "foo",
+                        "succeeded",
+                        false,
+                    ),
+                    cell(
+                        "openSUSE_Factory",
+                        "x86_64",
+                        skipped_code,
+                        "foo",
+                        "succeeded",
+                        false,
+                    ),
+                ],
+                vec![
+                    cell(
+                        "openSUSE_Factory",
+                        "x86_64",
+                        skipped_code,
+                        "foo",
+                        "excluded",
+                        false,
+                    ),
+                    cell(
+                        "openSUSE_Factory",
+                        "x86_64",
+                        "published",
+                        "foo",
+                        "succeeded",
+                        false,
+                    ),
+                ],
+            ] {
+                let results = BuildResults {
+                    state: None,
+                    results,
+                };
+                let (cells, complete) = candidate_cells(
+                    &results,
+                    "home:u:branches:foo",
+                    "foo",
+                    ValidationContext::Devel,
+                    None,
+                );
+                assert!(!complete, "{skipped_code}: {results:?}");
+                assert!(cells.is_empty(), "{skipped_code}: {cells:?}");
+            }
+            let results = BuildResults {
+                state: None,
+                results: vec![
+                    cell(
+                        "openSUSE_Factory",
+                        "x86_64",
+                        "published",
+                        "foo",
+                        "succeeded",
+                        false,
+                    ),
+                    cell(
+                        "openSUSE_Factory",
+                        "aarch64",
+                        skipped_code,
+                        "foo",
+                        "excluded",
+                        false,
+                    ),
+                ],
+            };
+            let (cells, complete) = candidate_cells(
+                &results,
+                "home:u:branches:foo",
+                "foo",
+                ValidationContext::Devel,
+                None,
+            );
+            assert!(complete, "{skipped_code} alone vanishes: {results:?}");
+            assert_eq!(cells.len(), 1);
         }
     }
 }
