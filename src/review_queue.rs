@@ -2655,7 +2655,17 @@ fn read_validator_signal(
                 .iter()
                 .map(|unknown| format!("skipped: source-policy: {unknown}")),
         );
-        return ValidatorSignal::from_findings(findings, skipped, source_srcmd5, None);
+        // A policy rule the evidence cannot judge is
+        // unknown, never clean-with-skip: the recorded skip
+        // lines name it, and the status preserves it unless
+        // a definite policy error already refuses.
+        return ValidatorSignal::from_findings_and_unknowns(
+            findings,
+            skipped,
+            &policy.unknowns,
+            source_srcmd5,
+            None,
+        );
     }
     let target_listing = match target_listing {
         Ok(listing) => Some(listing),
@@ -2812,8 +2822,9 @@ fn read_validator_signal(
     // The source-policy judge beside the registry: `_service`
     // modes, stray generated files, and the Name/spec/target
     // match, over the same source view. Its findings are
-    // errors; a rule the view cannot judge is a recorded skip,
-    // never a silent pass. The URL enforce comparison stays
+    // errors; a rule the view cannot judge is unknown with
+    // the reason recorded, never clean-with-skip and never a
+    // silent pass. The URL enforce comparison stays
     // the registry's recorded no-downloader skip here: review
     // grading fetches nothing, and the gate and filing legs
     // judge the download.
@@ -2849,10 +2860,14 @@ fn read_validator_signal(
     );
     // The status derivation is the partition — errors dominate
     // warnings, warnings dominate clean — performed by
-    // `from_findings`; the findings stay in registry order for
-    // the `rules` list, so no separate partition call reorders
-    // them. The policy findings follow the registry's.
-    ValidatorSignal::from_findings(
+    // `from_findings_and_unknowns`, which additionally
+    // preserves a policy unknown over clean/warnings while a
+    // definite error still dominates; the findings stay in
+    // registry order for the `rules` list, so no separate
+    // partition call reorders them. The policy findings
+    // follow the registry's.
+    let policy_unknowns = policy.unknowns.clone();
+    ValidatorSignal::from_findings_and_unknowns(
         findings
             .into_iter()
             .map(|finding| ValidatorFinding {
@@ -2867,6 +2882,7 @@ fn read_validator_signal(
             }))
             .collect(),
         skipped,
+        &policy_unknowns,
         source_srcmd5,
         target_srcmd5,
     )
@@ -3467,6 +3483,29 @@ impl ValidatorSignal {
             source_srcmd5,
             target_srcmd5,
         }
+    }
+
+    /// [`ValidatorSignal::from_findings`] with evidence the
+    /// run could not judge (the source-policy unknowns):
+    /// a definite error still dominates and keeps its
+    /// status, but clean and warnings never stand over
+    /// unjudged evidence — the status is `unknown` with
+    /// the unknowns as its reason, findings and recorded
+    /// skips retained. An empty unknown list is exactly
+    /// `from_findings`.
+    pub fn from_findings_and_unknowns(
+        findings: Vec<ValidatorFinding>,
+        skipped: Vec<String>,
+        unknowns: &[String],
+        source_srcmd5: Option<String>,
+        target_srcmd5: Option<String>,
+    ) -> Self {
+        let mut signal = Self::from_findings(findings, skipped, source_srcmd5, target_srcmd5);
+        if !unknowns.is_empty() && signal.status != "errors" {
+            signal.status = "unknown".to_string();
+            signal.reason = Some(format!("source-policy unjudged: {}", unknowns.join("; ")));
+        }
+        signal
     }
 }
 
@@ -33784,6 +33823,53 @@ mod tests {
     }
 
     #[test]
+    fn validator_signal_policy_unknowns_preserve_unknown() {
+        // Unjudged policy evidence never reads clean or
+        // warnings, whatever the recorded skips say; a
+        // definite error keeps its status.
+        let unknowns = vec!["the _service bytes were not read".to_string()];
+        let skipped = vec!["skipped: source-policy: the _service bytes were not read".to_string()];
+        for findings in [
+            Vec::new(),
+            vec![validator_finding("copyright-holder", "warning")],
+        ] {
+            let signal = ValidatorSignal::from_findings_and_unknowns(
+                findings,
+                skipped.clone(),
+                &unknowns,
+                Some("src-md5".to_string()),
+                None,
+            );
+            assert_eq!(signal.status, "unknown");
+            assert!(
+                signal
+                    .reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("source-policy unjudged"),
+                "reason: {:?}",
+                signal.reason
+            );
+            assert_eq!(signal.skipped, skipped);
+            assert_eq!(signal.source_srcmd5, Some("src-md5".to_string()));
+        }
+        let signal = ValidatorSignal::from_findings_and_unknowns(
+            vec![validator_finding("service-file-malformed", "error")],
+            skipped,
+            &unknowns,
+            None,
+            None,
+        );
+        assert_eq!(signal.status, "errors");
+        assert_eq!(signal.rules, vec!["service-file-malformed"]);
+        // No unknowns is exactly the findings partition.
+        let signal =
+            ValidatorSignal::from_findings_and_unknowns(Vec::new(), Vec::new(), &[], None, None);
+        assert_eq!(signal.status, "clean");
+        assert_eq!(signal.reason, None);
+    }
+
+    #[test]
     fn validator_signal_round_trips() {
         let signal = ValidatorSignal::from_findings(
             vec![validator_finding("changelog", "error")],
@@ -39343,6 +39429,118 @@ mod tests {
                 .any(|rule| rule == "service-mode-not-allowed"),
             "rules: {:?}",
             snapshot.validator.rules
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_policy_unknown_is_unknown_not_clean() {
+        // A macro-bearing Name: leaves the Name/target rule
+        // unjudged beside the registry run: the signal is
+        // unknown with the policy reason, never clean with
+        // the unknown recorded as a mere skip.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some(&"a".repeat(32)),
+            Ok("%define pkgname foo\nName: %{pkgname}\nVersion: 1.2\nRelease: 0\nSummary: Foo\nLicense: GPL-2.0-or-later\nSource0: foo-1.2.tar.gz\n%changelog\n".to_string()),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes("1.2")),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.spec",
+            Some(&"d".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", false)),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "unknown",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("macro"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_spec_less_policy_error_beside_unknown_stays_errors() {
+        // Spec-less branch: a malformed `_service` is a
+        // definite error and the generated file beside it
+        // is unjudged — the error dominates, the unknown
+        // stays recorded, and neither reads clean.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("config.kiwi", &"e".repeat(32)),
+                    ("_service", &"b".repeat(32)),
+                    ("_service:tar_scm:foo.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok("<services><service".to_string()),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "errors");
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "service-file-malformed"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+        assert!(
+            snapshot
+                .validator
+                .skipped
+                .iter()
+                .any(|skip| skip.starts_with("skipped: source-policy:")),
+            "skipped: {:?}",
+            snapshot.validator.skipped
         );
     }
 

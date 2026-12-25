@@ -488,6 +488,18 @@ pub struct ForwardInput {
     /// True when the Factory files are older than the forward
     /// (so DUE is reachable on gate-ELIGIBLE alone).
     pub factory_files_older: bool,
+    /// Why the forward does not update Factory when the
+    /// devel files are a proven downgrade of Factory's:
+    /// `Some` only beside `in_factory` with
+    /// `factory_files_older` false on a proven downgrade,
+    /// naming the downgrading specs and EVRs. `None` when
+    /// Factory's files are current (or newer) without a
+    /// downgrade, when an override authorized the
+    /// downgrade (then the files read older and DUE
+    /// decides), and when Factory does not hold the
+    /// package. The IN-FACTORY reason reads this instead
+    /// of claiming current files over a downgrade.
+    pub factory_downgrade_reason: Option<String>,
     /// The first-revision check for a new-to-Factory package:
     /// Some(true) when the first revision was created by an
     /// accepted request of yours, Some(false) when it was not,
@@ -929,6 +941,11 @@ pub fn forward_reason(input: &ForwardInput) -> String {
         | ForwardState::None => {}
     }
     if input.in_factory && !input.factory_files_older {
+        if let Some(reason) = &input.factory_downgrade_reason {
+            return format!(
+                "Factory already holds the package and the devel files downgrade it, so the forward does not file: {reason}"
+            );
+        }
         return "Factory already holds the package with current files".to_string();
     }
     if input.foreign_declined_current() {
@@ -1033,6 +1050,7 @@ mod tests {
             package_exists: true,
             in_factory: false,
             factory_files_older: false,
+            factory_downgrade_reason: None,
             first_revision_by_own_accepted: Some(true),
             factory_ever_held: Some(false),
             forward: ForwardState::None,

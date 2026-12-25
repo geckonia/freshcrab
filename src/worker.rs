@@ -60,12 +60,14 @@ use crate::config::PackageOverride;
 use crate::cve::changelog_names_cve;
 use crate::digest::{is_gate_tree_key, is_gate_tree_prefix};
 use crate::dry_run::DryRun;
-use crate::duplicated_binaries::{RepoListing, duplicated_binaries_outcome};
+use crate::duplicated_binaries::{
+    CandidateBinaries, PublishedBinaryRow, RepoListing, duplicated_binaries_outcome,
+};
 use crate::gates::{
     CheckOutcome, DaemonGateEvidence, GateCheck, GateRecord, GateVerdict, LegEvidence, PreviousAbi,
-    SpecCleanerRunner, build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file,
-    is_text_file, soname_abi_outcome, spec_cleaner_outcome, spec_notices_evidence,
-    validate_changelog_snapshots,
+    SpecCleanerRunner, build_gate_outcome, daemon_adversarial_outcome, daemon_gate_outcomes,
+    evaluate_gate, is_changes_file, is_text_file, soname_abi_outcome, spec_cleaner_outcome,
+    spec_notices_evidence, validate_changelog_snapshots,
 };
 use crate::grader::{DaemonGrader, GraderRequest};
 pub use crate::live_executor::CompletionFile;
@@ -1839,7 +1841,12 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
 /// filing, else the Factory-arm repositories a devel branch
 /// carries, in order — the first read that answers is the
 /// evidence, and no answering repository is Unknown, never a
-/// pass. A failed target-graph read is likewise Unknown. An
+/// pass. A failed target-graph read is partial evidence, not
+/// the end of the read: the remaining target graphs and the
+/// candidate entry are still read, so a cycle or dropped name
+/// a readable graph proves still fails its leg whichever
+/// graph failed first; the unread graph keeps every leg it
+/// cannot prove Fail at Unknown, never Pass. An
 /// auth failure on either read propagates: it aborts the run,
 /// it does not escalate one package. No branch project names
 /// no candidate evidence: Unknown. The judged graph cell is
@@ -1849,10 +1856,16 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
 /// the `rdeps` leg's `whatdependson` reads then cover every
 /// repository cell on a judged arch of the target projects.
 struct CandidateGraphEvidence {
+    /// The target projects whose graph was read, aligned
+    /// with `graphs`.
     target_projects: Vec<String>,
     graphs: Vec<Vec<PackageDeps>>,
     entry: PackageDeps,
     build_package: String,
+    /// Why each unread target graph could not be read:
+    /// partial evidence the legs judge beside the readable
+    /// graphs, never a silent narrower graph set.
+    unread_graphs: Vec<String>,
 }
 
 /// The candidate graph evidence read: the evidence both legs
@@ -1915,20 +1928,23 @@ fn candidate_graph_evidence(
                 ],
             ),
         };
+    let mut read_projects = Vec::new();
     let mut graphs = Vec::new();
+    let mut unread_graphs = Vec::new();
     for target_project in &target_projects {
         match gateway.build_dependencies(target_project, "standard", "x86_64", None) {
-            Ok(graph) => graphs.push(graph),
-            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
-            Err(e) => {
-                return Ok(CandidateGraphEvidenceOutcome::Unknown(
-                    CheckOutcome::Unknown {
-                        reason: format!(
-                            "daemon target graph read failed for {target_project}: {e}"
-                        ),
-                    },
-                ));
+            Ok(graph) => {
+                read_projects.push(target_project.clone());
+                graphs.push(graph);
             }
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            // One unread graph drops no independent evidence:
+            // the other target graph and the candidate entry
+            // can still prove a cycle or a dropped name, and
+            // an auth failure on either still propagates.
+            Err(e) => unread_graphs.push(format!(
+                "daemon target graph read failed for {target_project}: {e}"
+            )),
         }
     }
     let build_package = match maintenance_target {
@@ -1959,21 +1975,24 @@ fn candidate_graph_evidence(
                 };
                 let duplicates = matching.count();
                 if duplicates > 0 {
+                    let mut reasons = unread_graphs;
+                    reasons.push(format!(
+                        "candidate build dependencies in {branch_project}/{repository} list {build_package} {} times",
+                        duplicates + 1
+                    ));
                     return Ok(CandidateGraphEvidenceOutcome::Unknown(
                         CheckOutcome::Unknown {
-                            reason: format!(
-                                "candidate build dependencies in {branch_project}/{repository} list {build_package} {} times",
-                                duplicates + 1
-                            ),
+                            reason: reasons.join("; "),
                         },
                     ));
                 }
                 return Ok(CandidateGraphEvidenceOutcome::Read(
                     CandidateGraphEvidence {
-                        target_projects,
+                        target_projects: read_projects,
                         graphs,
                         entry,
                         build_package,
+                        unread_graphs,
                     },
                 ));
             }
@@ -1981,15 +2000,35 @@ fn candidate_graph_evidence(
             Err(e) => last_error = Some(e),
         }
     }
+    let mut reasons = unread_graphs;
+    reasons.push(format!(
+        "daemon candidate build-dependency read failed for {}: {}",
+        plan.package,
+        last_error.map(|e| e.to_string()).unwrap_or_default()
+    ));
     Ok(CandidateGraphEvidenceOutcome::Unknown(
         CheckOutcome::Unknown {
-            reason: format!(
-                "daemon candidate build-dependency read failed for {}: {}",
-                plan.package,
-                last_error.map(|e| e.to_string()).unwrap_or_default()
-            ),
+            reason: reasons.join("; "),
         },
     ))
+}
+
+/// One graph leg's outcome beside unread target graphs: a
+/// proven Fail on a readable graph dominates the unread
+/// graph; anything else the readable graphs judge reads
+/// Unknown naming the unread graph, never Pass over a
+/// narrower graph set than the filing targets.
+fn partial_graph_outcome(outcome: CheckOutcome, unread_graphs: &[String]) -> CheckOutcome {
+    if unread_graphs.is_empty() || matches!(outcome, CheckOutcome::Fail { .. }) {
+        return outcome;
+    }
+    let unread = unread_graphs.join("; ");
+    match outcome {
+        CheckOutcome::Unknown { reason } => CheckOutcome::Unknown {
+            reason: format!("{unread}; {reason}"),
+        },
+        _ => CheckOutcome::Unknown { reason: unread },
+    }
 }
 
 /// The `build-cycle` verdict over the candidate graph evidence:
@@ -2021,7 +2060,7 @@ fn build_cycle_gate_verdict(
             _ => {}
         }
     }
-    verdict
+    partial_graph_outcome(verdict, &evidence.unread_graphs)
 }
 
 /// The `rdeps` verdict over the candidate graph evidence: the
@@ -2042,12 +2081,23 @@ fn rdeps_gate_outcome(
         &evidence.build_package,
     ) {
         Ok(dropped) => dropped,
-        Err(reason) => return Ok(CheckOutcome::Unknown { reason }),
+        Err(reason) => {
+            return Ok(partial_graph_outcome(
+                CheckOutcome::Unknown { reason },
+                &evidence.unread_graphs,
+            ));
+        }
     };
     if dropped.iter().all(|names| names.is_empty()) {
-        return Ok(CheckOutcome::Pass);
+        return Ok(partial_graph_outcome(
+            CheckOutcome::Pass,
+            &evidence.unread_graphs,
+        ));
     }
-    gateway.dropped_name_rdeps(&evidence.target_projects, submitted, &dropped)
+    Ok(partial_graph_outcome(
+        gateway.dropped_name_rdeps(&evidence.target_projects, submitted, &dropped)?,
+        &evidence.unread_graphs,
+    ))
 }
 
 /// The shipped previous projects the soname-abi leg judges
@@ -2095,10 +2145,14 @@ fn soname_previous_projects(target: &Target, maintenance: bool) -> Vec<String> {
 /// (`openSUSE_Factory`/`openSUSE_Tumbleweed`, case variants)
 /// are two physical repositories whose surfaces can differ:
 /// each credited spelling is read for the settled arches of
-/// its identity and judged, never vanished unread because
-/// the judged-cell dedupe kept the other spelling. Every
-/// credited spelling's surface is read even when another
-/// already proves Fail; the Fail dominates after the reads.
+/// that physical repository and judged, never vanished
+/// unread because the judged-cell dedupe kept the other
+/// spelling, and never read for an arch only the other
+/// spelling built — the identity's arches are not pooled
+/// across physical repositories. Every credited spelling
+/// with settled evidence has its surface read even when
+/// another already proves Fail; the Fail dominates after
+/// the reads.
 ///
 /// Which cells of a credited repository are settled
 /// evidence is the shared judged-cell derivation
@@ -2197,10 +2251,16 @@ fn soname_abi_leg(
     // by canonical repository identity. The devel derivation
     // also names Leap-arm cells; the credited filter above
     // is what earns a repository soname credit, so only
-    // credited identities' cells are read here, matched by
-    // identity so every credited spelling of one identity
-    // reads its own surface for that identity's settled
-    // arches.
+    // credited identities' cells are read here. The dedupe
+    // keys by identity, so a disposition names an arch of
+    // the identity, not of one spelling: each credited
+    // spelling's settled arches are that disposition
+    // restricted to the arches the exact physical repository
+    // carries a main-package cell for in the matrix, so
+    // `openSUSE_Factory` built only on x86_64 and
+    // `openSUSE_Tumbleweed` only on aarch64 are each read
+    // for their own arch alone, while two spellings that
+    // both built one arch are each read for it.
     let judged = judged_main_cells(context, matrix, build_package, specified_repo);
     // Read every credited candidate surface first: the
     // previous side is read only when at least one surface
@@ -2209,9 +2269,32 @@ fn soname_abi_leg(
     let mut judgeable: Vec<Vec<crate::gates::BinaryAbi>> = Vec::new();
     for repository in &credited {
         let identity = repository_identity(candidate_project, repository);
+        // The arches this exact physical repository carries
+        // a main-package cell for: the disposition pool is
+        // the identity's, the surface read is this
+        // repository's, so only their intersection is this
+        // repository's settled evidence. A flavor-only cell
+        // carries no main surface and names no arch here.
+        let physical_arches: BTreeSet<&str> = matrix
+            .results
+            .results
+            .iter()
+            .filter(|cell| {
+                cell.project == candidate_project
+                    && &cell.repository == repository
+                    && cell
+                        .statuses
+                        .iter()
+                        .any(|status| status.package == build_package)
+            })
+            .map(|cell| cell.arch.as_str())
+            .collect();
         let cells: Vec<_> = judged
             .iter()
-            .filter(|cell| repository_identity(candidate_project, &cell.repository) == identity)
+            .filter(|cell| {
+                repository_identity(candidate_project, &cell.repository) == identity
+                    && physical_arches.contains(cell.arch.as_str())
+            })
             .collect();
         if cells
             .iter()
@@ -2959,6 +3042,75 @@ impl fmt::Display for WorkerError {
 }
 
 impl std::error::Error for WorkerError {}
+
+/// The duplicated-binaries outcome over one published-binary
+/// search per distinct candidate name. A non-auth search
+/// failure is partial evidence, never the end of the read:
+/// the remaining names' independent searches still run with
+/// the partial set, so a duplicate a later name proves fails
+/// the leg whichever name sorts first, and an auth failure
+/// on a later search still propagates. A duplicate already
+/// proven on the rows read dominates the failed searches;
+/// an Unknown carries every failure. No search read at all
+/// (every search failed, or the candidate named no binary
+/// to search) is Unread, never a partial listing with no
+/// rows behind it.
+fn duplicated_binaries_search_outcome<F>(
+    own_sources: &[String],
+    candidate: &CandidateBinaries,
+    target_project: &str,
+    mut search: F,
+) -> Result<CheckOutcome, GeectlError>
+where
+    F: FnMut(&str) -> Result<(Vec<PublishedBinaryRow>, bool), GeectlError>,
+{
+    let names: BTreeSet<&str> = candidate
+        .binaries
+        .iter()
+        .map(|binary| binary.name.as_str())
+        .collect();
+    let mut rows = Vec::new();
+    let mut partial = false;
+    let mut reads_ok = 0usize;
+    let mut read_failures: Vec<String> = Vec::new();
+    for name in names {
+        match search(name) {
+            Ok((found, complete)) => {
+                reads_ok += 1;
+                rows.extend(found);
+                // A listing the read cannot prove complete
+                // is partial evidence: a proven duplicate
+                // still fails, absence proves nothing.
+                partial |= !complete;
+            }
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(e) => {
+                partial = true;
+                // Preserve which target project and binary
+                // the failed search was for, and the error:
+                // a bare partial listing hides why the leg
+                // could not prove absence.
+                read_failures.push(format!(
+                    "published-binary search for {name} in {target_project}/standard failed ({e})"
+                ));
+            }
+        }
+    }
+    let listing = if reads_ok == 0 {
+        RepoListing::Unread
+    } else if partial {
+        RepoListing::Partial(rows)
+    } else {
+        RepoListing::Complete(rows)
+    };
+    let outcome = duplicated_binaries_outcome(own_sources, Some(candidate), &listing);
+    Ok(match outcome {
+        CheckOutcome::Unknown { reason } if !read_failures.is_empty() => CheckOutcome::Unknown {
+            reason: format!("{}; {reason}", read_failures.join("; ")),
+        },
+        outcome => outcome,
+    })
+}
 
 /// The worker: one queue entry, one update.
 pub struct Worker<'a> {
@@ -4783,9 +4935,12 @@ impl<'a> Worker<'a> {
     /// search per distinct candidate name — the whole-repository
     /// file listing carries no source attribution, so the
     /// per-name search is the typed route that names the other
-    /// source. A failed search after some names read is a
-    /// partial listing (a duplicate already proven still
-    /// fails; otherwise Unknown); an auth failure propagates.
+    /// source. A failed search is a partial listing (a
+    /// duplicate another name's search proves still fails;
+    /// otherwise Unknown): every other name's independent
+    /// search still runs, so duplicate detection never
+    /// depends on which name sorts first; an auth failure
+    /// propagates.
     fn duplicated_binaries_leg(
         gateway: &dyn ObsGateway,
         plan: &UpdatePlan,
@@ -4819,58 +4974,8 @@ impl<'a> Worker<'a> {
         // repository is a different source, and treating it as
         // own would mask exactly the duplicate this leg judges.
         let own_sources: Vec<String> = vec![plan.package.clone()];
-        let names: std::collections::BTreeSet<&str> = candidate
-            .binaries
-            .iter()
-            .map(|binary| binary.name.as_str())
-            .collect();
-
-        let mut rows = Vec::new();
-        let mut partial = false;
-        let mut reads_ok = 0usize;
-        let mut read_failure: Option<String> = None;
-        for name in names {
-            match gateway.published_binary_sources(&target_project, "standard", name) {
-                Ok((found, complete)) => {
-                    reads_ok += 1;
-                    rows.extend(found);
-                    // A listing the read cannot prove complete
-                    // is partial evidence: a proven duplicate
-                    // still fails, absence proves nothing.
-                    partial |= !complete;
-                }
-                Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
-                Err(e) => {
-                    partial = true;
-                    // Preserve which target project and binary
-                    // the failed search was for, and the error:
-                    // a bare partial listing hides why the leg
-                    // could not prove absence.
-                    read_failure = Some(format!(
-                        "published-binary search for {name} in {target_project}/standard failed ({e})"
-                    ));
-                    break;
-                }
-            }
-        }
-        // No search read at all (the first failed, or the
-        // candidate named no binary to search) is Unread,
-        // never a partial listing with no rows behind it.
-        let listing = if reads_ok == 0 {
-            RepoListing::Unread
-        } else if partial {
-            RepoListing::Partial(rows)
-        } else {
-            RepoListing::Complete(rows)
-        };
-        let outcome = duplicated_binaries_outcome(&own_sources, Some(&candidate), &listing);
-        // A duplicate already proven on the rows read dominates
-        // the failed search; an Unknown carries the failure.
-        Ok(match (outcome, read_failure) {
-            (CheckOutcome::Unknown { reason }, Some(failure)) => CheckOutcome::Unknown {
-                reason: format!("{failure}; {reason}"),
-            },
-            (outcome, _) => outcome,
+        duplicated_binaries_search_outcome(&own_sources, &candidate, &target_project, |name| {
+            gateway.published_binary_sources(&target_project, "standard", name)
         })
     }
 
@@ -5369,54 +5474,60 @@ impl<'a> Worker<'a> {
             // the leg is unjudged.
             None => crate::installcheck::installcheck_outcome(None),
         };
-        let outcomes_with = |adversarial: &LegEvidence| {
-            daemon_gate_outcomes(
-                DaemonGateEvidence {
-                    listing: &files,
-                    local: local_snapshot.as_ref(),
-                    target: target_snapshot.as_ref(),
-                    target_project: gate_target_project.as_deref(),
-                    package: Some(&plan.package),
-                    // The filing target package: the devel name on
-                    // the Factory arm (a renamed devel package
-                    // files under its own name), the entry name on
-                    // the maintenance and Gitea arms. The stem
-                    // computed above is that name on every arm.
-                    filing_package: Some(local_stem),
-                    url_downloader: self.url_downloader,
-                    listing_kind: if matches!(
-                        maintenance_target,
-                        Some(MaintenanceTarget::Gitea { .. })
-                    ) {
-                        crate::source_policy::ListingKind::GitTree
-                    } else {
-                        crate::source_policy::ListingKind::Obs
-                    },
-                    changelog: changelog.clone(),
-                    build: build.clone(),
-                    spec_cleaner: spec_cleaner.clone(),
-                    build_cycle: build_cycle.clone(),
-                    rdeps: rdeps.clone(),
-                    tracked: self
-                        .watch_scope
-                        .as_ref()
-                        .map(|scope| !scope.excludes_name(&plan.package)),
-                    // The skill-driven steps: branch and bump ran
-                    // under the packaging skill. Their attestation
-                    // is the skill-scripts leg's evidence.
-                    skill_scripts_attested: steps.branch && steps.bump,
-                    ownership: ownership.clone(),
-                    sibling_packages: &sibling_packages,
-                    source_binaries_allow,
-                    soname_abi: soname_abi.clone(),
-                    downgrade_overrides: self.downgrade_overrides,
-                    duplicated_binaries: duplicated_binaries.clone(),
-                    installcheck: installcheck.clone(),
+        // The non-grader outcomes, computed exactly once:
+        // the source leg's URL validator spends a fresh
+        // download budget per computation, so computing them
+        // again for the final verdict would repeat the
+        // network reads and could change the evidence after
+        // the decision to spend on grading. The adversarial
+        // entry starts as the pending placeholder the
+        // other-legs decision reads past, and the decided
+        // grader leg replaces that one entry below
+        // ([`daemon_adversarial_outcome`]).
+        let mut outcomes = daemon_gate_outcomes(
+            DaemonGateEvidence {
+                listing: &files,
+                local: local_snapshot.as_ref(),
+                target: target_snapshot.as_ref(),
+                target_project: gate_target_project.as_deref(),
+                package: Some(&plan.package),
+                // The filing target package: the devel name on
+                // the Factory arm (a renamed devel package
+                // files under its own name), the entry name on
+                // the maintenance and Gitea arms. The stem
+                // computed above is that name on every arm.
+                filing_package: Some(local_stem),
+                url_downloader: self.url_downloader,
+                listing_kind: if matches!(maintenance_target, Some(MaintenanceTarget::Gitea { .. }))
+                {
+                    crate::source_policy::ListingKind::GitTree
+                } else {
+                    crate::source_policy::ListingKind::Obs
                 },
-                adversarial,
-                &spec_notices,
-            )
-        };
+                changelog: changelog.clone(),
+                build: build.clone(),
+                spec_cleaner: spec_cleaner.clone(),
+                build_cycle: build_cycle.clone(),
+                rdeps: rdeps.clone(),
+                tracked: self
+                    .watch_scope
+                    .as_ref()
+                    .map(|scope| !scope.excludes_name(&plan.package)),
+                // The skill-driven steps: branch and bump ran
+                // under the packaging skill. Their attestation
+                // is the skill-scripts leg's evidence.
+                skill_scripts_attested: steps.branch && steps.bump,
+                ownership: ownership.clone(),
+                sibling_packages: &sibling_packages,
+                source_binaries_allow,
+                soname_abi: soname_abi.clone(),
+                downgrade_overrides: self.downgrade_overrides,
+                duplicated_binaries: duplicated_binaries.clone(),
+                installcheck: installcheck.clone(),
+            },
+            &LegEvidence::grader_unavailable("daemon grader pending".to_string()),
+            &spec_notices,
+        );
         // The daemon grader over the exact checked tree: extra
         // text files (patches and the like) are read by the
         // daemon and verified against the listing before
@@ -5429,12 +5540,12 @@ impl<'a> Worker<'a> {
         // an agent run with real spend and a bounded collect
         // wait, so it grades only when every other leg passes:
         // a gate that cannot stamp GREEN spends no grader.
-        let other_legs_green = outcomes_with(&LegEvidence::grader_unavailable(
-            "daemon grader pending".to_string(),
-        ))
-        .iter()
-        .filter(|result| result.check.is_red_able() && result.check != GateCheck::AdversarialAudit)
-        .all(|result| result.outcome == CheckOutcome::Pass);
+        let other_legs_green = outcomes
+            .iter()
+            .filter(|result| {
+                result.check.is_red_able() && result.check != GateCheck::AdversarialAudit
+            })
+            .all(|result| result.outcome == CheckOutcome::Pass);
         let (adversarial, daemon_verdict) = if !self.grader_enabled {
             // Deferred grading carries the worker GO claim
             // capped attested with any claimed daemon evidence
@@ -5605,7 +5716,17 @@ impl<'a> Worker<'a> {
                 Err(reason) => (LegEvidence::grader_unavailable(reason), None),
             }
         };
-        let outcomes = outcomes_with(&adversarial);
+        // The decided grader leg replaces the placeholder
+        // entry in the outcomes computed above: no leg is
+        // recomputed for the final verdict.
+        let adversarial_outcome = daemon_adversarial_outcome(&adversarial, &sibling_packages);
+        match outcomes
+            .iter_mut()
+            .find(|result| result.check == GateCheck::AdversarialAudit)
+        {
+            Some(slot) => *slot = adversarial_outcome,
+            None => outcomes.push(adversarial_outcome),
+        }
         let mut run = evaluate_gate(outcomes);
         run.identity = identity;
         let record = queue.stamp_gate_run_for(
@@ -9747,6 +9868,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn run_gate_computes_url_source_evidence_once() {
+        // The non-grader outcomes are computed once and the
+        // decided grader leg replaces the placeholder entry:
+        // the source leg's URL download runs one batch for
+        // the whole gate, never a second fresh-budget batch
+        // for the final verdict.
+        struct CountingDownloader {
+            calls: std::sync::atomic::AtomicUsize,
+            md5: String,
+        }
+        impl geectl::local_build::UrlDownloader for CountingDownloader {
+            fn download_urls(
+                &self,
+                _workdir: &std::path::Path,
+                urls: &[String],
+            ) -> Result<
+                Vec<geectl::local_build::ServiceUrlOutcome>,
+                opensuse_source_validator::error::Error,
+            > {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(urls
+                    .iter()
+                    .map(|_| geectl::local_build::ServiceUrlOutcome::Downloaded {
+                        md5: self.md5.clone(),
+                        size: 1,
+                    })
+                    .collect())
+            }
+        }
+        let dry = DryRun::new(false);
+        let spec =
+            changelog_spec("2.0").replace("foo-2.0.tar.gz", "https://example.com/foo-2.0.tar.gz");
+        let mut gateway = forged_claim_gateway();
+        gateway.source_files = Ok(gate_tree_files_for(&spec, &changelog_branch_changes(None)));
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            spec,
+        );
+        let downloader = CountingDownloader {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            md5: obs_content_md5("tarball:foo-2.0.tar.gz"),
+        };
+        let executor = AllStepsExecutor;
+        let mut worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        worker.url_downloader = Some(&downloader);
+        match run_forged_claim(&worker, &dry) {
+            WorkerOutcome::ReadyToFile { .. } => {}
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+        assert_eq!(
+            downloader.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one URL download batch for the whole gate"
+        );
+    }
+
     fn abi_binary(name: &str, sonames: &[&str], arch: &str) -> crate::gates::BinaryAbi {
         crate::gates::BinaryAbi {
             name: name.to_string(),
@@ -10176,6 +10358,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn soname_leg_alias_arches_are_per_physical_repository() {
+        // openSUSE_Factory built only x86_64 and
+        // openSUSE_Tumbleweed only aarch64: one canonical
+        // identity, two physical repositories. Each ABI read
+        // names only its own repository's settled arch, never
+        // the pooled identity set.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = settled_matrix(&[
+            ("openSUSE_Factory", "x86_64"),
+            ("openSUSE_Tumbleweed", "aarch64"),
+        ]);
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Tumbleweed",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "aarch64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+            ]),
+        );
+        assert_eq!(
+            leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap(),
+            CheckOutcome::Pass
+        );
+        assert_eq!(
+            *gateway.binary_abi_arch_calls.borrow(),
+            vec![
+                Some(vec!["x86_64".to_string()]),
+                Some(vec!["aarch64".to_string()]),
+                None
+            ],
+            "each physical repository read for its own settled arch"
+        );
+        // An unsettled arch on one spelling dead-legs that
+        // spelling alone: the settled spelling is still read
+        // and its proven soname drop still fails the leg.
+        let mut gateway = FakeObsGateway::new();
+        let matrix = matrix_cells(
+            LEG_BRANCH,
+            &[
+                ("openSUSE_Factory", "x86_64", &[("foo", "succeeded")][..]),
+                ("openSUSE_Tumbleweed", "aarch64", &[("foo", "building")][..]),
+            ],
+        );
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.2()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        assert_eq!(
+            *gateway.binary_abi_arch_calls.borrow(),
+            vec![Some(vec!["x86_64".to_string()]), None],
+            "the unsettled spelling is not read; the settled one is"
+        );
     }
 
     #[test]
@@ -19053,6 +19329,95 @@ mod tests {
     }
 
     #[test]
+    fn build_cycle_gate_partial_target_graphs_still_judge_the_readable_one() {
+        // OBS maintenance judges the Update graph and the base
+        // Leap graph: one graph unread is partial evidence,
+        // never the end of the read. The readable graph's
+        // cycle fails the leg whichever graph failed, a
+        // readable acyclic graph beside an unread one reads
+        // Unknown naming the unread graph (never Pass), and
+        // an auth failure on the second graph propagates
+        // past the first graph's non-auth failure.
+        let mut plan = factory_plan_with_instance("");
+        plan.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        let target = MaintenanceTarget::Gitea {
+            owner: "pool".to_string(),
+            repo: "foo".to_string(),
+            options: PrCreateOptions::new("me:foo-leap", "slfo-1.2", "foo").unwrap(),
+        };
+        let gateway_with = |unread: &str, readable: &str, candidate_deps: &[&str]| {
+            let mut gateway = FakeObsGateway::new();
+            gateway.build_dependencies_by_key.insert(
+                (
+                    unread.to_string(),
+                    "standard".to_string(),
+                    "x86_64".to_string(),
+                    None,
+                ),
+                Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "graph unavailable".to_string(),
+                )),
+            );
+            gateway.build_dependencies_by_key.insert(
+                (
+                    readable.to_string(),
+                    "standard".to_string(),
+                    "x86_64".to_string(),
+                    None,
+                ),
+                Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+            );
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "home:scarabeus_iv".to_string(),
+                    "openSUSE_Leap_15.6_Update".to_string(),
+                    "x86_64".to_string(),
+                    Some("foo".to_string()),
+                ),
+                Ok(vec![cycle_pkg("foo", candidate_deps)]),
+            );
+            gateway
+        };
+        for (unread, readable) in [
+            ("openSUSE:Leap:15.6:Update", "openSUSE:Leap:15.6"),
+            ("openSUSE:Leap:15.6", "openSUSE:Leap:15.6:Update"),
+        ] {
+            let gateway = gateway_with(unread, readable, &["bar"]);
+            let outcome =
+                build_cycle_gate_outcome(&gateway, &plan, Some(&target), "foo", &[]).unwrap();
+            assert!(
+                matches!(outcome, CheckOutcome::Fail { .. }),
+                "{unread} unread, {readable} readable: {outcome:?}"
+            );
+            let gateway = gateway_with(unread, readable, &[]);
+            let outcome =
+                build_cycle_gate_outcome(&gateway, &plan, Some(&target), "foo", &[]).unwrap();
+            let CheckOutcome::Unknown { reason } = &outcome else {
+                panic!("{unread} unread, acyclic readable: {outcome:?}");
+            };
+            assert!(reason.contains(unread), "{reason}");
+            assert!(reason.contains("graph unavailable"), "{reason}");
+        }
+        // Auth on the second graph propagates past the first
+        // graph's non-auth failure.
+        let mut gateway = gateway_with("openSUSE:Leap:15.6:Update", "openSUSE:Leap:15.6", &["bar"]);
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Leap:15.6".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected")),
+        );
+        let err = build_cycle_gate_outcome(&gateway, &plan, Some(&target), "foo", &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+    }
+
+    #[test]
     fn build_cycle_gate_propagates_candidate_auth_failure() {
         let mut gateway = FakeObsGateway::new();
         gateway.build_dependencies_by_key.insert(
@@ -19598,6 +19963,120 @@ mod tests {
                 "libfoo1".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn duplicated_binaries_search_continues_past_a_failed_name() {
+        use crate::duplicated_binaries::{CandidateBinary, PublishedBinaryRow};
+        let candidate = CandidateBinaries {
+            binaries: ["aaa", "zzz"]
+                .iter()
+                .map(|name| CandidateBinary {
+                    name: name.to_string(),
+                    arch: "x86_64".to_string(),
+                })
+                .collect(),
+            complete: true,
+        };
+        let row = |name: &str, source: &str| PublishedBinaryRow {
+            name: name.to_string(),
+            arch: "x86_64".to_string(),
+            source: Some(source.to_string()),
+        };
+        // A failed search never drops the other name's
+        // evidence: the proven duplicate fails the leg
+        // whichever name sorts first, and both searches run.
+        for (failed, colliding) in [("aaa", "zzz"), ("zzz", "aaa")] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let outcome = duplicated_binaries_search_outcome(
+                &["foo".to_string()],
+                &candidate,
+                "openSUSE:Factory",
+                |name| {
+                    calls.borrow_mut().push(name.to_string());
+                    if name == failed {
+                        Err(GeectlError::new(
+                            ErrorKind::ServerError,
+                            "search unavailable".to_string(),
+                        ))
+                    } else {
+                        Ok((vec![row(colliding, "bar")], true))
+                    }
+                },
+            )
+            .unwrap();
+            assert!(
+                matches!(outcome, CheckOutcome::Fail { .. }),
+                "{failed} failed, {colliding} collides: {outcome:?}"
+            );
+            assert_eq!(*calls.borrow(), ["aaa", "zzz"]);
+        }
+        // No duplicate beside the failure: Unknown carrying
+        // the failed search, both searches still run.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = duplicated_binaries_search_outcome(
+            &["foo".to_string()],
+            &candidate,
+            "openSUSE:Factory",
+            |name| {
+                calls.borrow_mut().push(name.to_string());
+                if name == "aaa" {
+                    Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        "search unavailable".to_string(),
+                    ))
+                } else {
+                    Ok((vec![row("zzz", "foo")], true))
+                }
+            },
+        )
+        .unwrap();
+        let CheckOutcome::Unknown { reason } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("aaa"), "{reason}");
+        assert!(reason.contains("search unavailable"), "{reason}");
+        assert_eq!(*calls.borrow(), ["aaa", "zzz"]);
+        // An auth failure on a later search propagates past
+        // an earlier non-auth failure.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let err = duplicated_binaries_search_outcome(
+            &["foo".to_string()],
+            &candidate,
+            "openSUSE:Factory",
+            |name| {
+                calls.borrow_mut().push(name.to_string());
+                if name == "aaa" {
+                    Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        "search unavailable".to_string(),
+                    ))
+                } else {
+                    Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(*calls.borrow(), ["aaa", "zzz"]);
+        // Every search failed: Unknown naming every failure.
+        let outcome = duplicated_binaries_search_outcome(
+            &["foo".to_string()],
+            &candidate,
+            "openSUSE:Factory",
+            |_name| {
+                Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "search unavailable".to_string(),
+                ))
+            },
+        )
+        .unwrap();
+        let CheckOutcome::Unknown { reason } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("aaa"), "{reason}");
+        assert!(reason.contains("zzz"), "{reason}");
     }
 
     #[test]

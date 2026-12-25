@@ -83,7 +83,7 @@ pub struct PublishedBinaryRow {
 pub enum RepoListing {
     /// Every candidate name was read completely.
     Complete(Vec<PublishedBinaryRow>),
-    /// Some candidate names were read, then a read failed: the
+    /// Some candidate names were read and a read failed: the
     /// rows are real but the listing is partial.
     Partial(Vec<PublishedBinaryRow>),
     /// No listing was read at all.

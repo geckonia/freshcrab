@@ -13,7 +13,11 @@
 //! its base counterpart by file name first, then by the
 //! spec's own `Name:` tag, so a renamed spec still compares;
 //! a file match whose `Name:` matches a different base spec
-//! is ambiguous identity, never the file match alone. An
+//! is ambiguous identity, never the file match alone, and
+//! two submitted specs claiming the same base spec — the
+//! retained file under a new `Name:` beside a renamed file
+//! carrying the old one — is ambiguous the same way: no
+//! claimant judges, downgrades, or takes an override. An
 //! unmatched submitted spec is genuinely new only when its
 //! own identity parses and every base identity parses —
 //! otherwise it can be a renamed base spec carrying a
@@ -94,6 +98,43 @@ enum Counterpart {
     FileNameDiffer(Vec<usize>),
     /// Several base specs match; their indices.
     Many(Vec<usize>),
+}
+
+impl Counterpart {
+    /// The base indices this resolution names, whichever
+    /// way it resolved.
+    fn indices(&self) -> &[usize] {
+        match self {
+            Counterpart::One(index) => std::slice::from_ref(index),
+            Counterpart::None => &[],
+            Counterpart::FileNameDiffer(indices) | Counterpart::Many(indices) => indices,
+        }
+    }
+}
+
+/// How many submitted specs claim each base spec, counting
+/// every index a resolution names: a base claimed more
+/// than once has no single submitted counterpart, so a
+/// one-to-one claim on it beside another claimant — a
+/// retained `foo.spec` renamed to `Name: bar` beside an
+/// added `renamed.spec` carrying `Name: foo`, both naming
+/// the base `foo.spec`/`Name: foo` — is ambiguous identity
+/// for every claimant, never two judgements against the
+/// same base EVR and never an override for either.
+fn base_claim_counts(counterparts: &[Counterpart], base_len: usize) -> Vec<usize> {
+    let mut claims = vec![0usize; base_len];
+    for counterpart in counterparts {
+        // One submitted spec naming a base twice (file and
+        // Name: both) is one claim, not two.
+        let mut named: Vec<usize> = Vec::new();
+        for index in counterpart.indices() {
+            if !named.contains(index) {
+                named.push(*index);
+                claims[*index] += 1;
+            }
+        }
+    }
+    claims
 }
 
 fn counterpart(
@@ -189,27 +230,48 @@ pub fn judge_evr_downgrade_with_overrides(
         .iter()
         .map(|(_, text)| parse_spec_name(text))
         .collect();
+    // Every counterpart resolved before any judgement: a
+    // base spec claimed by two submitted specs is
+    // ambiguous for both claimants, so neither judges
+    // against it and no override authorizes either.
+    let counterparts: Vec<Counterpart> = new_specs
+        .iter()
+        .enumerate()
+        .map(|(new_index, (new_file, _))| {
+            counterpart(
+                new_file,
+                new_names[new_index].as_deref(),
+                &base_specs,
+                &base_names,
+            )
+        })
+        .collect();
+    let claims = base_claim_counts(&counterparts, base_specs.len());
     let mut matched_any = false;
     let mut matched_base = vec![false; base_specs.len()];
     let mut unmatched_new: Vec<usize> = Vec::new();
     for (new_index, (new_file, new_text)) in new_specs.iter().enumerate() {
-        let base = match counterpart(
-            new_file,
-            new_names[new_index].as_deref(),
-            &base_specs,
-            &base_names,
-        ) {
+        let base = match &counterparts[new_index] {
             Counterpart::None => {
                 unmatched_new.push(new_index);
                 continue;
             }
+            Counterpart::One(index) if claims[*index] > 1 => {
+                matched_base[*index] = true;
+                matched_any = true;
+                judgement.unknowns.push(format!(
+                    "{new_file}: another submitted spec also matches base spec {}, so the EVR comparison is ambiguous",
+                    base_specs[*index].0
+                ));
+                continue;
+            }
             Counterpart::One(index) => {
-                matched_base[index] = true;
-                base_specs[index]
+                matched_base[*index] = true;
+                base_specs[*index]
             }
             Counterpart::FileNameDiffer(indices) => {
                 for index in indices {
-                    matched_base[index] = true;
+                    matched_base[*index] = true;
                 }
                 matched_any = true;
                 judgement.unknowns.push(format!(
@@ -218,7 +280,7 @@ pub fn judge_evr_downgrade_with_overrides(
                 continue;
             }
             Counterpart::Many(indices) => {
-                for index in &indices {
+                for index in indices {
                     matched_base[*index] = true;
                 }
                 matched_any = true;
@@ -356,7 +418,10 @@ struct AffectedSpec {
 /// through the guard's own counterpart resolution: an
 /// ambiguous match affects nothing here either — a
 /// first-match authorization beside the guard's Unknown
-/// would be a false audit record.
+/// would be a false audit record. A base spec claimed by
+/// two submitted specs is ambiguous the same way, so no
+/// claimant's downgrade or epoch bump is authorized,
+/// suppressed, or recorded here.
 fn affected_specs(
     new_files: &[(String, String)],
     base_files: &[(String, String)],
@@ -372,16 +437,30 @@ fn affected_specs(
         .iter()
         .map(|(_, text)| parse_spec_name(text))
         .collect();
+    let new_specs: Vec<&(String, String)> = new_files
+        .iter()
+        .filter(|(name, _)| is_spec_file(name))
+        .collect();
+    let counterparts: Vec<Counterpart> = new_specs
+        .iter()
+        .map(|(new_file, new_text)| {
+            counterpart(
+                new_file,
+                parse_spec_name(new_text).as_deref(),
+                &base_specs,
+                &base_names,
+            )
+        })
+        .collect();
+    let claims = base_claim_counts(&counterparts, base_specs.len());
     let mut affected = Vec::new();
-    for (new_file, new_text) in new_files.iter().filter(|(name, _)| is_spec_file(name)) {
-        let Counterpart::One(index) = counterpart(
-            new_file,
-            parse_spec_name(new_text).as_deref(),
-            &base_specs,
-            &base_names,
-        ) else {
+    for (new_index, (new_file, new_text)) in new_specs.iter().enumerate() {
+        let Counterpart::One(index) = counterparts[new_index] else {
             continue;
         };
+        if claims[index] > 1 {
+            continue;
+        }
         let base_text = &base_specs[index].1;
         let (Ok(filed), Ok(current)) = (parse_spec_evr(new_text), parse_spec_evr(base_text)) else {
             continue;
@@ -1132,5 +1211,90 @@ mod tests {
         let judgement = judge_evr_downgrade(&new, Some(&base));
         assert!(judgement.downgrades.is_empty(), "{judgement:?}");
         assert_eq!(judgement.unknowns.len(), 1, "{judgement:?}");
+    }
+
+    #[test]
+    fn two_submitted_specs_claiming_one_base_are_ambiguous() {
+        // The retained foo.spec renamed to Name: bar (file
+        // match) beside an added renamed.spec carrying
+        // Name: foo (name match): both claim the one base
+        // foo.spec/Name: foo. Neither judges against it —
+        // no downgrade, no newer, and no override for
+        // either claimant, in grading or in affected_specs.
+        let entry = DowngradeOverride {
+            package: "foo".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+            decided_by: "tom".to_string(),
+            reason: "bad upstream release".to_string(),
+        };
+        let base = pair("foo.spec", spec("foo", None, "2.0", Some("0")));
+        let new = vec![
+            ("foo.spec".to_string(), spec("bar", None, "1.0", Some("0"))),
+            (
+                "renamed.spec".to_string(),
+                spec("foo", None, "1.0", Some("0")),
+            ),
+        ];
+        let judgement = judge_evr_downgrade_with_overrides(
+            &new,
+            Some(&base),
+            Some("foo"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        );
+        assert!(judgement.downgrades.is_empty(), "{judgement:?}");
+        assert!(judgement.allowed.is_empty(), "{judgement:?}");
+        assert!(judgement.newer.is_empty(), "{judgement:?}");
+        assert_eq!(judgement.unknowns.len(), 2, "{judgement:?}");
+        assert!(
+            judgement
+                .unknowns
+                .iter()
+                .all(|unknown| unknown.contains("another submitted spec also matches")),
+            "{judgement:?}"
+        );
+        // affected_specs grants nothing either: no registry
+        // suppression, no epoch-bump line, no filing force.
+        assert!(
+            authorized_downgrade_specs(
+                &new,
+                Some(&base),
+                Some("foo"),
+                Some("openSUSE:Factory"),
+                std::slice::from_ref(&entry),
+            )
+            .is_empty()
+        );
+        assert!(!downgrade_fully_authorized(
+            &new,
+            Some(&base),
+            Some("foo"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        ));
+        assert!(
+            filing_force_authorized(
+                &new,
+                &base,
+                "foo",
+                "openSUSE:Factory",
+                std::slice::from_ref(&entry),
+            )
+            .is_none()
+        );
+        // One claimant alone still judges and takes the
+        // override: the ambiguity is the reuse, not the
+        // rename.
+        let judgement = judge_evr_downgrade_with_overrides(
+            &new[1..],
+            Some(&base),
+            Some("foo"),
+            Some("openSUSE:Factory"),
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(judgement.allowed.len(), 1, "{judgement:?}");
+        assert!(judgement.unknowns.is_empty(), "{judgement:?}");
     }
 }
