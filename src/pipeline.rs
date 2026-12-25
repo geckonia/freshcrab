@@ -29536,9 +29536,10 @@ pub(crate) mod tests {
             .lock_entry("foo", "worker", now_unix() - 3600, &dry)
             .expect("lock entry stale again");
         let report = muse_collect(&mut queue, &dry, &mut None);
-        assert_eq!(report.escalated + report.stuck, 1);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.stuck, 0);
         let stored = queue.find("foo").unwrap();
-        assert!(stored.handoff.is_some());
+        assert_eq!(stored.status, "escalated");
         let second = stored.handoff.as_ref().unwrap();
         assert_eq!(second.fingerprint, fingerprint);
         assert_eq!(second.attempt, 2);
@@ -30417,7 +30418,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn muse_handover_e2e_requested_claim_complete_collect_archive() {
+    fn muse_handover_e2e_requested_claim_complete_collect() {
         // M8 proof chained on one run: requested -> watcher claim
         // rename (duplicate claim fails) -> completion (null
         // tokens) + verdict sidecar -> watcher attests completed
@@ -30434,7 +30435,9 @@ pub(crate) mod tests {
         write_muse_completion(&workdir, &completion);
         // No verdict yet, unattested: collect parks, no filing.
         let report = muse_collect(&mut queue, &dry, &mut None);
-        assert_eq!(report.filed + report.escalated + report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.stuck, 0);
         assert!(queue.find("foo").unwrap().pending_filing.is_none());
         assert!(queue.find("foo").unwrap().spawn_record.is_some());
         write_muse_verdict(&workdir, &verdict);
@@ -30454,7 +30457,9 @@ pub(crate) mod tests {
         assert!(stored.pending_filing.is_some());
         assert_eq!(read_muse_handover(&claimed).state, HANDOVER_STATE_COLLECTED);
         let report = muse_collect(&mut queue, &dry, &mut None);
-        assert_eq!(report.filed + report.escalated + report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.stuck, 0);
         assert!(queue.find("foo").unwrap().pending_filing.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -30466,10 +30471,24 @@ pub(crate) mod tests {
         write_muse_completion(&workdir, &completion);
         write_muse_verdict(&workdir, &muse_go_verdict("different-tree"));
         let report = muse_collect(&mut queue, &dry, &mut None);
+        // The verdict grades a different tree than the
+        // completion: the merge escalates with no verdict, and
+        // an Escalated outcome with a handoff routes through
+        // the fix loop, like the grader-mismatch cases — stuck,
+        // not escalated, entry pending for the respawn.
         assert_eq!(report.filed, 0);
-        assert_eq!(report.escalated + report.stuck, 1);
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
         let stored = queue.find("foo").unwrap();
-        assert!(stored.handoff.is_some());
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.step, "collect");
+        assert_eq!(
+            handoff.unknown,
+            "verdict grades a different tree than the completion"
+        );
+        assert_eq!(handoff.attempt, 1);
         assert!(stored.pending_filing.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -35095,9 +35114,10 @@ pub(crate) mod tests {
         // respawn cap of 1 — so the repeat escalates instead of
         // parking stuck again. A fresh fingerprint per cycle
         // would have reset the attempt to 1 and parked it.
-        assert_eq!(report.escalated + report.stuck, 1);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.stuck, 0);
         let stored = queue.find("foo").unwrap();
-        assert!(stored.handoff.is_some());
+        assert_eq!(stored.status, "escalated");
         let second = stored.handoff.as_ref().unwrap();
         assert_eq!(second.fingerprint, fingerprint);
         assert_eq!(second.attempt, 2);
