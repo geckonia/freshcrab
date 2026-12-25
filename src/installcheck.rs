@@ -190,7 +190,7 @@ use crate::gates::CheckOutcome;
 use crate::version::{compare_dependency_evr, evr_parts};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// One capability as RPM records it: a name, optionally
 /// versioned (`libfoo.so.1()(64bit)`, `foo >= 1:2.0-1`,
@@ -442,6 +442,28 @@ pub struct SnapshotChecksum {
     pub value: String,
 }
 
+impl SnapshotChecksum {
+    /// Whether this is checksum material a snapshot read
+    /// could have verified against: a known digest
+    /// algorithm and a hex value of that digest's length.
+    /// Whitespace, garbage or truncated material binds no
+    /// snapshot, however it is spelled.
+    fn well_formed(&self) -> bool {
+        let hex_len = [
+            ("md5", 32),
+            ("sha1", 40),
+            ("sha224", 56),
+            ("sha256", 64),
+            ("sha384", 96),
+            ("sha512", 128),
+        ]
+        .iter()
+        .find(|(algorithm, _)| self.algorithm.eq_ignore_ascii_case(algorithm))
+        .map(|(_, len)| *len);
+        hex_len == Some(self.value.len()) && self.value.chars().all(|c| c.is_ascii_hexdigit())
+    }
+}
+
 /// One rpmmd source of a repository snapshot, as identity
 /// material: where it is read from, the architecture and
 /// archfilter deciding which of its rows the snapshot
@@ -485,10 +507,13 @@ impl SnapshotIdentity {
             && !self.sources.is_empty()
             && self.sources.iter().all(|source| {
                 !source.url.is_empty()
-                    && !source.primary_checksum.algorithm.is_empty()
-                    && !source.primary_checksum.value.is_empty()
-                    && !source.filelists_checksum.algorithm.is_empty()
-                    && !source.filelists_checksum.value.is_empty()
+                    && source.url.trim() == source.url
+                    && !source
+                        .url
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                    && source.primary_checksum.well_formed()
+                    && source.filelists_checksum.well_formed()
             })
     }
 }
@@ -1357,6 +1382,16 @@ impl TargetIndex {
                 .or_default()
                 .push((idx as u32, None));
         }
+        // The parsed capabilities (and the recorded
+        // unparsable/malformed raw texts) are what the
+        // judge reads; the raw lists duplicate them string
+        // for string in every resident index.
+        for pkg in &mut binaries {
+            std::mem::take(&mut pkg.provides);
+            std::mem::take(&mut pkg.requires);
+            std::mem::take(&mut pkg.conflicts);
+            std::mem::take(&mut pkg.obsoletes);
+        }
         let mut dirs: Vec<String> = Vec::new();
         let mut dir_ids: HashMap<String, u32> = HashMap::new();
         let mut basenames = String::new();
@@ -1538,16 +1573,113 @@ impl TargetIndex {
             .unwrap_or(&[])
     }
 
-    /// Resident bytes the index itself accounts for, for
-    /// the scale measurement: the file array, the interned
-    /// directories and basenames, and the owner grouping.
-    /// Binary rows and parsed capabilities ride beside it.
+    /// Resident bytes the index accounts for, for the
+    /// scale measurement: every resident structure - file
+    /// array and owner grouping, interned directories and
+    /// basenames (and the directory lookup duplicating
+    /// them), binary rows, parsed capabilities with their
+    /// recorded raw texts, the provides name index,
+    /// normalized-spelling index, per-file metadata and
+    /// the identity. String and map overhead is counted
+    /// at a flat per-entry allowance; allocator rounding
+    /// is not.
     #[cfg(test)]
     fn index_bytes(&self) -> usize {
-        self.files.len() * std::mem::size_of::<FileEntry>()
-            + self.files_by_pkg.len() * std::mem::size_of::<u32>()
-            + self.basenames.len()
-            + self.dirs.iter().map(|dir| dir.len() + 24).sum::<usize>()
+        fn string_bytes(value: &str) -> usize {
+            value.len() + 24
+        }
+        fn cap_bytes(cap: &Capability) -> usize {
+            string_bytes(&cap.name)
+                + cap.evr.as_deref().map_or(0, string_bytes)
+                + std::mem::size_of::<Capability>()
+        }
+        fn raw_bytes(raw: &RawCap) -> usize {
+            string_bytes(&raw.text) + std::mem::size_of::<RawCap>()
+        }
+        let binaries: usize = self
+            .binaries
+            .iter()
+            .map(|pkg| {
+                std::mem::size_of::<BinaryPackage>()
+                    + string_bytes(&pkg.name)
+                    + string_bytes(&pkg.arch)
+                    + string_bytes(&pkg.evr)
+            })
+            .sum();
+        let caps: usize = self
+            .caps
+            .iter()
+            .map(|caps| {
+                std::mem::size_of::<ParsedCaps>()
+                    + caps.provides.iter().map(cap_bytes).sum::<usize>()
+                    + caps.requires.iter().map(cap_bytes).sum::<usize>()
+                    + caps.conflicts.iter().map(cap_bytes).sum::<usize>()
+                    + caps.obsoletes.iter().map(cap_bytes).sum::<usize>()
+                    + caps.unparsable.iter().map(raw_bytes).sum::<usize>()
+                    + caps.malformed_caps.iter().map(raw_bytes).sum::<usize>()
+            })
+            .sum();
+        let provides: usize = self
+            .provides
+            .iter()
+            .map(|(name, rows)| {
+                string_bytes(name)
+                    + 24
+                    + rows.capacity() * std::mem::size_of::<(u32, Option<u32>)>()
+            })
+            .sum();
+        let normalized: usize = self
+            .normalized_files
+            .iter()
+            .map(|(path, rows)| string_bytes(path) + 24 + rows.capacity() * 4)
+            .sum();
+        let metas: usize = self
+            .metas
+            .iter()
+            .map(|meta| {
+                std::mem::size_of::<FileMeta>()
+                    + [&meta.digest, &meta.link_target, &meta.mode, &meta.owner]
+                        .iter()
+                        .filter_map(|value| value.as_deref())
+                        .map(string_bytes)
+                        .sum::<usize>()
+            })
+            .sum();
+        let identity = self.identity.as_ref().map_or(0, |identity| {
+            string_bytes(&identity.project)
+                + string_bytes(&identity.repository)
+                + string_bytes(&identity.arch)
+                + identity
+                    .sources
+                    .iter()
+                    .map(|source| {
+                        string_bytes(&source.url)
+                            + source.arch.as_deref().map_or(0, string_bytes)
+                            + source.archfilter.as_deref().map_or(0, string_bytes)
+                            + source.repomd_revision.as_deref().map_or(0, string_bytes)
+                            + string_bytes(&source.primary_checksum.algorithm)
+                            + string_bytes(&source.primary_checksum.value)
+                            + string_bytes(&source.filelists_checksum.algorithm)
+                            + string_bytes(&source.filelists_checksum.value)
+                    })
+                    .sum::<usize>()
+        });
+        self.files.capacity() * std::mem::size_of::<FileEntry>()
+            + self.files_by_pkg.capacity() * std::mem::size_of::<u32>()
+            + self.pkg_file_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.basenames.capacity()
+            + self.dirs.iter().map(|dir| string_bytes(dir)).sum::<usize>()
+            + self
+                .dir_ids
+                .keys()
+                .map(|dir| string_bytes(dir) + 24)
+                .sum::<usize>()
+            + binaries
+            + caps
+            + provides
+            + normalized
+            + metas
+            + identity
     }
 }
 
@@ -1568,10 +1700,12 @@ fn split_path(path: &str) -> (&str, &str) {
 
 /// Whether `normalized_path` is the identity on `path`:
 /// an absolute spelling with no empty, `.` or `..`
-/// segment and no control character. The index only
-/// normalizes spellings this rejects.
+/// segment, no trailing slash past the root, and no
+/// control character. The index only normalizes
+/// spellings this rejects.
 fn path_spelling_clean(path: &str) -> bool {
     path.starts_with('/')
+        && (path == "/" || !path.ends_with('/'))
         && !path.contains("//")
         && !path.contains("/./")
         && !path.ends_with("/.")
@@ -1592,13 +1726,40 @@ const MAX_CACHED_SNAPSHOTS: usize = 4;
 /// submission judged against that snapshot.
 pub struct SnapshotCache {
     inner: Mutex<SnapshotCacheInner>,
+    /// Signalled when an in-flight build lands (or is
+    /// abandoned), so submissions naming the same new
+    /// identity wait for the one build instead of each
+    /// building a whole-distro index of their own.
+    built: Condvar,
 }
 
 struct SnapshotCacheInner {
     /// Least-recently-used first.
     entries: Vec<Arc<TargetIndex>>,
+    /// Identities with a build in flight outside the lock.
+    building: Vec<SnapshotIdentity>,
     builds: u64,
     hits: u64,
+}
+
+/// Removes an in-flight identity and wakes its waiters
+/// when dropped armed: a build that panics must not leave
+/// later submissions waiting on an index that will never
+/// land. Disarmed once the built index is resident.
+struct BuildingGuard<'a> {
+    cache: &'a SnapshotCache,
+    identity: Option<SnapshotIdentity>,
+}
+
+impl Drop for BuildingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(identity) = &self.identity {
+            let mut inner = self.cache.lock();
+            inner.building.retain(|building| building != identity);
+            drop(inner);
+            self.cache.built.notify_all();
+        }
+    }
 }
 
 impl SnapshotCache {
@@ -1606,9 +1767,11 @@ impl SnapshotCache {
         Self {
             inner: Mutex::new(SnapshotCacheInner {
                 entries: Vec::new(),
+                building: Vec::new(),
                 builds: 0,
                 hits: 0,
             }),
+            built: Condvar::new(),
         }
     }
 
@@ -1641,44 +1804,58 @@ impl SnapshotCache {
         identity: &SnapshotIdentity,
         target: &[BinaryPackage],
     ) -> Option<Arc<TargetIndex>> {
+        let mut guard = BuildingGuard {
+            cache: self,
+            identity: None,
+        };
         {
             let mut inner = self.lock();
-            if let Some(at) = inner
-                .entries
-                .iter()
-                .position(|entry| entry.identity.as_ref() == Some(identity))
-            {
-                inner.hits += 1;
-                let entry = inner.entries.remove(at);
-                inner.entries.push(entry.clone());
-                return Some(entry);
+            loop {
+                if let Some(at) = inner
+                    .entries
+                    .iter()
+                    .position(|entry| entry.identity.as_ref() == Some(identity))
+                {
+                    inner.hits += 1;
+                    let entry = inner.entries.remove(at);
+                    inner.entries.push(entry.clone());
+                    return Some(entry);
+                }
+                if inner.building.contains(identity) {
+                    // Another submission is building this
+                    // snapshot: wait for its index rather
+                    // than building a second whole-distro
+                    // index beside it.
+                    inner = self
+                        .built
+                        .wait(inner)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
+                if target.is_empty() {
+                    return None;
+                }
+                inner.building.push(identity.clone());
+                guard.identity = Some(identity.clone());
+                break;
             }
-        }
-        if target.is_empty() {
-            return None;
         }
         // Build outside the lock: a whole-distro index
         // build must not stall submissions judging against
-        // resident snapshots. A racing build of the same
-        // identity keeps the first resident index; both
-        // name the same snapshot.
+        // resident snapshots. The in-flight registry above
+        // keeps the build single per identity, so the
+        // resident bound also bounds transient builds.
         let built = Arc::new(TargetIndex::build(Some(identity.clone()), target.to_vec()));
         let mut inner = self.lock();
+        inner.building.retain(|building| building != identity);
         inner.builds += 1;
-        if let Some(at) = inner
-            .entries
-            .iter()
-            .position(|entry| entry.identity.as_ref() == Some(identity))
-        {
-            inner.hits += 1;
-            let entry = inner.entries.remove(at);
-            inner.entries.push(entry.clone());
-            return Some(entry);
-        }
+        guard.identity = None;
         inner.entries.push(built.clone());
         while inner.entries.len() > MAX_CACHED_SNAPSHOTS {
             inner.entries.remove(0);
         }
+        drop(inner);
+        self.built.notify_all();
         Some(built)
     }
 }
@@ -1699,6 +1876,44 @@ fn judge_cell(cell: &RepoCell, cache: &SnapshotCache) -> CellVerdict {
         return CellVerdict::Unknown(
             "candidate set is empty, so the installcheck judged no submission".to_string(),
         );
+    }
+    if malformed_binary_arch(&cell.arch) {
+        return CellVerdict::Unknown(format!(
+            "cell arch {:?} is not a binary architecture",
+            cell.arch
+        ));
+    }
+    // Cell arch and candidate binaries validate before
+    // the target index is touched: a cell reading Unknown
+    // on its own evidence must not build, insert or evict
+    // a cached snapshot index on its way there.
+    // Candidate binaries are strict, once each; a
+    // multilib candidate arch (i586 in an x86_64 cell) is
+    // ordinary, a foreign arch (aarch64, src) means the
+    // snapshot does not describe this cell's build and
+    // reads Unknown. Target binaries are
+    // the whole repository: multilib arches and duplicate
+    // name+arch versions coexist there, and unparsable
+    // capabilities parse leniently (recorded, not fatal).
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut candidate_caps: Vec<ParsedCaps> = Vec::new();
+    for pkg in &cell.candidate {
+        if !arch_in_cell(&cell.arch, &pkg.arch) {
+            return CellVerdict::Unknown(format!(
+                "candidate binary {} ({}) is outside the {} cell",
+                pkg.name, pkg.arch, cell.arch
+            ));
+        }
+        if !seen.insert((pkg.name.as_str(), pkg.arch.as_str())) {
+            return CellVerdict::Unknown(format!(
+                "duplicate candidate binary {} ({}) in the snapshot",
+                pkg.name, pkg.arch
+            ));
+        }
+        match parse_pkg(pkg) {
+            Ok(caps) => candidate_caps.push(caps),
+            Err(reason) => return CellVerdict::Unknown(reason),
+        }
     }
     // The target index: cached under the snapshot
     // identity when the read carried one, built from the
@@ -1737,40 +1952,6 @@ fn judge_cell(cell: &RepoCell, cache: &SnapshotCache) -> CellVerdict {
         return CellVerdict::Unknown(
             "target repository set is empty, so the merged repo was not read".to_string(),
         );
-    }
-    if malformed_binary_arch(&cell.arch) {
-        return CellVerdict::Unknown(format!(
-            "cell arch {:?} is not a binary architecture",
-            cell.arch
-        ));
-    }
-    // Candidate binaries are strict, once each; a
-    // multilib candidate arch (i586 in an x86_64 cell) is
-    // ordinary, a foreign arch (aarch64, src) means the
-    // snapshot does not describe this cell's build and
-    // reads Unknown. Target binaries are
-    // the whole repository: multilib arches and duplicate
-    // name+arch versions coexist there, and unparsable
-    // capabilities parse leniently (recorded, not fatal).
-    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
-    let mut candidate_caps: Vec<ParsedCaps> = Vec::new();
-    for pkg in &cell.candidate {
-        if !arch_in_cell(&cell.arch, &pkg.arch) {
-            return CellVerdict::Unknown(format!(
-                "candidate binary {} ({}) is outside the {} cell",
-                pkg.name, pkg.arch, cell.arch
-            ));
-        }
-        if !seen.insert((pkg.name.as_str(), pkg.arch.as_str())) {
-            return CellVerdict::Unknown(format!(
-                "duplicate candidate binary {} ({}) in the snapshot",
-                pkg.name, pkg.arch
-            ));
-        }
-        match parse_pkg(pkg) {
-            Ok(caps) => candidate_caps.push(caps),
-            Err(reason) => return CellVerdict::Unknown(reason),
-        }
     }
     let candidate: Vec<Parsed<'_>> = cell
         .candidate
@@ -2706,6 +2887,15 @@ mod tests {
         }
     }
 
+    fn hex64(seed: &str) -> String {
+        let mut hex: String = seed.bytes().map(|byte| format!("{byte:02x}")).collect();
+        while hex.len() < 64 {
+            hex.push('0');
+        }
+        hex.truncate(64);
+        hex
+    }
+
     fn identity(tag: &str) -> SnapshotIdentity {
         SnapshotIdentity {
             project: "openSUSE:Factory".to_string(),
@@ -2718,11 +2908,11 @@ mod tests {
                 repomd_revision: Some(tag.to_string()),
                 primary_checksum: SnapshotChecksum {
                     algorithm: "sha256".to_string(),
-                    value: format!("primary-{tag}"),
+                    value: hex64(&format!("primary-{tag}")),
                 },
                 filelists_checksum: SnapshotChecksum {
                     algorithm: "sha256".to_string(),
-                    value: format!("filelists-{tag}"),
+                    value: hex64(&format!("filelists-{tag}")),
                 },
             }],
         }
@@ -4987,6 +5177,153 @@ mod tests {
     }
 
     #[test]
+    fn trailing_slash_survivor_path_touches_candidate_and_requirement() {
+        // `/usr/bin/foo/` only lexically names
+        // `/usr/bin/foo`: a survivor spelling it that way
+        // hides both a candidate file clash and whether a
+        // candidate file requirement resolves, so both
+        // arms read Unknown, never Pass or proven Fail.
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![file("/usr/bin/foo/")];
+        let result = outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), other]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["/usr/bin/bar".to_string()];
+        let mut bar = pkg("bar", "1.0-1");
+        bar.files = vec![file("/usr/bin/bar/")];
+        let result = outcome(vec![cand], vec![pkg("foo", "1.0-1"), bar]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+    }
+
+    #[test]
+    fn malformed_snapshot_identity_material_binds_nothing() {
+        // Whitespace or garbage in the url or checksum
+        // material is not identity evidence: the cell reads
+        // Unknown with a supplied target and nothing is
+        // cached under the malformed identity.
+        let cache = SnapshotCache::new();
+        let mut mutations: Vec<SnapshotIdentity> = Vec::new();
+        let mut bad = identity("bad-url");
+        bad.sources[0].url = " https://example.invalid/x ".to_string();
+        mutations.push(bad);
+        let mut bad = identity("bad-algo");
+        bad.sources[0].primary_checksum.algorithm = "bogus".to_string();
+        mutations.push(bad);
+        let mut bad = identity("bad-algo-ws");
+        bad.sources[0].filelists_checksum.algorithm = " sha256".to_string();
+        mutations.push(bad);
+        let mut bad = identity("bad-value-ws");
+        bad.sources[0].primary_checksum.value = format!(" {} ", hex64("x"));
+        mutations.push(bad);
+        let mut bad = identity("bad-value-hex");
+        bad.sources[0].primary_checksum.value = "z".repeat(64);
+        mutations.push(bad);
+        let mut bad = identity("bad-value-short");
+        bad.sources[0].filelists_checksum.value = "abcd".to_string();
+        mutations.push(bad);
+        let mut bad = identity("bad-value-empty");
+        bad.sources[0].primary_checksum.value = String::new();
+        mutations.push(bad);
+        for bad in mutations {
+            let mut judged = cell(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1")]);
+            judged.target_identity = Some(bad);
+            assert!(matches!(
+                installcheck_outcome_with_cache(Some(std::slice::from_ref(&judged)), &cache),
+                CheckOutcome::Unknown { .. }
+            ));
+        }
+        assert_eq!(cache.stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn invalid_cell_neither_builds_nor_evicts_cached_index() {
+        // A cell that reads Unknown on its own evidence -
+        // malformed cell arch, foreign, duplicate or
+        // unparsable candidate - must not build, insert or
+        // evict a snapshot index on its way there.
+        let cache = SnapshotCache::new();
+        let mut resident = cell(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1")]);
+        resident.target_identity = Some(identity("resident"));
+        assert_eq!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&resident)), &cache),
+            CheckOutcome::Pass
+        );
+        assert_eq!(cache.stats(), (1, 0, 1));
+        let mut invalid: Vec<RepoCell> = Vec::new();
+        let mut bad_arch = cell(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1")]);
+        bad_arch.arch = "x86_64!".to_string();
+        bad_arch.target_identity = Some(identity("bad-arch"));
+        // Identity arch must name the cell arch to reach
+        // the cache at all.
+        bad_arch.target_identity.as_mut().expect("identity").arch = "x86_64!".to_string();
+        invalid.push(bad_arch);
+        let mut foreign = pkg("foo", "2.0-1");
+        foreign.arch = "aarch64".to_string();
+        let mut judged = cell(vec![foreign], vec![pkg("foo", "1.0-1")]);
+        judged.target_identity = Some(identity("foreign-cand"));
+        invalid.push(judged);
+        let mut judged = cell(
+            vec![pkg("foo", "2.0-1"), pkg("foo", "2.0-1")],
+            vec![pkg("foo", "1.0-1")],
+        );
+        judged.target_identity = Some(identity("dup-cand"));
+        invalid.push(judged);
+        let mut unparsable = pkg("foo", "2.0-1");
+        unparsable.requires = vec!["(a or b)".to_string()];
+        let mut judged = cell(vec![unparsable], vec![pkg("foo", "1.0-1")]);
+        judged.target_identity = Some(identity("unparsable-cand"));
+        invalid.push(judged);
+        for judged in &invalid {
+            assert!(matches!(
+                installcheck_outcome_with_cache(Some(std::slice::from_ref(judged)), &cache),
+                CheckOutcome::Unknown { .. }
+            ));
+        }
+        assert_eq!(cache.stats(), (1, 0, 1));
+        let mut again = cell(vec![pkg("foo", "2.0-1")], Vec::new());
+        again.target_identity = Some(identity("resident"));
+        assert_eq!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&again)), &cache),
+            CheckOutcome::Pass
+        );
+        assert_eq!(cache.stats(), (1, 1, 1));
+    }
+
+    #[test]
+    fn concurrent_same_identity_builds_one_index() {
+        // A snapshot roll lands many submissions on the
+        // same new identity at once: one build, the rest
+        // wait and judge against the resident index.
+        let cache = std::sync::Arc::new(SnapshotCache::new());
+        let target: Vec<BinaryPackage> = (0..2_000)
+            .map(|at| {
+                let mut binary = pkg(&format!("pkg{at}"), "1.0-1");
+                binary.files = (0..20)
+                    .map(|file_at| file(&format!("/usr/lib64/pkg{at}/file{file_at}")))
+                    .collect();
+                binary
+            })
+            .collect();
+        let mut judged = cell(vec![pkg("pkg0", "2.0-1")], target);
+        judged.target_identity = Some(identity("concurrent"));
+        let judged = std::sync::Arc::new(judged);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                let judged = judged.clone();
+                std::thread::spawn(move || {
+                    installcheck_outcome_with_cache(Some(std::slice::from_ref(&judged)), &cache)
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().expect("judge thread"), CheckOutcome::Pass);
+        }
+        let (builds, _hits, resident) = cache.stats();
+        assert_eq!((builds, resident), (1, 1));
+    }
+
+    #[test]
     #[ignore = "whole-distro scale measurement, run on demand"]
     fn snapshot_index_scale_measurement() {
         // Synthetic whole-distro shape: 30k binaries,
@@ -4999,7 +5336,13 @@ mod tests {
                 let mut binary = pkg(&format!("pkg{at}"), "1.0-1");
                 binary.provides = vec![format!("libpkg{at}.so.1()(64bit)")];
                 binary.files = (0..150)
-                    .map(|file_at| file(&format!("/usr/lib64/pkg{}/file{file_at}", at % 500)))
+                    .map(|file_at| {
+                        let mut entry = file(&format!("/usr/lib64/pkg{at}/file{file_at}"));
+                        entry.digest = None;
+                        entry.mode = None;
+                        entry.owner = None;
+                        entry
+                    })
                     .collect();
                 binary
             })
