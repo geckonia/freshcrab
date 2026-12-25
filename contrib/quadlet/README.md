@@ -8,7 +8,7 @@ packaging skill's `contrib/container/` skeleton (issue #44).
 |---|---|
 | `freshcrab.container` | the daemon unit: queue store in the state volume, config and review ruleset in the config volume, secrets as the daemon environment |
 | `freshcrab-ui.container` | the dashboard unit: `freshcrab-ui` against the daemon API, no volumes (loopback: no secrets) |
-| `freshcrab-update.service` | rebuilds the image once, restarts both units |
+| `freshcrab-update.service` | rebuilds the image once (refreshing the rolling builder), smokes the candidate, restarts both units |
 | `freshcrab-update.timer` | nightly update, enabled deliberately |
 | `Containerfile` | minimal image (builds both release binaries) |
 

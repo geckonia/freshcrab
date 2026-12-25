@@ -1948,8 +1948,8 @@ human, the refused accept does not.
 geectl, rpmcrab, spec-cleaner and open-code-review are
 pinned to exact versions in the Dockerfile (crates.io / PyPI /
 npm), so distro rebuilds cannot change tool versions. The
-Tumbleweed base floats on `latest` (rolling distro); the quadlet
-bookworm bases stay digest-pinned. Distro runtime libraries come
+Tumbleweed base floats on `latest` (rolling distro); the quadlet build stage too; its runtime is digest-pinned
+openSUSE BCI minimal. Distro runtime libraries come
 from zypper; spec-cleaner's rpm-matching dependencies are
 distro-sourced to match the image's rpm. The image build asserts
 the exact pinned versions. Dependabot cannot see the version

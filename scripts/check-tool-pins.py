@@ -3,7 +3,7 @@
 
 Exact version ARGs (crates.io/PyPI/npm), the compose example's
 image pins (contrib/compose/.env.example) and fixed-release base
-digests (quadlet bookworm) must match registry/upstream latest;
+digests must match registry/upstream latest;
 the rolling Tumbleweed base must carry no digest. Dependabot
 cannot see the ARGs or the env-example pins, so this is their
 freshness signal. A pin ahead of its registry also fails check

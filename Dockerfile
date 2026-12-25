@@ -40,8 +40,8 @@
 # --- Pinned worker tooling -------------------------------------------------
 # Exact pins from crates.io/PyPI/npm, not distro packages: a
 # Tumbleweed rebuild must not change tool versions. The Tumbleweed
-# base floats on latest (rolling distro); fixed bookworm bases
-# stay digest-pinned. Dependabot cannot see the version ARGs:
+# base floats on latest (rolling distro); fixed bases stay
+# digest-pinned. Dependabot cannot see the version ARGs:
 # tool-pin-bump bumps pins behind their registry, freshness fails
 # on a pin differing from registry latest. Registry pins only
 # where version independence is real; rpm-matching dependencies

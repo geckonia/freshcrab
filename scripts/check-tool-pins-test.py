@@ -56,7 +56,8 @@ CADDY_VERSION=2.10.2-alpine
 """
 
 QUADLET = """\
-FROM docker.io/library/debian:bookworm-slim@sha256:{old} AS runtime
+FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
+FROM registry.opensuse.org/opensuse/bci/bci-minimal:latest@sha256:{old}
 """.format(old="a" * 64)
 
 
@@ -119,6 +120,7 @@ check("rpmcrab ahead untouched", "ARG RPMCRAB_VERSION=0.4.7" in docker)
 check("ocr bumped", "ARG OPEN_CODE_REVIEW_VERSION=1.15.0" in docker)
 check("bare ARG untouched", "\nARG GEECTL_VERSION\n" in docker)
 check("digest bumped", "sha256:" + "b" * 64 in quad)
+check("quadlet rolling builder untouched", "opensuse/tumbleweed:latest AS build" in quad)
 check("rolling base untouched", "opensuse/tumbleweed:latest" in docker)
 check("compose freshcrab bumped", "FRESHCRAB_VERSION=v0.2.1" in compose)
 check("compose bugwarden untouched", "BUGWARDEN_VERSION=0.9.0" in compose)

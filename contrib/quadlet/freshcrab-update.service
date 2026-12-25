@@ -3,9 +3,15 @@ Description=Update the freshcrab image
 
 [Service]
 Type=oneshot
-# Rebuild the image from the operator's checkout once, then restart
-# both units on the new image. %h/src/freshcrab is the checkout the
-# operator keeps; the Containerfile lives with these units
-# (see README.md).
-ExecStart=/usr/bin/podman build -t localhost/freshcrab:latest --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab
+# Rebuild the image from the operator's checkout once, smoke the
+# candidate, then restart both units on it. --pull=always refreshes
+# the rolling Tumbleweed builder when the registry has moved; the
+# digest-pinned runtime stays exact. A failed smoke leaves the
+# running image tagged latest and the units untouched.
+# %h/src/freshcrab is the checkout the operator keeps; the
+# Containerfile lives with these units (see README.md).
+ExecStart=/usr/bin/podman build --pull=always -t localhost/freshcrab:candidate --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab
+ExecStart=/usr/bin/podman run --rm localhost/freshcrab:candidate --version
+ExecStart=/usr/bin/podman run --rm --entrypoint /usr/local/bin/freshcrab-ui localhost/freshcrab:candidate --version
+ExecStart=/usr/bin/podman tag localhost/freshcrab:candidate localhost/freshcrab:latest
 ExecStart=/usr/bin/systemctl --user try-restart freshcrab.service freshcrab-ui.service
