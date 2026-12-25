@@ -2443,7 +2443,7 @@ mod tests {
             ),
             (
                 "RUN",
-                "zypper --non-interactive refresh && zypper --non-interactive install --no-recommends cargo cmake rust && zypper clean --all",
+                "zypper --non-interactive refresh && zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust && zypper clean --all",
             ),
             ("WORKDIR", "/src"),
             ("COPY", ". ."),

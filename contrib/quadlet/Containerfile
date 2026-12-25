@@ -18,7 +18,7 @@
 # freshness failing on a stale one (scripts/check-tool-pins.py).
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
 RUN zypper --non-interactive refresh && \
-    zypper --non-interactive install --no-recommends cargo cmake rust \
+    zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust \
     && zypper clean --all
 WORKDIR /src
 COPY . .

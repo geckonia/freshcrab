@@ -58,7 +58,7 @@ ARG OPEN_CODE_REVIEW_VERSION=1.15.1
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS builder
 
 RUN zypper --non-interactive refresh && \
-    zypper --non-interactive install --no-recommends cargo cmake rust \
+    zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust \
     && zypper clean --all
 
 WORKDIR /src
@@ -86,7 +86,7 @@ ARG SPEC_CLEANER_VERSION
 ARG OPEN_CODE_REVIEW_VERSION
 
 RUN zypper --non-interactive refresh && \
-    zypper --non-interactive install --no-recommends \
+    zypper --non-interactive install --allow-downgrade --no-recommends \
         cargo cmake rust clang rpm-devel rpm-build \
         python3 python3-pip nodejs npm \
         "python3dist(python-rpm-spec)" "python3dist(rpm)" \
@@ -118,7 +118,7 @@ ARG PACKAGING_SKILL_TAG=v4.10.2
 ARG PACKAGING_SKILL_SHA=97f1a30ffec38a55118a64c2214872fda282916c
 
 RUN zypper --non-interactive refresh && \
-    zypper --non-interactive install --no-recommends git \
+    zypper --non-interactive install --allow-downgrade --no-recommends git \
     && zypper clean --all && \
     git clone --depth 1 --branch "${PACKAGING_SKILL_TAG}" \
         https://github.com/openSUSE/openSUSE-packaging-skill /tmp/packaging-skill && \
@@ -166,7 +166,7 @@ ARG OPEN_CODE_REVIEW_VERSION
 ENV OCR_NO_UPDATE=1
 
 RUN zypper --non-interactive refresh && \
-    zypper --non-interactive install --no-recommends \
+    zypper --non-interactive install --allow-downgrade --no-recommends \
         python3 nodejs git-core openssh-clients \
         "python3dist(python-rpm-spec)" "python3dist(rpm)" \
         rpm rpm-build appstream-glib bash binutils bzip2 \
