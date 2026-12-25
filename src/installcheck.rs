@@ -1210,60 +1210,124 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         // (`gtk30` over `gtk3`). The EVR/pin bound below
         // keeps it from binding unrelated survivors;
         // `foobar`/`foo2bar` derive from nothing here.
+        // Case and separator transforms derive too (below).
         let derived_name = |name: &str, base: &str| {
+            // Derived naming transforms case and separators:
+            // `typelib-1_0-Gtk-3_0` from `gtk3`, `perl-Foo-Bar`
+            // from `foo-bar`, `foo_bar`/`foo+libs` beside
+            // `foo-devel`. Judge lowercased, with `-`, `_` and
+            // `+` all segment separators.
+            let name = name.to_ascii_lowercase();
+            let base = base.to_ascii_lowercase();
+            let (name, base) = (name.as_str(), base.as_str());
             if name == base
                 || name
                     .strip_prefix(base)
-                    .is_some_and(|rest| rest.len() > 1 && rest.starts_with('-'))
+                    .is_some_and(|rest| rest.len() > 1 && rest.starts_with(['-', '_', '+', '.']))
             {
                 return true;
             }
             let normalized = |text: &str| -> String {
-                text.chars().filter(|c| *c != '-' && *c != '_').collect()
+                text.chars()
+                    .filter(|c| !matches!(c, '-' | '_' | '+' | '.'))
+                    .collect()
+            };
+            // `lib` and its width spellings strip from a
+            // segment wherever it sits: `mingw64-libfoo`,
+            // `python3-libfoo-bar`, `lib64foo1`.
+            fn strip_lib(text: &str) -> &str {
+                if matches!(text, "lib" | "lib32" | "lib64") {
+                    return text;
+                }
+                for prefix in ["lib64", "lib32", "lib"] {
+                    if let Some(stripped) = text.strip_prefix(prefix)
+                        && !stripped.is_empty()
+                    {
+                        return stripped;
+                    }
+                }
+                text
+            }
+            // A version suffix on the base: digits, or digits
+            // and one letter (`libfoo1a`); a digit-led word
+            // (`foo2bar`) is not a suffix.
+            let version_suffix = |rest: &str| {
+                let rest = rest.trim_start_matches('_');
+                let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                digits > 0
+                    && (digits == rest.len()
+                        || (digits + 1 == rest.len()
+                            && rest[digits..].chars().all(|c| c.is_ascii_alphabetic())))
             };
             // A hyphenated base embedded in the derived
             // name spans segments: `libfoo-bar-devel` and
             // `python3-foo-bar` carry `foo-bar`, `libgtk-3`
             // carries `gtk3`. Judge every consecutive
             // segment window (first segment lib-stripped)
-            // against the base, exact or digit-suffixed.
-            let segments: Vec<&str> = name.split('-').collect();
-            let base_norm = normalized(base.strip_prefix("lib").unwrap_or(base));
+            // against the base, exact or version-suffixed.
+            let segments: Vec<&str> = name.split(['-', '_', '+', '.']).collect();
+            let base_norm = normalized(strip_lib(base));
             for start in 0..segments.len() {
                 for end in start + 1..=segments.len() {
-                    let mut window = segments[start..end].join("-");
-                    // `lib` strips from the window's first
-                    // segment wherever it sits:
-                    // `mingw64-libfoo`, `python3-libfoo-bar`.
-                    if let Some(stripped) = window.strip_prefix("lib") {
-                        window = stripped.to_string();
-                    }
-                    if window == base
-                        || window.strip_prefix(base).is_some_and(|rest| {
-                            !rest.is_empty()
-                                && rest
-                                    .trim_start_matches('_')
-                                    .chars()
-                                    .all(|c| c.is_ascii_digit())
-                                && rest.chars().any(|c| c.is_ascii_digit())
-                        })
-                    {
+                    let window = segments[start..end].join("-");
+                    let window = strip_lib(&window);
+                    if window == base || window.strip_prefix(base).is_some_and(version_suffix) {
                         return true;
                     }
-                    let window_norm = normalized(&window);
+                    let window_norm = normalized(window);
                     if window_norm == base_norm
-                        || window_norm.strip_prefix(&base_norm).is_some_and(|rest| {
-                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
-                        })
+                        || window_norm
+                            .strip_prefix(&base_norm)
+                            .is_some_and(version_suffix)
                     {
                         return true;
                     }
                 }
             }
-            let name_norm = normalized(name.strip_prefix("lib").unwrap_or(name));
-            name_norm
+            let name_norm = normalized(strip_lib(name));
+            if name_norm
                 .strip_prefix(&base_norm)
-                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                .is_some_and(version_suffix)
+            {
+                return true;
+            }
+            // Sibling outputs of one stem share a
+            // digit-ending prefix and differ in the word
+            // after it: `libQt5Gui5`/`libQt5Concurrent5`
+            // beside candidate `libQt5Core5`,
+            // `libKF5ConfigGui5` beside
+            // `libKF5ConfigCore5`, and a stem base itself
+            // (`qt5`, `qt5-base`) beside `libQt5Gui5`. Any
+            // digit-ending common prefix counts, not only
+            // the maximal one (`qt5c` is not digit-ending,
+            // `qt5` is). Two separator-carrying names are a
+            // namespace, not a stem: `python3-foo1` beside
+            // `python3-bar1` derives from nothing. The
+            // EVR/pin bound below keeps a shared stem from
+            // binding unrelated survivors on its own.
+            let has_separator = |text: &str| text.contains(['-', '_', '+', '.']);
+            if has_separator(name) && has_separator(base) {
+                return false;
+            }
+            // The derived remainder is a word carrying its
+            // own digit (`gui5`); the base remainder is
+            // empty (the stem itself) or a word (`core5`,
+            // `base`). A bare shared prefix
+            // (`python3-foo`/`python3-bar`) is not a stem.
+            let stem_word = |rest: &str| {
+                rest.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && rest.ends_with(|c: char| c.is_ascii_digit())
+            };
+            let limit = name_norm.len().min(base_norm.len());
+            (3..=limit).any(|common| {
+                name_norm.is_char_boundary(common)
+                    && base_norm.is_char_boundary(common)
+                    && name_norm[..common] == base_norm[..common]
+                    && name_norm[..common].ends_with(|c: char| c.is_ascii_digit())
+                    && stem_word(&name_norm[common..])
+                    && (base_norm[common..].is_empty()
+                        || base_norm[common..].starts_with(|c: char| c.is_ascii_alphabetic()))
+            })
         };
         let name_relation = output_bases
             .iter()
@@ -3890,6 +3954,41 @@ mod tests {
                 "{candidate_name} / {derived}: {result:?}"
             );
         }
+        // Case-transformed and separator-variant derived
+        // names derive the same way: typelib/perl shapes
+        // carry the base capitalised, a Qt sibling shares
+        // the digit-ending stem, and underscore, plus,
+        // lib64 and digit-letter suffix forms bind.
+        for (candidate_name, derived) in [
+            ("gtk3", "typelib-1_0-Gtk-3_0"),
+            ("foo", "typelib-1_0-Foo-1_0"),
+            ("foo-bar", "perl-Foo-Bar"),
+            ("foo", "perl-Foo"),
+            ("libQt5Core5", "libQt5Gui5"),
+            ("foo", "foo_bar"),
+            ("foo", "libfoo1a"),
+            ("foo", "foo+libs"),
+            ("foo", "lib64foo1"),
+            ("libQt5Core5", "libQt5Concurrent5"),
+            ("libQt5Core5", "libQt5Charts5"),
+            ("libKF5ConfigCore5", "libKF5ConfigGui5"),
+            ("qt5", "libQt5Gui5"),
+            ("qt5-base", "libQt5Gui5"),
+            ("libfoo1_0", "foo1.0"),
+            ("gtk+3.0", "typelib-1_0-Gtk-3_0"),
+            ("python3.11", "python3_11-foo"),
+        ] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec![derived.to_string()];
+            let result = outcome(
+                vec![pkg(candidate_name, "2.0-1")],
+                vec![pkg(candidate_name, "1.0-1"), pkg(derived, "1.0-1"), user],
+            );
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{candidate_name} / {derived}: {result:?}"
+            );
+        }
         // False-positive bounds: a name merely containing
         // the base letters derives from nothing.
         for unrelated in [
@@ -3908,6 +4007,26 @@ mod tests {
                 ),
                 CheckOutcome::Pass,
                 "{unrelated}"
+            );
+        }
+        // A bare shared prefix is not a stem: python3
+        // siblings and a Qt major-version sibling derive
+        // from nothing here.
+        for (candidate_name, unrelated) in [
+            ("python3-foo", "python3-bar"),
+            ("python3-foo1", "python3-bar1"),
+            ("mingw64-foo1", "mingw64-bar1"),
+            ("libQt5Core5", "libQt6Gui6"),
+        ] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec![unrelated.to_string()];
+            assert_eq!(
+                outcome(
+                    vec![pkg(candidate_name, "2.0-1")],
+                    vec![pkg(candidate_name, "1.0-1"), pkg(unrelated, "1.0-1"), user],
+                ),
+                CheckOutcome::Pass,
+                "{candidate_name} / {unrelated}"
             );
         }
         // An output with an unrelated name bound only by the

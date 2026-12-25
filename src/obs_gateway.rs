@@ -357,16 +357,33 @@ pub fn with_devel_gitea_credentials<'a>(
     }
 }
 
-/// A filing error: the geectl error that refused the filing, plus
-/// the validator refusal it carries, if any. When geectl refuses a
-/// filing on an error-severity validator finding, the rule id of the
-/// first such finding travels with the error, so the submitter keys
-/// its refusal streak on the rule without parsing the error string.
-/// Any other filing error carries no rule.
+/// A filing error: the geectl error that refused the filing,
+/// plus what the submitter must do with it beyond the error
+/// text. A validator refusal carries the first error
+/// finding's rule id, so the submitter keys its refusal
+/// streak on the rule without parsing the error string. A
+/// filed-unwaived landing carries the request id it landed
+/// as: the downgrade-waiver post-check found an unwaived
+/// finding demoted by the forced retry, so the submitter
+/// records the id (cap, self-filed) and escalates for a
+/// human to revoke it, like a filed-foreign landing; it
+/// never retries and never counts a refusal streak.
 #[derive(Debug, Clone)]
 pub struct FilingError {
     pub error: GeectlError,
-    pub validator_refusal_rule: Option<String>,
+    outcome: FilingErrorOutcome,
+}
+
+#[derive(Debug, Clone)]
+enum FilingErrorOutcome {
+    Other,
+    ValidatorRefusal(Box<str>),
+    FiledUnwaived(Box<str>),
+    /// The forced filing failed ambiguously after the
+    /// create may have landed, carrying an unwaived
+    /// finding: the id is unknown, but the escalation
+    /// signal must not be lost to a retry/adoption.
+    FiledUnwaivedUnknown,
 }
 
 impl FilingError {
@@ -374,7 +391,56 @@ impl FilingError {
     pub fn from_error(error: GeectlError) -> Self {
         Self {
             error,
-            validator_refusal_rule: None,
+            outcome: FilingErrorOutcome::Other,
+        }
+    }
+
+    /// A filing error carrying the validator refusal rule
+    /// it names, if any.
+    pub fn refusal(error: GeectlError, rule: Option<Box<str>>) -> Self {
+        Self {
+            error,
+            outcome: match rule {
+                Some(rule) => FilingErrorOutcome::ValidatorRefusal(rule),
+                None => FilingErrorOutcome::Other,
+            },
+        }
+    }
+
+    /// A filing that landed as `filed_id` with an unwaived
+    /// finding demoted by the downgrade waiver.
+    pub fn filed_unwaived(error: GeectlError, filed_id: Box<str>) -> Self {
+        Self {
+            error,
+            outcome: FilingErrorOutcome::FiledUnwaived(filed_id),
+        }
+    }
+
+    /// A forced filing that failed ambiguously with an
+    /// unwaived finding demoted: possibly landed, id
+    /// unknown, escalate instead of retrying.
+    pub fn filed_unwaived_unknown(error: GeectlError) -> Self {
+        Self {
+            error,
+            outcome: FilingErrorOutcome::FiledUnwaivedUnknown,
+        }
+    }
+
+    pub fn filed_unwaived_unknown_landing(&self) -> bool {
+        matches!(self.outcome, FilingErrorOutcome::FiledUnwaivedUnknown)
+    }
+
+    pub fn validator_refusal_rule(&self) -> Option<&str> {
+        match &self.outcome {
+            FilingErrorOutcome::ValidatorRefusal(rule) => Some(rule),
+            _ => None,
+        }
+    }
+
+    pub fn filed_id(&self) -> Option<&str> {
+        match &self.outcome {
+            FilingErrorOutcome::FiledUnwaived(id) => Some(id),
+            _ => None,
         }
     }
 }
@@ -1147,6 +1213,7 @@ fn downgrade_waiver_for(
     gateway: &dyn ObsGateway,
     downgrade_overrides: &[DowngradeOverride],
     payload: &SrPayload,
+    announce: bool,
 ) -> Option<Vec<crate::downgrade_guard::AuthorizedDowngradeSpec>> {
     if downgrade_overrides.is_empty() {
         return None;
@@ -1188,11 +1255,13 @@ fn downgrade_waiver_for(
         payload.target_project(),
         downgrade_overrides,
     )?;
-    eprintln!(
-        "filing {} to {} on a recorded downgrade decision: {message}",
-        payload.target_package(),
-        payload.target_project(),
-    );
+    if announce {
+        eprintln!(
+            "filing {} to {} on a recorded downgrade decision: {message}",
+            payload.target_package(),
+            payload.target_project(),
+        );
+    }
     Some(crate::downgrade_guard::authorized_downgrade_specs(
         &source,
         Some(&target),
@@ -1276,6 +1345,77 @@ fn refusal_is_only_authorized_downgrade(
         .filter(|finding| finding.severity == geectl::validators::Severity::Error)
         .peekable();
     errors.peek().is_some() && errors.all(|finding| authorized_downgrade_finding(finding, specs))
+}
+
+/// Findings a forced attempt carries that the unforced
+/// refusal did not and the waiver does not authorize: an
+/// unrelated error arising after the refusal (target or
+/// source moving in that window) demoted by the
+/// registry-wide force, or a new warning beside it. Force
+/// demotes severity, so identity is rule plus message; a
+/// finding already present unforced, warning or authorized
+/// error, is not new.
+fn unwaived_forced_findings<'f>(
+    first: &[geectl::validators::Finding],
+    forced: &'f [geectl::validators::Finding],
+    specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
+) -> Vec<&'f geectl::validators::Finding> {
+    forced
+        .iter()
+        .filter(|finding| {
+            !authorized_downgrade_finding(finding, specs)
+                && !first
+                    .iter()
+                    .any(|seen| seen.rule == finding.rule && seen.message == finding.message)
+        })
+        .collect()
+}
+
+/// The unwaived finding whose rule keys a refusal streak:
+/// the first error-severity one, never a warning ahead of
+/// it in registry order. Reasons name every finding via
+/// unwaived_reason; this only picks the streak rule.
+fn primary_unwaived<'f>(
+    unwaived: &[&'f geectl::validators::Finding],
+) -> &'f geectl::validators::Finding {
+    unwaived
+        .iter()
+        .find(|finding| finding.severity == geectl::validators::Severity::Error)
+        .unwrap_or(&unwaived[0])
+}
+
+fn unwaived_reason(unwaived: &[&geectl::validators::Finding]) -> String {
+    // Name every unwaived finding: force demotes severity
+    // in the report, so no primary can be picked on the
+    // forced arms and an unnamed demoted error must not
+    // hide behind a warning.
+    let named: Vec<String> = unwaived
+        .iter()
+        .map(|finding| format!("{}: {}", finding.rule, finding.message))
+        .collect();
+    format!("unwaived findings [{}]", named.join("; "))
+}
+
+/// Whether a filing error may have landed server-side:
+/// transport, timeout, 5xx, redirect, internal, TLS and
+/// response-side failures surface after the request went
+/// out. Mirrors the submitter's ambiguous-POST kinds.
+fn ambiguous_filing_error(error: &GeectlError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NetworkError
+            | ErrorKind::Timeout
+            | ErrorKind::ServerError
+            | ErrorKind::Redirect
+            | ErrorKind::InternalError
+            | ErrorKind::TlsError
+            | ErrorKind::ContentTooLarge
+            | ErrorKind::UndecodableContent
+            | ErrorKind::UnsupportedContentEncoding
+            | ErrorKind::ResultLimitExceeded
+            | ErrorKind::SearchTooBroad
+            | ErrorKind::FiledUncheckedHead
+    )
 }
 
 impl<'a> GeectlObsGateway<'a> {
@@ -1389,7 +1529,17 @@ impl<'a> GeectlObsGateway<'a> {
         &self,
         payload: &SrPayload,
     ) -> Option<Vec<crate::downgrade_guard::AuthorizedDowngradeSpec>> {
-        downgrade_waiver_for(self, &self.downgrade_overrides, payload)
+        downgrade_waiver_for(self, &self.downgrade_overrides, payload, true)
+    }
+
+    /// The same waiver recomputed without announcing it:
+    /// the bracket re-check inside one filing must not print
+    /// the recorded-decision line a second time.
+    fn downgrade_waiver_quiet(
+        &self,
+        payload: &SrPayload,
+    ) -> Option<Vec<crate::downgrade_guard::AuthorizedDowngradeSpec>> {
+        downgrade_waiver_for(self, &self.downgrade_overrides, payload, false)
     }
 
     /// File one submit/forward payload with the downgrade
@@ -1405,6 +1555,25 @@ impl<'a> GeectlObsGateway<'a> {
     /// filing's would. The refused first attempt files
     /// nothing: geectl runs the validator check before the
     /// create POST and supersedes only after it.
+    ///
+    /// The forced retry is bracketed against the source or
+    /// target moving after the refusal: the waiver is
+    /// recomputed (quietly) and must name the same specs,
+    /// then a second unforced attempt must refuse on the
+    /// authorized downgrade alone with no new finding,
+    /// before anything files forced. The bracket attempt
+    /// is unforced, so a live filing prints no dry-run
+    /// dump for it; when it files instead, the downgrade
+    /// finding no longer fires and that filing stands.
+    /// A change arising inside the final forced attempt
+    /// itself is caught by the same comparison after it
+    /// and escalated with the filed id recorded, never
+    /// silently demoted. A target move after the final
+    /// validator run but before the create POST produces
+    /// no finding at all, so nothing here catches it; that
+    /// is the inherent filing race every filing carries,
+    /// and closing the demotion window itself needs
+    /// scoped force in the validator registry.
     fn file_with_scoped_downgrade_waiver(
         &self,
         payload: &SrPayload,
@@ -1417,8 +1586,8 @@ impl<'a> GeectlObsGateway<'a> {
             // validator findings, the dry-run plan lines and
             // the result. The filing object borrows its
             // dry-run guard, so neither leaves the attempt.
-            let attempt = |force: bool| {
-                let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let attempt = |force: bool, dry: bool| {
+                let geectl_dry = geectl::obs::DryRun::new(dry);
                 let filing = SrFiling::new(
                     self.obs.as_obs(),
                     &geectl_dry,
@@ -1431,26 +1600,160 @@ impl<'a> GeectlObsGateway<'a> {
                     result,
                 )
             };
-            let (findings, plan, result) = attempt(false);
-            let (findings, plan, result) = match (&waiver, &result) {
-                (Some(specs), Err(_)) if refusal_is_only_authorized_downgrade(&findings, specs) => {
-                    attempt(true)
+            let (findings, plan, result) = attempt(false, dry_run.enabled());
+            // Only a validator refusal retries forced
+            // (geectl refuses validator errors as
+            // InvalidInput): an auth/read/server error
+            // carrying authorized findings stops here,
+            // never another attempt.
+            let waivable = match (&waiver, &result) {
+                (Some(specs), Err(error)) => {
+                    matches!(
+                        error.kind(),
+                        ErrorKind::InvalidInput | ErrorKind::ValidationFailed
+                    ) && refusal_is_only_authorized_downgrade(&findings, specs)
                 }
-                _ => (findings, plan, result),
+                _ => false,
             };
-            // The filing went through (live, or planned in
-            // dry-run): surface its warning-severity
-            // findings, which nothing else reads — on the
-            // forced retry the waived downgrade findings
-            // ride as warnings and surface here. A failed
-            // filing returns its error with the refusal rule
-            // the findings name, if any; the refusal is the
-            // signal, and no warning is surfaced from it.
-            surface_filing_warnings(&findings, payload, &result);
+            if !waivable {
+                surface_filing_warnings(&findings, payload, &result);
+                dry_run.merge_plan(&plan);
+                return result
+                    .map_err(|error| FilingError::refusal(error, filing_refusal_rule(&findings)));
+            }
+            let specs = waiver.as_deref().unwrap_or_default();
+            // Bracket the retry: a waiver recomputed after
+            // the refusal must still authorize the same
+            // specs, and a second unforced attempt must
+            // refuse on the authorized downgrade alone with
+            // no new finding, before anything files forced.
+            if self.downgrade_waiver_quiet(payload).as_deref() != Some(specs) {
+                dry_run.merge_plan(&plan);
+                return result.map_err(|error| {
+                    FilingError::refusal(
+                        GeectlError::new(
+                            error.kind(),
+                            format!(
+                                "{error}; downgrade waiver bracket: waiver no longer authorizes the same specs (source or target moved after the refusal)"
+                            ),
+                        ),
+                        filing_refusal_rule(&findings),
+                    )
+                });
+            }
+            let (bracket_findings, bracket_plan, bracket_result) =
+                attempt(false, dry_run.enabled());
+            if bracket_result.is_ok() {
+                // The downgrade finding no longer fires: the
+                // unforced attempt filed (or planned) as-is,
+                // no waiver needed.
+                surface_filing_warnings(&bracket_findings, payload, &bracket_result);
+                dry_run.merge_plan(&bracket_plan);
+                return bracket_result.map_err(|error| {
+                    FilingError::refusal(error, filing_refusal_rule(&bracket_findings))
+                });
+            }
+            let bracket_unwaived = unwaived_forced_findings(&findings, &bracket_findings, specs);
+            // Proceed forced only when the bracket refused
+            // on the authorized downgrade alone: any other
+            // bracket error (auth/read/server before the
+            // validators, or a new finding) stands named,
+            // never another authenticated attempt.
+            let bracket_clean = matches!(&bracket_result, Err(error) if matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::ValidationFailed))
+                && refusal_is_only_authorized_downgrade(&bracket_findings, specs)
+                && bracket_unwaived.is_empty();
+            if !bracket_clean {
+                let rule = if bracket_unwaived.is_empty() {
+                    filing_refusal_rule(&bracket_findings)
+                } else {
+                    Some(primary_unwaived(&bracket_unwaived).rule.into())
+                };
+                dry_run.merge_plan(&plan);
+                dry_run.merge_plan(&bracket_plan);
+                return Err(FilingError::refusal(
+                    match bracket_result {
+                        Err(error) => GeectlError::new(
+                            error.kind(),
+                            if bracket_unwaived.is_empty() {
+                                format!(
+                                    "{error}; downgrade waiver bracket refused: bracket attempt did not refuse on the authorized downgrade alone"
+                                )
+                            } else {
+                                format!(
+                                    "{error}; downgrade waiver bracket refused: {}",
+                                    unwaived_reason(&bracket_unwaived)
+                                )
+                            },
+                        ),
+                        Ok(_) => unreachable!("bracket Ok returned above"),
+                    },
+                    rule,
+                ));
+            }
+            let (forced_findings, plan, result) = attempt(true, dry_run.enabled());
+            let unwaived = unwaived_forced_findings(&findings, &forced_findings, specs);
+            surface_filing_warnings(&forced_findings, payload, &result);
             dry_run.merge_plan(&plan);
-            result.map_err(|error| FilingError {
-                validator_refusal_rule: filing_refusal_rule(&findings),
-                error,
+            if !unwaived.is_empty()
+                && let Ok(filed) = &result
+            {
+                return Err(match filed {
+                    // Landed: escalate with the id recorded,
+                    // never a refusal streak or a retry.
+                    Some(request) => FilingError::filed_unwaived(
+                        GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!(
+                                "downgrade waiver forced request {} with {}; revoke it",
+                                request.id,
+                                unwaived_reason(&unwaived)
+                            ),
+                        ),
+                        request.id.clone().into_boxed_str(),
+                    ),
+                    None => FilingError::refusal(
+                        GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!(
+                                "downgrade waiver dry-run refused: {}",
+                                unwaived_reason(&unwaived)
+                            ),
+                        ),
+                        Some(primary_unwaived(&unwaived).rule.into()),
+                    ),
+                });
+            }
+            // A forced attempt failing ambiguously with an
+            // unwaived finding may have landed demoted:
+            // escalate with the finding named, id unknown,
+            // never a retry whose adoption loses the signal.
+            // A proven pre-create refusal keeps its shape.
+            result.map_err(|error| {
+                if !unwaived.is_empty() && !dry_run.live() {
+                    // Dry-run cannot land: refuse naming the
+                    // findings, never a may-have-filed
+                    // escalation for a filing never made.
+                    FilingError::refusal(
+                        GeectlError::new(
+                            error.kind(),
+                            format!(
+                                "{error}; downgrade waiver dry-run refused: {}",
+                                unwaived_reason(&unwaived)
+                            ),
+                        ),
+                        Some(primary_unwaived(&unwaived).rule.into()),
+                    )
+                } else if !unwaived.is_empty() && ambiguous_filing_error(&error) {
+                    FilingError::filed_unwaived_unknown(GeectlError::new(
+                        error.kind(),
+                        format!(
+                            "{error}; downgrade waiver forced filing may have landed with {}; check and revoke it",
+                            unwaived_reason(&unwaived)
+                        ),
+                    ))
+                } else {
+                    FilingError::refusal(error, filing_refusal_rule(&forced_findings))
+                }
             })
         })
     }
@@ -2139,11 +2442,11 @@ fn filing_warning_lines(
 /// refusal on an error finding names its rule; any other failure
 /// carries no rule, and the streak resets (fail-closed toward
 /// retry, never escalation).
-fn filing_refusal_rule(findings: &[geectl::validators::Finding]) -> Option<String> {
+fn filing_refusal_rule(findings: &[geectl::validators::Finding]) -> Option<Box<str>> {
     findings
         .iter()
         .find(|finding| finding.severity == geectl::validators::Severity::Error)
-        .map(|finding| finding.rule.to_string())
+        .map(|finding| finding.rule.into())
 }
 
 fn surface_filing_warnings<E>(
@@ -5906,7 +6209,7 @@ mod tests {
             gateway
         };
         let gw = gateway();
-        let waiver = downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload)
+        let waiver = downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload, true)
             .expect("authorized downgrade waives");
         assert_eq!(waiver.len(), 1);
         assert_eq!(waiver[0].file, "foo.spec");
@@ -5918,10 +6221,10 @@ mod tests {
             [Some("7".to_string()), None]
         );
         // No entry, wrong pair: no waiver.
-        assert!(downgrade_waiver_for(&gw, &[], &payload).is_none());
+        assert!(downgrade_waiver_for(&gw, &[], &payload, true).is_none());
         let mut wrong = entry.clone();
         wrong.filed_evr = "0.9-0".to_string();
-        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&wrong), &payload).is_none());
+        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&wrong), &payload, true).is_none());
         // Source listing at the pin fails: no waiver.
         let mut gw = gateway();
         gw.source_files_at_rev_err_by_key.insert(
@@ -5932,14 +6235,14 @@ mod tests {
             ),
             GeectlError::new(ErrorKind::ServerError, "boom"),
         );
-        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload).is_none());
+        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload, true).is_none());
         // Target read fails: no waiver.
         let mut gw = gateway();
         gw.source_files_err_by_key.insert(
             ("devel:languages:python".to_string(), "foo".to_string()),
             GeectlError::new(ErrorKind::ServerError, "boom"),
         );
-        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload).is_none());
+        assert!(downgrade_waiver_for(&gw, std::slice::from_ref(&entry), &payload, true).is_none());
     }
 
     /// The downgrade waiver is scoped to the authorized
@@ -6102,7 +6405,7 @@ mod tests {
                 // No waiver entry: the downgrade refuses.
                 let refused = file(false, false).unwrap_err();
                 assert_eq!(
-                    refused.validator_refusal_rule.as_deref(),
+                    refused.validator_refusal_rule(),
                     Some("version-downgrade"),
                     "forward={forward}: {refused:?}"
                 );
@@ -6111,7 +6414,7 @@ mod tests {
                 // error, never demoted by the waiver.
                 let refused = file(true, true).unwrap_err();
                 assert_eq!(
-                    refused.validator_refusal_rule.as_deref(),
+                    refused.validator_refusal_rule(),
                     Some("source-entry-unresolved"),
                     "forward={forward}: {refused:?}"
                 );
@@ -6121,6 +6424,40 @@ mod tests {
                         .to_string()
                         .contains("source-entry-unresolved"),
                     "forward={forward} {filed_evr} vs {target_evr}: {refused:?}"
+                );
+                // Source moves after the unforced refusal:
+                // an unrelated error arising before the
+                // forced retry is caught by the bracket and
+                // nothing files forced. The clean spec serves
+                // the waiver reads and the first attempt; the
+                // moved spec (unresolved Source:) serves from
+                // the bracket attempt on.
+                let clean_spec = format!("{filed_spec}%changelog\n");
+                let moved_spec = format!("{filed_spec}Source0: foo-1.0.tar.gz\n%changelog\n");
+                let mut bodies = vec![clean_spec.as_str(); 3];
+                bodies.push(moved_spec.as_str());
+                let http = http_for(false, filed_spec, target_spec).with_sequence(
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                    &bodies,
+                );
+                let obs = crate::test_support::test_obs_client(&http);
+                let gateway = GeectlObsGateway::new(&obs)
+                    .with_downgrade_overrides(std::slice::from_ref(&entry));
+                let dry = DryRun::new(true);
+                let refused = if forward {
+                    gateway.file_forward(&payload, &dry)
+                } else {
+                    gateway.file_submit(&payload, &dry)
+                }
+                .unwrap_err();
+                assert_eq!(
+                    refused.validator_refusal_rule(),
+                    Some("source-entry-unresolved"),
+                    "forward={forward}: {refused:?}"
+                );
+                assert!(
+                    refused.error.to_string().contains("bracket refused"),
+                    "forward={forward}: {refused:?}"
                 );
             }
         }
@@ -6198,6 +6535,42 @@ mod tests {
             ],
             &specs
         ));
+    }
+
+    /// A forced attempt's new findings are unwaived unless
+    /// they are the authorized downgrade's own or were
+    /// already present in the unforced refusal: an
+    /// unrelated error arising between refusal and retry
+    /// is named, never silently demoted.
+    #[test]
+    fn unwaived_forced_findings_names_only_new_unrelated() {
+        use geectl::validators::Finding;
+        let specs = vec![crate::downgrade_guard::AuthorizedDowngradeSpec {
+            file: "foo.spec".to_string(),
+            filed_evr: "1.0-0".to_string(),
+            target_evr: "2.0-0".to_string(),
+        }];
+        let downgrade = Finding::error(
+            "version-downgrade",
+            "foo.spec: filed EVR 1.0-0 is older than 2.0-0 in the target \u{2014} a downgrade"
+                .to_string(),
+        );
+        let seen_warning =
+            Finding::warning("copyright-holder-removed", "holder dropped".to_string());
+        let first = vec![downgrade.clone(), seen_warning.clone()];
+        // Force demotes severity; identity is rule+message.
+        let mut demoted = downgrade.clone();
+        demoted.severity = geectl::validators::Severity::Warning;
+        let forced = vec![demoted, seen_warning];
+        assert!(unwaived_forced_findings(&first, &forced, &specs).is_empty());
+        let unrelated = Finding::warning(
+            "source-entry-unresolved",
+            "Source0 resolves to no committed file".to_string(),
+        );
+        let forced = vec![unrelated];
+        let unwaived = unwaived_forced_findings(&first, &forced, &specs);
+        assert_eq!(unwaived.len(), 1);
+        assert_eq!(unwaived[0].rule, "source-entry-unresolved");
     }
 
     #[test]

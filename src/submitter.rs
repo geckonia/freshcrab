@@ -2667,6 +2667,30 @@ fn file_submit(
         Ok(Some(filed)) => FileOutcome::Filed(filed.id),
         Ok(None) => FileOutcome::Planned,
         Err(err) => {
+            // Landed with an unwaived finding demoted by the
+            // downgrade waiver: record the id and escalate
+            // for a human to revoke it, never a retry or a
+            // refusal streak.
+            if err.error().filed_unwaived_unknown_landing() {
+                return FileOutcome::FiledForeign {
+                    reason: format!(
+                        "submit request for {} may have filed with an unwaived finding demoted by the downgrade waiver; check and revoke it: {}",
+                        entry.package,
+                        err.error().error
+                    ),
+                    filed_id: None,
+                };
+            }
+            if let Some(filed_id) = err.error().filed_id() {
+                return FileOutcome::FiledForeign {
+                    reason: format!(
+                        "submit request for {} filed as {filed_id} with an unwaived finding demoted by the downgrade waiver; revoke it: {}",
+                        entry.package,
+                        err.error().error
+                    ),
+                    filed_id: Some(filed_id.to_string()),
+                };
+            }
             if dry_run.live() && is_filed_foreign_duplicate(&err.error().error) {
                 return filed_foreign_outcome(
                     queue,
@@ -3381,7 +3405,7 @@ fn map_filing_error(
     }
     FileOutcome::Retryable {
         reason: format!("{what} for {package} failed: {}", err.error),
-        validator_refusal_rule: err.validator_refusal_rule.clone(),
+        validator_refusal_rule: err.validator_refusal_rule().map(str::to_string),
         reached_post: true,
         unresolved: post_failure_ambiguous(err),
     }
@@ -3405,7 +3429,7 @@ fn map_filing_error(
 /// input, rate limit or permission refusal proves nothing
 /// landed.
 fn post_failure_ambiguous(err: &FilingError) -> bool {
-    if err.validator_refusal_rule.is_some() {
+    if err.validator_refusal_rule().is_some() {
         return false;
     }
     match err.error.kind() {
@@ -7108,6 +7132,58 @@ fn file_forward(
                 save_reviews(&mut reviews, dry_run)?;
                 return Err(auth_error("OBS"));
             }
+            if err.filed_unwaived_unknown_landing() {
+                return escalate_forward(
+                    queue,
+                    candidate,
+                    format!(
+                        "forward for {} may have filed with an unwaived finding demoted by the downgrade waiver; check and revoke it: {geectl_err}",
+                        candidate.package
+                    ),
+                    dry_run,
+                );
+            }
+            if let Some(filed_id) = err.filed_id() {
+                // Landed with an unwaived finding demoted by
+                // the downgrade waiver: record the id (cap,
+                // self-filed) and escalate for a human to
+                // revoke it, never a retry.
+                let filed_id = filed_id.to_string();
+                let mut reviews = ReviewQueue::new(queue);
+                reviews.record_self_filed(
+                    &candidate.instance,
+                    &candidate.reference,
+                    &filed_id,
+                    now_unix(),
+                    dry_run,
+                );
+                save_reviews(&mut reviews, dry_run)?;
+                queue.record_decision(
+                    DecisionRecord {
+                        package: candidate.package.clone(),
+                        decision: "filed".to_string(),
+                        landed_id: Some(filed_id.clone()),
+                        at: now_iso(),
+                        instance: candidate.instance.clone(),
+                    },
+                    dry_run,
+                );
+                queue.save(dry_run).map_err(|err| {
+                    store_error(&format!(
+                        "cannot save the queue after forwarding {}: {err}",
+                        candidate.package
+                    ))
+                })?;
+                return escalate_forward(
+                    queue,
+                    candidate,
+                    format!(
+                        "forward for {} filed as {filed_id} with an unwaived finding demoted by the downgrade waiver; revoke it: {geectl_err}",
+                        candidate.package
+                    ),
+                    dry_run,
+                );
+            }
             if is_filed_foreign_duplicate(geectl_err) {
                 // The forward filed, but a foreign open duplicate
                 // stands next to it: reconcile the exact filed id
@@ -7286,7 +7362,7 @@ fn file_forward(
             // carries. Any other filing failure resets the streak:
             // the refusal shape changed.
             let mut reviews = ReviewQueue::new(queue);
-            let escalate_reason = match err.validator_refusal_rule.as_deref() {
+            let escalate_reason = match err.validator_refusal_rule() {
                 Some(rule) => {
                     let (prev_rule, prev_count) =
                         reviews.validator_refusal(&candidate.instance, &candidate.reference);
@@ -19284,7 +19360,7 @@ mod tests {
         }
         let mut err =
             FilingError::from_error(GeectlError::new(ErrorKind::ServerError, "validator"));
-        err.validator_refusal_rule = Some("version-downgrade".to_string());
+        err = FilingError::refusal(err.error, Some("version-downgrade".into()));
         assert!(!post_failure_ambiguous(&err));
     }
 
