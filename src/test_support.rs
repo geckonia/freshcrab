@@ -4426,7 +4426,10 @@ impl FakeSource {
                 if *stored == backend {
                     return match answer {
                         Ok(results) => Ok(results.clone()),
-                        Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                        Err(e) => {
+                            Err(GeectlError::new(e.kind(), e.to_string())
+                                .with_status_opt(e.status()))
+                        }
                     };
                 }
             }
@@ -4434,10 +4437,10 @@ impl FakeSource {
         if let Some((call, e)) = &self.search_error_on_call
             && *call == self.searches.borrow().len()
         {
-            return Err(GeectlError::new(e.kind(), e.to_string()));
+            return Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()));
         }
         match &self.search_error {
-            Some(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+            Some(e) => Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status())),
             None => Ok(self.search_results.clone()),
         }
     }
@@ -4465,7 +4468,7 @@ impl PullRequestSource for FakeSource {
         self.shown.borrow_mut().push(key.clone());
         self.show_calls.set(self.show_calls.get() + 1);
         if let Some(e) = &self.show_error {
-            return Err(GeectlError::new(e.kind(), e.to_string()));
+            return Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()));
         }
         if self.fail_show_on_call.get() == Some(self.show_calls.get()) {
             return Err(GeectlError::new(
@@ -4495,7 +4498,9 @@ impl PullRequestSource for FakeSource {
                         }
                         Ok(pr)
                     }
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4520,7 +4525,9 @@ impl PullRequestSource for FakeSource {
                         }
                         Ok(pr)
                     }
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4536,7 +4543,9 @@ impl PullRequestSource for FakeSource {
             if *stored == key {
                 return match answer {
                     Ok(text) => Ok(text.clone()),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4553,7 +4562,9 @@ impl PullRequestSource for FakeSource {
             if *stored == key {
                 return match answer {
                     Ok(matrix) => Ok(matrix.clone()),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4570,7 +4581,9 @@ impl PullRequestSource for FakeSource {
             if *stored == key {
                 return match answer {
                     Ok(maintainers) => Ok(maintainers.clone()),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4587,7 +4600,9 @@ impl PullRequestSource for FakeSource {
             if *stored == key {
                 return match answer {
                     Ok(maintainers) => Ok(maintainers.clone()),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4634,7 +4649,8 @@ impl PullRequestSource for FakeSource {
         let key = reference.to_string();
         for (stored, error) in &self.comments_errors {
             if *stored == key {
-                return Err(GeectlError::new(error.kind(), error.to_string()));
+                return Err(GeectlError::new(error.kind(), error.to_string())
+                    .with_status_opt(error.status()));
             }
         }
         let mut comments: Vec<ReviewComment> = self
@@ -4719,7 +4735,9 @@ impl PullRequestSource for FakeSource {
             if *stored == id {
                 return match answer {
                     Ok(request) => Ok(request.clone()),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4743,7 +4761,9 @@ impl PullRequestSource for FakeSource {
             {
                 return match answer {
                     Ok(listing) => Ok(listing.clone()),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4786,7 +4806,9 @@ impl PullRequestSource for FakeSource {
             {
                 return match answer {
                     Ok(text) => capped(text),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4812,7 +4834,9 @@ impl PullRequestSource for FakeSource {
             {
                 return match answer {
                     Ok(expanded) => Ok(expanded.clone()),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4837,7 +4861,9 @@ impl PullRequestSource for FakeSource {
             if *stored_id == team_id && *stored_login == login {
                 return match answer {
                     Ok(member) => Ok(*member),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4858,7 +4884,9 @@ impl PullRequestSource for FakeSource {
             if *stored == group {
                 return match answer {
                     Ok(members) => Ok(members.clone()),
-                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
                 };
             }
         }
@@ -4871,7 +4899,9 @@ impl PullRequestSource for FakeSource {
     fn group_list(&self) -> Result<Vec<String>, GeectlError> {
         self.group_list_calls.set(self.group_list_calls.get() + 1);
         if let Some(error) = &self.group_list_error {
-            return Err(GeectlError::new(error.kind(), error.to_string()));
+            return Err(
+                GeectlError::new(error.kind(), error.to_string()).with_status_opt(error.status())
+            );
         }
         if let Some(next) = self.group_list_sequence.borrow_mut().pop_front() {
             return Ok(next);

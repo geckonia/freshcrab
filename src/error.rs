@@ -209,7 +209,12 @@ impl From<QueueError> for ReviewQueueError {
 /// geectl's own transport maps a non-2xx response: an auth
 /// rejection is an auth failure; a 404 is a not-found, so geectl's
 /// devel-project lookup can read it as "no devel project" the way
-/// its own client does; a 429 maps to geectl's `RateLimited`
+/// its own client does; every variant naming one HTTP status
+/// records that status on the error, like geectl's transport
+/// does — geectl leaves key on the recorded status (a 404
+/// `_meta` or `_scmsync.obsinfo` is a fact, not a failure), so
+/// dropping it would turn those facts into errors; a 429 maps
+/// to geectl's `RateLimited`
 /// kind, never `NetworkError`, with the status recorded on the
 /// error (`with_status(429)`) so the distinction survives the
 /// hop as structured data instead of text: a caller that needs
@@ -221,13 +226,21 @@ impl From<QueueError> for ReviewQueueError {
 pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
     use geectl::error::{ErrorKind, GeectlError};
     match e {
-        HttpError::AuthRejected(msg) => GeectlError::new(ErrorKind::AuthFailed, msg.clone()),
+        HttpError::AuthRejected(msg) => {
+            GeectlError::new(ErrorKind::AuthFailed, msg.clone()).with_status(401)
+        }
         // Geectl has one kind for authorization failures (401/403),
         // so the distinction does not survive this hop: it only
         // matters inside freshcrab's own sources.
-        HttpError::Forbidden(msg) => GeectlError::new(ErrorKind::AuthFailed, msg.clone()),
-        HttpError::BadRequest(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
-        HttpError::NotFound(msg) => GeectlError::new(ErrorKind::NotFound, msg.clone()),
+        HttpError::Forbidden(msg) => {
+            GeectlError::new(ErrorKind::AuthFailed, msg.clone()).with_status(403)
+        }
+        HttpError::BadRequest(msg) => {
+            GeectlError::new(ErrorKind::NetworkError, msg.clone()).with_status(400)
+        }
+        HttpError::NotFound(msg) => {
+            GeectlError::new(ErrorKind::NotFound, msg.clone()).with_status(404)
+        }
         HttpError::RateLimited(msg) => {
             GeectlError::new(ErrorKind::RateLimited, msg.clone()).with_status(429)
         }
@@ -523,6 +536,14 @@ mod tests {
         assert_eq!(forbidden.kind(), GeectlErrorKind::AuthFailed);
         let missing = http_to_geectl(&HttpError::NotFound("http status: 404".to_string()));
         assert_eq!(missing.kind(), GeectlErrorKind::NotFound);
+        // The recorded status crosses too, like geectl's own
+        // transport: its leaves read a 404 status as a fact
+        // (no devel mapping, no obsinfo), never the kind alone.
+        assert_eq!(auth.status(), Some(401));
+        assert_eq!(forbidden.status(), Some(403));
+        assert_eq!(missing.status(), Some(404));
+        let bad = http_to_geectl(&HttpError::BadRequest("http status: 400".to_string()));
+        assert_eq!(bad.status(), Some(400));
     }
 
     #[test]

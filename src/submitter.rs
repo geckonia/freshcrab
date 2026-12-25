@@ -11332,7 +11332,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NotFound, "404"));
         assert_eq!(
-            stranded_or_landed(&queue, &gateway, &entry, None).expect("404 is a fact"),
+            stranded_or_landed(&queue, &gateway, &[], &entry, None).expect("404 is a fact"),
             None
         );
     }

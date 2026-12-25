@@ -1527,6 +1527,29 @@ fn listing_package(
     EffectivePackage::new(pairs.into_iter().collect())
 }
 
+/// Whether one `source-urls` skipped line is a pure skip: a
+/// source the validator scan judged without downloading, in
+/// its `skipped: source-urls: <reason>: <file>` shape. The
+/// recognised reasons are the scan's pure outcomes; anything
+/// else (a pending download no downloader fetched, a missing
+/// input, an unrecognised reason) is not pure and the caller
+/// reads it Unknown — fail-closed on prose this leg has not
+/// judged, never a silent Pass.
+fn url_skip_is_pure(line: &str) -> bool {
+    const PURE_REASONS: [&str; 5] = [
+        "non-http(s) URL",
+        "unresolved macro",
+        "no committed md5",
+        "service-generated",
+        "no committed file",
+    ];
+    PURE_REASONS.iter().any(|reason| {
+        line.strip_prefix("skipped: source-urls: ")
+            .and_then(|rest| rest.strip_prefix(reason))
+            .is_some_and(|rest| rest.starts_with(": "))
+    })
+}
+
 /// The `source_validator` outcome, computed by the daemon through
 /// geectl's typed validators — copyright holder, source files
 /// (the unmentioned-file rule) and the URL enforce
@@ -1797,13 +1820,17 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         };
     }
     // A URL download the validator could not fetch is an
-    // unjudged comparison, never a silent Pass. Its pure
-    // skips are the validator's contract and pass.
+    // unjudged comparison, never a silent Pass. Only its
+    // pure skips pass: a source the scan judged without
+    // downloading (non-http(s), unresolved macro, service-
+    // generated, no committed file or md5). Every other
+    // skipped line — no downloader fetched the pending
+    // download, or a reason this leg does not recognise —
+    // reads Unknown, so a validator rewording its skip
+    // prose can never turn an unjudged download into a
+    // silent Pass.
     let url_skipped = SourceUrlValidator.skipped(&new_files, base_files.as_ref(), ctx);
-    if url_skipped
-        .iter()
-        .any(|line| line == "skipped: source-urls: no downloader")
-    {
+    if url_skipped.iter().any(|line| !url_skip_is_pure(line)) {
         return CheckOutcome::Unknown {
             reason:
                 "a URL Source download was not fetched, so the URL enforce comparison did not run"
@@ -8439,8 +8466,10 @@ mod tests {
             &self,
             _workdir: &std::path::Path,
             urls: &[String],
-        ) -> Result<Vec<geectl::local_build::ServiceUrlOutcome>, geectl::error::GeectlError>
-        {
+        ) -> Result<
+            Vec<geectl::local_build::ServiceUrlOutcome>,
+            opensuse_source_validator::error::Error,
+        > {
             Ok(urls
                 .iter()
                 .map(|_| geectl::local_build::ServiceUrlOutcome::Downloaded {
@@ -8540,8 +8569,34 @@ mod tests {
                 assert!(source.outcome.is_fail(), "{source:?}");
             }
         }
+        // A pure skip passes with no downloader: a non-http(s)
+        // source needs no download, so its skip is the
+        // validator's judged contract, not an unjudged
+        // comparison. Only a pending download (above) or an
+        // unrecognised skip reason reads Unknown.
+        let (listing, mut local) = url_listing_and_snapshot();
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nSource0: ftp://example.com/foo-2.0.tar.gz\n".to_string(),
+        );
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        );
+        let source = outcomes
+            .iter()
+            .find(|outcome| outcome.check == GateCheck::SourceValidator)
+            .unwrap();
+        assert_eq!(source.outcome, CheckOutcome::Pass, "{source:?}");
         // A download past the size cap never proved the
         // comparison: Unknown, not a warning-only Pass.
+        let (listing, local) = url_listing_and_snapshot();
         let downloader = &crate::source_policy::TOO_LARGE_URL_DOWNLOADER;
         let mut evidence = daemon_evidence(
             &listing,
