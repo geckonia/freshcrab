@@ -1218,25 +1218,48 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             {
                 return true;
             }
-            if name.split('-').any(|segment| {
-                let segment = segment.strip_prefix("lib").unwrap_or(segment);
-                segment == base
-                    || segment.strip_prefix(base).is_some_and(|rest| {
-                        !rest.is_empty()
-                            && rest
-                                .trim_start_matches('_')
-                                .chars()
-                                .all(|c| c.is_ascii_digit())
-                            && rest.chars().any(|c| c.is_ascii_digit())
-                    })
-            }) {
-                return true;
-            }
             let normalized = |text: &str| -> String {
                 text.chars().filter(|c| *c != '-' && *c != '_').collect()
             };
-            let name_norm = normalized(name.strip_prefix("lib").unwrap_or(name));
+            // A hyphenated base embedded in the derived
+            // name spans segments: `libfoo-bar-devel` and
+            // `python3-foo-bar` carry `foo-bar`, `libgtk-3`
+            // carries `gtk3`. Judge every consecutive
+            // segment window (first segment lib-stripped)
+            // against the base, exact or digit-suffixed.
+            let segments: Vec<&str> = name.split('-').collect();
             let base_norm = normalized(base.strip_prefix("lib").unwrap_or(base));
+            for start in 0..segments.len() {
+                for end in start + 1..=segments.len() {
+                    let mut window = segments[start..end].join("-");
+                    if start == 0
+                        && let Some(stripped) = window.strip_prefix("lib")
+                    {
+                        window = stripped.to_string();
+                    }
+                    if window == base
+                        || window.strip_prefix(base).is_some_and(|rest| {
+                            !rest.is_empty()
+                                && rest
+                                    .trim_start_matches('_')
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit())
+                                && rest.chars().any(|c| c.is_ascii_digit())
+                        })
+                    {
+                        return true;
+                    }
+                    let window_norm = normalized(&window);
+                    if window_norm == base_norm
+                        || window_norm.strip_prefix(&base_norm).is_some_and(|rest| {
+                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+            let name_norm = normalized(name.strip_prefix("lib").unwrap_or(name));
             name_norm
                 .strip_prefix(&base_norm)
                 .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
@@ -3810,6 +3833,30 @@ mod tests {
             ("foo-bar", "libfoo-bar1"),
             ("gtk3", "libgtk-3-0"),
             ("glib2", "libglib-2_0-0"),
+        ] {
+            let mut user = pkg("user", "1.0-1");
+            user.requires = vec![derived.to_string()];
+            let result = outcome(
+                vec![pkg(candidate_name, "2.0-1")],
+                vec![pkg(candidate_name, "1.0-1"), pkg(derived, "1.0-1"), user],
+            );
+            assert!(
+                matches!(result, CheckOutcome::Unknown { .. }),
+                "{candidate_name} / {derived}: {result:?}"
+            );
+        }
+        // A hyphenated base embedded in the derived name:
+        // libfoo-bar(-devel) and python3-foo-bar from
+        // foo-bar, libgtk-3-devel from gtk3,
+        // libglib-2_0-devel from glib2,
+        // libpython3-requests from python3-requests.
+        for (candidate_name, derived) in [
+            ("foo-bar", "libfoo-bar"),
+            ("foo-bar", "libfoo-bar-devel"),
+            ("foo-bar", "python3-foo-bar"),
+            ("gtk3", "libgtk-3-devel"),
+            ("glib2", "libglib-2_0-devel"),
+            ("python3-requests", "libpython3-requests"),
         ] {
             let mut user = pkg("user", "1.0-1");
             user.requires = vec![derived.to_string()];
