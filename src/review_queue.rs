@@ -2265,10 +2265,11 @@ fn check_validator_content_count(
 /// Whether one listing entry's content is read into the
 /// validator view: every spec/changes file, plus the source
 /// side's `_service` definition, whose modes the
-/// source-policy judge reads. The target side's `_service`
-/// feeds no rule and is not read.
+/// source-policy judge reads, and `baselibs.conf` for its
+/// references. The target side's `_service` and
+/// `baselibs.conf` feed no rule and are not read.
 fn validator_content_name(side: &str, name: &str) -> bool {
-    is_text_file(name) || (side == "source" && name == "_service")
+    is_text_file(name) || (side == "source" && (name == "_service" || name == "baselibs.conf"))
 }
 
 /// The effective package of one side of a submission: the
@@ -2666,6 +2667,11 @@ fn read_validator_signal(
                 severity: "error".to_string(),
                 message: finding.message.clone(),
             })
+            .chain(policy.warnings.iter().map(|finding| ValidatorFinding {
+                rule: finding.rule.to_string(),
+                severity: "warning".to_string(),
+                message: finding.message.clone(),
+            }))
             .collect();
         let mut skipped = vec![format!(
             "skipped: source-vs-base validators: no .spec file in {source_project}/{source_package}"
@@ -2899,6 +2905,11 @@ fn read_validator_signal(
             .chain(policy.findings.into_iter().map(|finding| ValidatorFinding {
                 rule: finding.rule.to_string(),
                 severity: "error".to_string(),
+                message: finding.message,
+            }))
+            .chain(policy.warnings.into_iter().map(|finding| ValidatorFinding {
+                rule: finding.rule.to_string(),
+                severity: "warning".to_string(),
                 message: finding.message,
             }))
             .collect(),
@@ -40175,6 +40186,147 @@ mod tests {
             "skipped: {:?}",
             snapshot.validator.skipped
         );
+    }
+
+    #[test]
+    fn read_signals_validator_baselibs_reference_is_read_and_refuses() {
+        // Review grading reads the source side's
+        // baselibs.conf bytes into the policy view: a
+        // reference naming no built (sub)package grades
+        // error under its own rule. Unread bytes would
+        // stand empty in the view and the reference would
+        // never judge, so the rule name is the proof the
+        // bytes were read.
+        let source = validator_both_sides_files(
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("baselibs.conf", &"l".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+            ],
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "baselibs.conf",
+            Some(&"a".repeat(32)),
+            Ok("libgone1\n".to_string()),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "errors",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        let finding = snapshot
+            .validator
+            .findings
+            .iter()
+            .find(|finding| finding.rule == "baselibs-reference-not-built")
+            .unwrap_or_else(|| panic!("findings: {:?}", snapshot.validator.findings));
+        assert_eq!(finding.severity, "error");
+        assert!(
+            finding.message.contains("libgone1"),
+            "message: {}",
+            finding.message
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_policy_warning_surfaces_beside_registry() {
+        // A policy warning beside the registry run grades
+        // warnings under its own rule, never dropped and
+        // never an error: a signature with no keyring. The
+        // spec references the signature, so no registry
+        // error rides beside the warning.
+        let source_spec = validator_spec("1.2", "foo-1.2.tar.gz", false).replace(
+            "%changelog\n",
+            "Source1:        foo-1.2.tar.gz.asc\n%changelog\n",
+        );
+        let source = validator_both_sides_files(
+            &source_spec,
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("foo-1.2.tar.gz.asc", &"s".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+            ],
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "warnings",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        let finding = snapshot
+            .validator
+            .findings
+            .iter()
+            .find(|finding| finding.rule == "signature-without-keyring")
+            .unwrap_or_else(|| panic!("findings: {:?}", snapshot.validator.findings));
+        assert_eq!(finding.severity, "warning");
+    }
+
+    #[test]
+    fn read_signals_validator_spec_less_policy_warning_surfaces() {
+        // The spec-less branch surfaces policy warnings the
+        // same way: clean-with-skip never hides a signature
+        // with no keyring, and the warning never refuses.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("config.kiwi", &"e".repeat(32)),
+                    ("foo-1.2.tar.gz.asc", &"s".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "warnings",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        let finding = snapshot
+            .validator
+            .findings
+            .iter()
+            .find(|finding| finding.rule == "signature-without-keyring")
+            .unwrap_or_else(|| panic!("findings: {:?}", snapshot.validator.findings));
+        assert_eq!(finding.severity, "warning");
+        assert!(
+            snapshot
+                .validator
+                .skipped
+                .iter()
+                .any(|skip| skip.contains("no .spec file")),
+            "skipped: {:?}",
+            snapshot.validator.skipped
+        );
+        assert_eq!(snapshot.validator.target_srcmd5, None);
     }
 
     #[test]

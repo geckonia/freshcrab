@@ -181,8 +181,9 @@ use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::local_build::UrlDownloader;
 use geectl::validators::{
-    ChangelogInputs, ChangelogValidator, CopyrightHolderValidator, EffectivePackage, Severity,
-    SourceFilesValidator, SourceUrlValidator, SourceValidator, ValidationCtx, target_kind_for,
+    ChangelogInputs, ChangelogValidator, CopyrightHolderValidator, EffectivePackage,
+    PatchesAppliedValidator, Severity, SourceFilesValidator, SourceUrlValidator, SourceValidator,
+    SpecShapeValidator, ValidationCtx, target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -1869,6 +1870,11 @@ pub(crate) fn is_text_file(name: &str) -> bool {
 /// listing into the snapshot, so in production only a
 /// generated spec/changes reaches this guard.
 fn unread_text_files(listing: &BTreeMap<String, String>, local: &PackageSnapshot) -> Vec<String> {
+    // Spec/changes only: an unread baselibs.conf unknowns
+    // the source-validator leg through the policy judge's
+    // own unknown, never the changelog/spec-cleaner/
+    // download-files legs this list guards — they judge
+    // spec/changes bytes, not baselibs references.
     let mut unread = BTreeSet::new();
     for name in listing.keys() {
         if listing_metadata(name).is_some() {
@@ -1949,10 +1955,15 @@ fn url_skip_is_pure(line: &str) -> bool {
 
 /// The `source_validator` outcome, computed by the daemon through
 /// geectl's typed validators — copyright holder, source files
-/// (the unmentioned-file rule) and the URL enforce
+/// (the unmentioned-file rule), patches applied, spec shape
+/// (`Name:`/`Version:` and the deprecated `rust-packaging`
+/// requirement) and the URL enforce
 /// comparison — beside freshcrab's EVR downgrade guard and
 /// the source-policy judge (`_service` modes, stray
-/// generated files, `Name:`/spec/target match), over the
+/// generated files, `Name:`/spec/target match, and the
+/// ingested Factory rules: keyring count, stale `.changes`,
+/// forbidden `%files` paths, `baselibs.conf` references,
+/// rust audit warnings), over the
 /// exact listing and snapshot. The guard judges the
 /// submitted EVR against the target EVR on every target
 /// kind, Factory included: the registry's version-only
@@ -2002,6 +2013,23 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             };
         }
     };
+    // Full findings surface in the daemon log, errors and
+    // warnings alike — the outcome reason samples one
+    // message, and upstream #174 is exactly the dropped
+    // remainder. Warnings never refuse: the registry
+    // severity contract is reported-and-proceeds.
+    for finding in &policy.findings {
+        eprintln!(
+            "source validator: error: {}: {}",
+            finding.rule, finding.message
+        );
+    }
+    for warning in &policy.warnings {
+        eprintln!(
+            "source validator: warning: {}: {}",
+            warning.rule, warning.message
+        );
+    }
     if !local.files.keys().any(|name| is_spec_file(name)) {
         if !policy.findings.is_empty() {
             let pairs: Vec<(String, String)> = policy
@@ -2107,12 +2135,23 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 [
                     &CopyrightHolderValidator as &dyn SourceValidator,
                     &SourceFilesValidator,
+                    &PatchesAppliedValidator,
+                    &SpecShapeValidator,
                     &SourceUrlValidator,
                 ]
                 .iter()
                 .flat_map(|validator| validator.validate(&new_files, base_files.as_ref(), ctx))
                 .filter(|finding| finding.severity == Severity::Error)
                 .filter(|finding| !(spec_unread && finding.rule == "source-file-unreferenced"))
+                // An unread spec stands empty in the proven
+                // view: its missing-Name/Version shape
+                // findings are artifacts of the empty bytes,
+                // not proven problems.
+                .filter(|finding| {
+                    !unread.iter().any(|name| {
+                        is_spec_file(name) && finding.message.starts_with(&format!("{name}:"))
+                    })
+                })
                 .map(|finding| (finding.rule.to_string(), finding.message.clone())),
             );
         }
@@ -2129,11 +2168,13 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 ),
             };
         }
+        let mut reasons = policy.unknowns.clone();
+        reasons.push(format!(
+            "branch listing carries spec/changes the snapshot did not read: {}",
+            unread.join(", ")
+        ));
         return CheckOutcome::Unknown {
-            reason: format!(
-                "branch listing carries spec/changes the snapshot did not read: {}",
-                unread.join(", ")
-            ),
+            reason: reasons.join("; "),
         };
     }
     let new_files = listing_package(evidence.listing, local);
@@ -2153,11 +2194,21 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let findings: Vec<_> = [
         &CopyrightHolderValidator as &dyn SourceValidator,
         &SourceFilesValidator,
+        &PatchesAppliedValidator,
+        &SpecShapeValidator,
         &SourceUrlValidator,
     ]
     .iter()
     .flat_map(|validator| validator.validate(&new_files, base_files.as_ref(), ctx))
     .collect();
+    for finding in &findings {
+        eprintln!(
+            "source validator: {}: {}: {}",
+            finding.severity.as_str(),
+            finding.rule,
+            finding.message
+        );
+    }
     // The EVR downgrade guard over the snapshot spec bytes,
     // on every target kind. No base snapshot is its recorded
     // first-submission skip, which the no-base Unknown below
@@ -2202,6 +2253,21 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     if !policy.unknowns.is_empty() {
         return CheckOutcome::Unknown {
             reason: policy.unknowns.join("; "),
+        };
+    }
+    // A patches-applied or spec-shape rule the scan could
+    // not judge is unknown, never a silent pass beside the
+    // findings that did run.
+    let shape_skipped: Vec<String> = [
+        &PatchesAppliedValidator as &dyn SourceValidator,
+        &SpecShapeValidator,
+    ]
+    .iter()
+    .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))
+    .collect();
+    if !shape_skipped.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: shape_skipped.join("; "),
         };
     }
     // A download past the size cap warns in the validator;
@@ -4294,6 +4360,134 @@ mod tests {
         let outcome = source_validator_outcome(&evidence);
         assert!(
             matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn unread_baselibs_unknowns_only_the_source_validator_leg() {
+        // An unread baselibs.conf leaves its references
+        // unjudged, so the source-validator leg reads Unknown
+        // naming it; the changelog, spec-cleaner and
+        // download-files legs judge spec/changes bytes the
+        // snapshot did read and keep their Pass.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("baselibs.conf".to_string(), "d".repeat(32));
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            &daemon_go_leg(),
+            &spec_notices_leg(),
+        );
+        let outcome = |check: GateCheck| {
+            outcomes
+                .iter()
+                .find(|outcome| outcome.check == check)
+                .unwrap()
+                .outcome
+                .clone()
+        };
+        assert!(
+            matches!(&outcome(GateCheck::SourceValidator), CheckOutcome::Unknown { reason } if reason.contains("baselibs.conf") && !reason.contains("spec/changes")),
+            "{:?}",
+            outcome(GateCheck::SourceValidator)
+        );
+        assert_eq!(outcome(GateCheck::ChangelogValidate), CheckOutcome::Pass);
+        assert_eq!(outcome(GateCheck::SpecCleaner), CheckOutcome::Pass);
+        assert_eq!(outcome(GateCheck::DownloadFiles), CheckOutcome::Pass);
+        // Read baselibs.conf bytes naming a built package pass.
+        let mut local = local;
+        local
+            .files
+            .insert("baselibs.conf".to_string(), "foo\n".to_string());
+        let evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn source_validator_policy_unknowns_surface_beside_unread_text() {
+        // An unread spec/changes file reads Unknown naming
+        // the unread file and the policy unknowns beside
+        // it: an unread baselibs.conf is named in the same
+        // reason, never dropped behind the unread-text
+        // reason alone.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("_service".to_string(), "d".repeat(32));
+        listing.insert("_service:tar_scm:bar.spec".to_string(), "e".repeat(32));
+        listing.insert("baselibs.conf".to_string(), "l".repeat(32));
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"tar_scm\" mode=\"manual\"/></services>".to_string(),
+        );
+        let evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Unknown { reason }
+                if reason.contains("baselibs.conf bytes were not read")
+                    && reason.contains("spec/changes the snapshot did not read")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_policy_warning_proceeds() {
+        // A policy warning reports and proceeds in the
+        // daemon leg, never a refusal: a signature with
+        // no keyring beside an otherwise clean view
+        // passes the source-validator leg.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("foo-2.0.tar.gz.asc".to_string(), "s".repeat(32));
+        // The spec references the signature, so no registry
+        // error rides beside the policy warning.
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nSource1:        foo-2.0.tar.gz.asc\n\n%description\nFoo.\n".to_string(),
+        );
+        let evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn source_validator_shape_skipped_reads_unknown() {
+        // A patches-applied rule the typed validator could
+        // not judge (a macro patch number) is a skipped
+        // line, and the leg reads Unknown over it, never a
+        // silent Pass beside the rules that did run.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("foo-crash.patch".to_string(), "d".repeat(32));
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nPatch0:         foo-crash.patch\n\n%description\nFoo.\n\n%prep\n%patch%{n} -p1\n"
+                .to_string(),
+        );
+        let evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Unknown { reason } if reason.contains("patches-applied")),
             "{outcome:?}"
         );
     }
@@ -9387,6 +9581,46 @@ mod tests {
             &spec_notices_leg(),
         ));
         assert!(run.failed_checks().contains(&"source_validator"), "{run:?}");
+    }
+
+    #[test]
+    fn daemon_gate_patch_not_applied_and_spec_shape_redden_the_source_leg() {
+        // Upstream 30-patches-applied and 50-spec-version /
+        // 80-rust-packaging, as geectl typed validators: a
+        // defined-but-unapplied patch, a dashed Version, and
+        // BuildRequires: rust-packaging each Fail the source
+        // leg on daemon evidence, not only at filing.
+        for (spec, extra) in [
+            (
+                "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nPatch0: fix.patch\n%prep\n%autosetup -N\n",
+                Some("fix.patch"),
+            ),
+            ("Name: foo\nVersion: 2.0-1\nSource0: foo-2.0.tar.gz\n", None),
+            (
+                "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nBuildRequires: rust-packaging\n",
+                None,
+            ),
+        ] {
+            let (mut listing, mut local) = clean_listing_and_snapshot();
+            if let Some(extra) = extra {
+                listing.insert(extra.to_string(), "d".repeat(32));
+            }
+            local.files.insert("foo.spec".to_string(), spec.to_string());
+            let run = evaluate_gate(daemon_gate_outcomes(
+                daemon_evidence(
+                    &listing,
+                    Some(&local),
+                    CheckOutcome::Pass,
+                    CheckOutcome::Pass,
+                ),
+                &daemon_go_leg(),
+                &spec_notices_leg(),
+            ));
+            assert!(
+                run.failed_checks().contains(&"source_validator"),
+                "{spec}: {run:?}"
+            );
+        }
     }
 
     /// A downloader answering every URL with one canned md5.
