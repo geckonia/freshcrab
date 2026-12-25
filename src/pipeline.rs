@@ -30417,6 +30417,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn muse_handover_e2e_requested_claim_complete_collect_archive() {
+        // M8 proof chained on one run: requested -> watcher claim
+        // rename (duplicate claim fails) -> completion (null
+        // tokens) + verdict sidecar -> watcher attests completed
+        // -> daemon collect -> pending, spawn/lock cleared,
+        // handover collected -> watcher archives to done/ ->
+        // second collect is a no-op.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("m8-e2e", HANDOVER_STATE_REQUESTED, false);
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        assert!(completion.tokens_input.is_none() && completion.model.is_none());
+        let requested = dir.join("handover").join("run-1.json");
+        let claimed = dir.join("handover").join("run-1.claimed.json");
+        std::fs::rename(&requested, &claimed).unwrap();
+        assert!(std::fs::rename(&requested, &claimed).is_err());
+        write_muse_completion(&workdir, &completion);
+        // No verdict yet, unattested: collect parks, no filing.
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.filed + report.escalated + report.stuck, 0);
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
+        assert!(queue.find("foo").unwrap().spawn_record.is_some());
+        write_muse_verdict(&workdir, &verdict);
+        let mut handover = read_muse_handover(&claimed);
+        handover.state = "completed".to_string();
+        std::fs::write(&claimed, serde_json::to_string(&handover).unwrap()).unwrap();
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none() && stored.lock.is_none());
+        assert!(stored.pending_filing.is_some());
+        assert_eq!(read_muse_handover(&claimed).state, HANDOVER_STATE_COLLECTED);
+        let done = dir.join("handover").join("done");
+        std::fs::create_dir_all(&done).unwrap();
+        std::fs::rename(&claimed, done.join("run-1.claimed.json")).unwrap();
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.filed + report.escalated + report.stuck, 0);
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_wrong_tree_verdict_refused() {
+        let (dir, mut queue, dry, workdir, completion, _verdict) =
+            muse_valid_setup("m8-wrong-tree", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &muse_go_verdict("different-tree"));
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.filed, 0);
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collect_muse_completed_missing_sidecar_crashes() {
         // The watcher attested the pair complete but the verdict
         // sidecar is gone: deletion/corruption like the

@@ -1639,10 +1639,10 @@ run.
   nor reclaim-revoked still needs its terminal update
   before its item moves.
 
-End-to-end behaviour on this path is not yet proven: the
-M8 testing-mode proof has not landed, so treat the first
-live runs as the proof and correct this section from what
-they show.
+End-to-end behaviour on this path is proven in testing
+mode by the chained handover test (requested, claim,
+completion, verdict, collect, archive, no-op recollect).
+Correct this section from live evidence as it differs.
 
 ## Cancel a worker or retry a cancelled update
 
