@@ -174,9 +174,9 @@
 //! and basename interned, one compact entry per file), so
 //! a candidate file or file requirement is a binary-search
 //! lookup and exemption checks run on hit owners only.
-//! Indexes are cached bounded (four resident, least-
-//! recently-used evicted); a
-//! later submission naming the same identity judges
+//! Indexes are cached bounded (four resident,
+//! least-recently-used evicted); a later submission
+//! naming the same identity judges
 //! against the cached index, and a cell naming an identity
 //! with no cached index and no supplied target reads
 //! Unknown, never Pass on a stale or unread snapshot. An
