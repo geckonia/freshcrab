@@ -2687,6 +2687,13 @@ pub struct FakeObsGateway {
     /// carries, if any: the fake has no validator report, so a
     /// test that needs a refusal streak pins the rule here.
     pub file_submit_refusal_rule: Option<String>,
+    /// A canned filing-error outcome for `file_submit`
+    /// (filed-unwaived, filed-foreign with an unwaived
+    /// reason, ambiguous unwaived): when set, it answers
+    /// instead of the canned result, so submitter tests can
+    /// drive the waiver post-check outcomes the plain
+    /// error shape cannot carry.
+    pub file_submit_filing_error: Option<crate::obs_gateway::FilingError>,
     /// Hook run at POST time inside `file_submit`: tests pin
     /// pre-POST state through it (e.g. that the filing intent is
     /// already durable on disk when the POST runs).
@@ -2707,6 +2714,9 @@ pub struct FakeObsGateway {
     /// The validator refusal rule a canned `file_forward` error
     /// carries, if any — see `file_submit_refusal_rule`.
     pub file_forward_refusal_rule: Option<String>,
+    /// A canned filing-error outcome for `file_forward` —
+    /// see `file_submit_filing_error`.
+    pub file_forward_filing_error: Option<crate::obs_gateway::FilingError>,
     /// Hook run at POST time inside `file_forward`: tests pin
     /// mid-loop state through it (e.g. a mode flip landing
     /// between two forward candidates).
@@ -2889,12 +2899,14 @@ impl FakeObsGateway {
             maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
             file_submit_refusal_rule: None,
+            file_submit_filing_error: None,
             file_submit_hook: std::cell::RefCell::new(None),
             source_files_hook: std::cell::RefCell::new(None),
             factory_packages_hook: std::cell::RefCell::new(None),
             file_forward: Ok(None),
             file_forward_payloads: std::cell::RefCell::new(Vec::new()),
             file_forward_refusal_rule: None,
+            file_forward_filing_error: None,
             file_forward_hook: std::cell::RefCell::new(None),
             file_maintenance_update: Ok(None),
             maintenance_pool: Err(crate::obs_gateway::missing_gitea_arm()),
@@ -3778,6 +3790,9 @@ impl ObsGateway for FakeObsGateway {
         if let Some(hook) = hook {
             hook();
         }
+        if let Some(error) = &self.file_submit_filing_error {
+            return Err(error.clone());
+        }
         Self::canned_filed(&self.file_submit, self.file_submit_refusal_rule.clone())
     }
 
@@ -3793,6 +3808,9 @@ impl ObsGateway for FakeObsGateway {
         let hook = self.file_forward_hook.borrow().clone();
         if let Some(hook) = hook {
             hook();
+        }
+        if let Some(error) = &self.file_forward_filing_error {
+            return Err(error.clone());
         }
         Self::canned_filed(&self.file_forward, self.file_forward_refusal_rule.clone())
     }

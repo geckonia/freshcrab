@@ -5583,6 +5583,21 @@ impl<'a> ReviewQueue<'a> {
         reference: &str,
         dry_run: &DryRun,
     ) {
+        self.note_forward_foreign_duplicate_with_reason(instance, reference, None, dry_run);
+    }
+
+    /// [`Self::note_forward_foreign_duplicate`] carrying an
+    /// escalation reason on the retained intent, so a
+    /// filed-foreign landing whose exact id cannot yet be
+    /// recovered keeps its unwaived reason and revoke
+    /// instruction through the later reconcile.
+    pub fn note_forward_foreign_duplicate_with_reason(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        reason: Option<&str>,
+        dry_run: &DryRun,
+    ) {
         if !self.state_allowed(
             dry_run,
             &format!("note forward foreign duplicate for {reference}"),
@@ -5593,8 +5608,9 @@ impl<'a> ReviewQueue<'a> {
             && let Some(intent) = &self.records[i].pending_action_intent
             && is_forward_intent(Some(intent))
         {
-            self.records[i].pending_action_intent =
-                Some(crate::queue::mark_intent_foreign_duplicate(intent));
+            self.records[i].pending_action_intent = Some(
+                crate::queue::mark_intent_foreign_duplicate_with_reason(intent, reason),
+            );
         }
         for record in self.store.reviews_mut() {
             if record.instance == instance
@@ -5602,8 +5618,9 @@ impl<'a> ReviewQueue<'a> {
                 && let Some(intent) = &record.pending_action_intent
                 && is_forward_intent(Some(intent))
             {
-                record.pending_action_intent =
-                    Some(crate::queue::mark_intent_foreign_duplicate(intent));
+                record.pending_action_intent = Some(
+                    crate::queue::mark_intent_foreign_duplicate_with_reason(intent, reason),
+                );
             }
         }
     }

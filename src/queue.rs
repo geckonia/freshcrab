@@ -83,14 +83,28 @@ pub(crate) fn intent_escalates_on_reconcile(intent: &str) -> bool {
     intent.ends_with(FOREIGN_DUPLICATE_INTENT_MARKER)
 }
 
-/// `intent` with the foreign-duplicate condition recorded;
-/// already-marked intents stand unchanged.
-pub(crate) fn mark_intent_foreign_duplicate(intent: &str) -> String {
-    if intent_escalates_on_reconcile(intent) {
-        intent.to_string()
-    } else {
-        format!("{intent}{FOREIGN_DUPLICATE_INTENT_MARKER}")
-    }
+/// `intent` with the foreign-duplicate condition and an
+/// escalation `reason` recorded on it: a filed-foreign
+/// landing whose exact id cannot yet be recovered (a
+/// downgrade-waiver forced filing with an unwaived finding,
+/// say) carries the reason and its revoke instruction on
+/// the retained intent itself, so the reconcile that later
+/// records the id escalates with it instead of reconciling
+/// as an ordinary foreign duplicate. The marker stays the
+/// suffix the reconcile reads; a reason already recorded
+/// is not recorded twice.
+pub(crate) fn mark_intent_foreign_duplicate_with_reason(
+    intent: &str,
+    reason: Option<&str>,
+) -> String {
+    let base = intent
+        .strip_suffix(FOREIGN_DUPLICATE_INTENT_MARKER)
+        .unwrap_or(intent);
+    let base = match reason {
+        Some(reason) if !base.contains(reason) => format!("{base}; {reason}"),
+        _ => base.to_string(),
+    };
+    format!("{base}{FOREIGN_DUPLICATE_INTENT_MARKER}")
 }
 
 mod cancellation;
@@ -15851,6 +15865,19 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) {
+        self.note_foreign_duplicate_intent_with_reason_for(package, instance, None, dry_run);
+    }
+
+    /// [`Self::note_foreign_duplicate_intent_for`] carrying
+    /// an escalation reason on the retained intent (see
+    /// `mark_intent_foreign_duplicate_with_reason`).
+    pub fn note_foreign_duplicate_intent_with_reason_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        reason: Option<&str>,
+        dry_run: &DryRun,
+    ) {
         if !self.state_allowed(
             dry_run,
             &format!("note foreign duplicate intent for {package}"),
@@ -15863,7 +15890,7 @@ impl Queue {
             .find(|e| e.matches_identity(package, instance))
             && let Some(intent) = &entry.action_intent
         {
-            entry.action_intent = Some(mark_intent_foreign_duplicate(intent));
+            entry.action_intent = Some(mark_intent_foreign_duplicate_with_reason(intent, reason));
         }
     }
 
@@ -20745,7 +20772,7 @@ mod tests {
         // the foreign-duplicate marker stays the suffix the
         // reconcile escalation reads.
         let mut kept = entry();
-        kept.action_intent = Some(mark_intent_foreign_duplicate("file SR 1"));
+        kept.action_intent = Some(mark_intent_foreign_duplicate_with_reason("file SR 1", None));
         kept.lock = Some(lock_with("comment A"));
         let mut dropped = entry();
         dropped.action_intent = Some("file SR 2".to_string());

@@ -1234,19 +1234,25 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             };
             // `lib` and its width spellings strip from a
             // segment wherever it sits: `mingw64-libfoo`,
-            // `python3-libfoo-bar`, `lib64foo1`.
-            fn strip_lib(text: &str) -> &str {
+            // `python3-libfoo-bar`, `lib64foo1`. Every
+            // interpretation is tried: `lib64-bar` is both
+            // the width spelling over `bar` and plain `lib`
+            // over the numeric-leading base `64-bar`, and
+            // returning only the first loses the second.
+            fn lib_strips(text: &str) -> Vec<&str> {
                 if matches!(text, "lib" | "lib32" | "lib64") {
-                    return text;
+                    return vec![text];
                 }
-                for prefix in ["lib64", "lib32", "lib"] {
-                    if let Some(stripped) = text.strip_prefix(prefix)
-                        && !stripped.is_empty()
-                    {
-                        return stripped;
-                    }
+                let strips: Vec<&str> = ["lib64", "lib32", "lib"]
+                    .iter()
+                    .filter_map(|prefix| text.strip_prefix(prefix))
+                    .filter(|stripped| !stripped.is_empty())
+                    .collect();
+                if strips.is_empty() {
+                    vec![text]
+                } else {
+                    strips
                 }
-                text
             }
             // A version suffix on the base: digits, or digits
             // and one letter (`libfoo1a`); a digit-led word
@@ -1266,29 +1272,40 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             // segment window (first segment lib-stripped)
             // against the base, exact or version-suffixed.
             let segments: Vec<&str> = name.split(['-', '_', '+', '.']).collect();
-            let base_norm = normalized(strip_lib(base));
+            let base_norms: Vec<String> = lib_strips(base)
+                .iter()
+                .map(|stripped| normalized(stripped))
+                .collect();
             for start in 0..segments.len() {
                 for end in start + 1..=segments.len() {
                     let window = segments[start..end].join("-");
-                    let window = strip_lib(&window);
-                    if window == base || window.strip_prefix(base).is_some_and(version_suffix) {
-                        return true;
-                    }
-                    let window_norm = normalized(window);
-                    if window_norm == base_norm
-                        || window_norm
-                            .strip_prefix(&base_norm)
-                            .is_some_and(version_suffix)
-                    {
-                        return true;
+                    for window in lib_strips(&window) {
+                        if window == base || window.strip_prefix(base).is_some_and(version_suffix) {
+                            return true;
+                        }
+                        let window_norm = normalized(window);
+                        if base_norms.iter().any(|base_norm| {
+                            window_norm == *base_norm
+                                || window_norm
+                                    .strip_prefix(base_norm.as_str())
+                                    .is_some_and(version_suffix)
+                        }) {
+                            return true;
+                        }
                     }
                 }
             }
-            let name_norm = normalized(strip_lib(name));
-            if name_norm
-                .strip_prefix(&base_norm)
-                .is_some_and(version_suffix)
-            {
+            let name_norms: Vec<String> = lib_strips(name)
+                .iter()
+                .map(|stripped| normalized(stripped))
+                .collect();
+            if name_norms.iter().any(|name_norm| {
+                base_norms.iter().any(|base_norm| {
+                    name_norm
+                        .strip_prefix(base_norm.as_str())
+                        .is_some_and(version_suffix)
+                })
+            }) {
                 return true;
             }
             // Sibling outputs of one stem share a
@@ -1318,20 +1335,28 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                 rest.starts_with(|c: char| c.is_ascii_alphabetic())
                     && rest.ends_with(|c: char| c.is_ascii_digit())
             };
-            let limit = name_norm.len().min(base_norm.len());
-            (3..=limit).any(|common| {
-                name_norm.is_char_boundary(common)
-                    && base_norm.is_char_boundary(common)
-                    && name_norm[..common] == base_norm[..common]
-                    && name_norm[..common].ends_with(|c: char| c.is_ascii_digit())
-                    && stem_word(&name_norm[common..])
-                    && (base_norm[common..].is_empty()
-                        || base_norm[common..].starts_with(|c: char| c.is_ascii_alphabetic()))
+            name_norms.iter().any(|name_norm| {
+                base_norms.iter().any(|base_norm| {
+                    let limit = name_norm.len().min(base_norm.len());
+                    (3..=limit).any(|common| {
+                        name_norm.is_char_boundary(common)
+                            && base_norm.is_char_boundary(common)
+                            && name_norm[..common] == base_norm[..common]
+                            && name_norm[..common].ends_with(|c: char| c.is_ascii_digit())
+                            && stem_word(&name_norm[common..])
+                            && (base_norm[common..].is_empty()
+                                || base_norm[common..]
+                                    .starts_with(|c: char| c.is_ascii_alphabetic()))
+                    })
+                })
             })
         };
-        let name_relation = output_bases
-            .iter()
-            .any(|base| derived_name(&surv.pkg.name, base));
+        // Eligibility first: the EVR/pin evidence is cheap
+        // and bounds the name relation, so a survivor with
+        // none of it never pays the derived-name windows.
+        // The pinned-by-old fallback below still applies to
+        // an unrelated name: it needs no name relation.
+        let same_evr = replaced_evrs.contains(surv.pkg.evr.as_str());
         let pin_to_old = surv.requires.iter().any(|req| {
             req.op == Some(CapOp::Equal)
                 && output_bases.contains(req.name.as_str())
@@ -1347,9 +1372,11 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                     && req.evr.as_deref() == Some(surv.pkg.evr.as_str())
             })
         });
-        if name_relation
-            && (replaced_evrs.contains(surv.pkg.evr.as_str()) || pin_to_old || pinned_by_old)
-        {
+        let name_relation = (same_evr || pin_to_old || pinned_by_old)
+            && output_bases
+                .iter()
+                .any(|base| derived_name(&surv.pkg.name, base));
+        if name_relation {
             plausible_dropped.push(surv);
             plausible_dropped_providers.push(surv);
         } else if pinned_by_old {
@@ -3974,7 +4001,11 @@ mod tests {
             ("libKF5ConfigCore5", "libKF5ConfigGui5"),
             ("qt5", "libQt5Gui5"),
             ("qt5-base", "libQt5Gui5"),
-            ("libfoo1_0", "foo1.0"),
+            ("libbar1_0", "bar1.0"),
+            ("64-bar", "lib64-bar"),
+            ("32-bar", "lib32-bar"),
+            ("64bar", "lib64bar1"),
+            ("32bar", "lib32bar1"),
             ("gtk+3.0", "typelib-1_0-Gtk-3_0"),
             ("python3.11", "python3_11-foo"),
         ] {
