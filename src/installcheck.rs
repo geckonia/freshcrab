@@ -164,6 +164,24 @@
 //! through geectl's merged-repo leaf; a snapshot with no
 //! judged cell reads Unknown, never an attested or
 //! defaulted Pass.
+//!
+//! Whole-distro efficiency: the target side is indexed
+//! once per snapshot identity (the repomd revision and
+//! primary/filelists checksums geectl verified), never
+//! rescanned per submission. The index parses the target
+//! capabilities once, name-indexes provides, and stores
+//! owned files as a dir-interned sorted array (directory
+//! and basename interned, one compact entry per file), so
+//! a candidate file or file requirement is a binary-search
+//! lookup and exemption checks run on hit owners only.
+//! Indexes are cached bounded by judged cell count; a
+//! later submission naming the same identity judges
+//! against the cached index, and a cell naming an identity
+//! with no cached index and no supplied target reads
+//! Unknown, never Pass on a stale or unread snapshot. An
+//! identity that does not bind the cell's project,
+//! repository and arch, or carries no source checksum,
+//! reads Unknown the same way.
 
 use crate::duplicated_binaries::{
     compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, normalized_name,
@@ -171,7 +189,8 @@ use crate::duplicated_binaries::{
 use crate::gates::CheckOutcome;
 use crate::version::{compare_dependency_evr, evr_parts};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// One capability as RPM records it: a name, optionally
 /// versioned (`libfoo.so.1()(64bit)`, `foo >= 1:2.0-1`,
@@ -414,6 +433,66 @@ pub struct BinaryPackage {
     pub files: Vec<PackageFile>,
 }
 
+/// One repodata metadata checksum as `repomd.xml` states
+/// it: the digest algorithm and the hex value a snapshot
+/// read verified the metadata against.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SnapshotChecksum {
+    pub algorithm: String,
+    pub value: String,
+}
+
+/// One rpmmd source of a repository snapshot, as identity
+/// material: where it is read from, the architecture and
+/// archfilter deciding which of its rows the snapshot
+/// carries, and its repomd revision and primary/filelists
+/// checksums.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SnapshotSource {
+    pub url: String,
+    pub arch: Option<String>,
+    pub archfilter: Option<String>,
+    pub repomd_revision: Option<String>,
+    pub primary_checksum: SnapshotChecksum,
+    pub filelists_checksum: SnapshotChecksum,
+}
+
+/// The identity of one published repository snapshot: the
+/// project, repository and architecture it was read for,
+/// and every rpmmd source serving it. Two snapshots with
+/// the same identity carry the same binaries, so the
+/// target index is cached under this identity and a
+/// changed identity is a changed snapshot, never a stale
+/// index judged as current.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SnapshotIdentity {
+    pub project: String,
+    pub repository: String,
+    pub arch: String,
+    pub sources: Vec<SnapshotSource>,
+}
+
+impl SnapshotIdentity {
+    /// Whether this identity names `cell`'s target snapshot
+    /// and carries checksum material for every source. An
+    /// identity for another cell, or with no source or an
+    /// empty checksum, binds nothing: the snapshot it names
+    /// was not read whole.
+    fn binds(&self, cell: &RepoCell) -> bool {
+        self.project == cell.project
+            && self.repository == cell.repository
+            && self.arch == cell.arch
+            && !self.sources.is_empty()
+            && self.sources.iter().all(|source| {
+                !source.url.is_empty()
+                    && !source.primary_checksum.algorithm.is_empty()
+                    && !source.primary_checksum.value.is_empty()
+                    && !source.filelists_checksum.algorithm.is_empty()
+                    && !source.filelists_checksum.value.is_empty()
+            })
+    }
+}
+
 /// One judged cell's merged-repo snapshot: the candidate
 /// binaries the submission builds and the target
 /// repository binaries they land among, for one
@@ -441,6 +520,10 @@ pub struct RepoCell {
     /// (judged 1:1 there even outside the devel scope).
     /// Unjudged cells are not judged at all.
     pub judged: bool,
+    /// The identity of the target snapshot, when the read
+    /// carried one. The target index is cached under it;
+    /// `None` judges the supplied target uncached.
+    pub target_identity: Option<SnapshotIdentity>,
     pub candidate: Vec<BinaryPackage>,
     pub target: Vec<BinaryPackage>,
 }
@@ -450,6 +533,19 @@ pub struct RepoCell {
 /// project named one) reads Unknown, exactly like an
 /// empty or unparsable solver result: never Pass.
 pub fn installcheck_outcome(cells: Option<&[RepoCell]>) -> CheckOutcome {
+    installcheck_outcome_with_cache(cells, SnapshotCache::global())
+}
+
+/// The `installcheck` outcome judging target snapshots
+/// through `cache`: a cell whose identity the cache holds
+/// judges against the cached index, a cell naming a new
+/// identity builds and caches its index from the supplied
+/// target, and a cell naming an identity with neither a
+/// cached index nor a supplied target reads Unknown.
+pub fn installcheck_outcome_with_cache(
+    cells: Option<&[RepoCell]>,
+    cache: &SnapshotCache,
+) -> CheckOutcome {
     let Some(cells) = cells else {
         return CheckOutcome::Unknown {
             reason: "merged-repo metadata was not read, so the installcheck did not run"
@@ -472,7 +568,7 @@ pub fn installcheck_outcome(cells: Option<&[RepoCell]>) -> CheckOutcome {
     let mut failures: Vec<String> = Vec::new();
     let mut unknowns: Vec<String> = Vec::new();
     for cell in judged {
-        match judge_cell(cell) {
+        match judge_cell(cell, cache) {
             CellVerdict::Pass => {}
             CellVerdict::Fail(problems) => failures.extend(
                 problems
@@ -534,9 +630,11 @@ struct RawCap {
     text: String,
 }
 
-/// A binary with its capabilities parsed.
-struct Parsed<'a> {
-    pkg: &'a BinaryPackage,
+/// A binary's capabilities, parsed once. Target caps live
+/// in the snapshot index and are reused by every
+/// submission judged against that snapshot; candidate
+/// caps are parsed per submission.
+struct ParsedCaps {
     provides: Vec<Capability>,
     requires: Vec<Capability>,
     conflicts: Vec<Capability>,
@@ -557,6 +655,39 @@ struct Parsed<'a> {
     /// text still touches the replacement. Empty for a
     /// well-formed identity.
     malformed_caps: Vec<RawCap>,
+}
+
+/// A binary with its parsed capabilities, borrowed: the
+/// candidate side from the submission, the target side
+/// from the snapshot index (`target_idx` names its index
+/// row, whose owned files live in the index, not in
+/// `pkg.files`).
+struct Parsed<'a> {
+    pkg: &'a BinaryPackage,
+    provides: &'a [Capability],
+    requires: &'a [Capability],
+    conflicts: &'a [Capability],
+    obsoletes: &'a [Capability],
+    unparsable: &'a [RawCap],
+    malformed_caps: &'a [RawCap],
+    target_idx: Option<usize>,
+}
+
+fn parsed_view<'a>(
+    pkg: &'a BinaryPackage,
+    caps: &'a ParsedCaps,
+    target_idx: Option<usize>,
+) -> Parsed<'a> {
+    Parsed {
+        pkg,
+        provides: &caps.provides,
+        requires: &caps.requires,
+        conflicts: &caps.conflicts,
+        obsoletes: &caps.obsoletes,
+        unparsable: &caps.unparsable,
+        malformed_caps: &caps.malformed_caps,
+        target_idx,
+    }
 }
 
 fn parse_one_cap(text: &str, kind: &str) -> Option<Capability> {
@@ -712,11 +843,16 @@ fn cap_texts_touch(a: &str, b: &str) -> bool {
 /// name, its parsed provides and its owned file paths -
 /// the same three the provide index records, so a
 /// conflicts or obsoletes entry naming any of them names
-/// the binary.
-fn identity_names<'a>(parsed: &'a Parsed<'a>) -> impl Iterator<Item = &'a str> {
-    std::iter::once(parsed.pkg.name.as_str())
-        .chain(parsed.provides.iter().map(|cap| cap.name.as_str()))
-        .chain(parsed.pkg.files.iter().map(|file| file.path.as_str()))
+/// the binary. A target binary's paths are reconstructed
+/// from the snapshot index, one package at a time.
+fn identity_names(parsed: &Parsed<'_>, index: &TargetIndex) -> Vec<String> {
+    let mut names = vec![parsed.pkg.name.clone()];
+    names.extend(parsed.provides.iter().map(|cap| cap.name.clone()));
+    match parsed.target_idx {
+        Some(idx) => names.extend(index.pkg_file_paths(idx)),
+        None => names.extend(parsed.pkg.files.iter().map(|file| file.path.clone())),
+    }
+    names
 }
 
 /// The parsed conflicts and obsoletes names a binary
@@ -739,15 +875,18 @@ fn conflict_names<'a>(parsed: &'a Parsed<'a>) -> impl Iterator<Item = &'a str> {
 /// identity raw text is not judged here: it satisfies
 /// and replaces nothing, and its arms are the deferred
 /// touches in judge_cell.
-fn co_installability_text_touch(a: &Parsed<'_>, b: &Parsed<'_>) -> bool {
-    fn direction(a: &Parsed<'_>, b: &Parsed<'_>) -> bool {
+fn co_installability_text_touch(a: &Parsed<'_>, b: &Parsed<'_>, index: &TargetIndex) -> bool {
+    fn direction(a: &Parsed<'_>, b: &Parsed<'_>, index: &TargetIndex) -> bool {
         a.unparsable.iter().any(|raw| match raw.kind {
             "conflicts" | "obsoletes" => {
-                cap_text_touches(&raw.text, identity_names(b))
-                    || b.unparsable
-                        .iter()
-                        .filter(|other| other.kind == "provides")
-                        .any(|other| cap_texts_touch(&raw.text, &other.text))
+                cap_text_touches(
+                    &raw.text,
+                    identity_names(b, index).iter().map(|name| name.as_str()),
+                ) || b
+                    .unparsable
+                    .iter()
+                    .filter(|other| other.kind == "provides")
+                    .any(|other| cap_texts_touch(&raw.text, &other.text))
             }
             "provides" => {
                 cap_text_touches(&raw.text, conflict_names(b))
@@ -759,7 +898,7 @@ fn co_installability_text_touch(a: &Parsed<'_>, b: &Parsed<'_>) -> bool {
             _ => false,
         })
     }
-    direction(a, b) || direction(b, a)
+    direction(a, b, index) || direction(b, a, index)
 }
 
 /// Whether a binary carries a malformed identity: a
@@ -772,7 +911,7 @@ fn malformed_identity(pkg: &BinaryPackage) -> bool {
     malformed_binary_name(&pkg.name) || malformed_arch(&pkg.arch) || !valid_evr(&pkg.evr)
 }
 
-fn parse_pkg(pkg: &BinaryPackage) -> Result<Parsed<'_>, String> {
+fn parse_pkg(pkg: &BinaryPackage) -> Result<ParsedCaps, String> {
     parse_pkg_inner(pkg, true)
 }
 
@@ -781,11 +920,13 @@ fn parse_pkg(pkg: &BinaryPackage) -> Result<Parsed<'_>, String> {
 /// package does not poison the cell. It is recorded and
 /// only matters when it touches a replaced or required
 /// capability (see judge_cell).
-fn parse_pkg_lenient(pkg: &BinaryPackage) -> Result<Parsed<'_>, String> {
-    parse_pkg_inner(pkg, false)
+fn parse_pkg_lenient(pkg: &BinaryPackage) -> ParsedCaps {
+    // Lenient parsing never refuses: malformed identity
+    // and unparsable text are recorded, not fatal.
+    parse_pkg_inner(pkg, false).expect("lenient parse is infallible")
 }
 
-fn parse_pkg_inner(pkg: &BinaryPackage, strict: bool) -> Result<Parsed<'_>, String> {
+fn parse_pkg_inner(pkg: &BinaryPackage, strict: bool) -> Result<ParsedCaps, String> {
     if malformed_identity(pkg) {
         if strict {
             return Err(format!(
@@ -813,8 +954,7 @@ fn parse_pkg_inner(pkg: &BinaryPackage, strict: bool) -> Result<Parsed<'_>, Stri
                 text: text.clone(),
             }));
         }
-        return Ok(Parsed {
-            pkg,
+        return Ok(ParsedCaps {
             provides: Vec::new(),
             requires: Vec::new(),
             conflicts: Vec::new(),
@@ -842,8 +982,7 @@ fn parse_pkg_inner(pkg: &BinaryPackage, strict: bool) -> Result<Parsed<'_>, Stri
         }
     }
     if strict {
-        Ok(Parsed {
-            pkg,
+        Ok(ParsedCaps {
             provides: parse_caps(pkg, &pkg.provides, "provides")?,
             requires: parse_caps(pkg, &pkg.requires, "requires")?,
             conflicts: parse_caps(pkg, &pkg.conflicts, "conflicts")?,
@@ -857,8 +996,7 @@ fn parse_pkg_inner(pkg: &BinaryPackage, strict: bool) -> Result<Parsed<'_>, Stri
         let requires = parse_caps_lenient(&pkg.requires, "requires", &mut unparsable);
         let conflicts = parse_caps_lenient(&pkg.conflicts, "conflicts", &mut unparsable);
         let obsoletes = parse_caps_lenient(&pkg.obsoletes, "obsoletes", &mut unparsable);
-        Ok(Parsed {
-            pkg,
+        Ok(ParsedCaps {
             provides,
             requires,
             conflicts,
@@ -900,58 +1038,6 @@ fn normalized_path(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// Name-indexed provides over a package set: capability
-/// name to (provider, capability) pairs. Every provide a
-/// binary contributes is indexed - recorded provides, the
-/// implicit self-provide at its EVR, and owned file paths
-/// (a file requirement is satisfied by the package that
-/// owns the path) - so satisfaction is a map lookup, not
-/// a whole-repository scan per requirement.
-type ProvideIndex<'a> = BTreeMap<String, Vec<(&'a Parsed<'a>, Capability)>>;
-
-fn provide_index<'a>(pkgs: &[&'a Parsed<'a>]) -> ProvideIndex<'a> {
-    let mut index: ProvideIndex<'a> = BTreeMap::new();
-    for parsed in pkgs {
-        // Malformed identity evidence satisfies nothing:
-        // no recorded provide, self-provide or owned file
-        // path of a malformed binary resolves a
-        // requirement.
-        if malformed_identity(parsed.pkg) {
-            continue;
-        }
-        for cap in &parsed.provides {
-            index
-                .entry(cap.name.clone())
-                .or_default()
-                .push((parsed, cap.clone()));
-        }
-        index.entry(parsed.pkg.name.clone()).or_default().push((
-            parsed,
-            Capability {
-                name: parsed.pkg.name.clone(),
-                op: Some(CapOp::Equal),
-                evr: Some(parsed.pkg.evr.clone()),
-            },
-        ));
-        for file in &parsed.pkg.files {
-            index.entry(file.path.clone()).or_default().push((
-                parsed,
-                Capability {
-                    name: file.path.clone(),
-                    op: None,
-                    evr: None,
-                },
-            ));
-        }
-    }
-    index
-}
-
-/// Whether `requirer`'s requirement resolves in the
-/// index through a provider it can co-install with (or
-/// itself). A sole provider that conflicts with or
-/// obsoletes the requirer does not make the requirement
-/// installable.
 /// Whether `arch` is installable in a cell of
 /// `cell_arch`: the cell arch itself, `noarch`, or a
 /// compat arch of the cell (the shared compat table).
@@ -969,32 +1055,153 @@ fn foreign_arch(cell_arch: &str, pkg: &BinaryPackage) -> bool {
     !malformed_arch(&pkg.arch) && !arch_in_cell(cell_arch, &pkg.arch)
 }
 
+/// Provider lookup over one judged cell: the candidate
+/// side indexed per submission (it is small), the target
+/// side answered from the snapshot index - provides and
+/// the implicit self-provide by name, owned file paths
+/// by the dir-interned file array - filtered to survivors
+/// for the merged set and unfiltered for the target set
+/// as it stood before the candidate. Malformed-identity
+/// target evidence satisfies nothing and is in neither
+/// index, exactly as the provide index recorded it.
+struct ProviderLookup<'a> {
+    index: &'a TargetIndex,
+    candidate: &'a [Parsed<'a>],
+    target: &'a [Parsed<'a>],
+    survivor: &'a [bool],
+    candidate_provides: HashMap<String, Vec<(usize, Capability)>>,
+}
+
+impl<'a> ProviderLookup<'a> {
+    fn new(
+        index: &'a TargetIndex,
+        candidate: &'a [Parsed<'a>],
+        target: &'a [Parsed<'a>],
+        survivor: &'a [bool],
+    ) -> Self {
+        let mut candidate_provides: HashMap<String, Vec<(usize, Capability)>> = HashMap::new();
+        for (at, parsed) in candidate.iter().enumerate() {
+            for cap in parsed.provides {
+                candidate_provides
+                    .entry(cap.name.clone())
+                    .or_default()
+                    .push((at, cap.clone()));
+            }
+            candidate_provides
+                .entry(parsed.pkg.name.clone())
+                .or_default()
+                .push((
+                    at,
+                    Capability {
+                        name: parsed.pkg.name.clone(),
+                        op: Some(CapOp::Equal),
+                        evr: Some(parsed.pkg.evr.clone()),
+                    },
+                ));
+            for file in &parsed.pkg.files {
+                candidate_provides
+                    .entry(file.path.clone())
+                    .or_default()
+                    .push((
+                        at,
+                        Capability {
+                            name: file.path.clone(),
+                            op: None,
+                            evr: None,
+                        },
+                    ));
+            }
+        }
+        Self {
+            index,
+            candidate,
+            target,
+            survivor,
+            candidate_provides,
+        }
+    }
+
+    /// Every provider of `name` in the merged set
+    /// (`merged`) or in the target set before the
+    /// candidate. A file requirement is satisfied by the
+    /// package that owns the path, candidate and target
+    /// alike.
+    fn providers(&self, name: &str, merged: bool) -> Vec<(&'a Parsed<'a>, Capability)> {
+        let mut providers = Vec::new();
+        if merged && let Some(entries) = self.candidate_provides.get(name) {
+            providers.extend(
+                entries
+                    .iter()
+                    .map(|(at, cap)| (&self.candidate[*at], cap.clone())),
+            );
+        }
+        if let Some(entries) = self.index.provides.get(name) {
+            for (idx, cap_at) in entries {
+                let idx = *idx as usize;
+                if merged && !self.survivor[idx] {
+                    continue;
+                }
+                let cap = match cap_at {
+                    Some(cap_at) => self.index.caps[idx].provides[*cap_at as usize].clone(),
+                    None => Capability {
+                        name: self.index.binaries[idx].name.clone(),
+                        op: Some(CapOp::Equal),
+                        evr: Some(self.index.binaries[idx].evr.clone()),
+                    },
+                };
+                providers.push((&self.target[idx], cap));
+            }
+        }
+        for entry in self.index.files_for_path(name) {
+            let idx = entry.pkg as usize;
+            if merged && !self.survivor[idx] {
+                continue;
+            }
+            if malformed_identity(&self.index.binaries[idx]) {
+                continue;
+            }
+            providers.push((
+                &self.target[idx],
+                Capability {
+                    name: name.to_string(),
+                    op: None,
+                    evr: None,
+                },
+            ));
+        }
+        providers
+    }
+}
+
+/// Whether `requirer`'s requirement resolves through a
+/// provider it can co-install with (or itself). A sole
+/// provider that conflicts with or obsoletes the requirer
+/// does not make the requirement installable.
 fn requirement_satisfied(
     cell_arch: &str,
     requirer: &Parsed<'_>,
     req: &Capability,
-    index: &ProvideIndex<'_>,
+    providers: &[(&Parsed<'_>, Capability)],
+    index: &TargetIndex,
 ) -> Option<bool> {
     let mut unknown = false;
-    if let Some(providers) = index.get(&req.name) {
-        for (provider, cap) in providers {
-            if !std::ptr::eq(*provider, requirer) && !arch_in_cell(cell_arch, &provider.pkg.arch) {
-                continue;
-            }
-            match req.satisfied_by(cap) {
-                Some(true) => {
-                    if std::ptr::eq(*provider, requirer) {
-                        return Some(true);
-                    }
-                    match co_installable(requirer, provider) {
-                        Some(true) => return Some(true),
-                        Some(false) => {}
-                        None => unknown = true,
-                    }
+    for (provider, cap) in providers {
+        if !std::ptr::eq(*provider, requirer) && !arch_in_cell(cell_arch, &provider.pkg.arch) {
+            continue;
+        }
+        match req.satisfied_by(cap) {
+            Some(true) => {
+                if std::ptr::eq(*provider, requirer) {
+                    return Some(true);
                 }
-                Some(false) => {}
-                None => unknown = true,
+                match co_installable(requirer, provider, index) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => unknown = true,
+                }
             }
+            Some(false) => {}
+            None => unknown = true,
         }
     }
     if unknown { None } else { Some(false) }
@@ -1005,7 +1212,7 @@ fn requirement_satisfied(
 /// version test against the other's EVR, or by a provide
 /// the other carries. `None` when a version comparison
 /// that could name it is unparsable.
-fn cap_names(cap: &Capability, other: &Parsed<'_>) -> Option<bool> {
+fn cap_names(cap: &Capability, other: &Parsed<'_>, index: &TargetIndex) -> Option<bool> {
     let self_cap = Capability {
         name: other.pkg.name.clone(),
         op: Some(CapOp::Equal),
@@ -1020,15 +1227,25 @@ fn cap_names(cap: &Capability, other: &Parsed<'_>) -> Option<bool> {
             false
         }
     };
+    let file_cap = Capability {
+        name: cap.name.clone(),
+        op: None,
+        evr: None,
+    };
+    let owns_named_file = match other.target_idx {
+        // One index lookup, never a scan of the target
+        // binary's files: this runs per target binary
+        // against every candidate obsolete.
+        Some(idx) => index.owns_path(idx, &cap.name) && judge(cap.satisfied_by(&file_cap)),
+        None => other
+            .pkg
+            .files
+            .iter()
+            .any(|file| file.path == cap.name && judge(cap.satisfied_by(&file_cap))),
+    };
     if (cap.name == other.pkg.name && judge(cap.satisfied_by(&self_cap)))
         || other.provides.iter().any(|p| judge(cap.satisfied_by(p)))
-        || other.pkg.files.iter().any(|file| {
-            judge(cap.satisfied_by(&Capability {
-                name: file.path.clone(),
-                op: None,
-                evr: None,
-            }))
-        })
+        || owns_named_file
     {
         return Some(true);
     }
@@ -1038,17 +1255,17 @@ fn cap_names(cap: &Capability, other: &Parsed<'_>) -> Option<bool> {
 /// Whether two packages can co-install: neither conflicts
 /// with nor obsoletes the other. `None` when a naming
 /// comparison is unparsable and none proves a clash.
-fn co_installable(a: &Parsed<'_>, b: &Parsed<'_>) -> Option<bool> {
+fn co_installable(a: &Parsed<'_>, b: &Parsed<'_>, index: &TargetIndex) -> Option<bool> {
     let mut unknown = false;
     for cap in a.conflicts.iter().chain(a.obsoletes.iter()) {
-        match cap_names(cap, b) {
+        match cap_names(cap, b, index) {
             Some(true) => return Some(false),
             Some(false) => {}
             None => unknown = true,
         }
     }
     for cap in b.conflicts.iter().chain(b.obsoletes.iter()) {
-        match cap_names(cap, a) {
+        match cap_names(cap, a, index) {
             Some(true) => return Some(false),
             Some(false) => {}
             None => unknown = true,
@@ -1057,7 +1274,422 @@ fn co_installable(a: &Parsed<'_>, b: &Parsed<'_>) -> Option<bool> {
     if unknown { None } else { Some(true) }
 }
 
-fn judge_cell(cell: &RepoCell) -> CellVerdict {
+/// One owned file in the snapshot index: the interned
+/// directory, the interned basename (offset and length
+/// into the basename arena), the owning binary row, and
+/// the directory/ghost kind. Per-file digest, link
+/// target, mode and owner ride in a sparse side table
+/// (`meta`), present only where the source reported one:
+/// repodata reports none, so a whole-distro index carries
+/// no per-file strings at all.
+#[derive(Debug, Clone, Copy)]
+struct FileEntry {
+    dir: u32,
+    base_off: u32,
+    base_len: u32,
+    pkg: u32,
+    meta: u32,
+    is_dir: bool,
+    ghost: bool,
+}
+
+/// The sparse per-file metadata a source reported beyond
+/// kind: digest, link target, mode, owner.
+struct FileMeta {
+    digest: Option<Box<str>>,
+    link_target: Option<Box<str>>,
+    mode: Option<Box<str>>,
+    owner: Option<Box<str>>,
+}
+
+/// The whole target repository, indexed once per snapshot
+/// identity: binaries with their files moved into the
+/// dir-interned sorted file array, capabilities parsed
+/// once, provides name-indexed. A candidate path, file
+/// requirement or obsolete naming a path is a lookup in
+/// this index, never a rescan of the distro; the only
+/// per-submission target scans left are over capability
+/// lists (one row per binary), never over owned files.
+struct TargetIndex {
+    identity: Option<SnapshotIdentity>,
+    binaries: Vec<BinaryPackage>,
+    caps: Vec<ParsedCaps>,
+    /// Provide name to (binary row, provide row); a `None`
+    /// provide row is the implicit self-provide at the
+    /// binary's EVR. Malformed-identity binaries are
+    /// absent: their evidence satisfies nothing.
+    provides: HashMap<String, Vec<(u32, Option<u32>)>>,
+    dirs: Vec<String>,
+    dir_ids: HashMap<String, u32>,
+    basenames: String,
+    /// Every owned file, sorted by (directory, basename,
+    /// owner): one binary-search range per path.
+    files: Vec<FileEntry>,
+    metas: Vec<FileMeta>,
+    /// File entry indices grouped by owner row, in the
+    /// order the snapshot recorded them, with each row's
+    /// range: one package's paths without a distro scan.
+    files_by_pkg: Vec<u32>,
+    pkg_file_ranges: Vec<(u32, u32)>,
+    /// Paths spelled so they only lexically name another
+    /// path, keyed by the path they name: the malformed-
+    /// spelling touch arms look candidate and required
+    /// paths up here instead of scanning every file.
+    normalized_files: HashMap<String, Vec<u32>>,
+}
+
+impl TargetIndex {
+    fn build(identity: Option<SnapshotIdentity>, mut binaries: Vec<BinaryPackage>) -> Self {
+        let caps: Vec<ParsedCaps> = binaries.iter().map(parse_pkg_lenient).collect();
+        let mut provides: HashMap<String, Vec<(u32, Option<u32>)>> = HashMap::new();
+        for (idx, pkg) in binaries.iter().enumerate() {
+            if malformed_identity(pkg) {
+                continue;
+            }
+            for (cap_at, cap) in caps[idx].provides.iter().enumerate() {
+                provides
+                    .entry(cap.name.clone())
+                    .or_default()
+                    .push((idx as u32, Some(cap_at as u32)));
+            }
+            provides
+                .entry(pkg.name.clone())
+                .or_default()
+                .push((idx as u32, None));
+        }
+        let mut dirs: Vec<String> = Vec::new();
+        let mut dir_ids: HashMap<String, u32> = HashMap::new();
+        let mut basenames = String::new();
+        let mut basename_ids: HashMap<String, (u32, u32)> = HashMap::new();
+        let mut files: Vec<FileEntry> = Vec::new();
+        let mut metas: Vec<FileMeta> = Vec::new();
+        let mut normalized_files: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut files_by_pkg: Vec<u32> = Vec::new();
+        let mut pkg_file_ranges: Vec<(u32, u32)> = Vec::with_capacity(binaries.len());
+        for (idx, pkg) in binaries.iter_mut().enumerate() {
+            let start = files_by_pkg.len() as u32;
+            for file in std::mem::take(&mut pkg.files) {
+                let (dir, base) = split_path(&file.path);
+                let dir_id = match dir_ids.get(dir) {
+                    Some(id) => *id,
+                    None => {
+                        let id = dirs.len() as u32;
+                        dirs.push(dir.to_string());
+                        dir_ids.insert(dir.to_string(), id);
+                        id
+                    }
+                };
+                let (base_off, base_len) = match basename_ids.get(base) {
+                    Some(span) => *span,
+                    None => {
+                        let span = (basenames.len() as u32, base.len() as u32);
+                        basenames.push_str(base);
+                        basename_ids.insert(base.to_string(), span);
+                        span
+                    }
+                };
+                let meta = if file.digest.is_some()
+                    || file.link_target.is_some()
+                    || file.mode.is_some()
+                    || file.owner.is_some()
+                {
+                    metas.push(FileMeta {
+                        digest: file.digest.map(|value| value.into_boxed_str()),
+                        link_target: file.link_target.map(|value| value.into_boxed_str()),
+                        mode: file.mode.map(|value| value.into_boxed_str()),
+                        owner: file.owner.map(|value| value.into_boxed_str()),
+                    });
+                    (metas.len() - 1) as u32
+                } else {
+                    u32::MAX
+                };
+                let entry_at = files.len() as u32;
+                if !path_spelling_clean(&file.path) {
+                    let normalized = normalized_path(&file.path);
+                    if normalized != file.path {
+                        normalized_files
+                            .entry(normalized)
+                            .or_default()
+                            .push(entry_at);
+                    }
+                }
+                files.push(FileEntry {
+                    dir: dir_id,
+                    base_off,
+                    base_len,
+                    pkg: idx as u32,
+                    meta,
+                    is_dir: file.is_dir,
+                    ghost: file.ghost,
+                });
+                files_by_pkg.push(entry_at);
+            }
+            pkg_file_ranges.push((start, files_by_pkg.len() as u32));
+        }
+        // Sort a permutation, then apply it: entry indices
+        // in `files_by_pkg` and `normalized_files` name
+        // positions in the sorted array.
+        let mut order: Vec<u32> = (0..files.len() as u32).collect();
+        order.sort_by(|a, b| {
+            let (a, b) = (&files[*a as usize], &files[*b as usize]);
+            (a.dir, basename_of(&basenames, a), a.pkg).cmp(&(
+                b.dir,
+                basename_of(&basenames, b),
+                b.pkg,
+            ))
+        });
+        let mut position = vec![0u32; files.len()];
+        let mut sorted = Vec::with_capacity(files.len());
+        for (at, old) in order.iter().enumerate() {
+            position[*old as usize] = at as u32;
+            sorted.push(files[*old as usize]);
+        }
+        for at in files_by_pkg.iter_mut() {
+            *at = position[*at as usize];
+        }
+        for entries in normalized_files.values_mut() {
+            for at in entries.iter_mut() {
+                *at = position[*at as usize];
+            }
+        }
+        Self {
+            identity,
+            binaries,
+            caps,
+            provides,
+            dirs,
+            dir_ids,
+            basenames,
+            files: sorted,
+            metas,
+            files_by_pkg,
+            pkg_file_ranges,
+            normalized_files,
+        }
+    }
+
+    fn parsed_views(&self) -> Vec<Parsed<'_>> {
+        self.binaries
+            .iter()
+            .enumerate()
+            .map(|(idx, pkg)| parsed_view(pkg, &self.caps[idx], Some(idx)))
+            .collect()
+    }
+
+    fn basename(&self, entry: &FileEntry) -> &str {
+        basename_of(&self.basenames, entry)
+    }
+
+    fn entry_path(&self, entry: &FileEntry) -> String {
+        let mut path = self.dirs[entry.dir as usize].clone();
+        path.push_str(self.basename(entry));
+        path
+    }
+
+    fn entry_file(&self, entry: &FileEntry) -> PackageFile {
+        let meta = (entry.meta != u32::MAX).then(|| &self.metas[entry.meta as usize]);
+        PackageFile {
+            path: self.entry_path(entry),
+            is_dir: entry.is_dir,
+            ghost: entry.ghost,
+            digest: meta.and_then(|meta| meta.digest.as_deref().map(str::to_string)),
+            link_target: meta.and_then(|meta| meta.link_target.as_deref().map(str::to_string)),
+            mode: meta.and_then(|meta| meta.mode.as_deref().map(str::to_string)),
+            owner: meta.and_then(|meta| meta.owner.as_deref().map(str::to_string)),
+        }
+    }
+
+    /// Every entry owning exactly `path`: one binary
+    /// search over the sorted file array.
+    fn files_for_path(&self, path: &str) -> &[FileEntry] {
+        let (dir, base) = split_path(path);
+        let Some(dir_id) = self.dir_ids.get(dir) else {
+            return &[];
+        };
+        let start = self
+            .files
+            .partition_point(|entry| (entry.dir, self.basename(entry)) < (*dir_id, base));
+        let end = self
+            .files
+            .partition_point(|entry| (entry.dir, self.basename(entry)) <= (*dir_id, base));
+        &self.files[start..end]
+    }
+
+    fn owns_path(&self, idx: usize, path: &str) -> bool {
+        self.files_for_path(path)
+            .iter()
+            .any(|entry| entry.pkg as usize == idx)
+    }
+
+    fn pkg_file_paths(&self, idx: usize) -> Vec<String> {
+        let (start, end) = self.pkg_file_ranges[idx];
+        self.files_by_pkg[start as usize..end as usize]
+            .iter()
+            .map(|at| self.entry_path(&self.files[*at as usize]))
+            .collect()
+    }
+
+    /// Entries whose recorded spelling only lexically
+    /// names `normalized`.
+    fn normalized_entries(&self, normalized: &str) -> &[u32] {
+        self.normalized_files
+            .get(normalized)
+            .map(|entries| entries.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Resident bytes the index itself accounts for, for
+    /// the scale measurement: the file array, the interned
+    /// directories and basenames, and the owner grouping.
+    /// Binary rows and parsed capabilities ride beside it.
+    #[cfg(test)]
+    fn index_bytes(&self) -> usize {
+        self.files.len() * std::mem::size_of::<FileEntry>()
+            + self.files_by_pkg.len() * std::mem::size_of::<u32>()
+            + self.basenames.len()
+            + self.dirs.iter().map(|dir| dir.len() + 24).sum::<usize>()
+    }
+}
+
+fn basename_of<'a>(basenames: &'a str, entry: &FileEntry) -> &'a str {
+    &basenames[entry.base_off as usize..(entry.base_off + entry.base_len) as usize]
+}
+
+/// A path split into its directory prefix (through the
+/// final `/`, empty for a relative spelling) and its
+/// basename: the pair the file array interns and sorts
+/// by, reconstructing the recorded spelling exactly.
+fn split_path(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(at) => path.split_at(at + 1),
+        None => ("", path),
+    }
+}
+
+/// Whether `normalized_path` is the identity on `path`:
+/// an absolute spelling with no empty, `.` or `..`
+/// segment and no control character. The index only
+/// normalizes spellings this rejects.
+fn path_spelling_clean(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains("//")
+        && !path.contains("/./")
+        && !path.ends_with("/.")
+        && !path.contains("/../")
+        && !path.ends_with("/..")
+        && !path.chars().any(|c| c.is_control())
+}
+
+/// How many judged-cell snapshot indexes stay resident.
+/// Judged cells are the Factory architectures and a
+/// maintenance repository; anything beyond is evicted
+/// least-recently-used and rebuilt on its next submission,
+/// never judged stale.
+const MAX_CACHED_SNAPSHOTS: usize = 4;
+
+/// The bounded snapshot-index cache: one index per
+/// snapshot identity, built once and reused by every
+/// submission judged against that snapshot.
+pub struct SnapshotCache {
+    inner: Mutex<SnapshotCacheInner>,
+}
+
+struct SnapshotCacheInner {
+    /// Least-recently-used first.
+    entries: Vec<Arc<TargetIndex>>,
+    builds: u64,
+    hits: u64,
+}
+
+impl SnapshotCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(SnapshotCacheInner {
+                entries: Vec::new(),
+                builds: 0,
+                hits: 0,
+            }),
+        }
+    }
+
+    fn global() -> &'static Self {
+        static GLOBAL: OnceLock<SnapshotCache> = OnceLock::new();
+        GLOBAL.get_or_init(SnapshotCache::new)
+    }
+
+    /// Builds, cache hits and resident indexes, for tests.
+    #[cfg(test)]
+    pub fn stats(&self) -> (u64, u64, usize) {
+        let inner = self.lock();
+        (inner.builds, inner.hits, inner.entries.len())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SnapshotCacheInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The index for `identity`: the cached one on a hit
+    /// (the supplied target, when present, is the same
+    /// snapshot by identity and is not re-indexed), built
+    /// from the supplied target on a miss. `None` on a
+    /// miss with no supplied target: that snapshot was
+    /// not read, and the cell reads Unknown.
+    fn index_for(
+        &self,
+        identity: &SnapshotIdentity,
+        target: &[BinaryPackage],
+    ) -> Option<Arc<TargetIndex>> {
+        {
+            let mut inner = self.lock();
+            if let Some(at) = inner
+                .entries
+                .iter()
+                .position(|entry| entry.identity.as_ref() == Some(identity))
+            {
+                inner.hits += 1;
+                let entry = inner.entries.remove(at);
+                inner.entries.push(entry.clone());
+                return Some(entry);
+            }
+        }
+        if target.is_empty() {
+            return None;
+        }
+        // Build outside the lock: a whole-distro index
+        // build must not stall submissions judging against
+        // resident snapshots. A racing build of the same
+        // identity keeps the first resident index; both
+        // name the same snapshot.
+        let built = Arc::new(TargetIndex::build(Some(identity.clone()), target.to_vec()));
+        let mut inner = self.lock();
+        inner.builds += 1;
+        if let Some(at) = inner
+            .entries
+            .iter()
+            .position(|entry| entry.identity.as_ref() == Some(identity))
+        {
+            inner.hits += 1;
+            let entry = inner.entries.remove(at);
+            inner.entries.push(entry.clone());
+            return Some(entry);
+        }
+        inner.entries.push(built.clone());
+        while inner.entries.len() > MAX_CACHED_SNAPSHOTS {
+            inner.entries.remove(0);
+        }
+        Some(built)
+    }
+}
+
+impl Default for SnapshotCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn judge_cell(cell: &RepoCell, cache: &SnapshotCache) -> CellVerdict {
     if !cell.complete {
         return CellVerdict::Unknown(
             "merged-repo snapshot is not a complete repository read".to_string(),
@@ -1068,7 +1700,40 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             "candidate set is empty, so the installcheck judged no submission".to_string(),
         );
     }
-    if cell.target.is_empty() {
+    // The target index: cached under the snapshot
+    // identity when the read carried one, built from the
+    // supplied target otherwise. An identity that does
+    // not bind this cell, or names a snapshot neither
+    // cached nor supplied, is unread evidence: Unknown,
+    // never a Pass on a stale index.
+    let index: Arc<TargetIndex> = match &cell.target_identity {
+        Some(identity) => {
+            if !identity.binds(cell) {
+                return CellVerdict::Unknown(
+                    "merged-repo snapshot identity does not bind this cell with source checksums, so the target snapshot was not read whole"
+                        .to_string(),
+                );
+            }
+            match cache.index_for(identity, &cell.target) {
+                Some(index) => index,
+                None => {
+                    return CellVerdict::Unknown(
+                        "target repository set is empty and no cached snapshot index names this identity, so the merged repo was not read"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        None => {
+            if cell.target.is_empty() {
+                return CellVerdict::Unknown(
+                    "target repository set is empty, so the merged repo was not read".to_string(),
+                );
+            }
+            Arc::new(TargetIndex::build(None, cell.target.clone()))
+        }
+    };
+    if index.binaries.is_empty() {
         return CellVerdict::Unknown(
             "target repository set is empty, so the merged repo was not read".to_string(),
         );
@@ -1088,7 +1753,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     // name+arch versions coexist there, and unparsable
     // capabilities parse leniently (recorded, not fatal).
     let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
-    let mut candidate: Vec<Parsed<'_>> = Vec::new();
+    let mut candidate_caps: Vec<ParsedCaps> = Vec::new();
     for pkg in &cell.candidate {
         if !arch_in_cell(&cell.arch, &pkg.arch) {
             return CellVerdict::Unknown(format!(
@@ -1103,17 +1768,17 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             ));
         }
         match parse_pkg(pkg) {
-            Ok(parsed) => candidate.push(parsed),
+            Ok(caps) => candidate_caps.push(caps),
             Err(reason) => return CellVerdict::Unknown(reason),
         }
     }
-    let mut target: Vec<Parsed<'_>> = Vec::new();
-    for pkg in &cell.target {
-        match parse_pkg_lenient(pkg) {
-            Ok(parsed) => target.push(parsed),
-            Err(reason) => return CellVerdict::Unknown(reason),
-        }
-    }
+    let candidate: Vec<Parsed<'_>> = cell
+        .candidate
+        .iter()
+        .zip(candidate_caps.iter())
+        .map(|(pkg, caps)| parsed_view(pkg, caps, None))
+        .collect();
+    let target: Vec<Parsed<'_>> = index.parsed_views();
 
     // Replacement: same name on any arch (an arch switch
     // replaces, it does not co-install with itself), or
@@ -1122,14 +1787,26 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     // uses. Replaced target binaries leave the merged set.
     let replaced = |t: &Parsed<'_>| {
         candidate.iter().any(|c| {
-            c.pkg.name == t.pkg.name || c.obsoletes.iter().any(|o| cap_names(o, t) == Some(true))
+            c.pkg.name == t.pkg.name
+                || c.obsoletes
+                    .iter()
+                    .any(|o| cap_names(o, t, &index) == Some(true))
         })
     };
-    let survivors: Vec<&Parsed<'_>> = target.iter().filter(|t| !replaced(t)).collect();
-    let replaced_pkgs: Vec<&Parsed<'_>> = target.iter().filter(|t| replaced(t)).collect();
-    let merged: Vec<&Parsed<'_>> = candidate.iter().chain(survivors.iter().copied()).collect();
-    let merged_index = provide_index(&merged);
-    let target_index = provide_index(&target.iter().collect::<Vec<_>>());
+    let survivor: Vec<bool> = target.iter().map(|t| !replaced(t)).collect();
+    let survivors: Vec<&Parsed<'_>> = target
+        .iter()
+        .zip(survivor.iter())
+        .filter(|(_, kept)| **kept)
+        .map(|(t, _)| t)
+        .collect();
+    let replaced_pkgs: Vec<&Parsed<'_>> = target
+        .iter()
+        .zip(survivor.iter())
+        .filter(|(_, kept)| !**kept)
+        .map(|(t, _)| t)
+        .collect();
+    let lookup = ProviderLookup::new(&index, &candidate, &target, &survivor);
     // Capability names the replacement removes: only
     // survivor requirements on these can have been broken
     // by the candidate, so only those are rechecked. A
@@ -1147,7 +1824,11 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                 .iter()
                 .map(|cap| cap.name.clone())
                 .chain(std::iter::once(pkg.pkg.name.clone()))
-                .chain(pkg.pkg.files.iter().map(|file| file.path.clone()))
+                .chain(
+                    pkg.target_idx
+                        .map(|idx| index.pkg_file_paths(idx))
+                        .unwrap_or_default(),
+                )
                 .chain(
                     // First-token anchors of unparsable caps:
                     // touch anchors for whole-text matching,
@@ -1392,9 +2073,9 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     let dropped_unknown: Option<String> = if plausible_dropped_providers.is_empty() {
         None
     } else {
-        let provided_names: BTreeSet<&str> = plausible_dropped_providers
+        let provided_names: BTreeSet<String> = plausible_dropped_providers
             .iter()
-            .flat_map(|pkg| identity_names(pkg))
+            .flat_map(|pkg| identity_names(pkg, &index))
             .collect();
         let mut reason = None;
         'requirers: for (requirer, req) in candidate
@@ -1413,19 +2094,17 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                     .flat_map(|surv| surv.requires.iter().map(move |req| (surv, req))),
             )
         {
-            if !provided_names.contains(req.name.as_str()) {
+            if !provided_names.contains(&req.name) {
                 continue;
             }
-            let Some(entries) = merged_index.get(&req.name) else {
-                continue;
-            };
+            let entries = lookup.providers(&req.name, true);
             let satisfying: Vec<&Parsed<'_>> = entries
                 .iter()
                 .filter(|(provider, cap)| {
                     arch_in_cell(&cell.arch, &provider.pkg.arch)
                         && req.satisfied_by(cap) == Some(true)
                         && (std::ptr::eq(*provider, requirer)
-                            || co_installable(requirer, provider) == Some(true))
+                            || co_installable(requirer, provider, &index) == Some(true))
                 })
                 .map(|(provider, _)| *provider)
                 .collect();
@@ -1477,8 +2156,10 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         .iter()
         .flat_map(|cand| cand.conflicts.iter().map(|cap| cap.name.as_str()))
         .collect();
-    let candidate_identity_names: BTreeSet<&str> =
-        candidate.iter().flat_map(identity_names).collect();
+    let candidate_identity_names: BTreeSet<String> = candidate
+        .iter()
+        .flat_map(|cand| identity_names(cand, &index))
+        .collect();
     // Requirers of a replaced capability: the survivors
     // whose broken-requirement verdict co-installability
     // evidence can hide, in either direction.
@@ -1497,7 +2178,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         if foreign_arch(&cell.arch, surv.pkg) {
             continue;
         }
-        for raw in &surv.unparsable {
+        for raw in surv.unparsable {
             let base = replaced_names
                 .iter()
                 .map(|name| name.as_str())
@@ -1508,9 +2189,10 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                     "provides" => {
                         cap_text_touches(&raw.text, candidate_conflicts_names.iter().copied())
                     }
-                    "conflicts" | "obsoletes" => {
-                        cap_text_touches(&raw.text, candidate_identity_names.iter().copied())
-                    }
+                    "conflicts" | "obsoletes" => cap_text_touches(
+                        &raw.text,
+                        candidate_identity_names.iter().map(|name| name.as_str()),
+                    ),
                     _ => false,
                 };
             if touched {
@@ -1520,25 +2202,38 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                 ));
             }
         }
-        // A survivor file path spelled so it only lexically
-        // names a candidate-required or replaced path hides
-        // whether that requirement resolves: Unknown, never
-        // a proven unresolved or dropped Fail. Malformed
-        // identity evidence satisfies nothing, so its path
-        // spelling hides no satisfaction and the Fail stands.
-        if !malformed_identity(surv.pkg) {
-            for file in &surv.pkg.files {
-                let normalized = normalized_path(&file.path);
-                if normalized != file.path
-                    && (candidate_req_names.contains(normalized.as_str())
-                        || replaced_names.contains(&normalized))
+    }
+    // A survivor file path spelled so it only lexically
+    // names a candidate-required or replaced path hides
+    // whether that requirement resolves: Unknown, never
+    // a proven unresolved or dropped Fail. Malformed
+    // identity evidence satisfies nothing, so its path
+    // spelling hides no satisfaction and the Fail stands.
+    // The index keys such spellings by the path they name,
+    // so this is a lookup per required or replaced name,
+    // never a scan of survivor files.
+    {
+        let mut first: Option<usize> = None;
+        for name in candidate_req_names
+            .iter()
+            .copied()
+            .chain(replaced_names.iter().map(|name| name.as_str()))
+        {
+            for at in index.normalized_entries(name) {
+                let idx = index.files[*at as usize].pkg as usize;
+                if survivor[idx]
+                    && !foreign_arch(&cell.arch, &index.binaries[idx])
+                    && !malformed_identity(&index.binaries[idx])
                 {
-                    return CellVerdict::Unknown(format!(
-                        "{:?}: a survivor file path is spelled so it only lexically names a required path",
-                        surv.pkg.name
-                    ));
+                    first = Some(first.map_or(idx, |seen| seen.min(idx)));
                 }
             }
+        }
+        if let Some(idx) = first {
+            return CellVerdict::Unknown(format!(
+                "{:?}: a survivor file path is spelled so it only lexically names a required path",
+                index.binaries[idx].name
+            ));
         }
     }
     // Pair-scoped co-installability text touches. A
@@ -1559,21 +2254,19 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             .iter()
             .filter(|req| replaced_names.contains(&req.name))
         {
-            if let Some(entries) = merged_index.get(&req.name) {
-                for (provider, cap) in entries {
-                    if req.satisfied_by(cap) == Some(true)
-                        && !std::ptr::eq(*provider, *requirer)
-                        && arch_in_cell(&cell.arch, &provider.pkg.arch)
-                        && survivors.iter().any(|surv| std::ptr::eq(*surv, *provider))
-                        && !providers.iter().any(|seen| std::ptr::eq(*seen, *provider))
-                    {
-                        providers.push(provider);
-                    }
+            for (provider, cap) in lookup.providers(&req.name, true) {
+                if req.satisfied_by(&cap) == Some(true)
+                    && !std::ptr::eq(provider, *requirer)
+                    && arch_in_cell(&cell.arch, &provider.pkg.arch)
+                    && provider.target_idx.is_some_and(|idx| survivor[idx])
+                    && !providers.iter().any(|seen| std::ptr::eq(*seen, provider))
+                {
+                    providers.push(provider);
                 }
             }
         }
         for provider in providers {
-            if co_installability_text_touch(requirer, provider) {
+            if co_installability_text_touch(requirer, provider, &index) {
                 return CellVerdict::Unknown(format!(
                     "{}: unparsable capability text hides co-installability with {}, the surviving provider of a replaced capability",
                     requirer.pkg.name, provider.pkg.name
@@ -1581,7 +2274,9 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
             }
         }
         for pkg in &replaced_pkgs {
-            if !foreign_arch(&cell.arch, pkg.pkg) && co_installability_text_touch(requirer, pkg) {
+            if !foreign_arch(&cell.arch, pkg.pkg)
+                && co_installability_text_touch(requirer, pkg, &index)
+            {
                 return CellVerdict::Unknown(format!(
                     "{}: unparsable capability text hides co-installability with {}, the replaced binary",
                     requirer.pkg.name, pkg.pkg.name
@@ -1597,8 +2292,14 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     // unparsable comparison reads Unknown, never a
     // proven unresolved Fail or a guessed Pass.
     for cand in &candidate {
-        for req in &cand.requires {
-            match requirement_satisfied(&cell.arch, cand, req, &merged_index) {
+        for req in cand.requires {
+            match requirement_satisfied(
+                &cell.arch,
+                cand,
+                req,
+                &lookup.providers(&req.name, true),
+                &index,
+            ) {
                 Some(true) => {}
                 Some(false) => problems.push(format!(
                     "{} requires {}, which nothing co-installable in the merged repo provides",
@@ -1617,13 +2318,25 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     // on a replaced capability name, satisfied before,
     // unresolved after.
     for surv in &survivors {
-        for req in &surv.requires {
+        for req in surv.requires {
             if !arch_in_cell(&cell.arch, &surv.pkg.arch) || !replaced_names.contains(&req.name) {
                 continue;
             }
             match (
-                requirement_satisfied(&cell.arch, surv, req, &target_index),
-                requirement_satisfied(&cell.arch, surv, req, &merged_index),
+                requirement_satisfied(
+                    &cell.arch,
+                    surv,
+                    req,
+                    &lookup.providers(&req.name, false),
+                    &index,
+                ),
+                requirement_satisfied(
+                    &cell.arch,
+                    surv,
+                    req,
+                    &lookup.providers(&req.name, true),
+                    &index,
+                ),
             ) {
                 (Some(true), Some(false))
                     if plausible_dropped
@@ -1657,35 +2370,38 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         }
     }
     // File conflicts: candidate files against co-installable
-    // survivors and against each other. Only paths the
-    // candidate owns are indexed on the survivor side, and
-    // only candidate entries are paired - survivor-survivor
-    // pairs (shared directories with tens of thousands of
-    // owners) are never enumerated.
+    // survivors and against each other. Survivor owners
+    // come from the snapshot file index, one lookup per
+    // candidate path, and only candidate entries are
+    // paired - survivor-survivor pairs (shared directories
+    // with tens of thousands of owners) are never
+    // enumerated, and no survivor file list is scanned.
     let candidate_paths: BTreeSet<&str> = candidate
         .iter()
         .flat_map(|cand| cand.pkg.files.iter().map(|file| file.path.as_str()))
         .collect();
-    let mut survivor_owners: BTreeMap<&str, Vec<(&Parsed<'_>, &PackageFile)>> = BTreeMap::new();
-    for surv in &survivors {
-        // A foreign-arch survivor cannot co-install in
-        // this cell, so its files clash with nothing here.
-        // A malformed-identity survivor stays out of the
-        // proven index too: its conflicts and obsoletes
-        // were stripped with its parsed capabilities, so
-        // an overlapping candidate path cannot prove a
-        // co-installable clash; the deferred arm below
-        // reads the overlap Unknown.
-        if !arch_in_cell(&cell.arch, &surv.pkg.arch) || malformed_identity(surv.pkg) {
-            continue;
-        }
-        for file in &surv.pkg.files {
-            if candidate_paths.contains(file.path.as_str()) {
-                survivor_owners
-                    .entry(file.path.as_str())
-                    .or_default()
-                    .push((surv, file));
+    let mut survivor_owners: BTreeMap<&str, Vec<(&Parsed<'_>, PackageFile)>> = BTreeMap::new();
+    for path in &candidate_paths {
+        for entry in index.files_for_path(path) {
+            let idx = entry.pkg as usize;
+            // A foreign-arch survivor cannot co-install in
+            // this cell, so its files clash with nothing
+            // here. A malformed-identity survivor stays out
+            // of the proven index too: its conflicts and
+            // obsoletes were stripped with its parsed
+            // capabilities, so an overlapping candidate
+            // path cannot prove a co-installable clash; the
+            // deferred arm below reads the overlap Unknown.
+            if !survivor[idx]
+                || !arch_in_cell(&cell.arch, &index.binaries[idx].arch)
+                || malformed_identity(&index.binaries[idx])
+            {
+                continue;
             }
+            survivor_owners
+                .entry(path)
+                .or_default()
+                .push((&target[idx], index.entry_file(entry)));
         }
     }
     let mut candidate_owners: BTreeMap<&str, Vec<(&Parsed<'_>, &PackageFile)>> = BTreeMap::new();
@@ -1706,7 +2422,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         if a_pkg.pkg.name == b_pkg.pkg.name && a_pkg.pkg.arch == b_pkg.pkg.arch {
             return;
         }
-        match co_installable(a_pkg, b_pkg) {
+        match co_installable(a_pkg, b_pkg, &index) {
             Some(true) => {}
             Some(false) => return,
             None => {
@@ -1802,11 +2518,12 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
     let needs_survivor_cap_names = replaced_pkgs.iter().any(|pkg| {
         !foreign_arch(&cell.arch, pkg.pkg)
             && (pkg.unparsable.iter().any(|raw| raw.kind == "provides")
-                || pkg
-                    .pkg
-                    .files
-                    .iter()
-                    .any(|file| normalized_path(&file.path) != file.path))
+                || pkg.target_idx.is_some_and(|idx| {
+                    index
+                        .pkg_file_paths(idx)
+                        .iter()
+                        .any(|path| normalized_path(path) != *path)
+                }))
     });
     let survivor_cap_names: BTreeSet<&str> = if needs_survivor_cap_names {
         survivors
@@ -1827,7 +2544,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         if foreign_arch(&cell.arch, pkg.pkg) {
             continue;
         }
-        for raw in &pkg.unparsable {
+        for raw in pkg.unparsable {
             if raw.kind != "provides" {
                 continue;
             }
@@ -1851,14 +2568,18 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                 ));
             }
         }
-        for file in &pkg.pkg.files {
-            let normalized = normalized_path(&file.path);
+        for path in pkg
+            .target_idx
+            .map(|idx| index.pkg_file_paths(idx))
+            .unwrap_or_default()
+        {
+            let normalized = normalized_path(&path);
             // Both raw-text collections: a valid survivor
             // naming the path inside a rich requirement
             // carries it in `unparsable`, a malformed-
             // identity survivor in `malformed_caps`; either
             // spelling touches the dropped path.
-            let text_touch = normalized != file.path
+            let text_touch = normalized != path
                 && survivors.iter().any(|surv| {
                     !foreign_arch(&cell.arch, surv.pkg)
                         && surv
@@ -1873,7 +2594,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                                     )
                             })
                 });
-            if normalized != file.path
+            if normalized != path
                 && (survivor_cap_names.contains(normalized.as_str()) || text_touch)
             {
                 return CellVerdict::Unknown(format!(
@@ -1887,7 +2608,7 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         if foreign_arch(&cell.arch, surv.pkg) {
             continue;
         }
-        for raw in &surv.malformed_caps {
+        for raw in surv.malformed_caps {
             let touched = match raw.kind {
                 "name" => cap_text_touches(
                     &raw.text,
@@ -1952,14 +2673,26 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
                 .flat_map(|cand| cand.obsoletes.iter().map(|cap| cap.name.as_str())),
         )
         .collect();
+    // Owner rows touching a candidate path, exact or by
+    // malformed spelling, from the file index: one lookup
+    // per candidate path, never a survivor file scan.
+    let mut normalized_candidate_owners: BTreeSet<usize> = BTreeSet::new();
+    let mut exact_candidate_owners: BTreeSet<usize> = BTreeSet::new();
+    for path in &candidate_paths {
+        for at in index.normalized_entries(path) {
+            normalized_candidate_owners.insert(index.files[*at as usize].pkg as usize);
+        }
+        for entry in index.files_for_path(path) {
+            exact_candidate_owners.insert(entry.pkg as usize);
+        }
+    }
     for surv in &survivors {
         if foreign_arch(&cell.arch, surv.pkg) {
             continue;
         }
-        let malformed_path_touch = surv.pkg.files.iter().any(|file| {
-            let normalized = normalized_path(&file.path);
-            normalized != file.path && candidate_paths.contains(normalized.as_str())
-        });
+        let malformed_path_touch = surv
+            .target_idx
+            .is_some_and(|idx| normalized_candidate_owners.contains(&idx));
         if malformed_path_touch {
             return CellVerdict::Unknown(format!(
                 "{:?}: a survivor file path is spelled so it only lexically names a candidate path",
@@ -1973,10 +2706,8 @@ fn judge_cell(cell: &RepoCell) -> CellVerdict {
         // the retained raw texts; name and file touch remain.
         let name_touch = touch_names.contains(normalized_name(&surv.pkg.name).as_str());
         let file_touch = surv
-            .pkg
-            .files
-            .iter()
-            .any(|file| candidate_paths.contains(file.path.as_str()));
+            .target_idx
+            .is_some_and(|idx| exact_candidate_owners.contains(&idx));
         if name_touch || file_touch {
             return CellVerdict::Unknown(format!(
                 "{:?}: malformed name, arch or EVR on a survivor touching the candidate replacement",
@@ -2060,8 +2791,31 @@ mod tests {
             arch: "x86_64".to_string(),
             complete: true,
             judged: true,
+            target_identity: None,
             candidate,
             target,
+        }
+    }
+
+    fn identity(tag: &str) -> SnapshotIdentity {
+        SnapshotIdentity {
+            project: "openSUSE:Factory".to_string(),
+            repository: "standard".to_string(),
+            arch: "x86_64".to_string(),
+            sources: vec![SnapshotSource {
+                url: format!("https://example.invalid/{tag}"),
+                arch: Some("x86_64".to_string()),
+                archfilter: None,
+                repomd_revision: Some(tag.to_string()),
+                primary_checksum: SnapshotChecksum {
+                    algorithm: "sha256".to_string(),
+                    value: format!("primary-{tag}"),
+                },
+                filelists_checksum: SnapshotChecksum {
+                    algorithm: "sha256".to_string(),
+                    value: format!("filelists-{tag}"),
+                },
+            }],
         }
     }
 
@@ -4259,5 +5013,177 @@ mod tests {
             installcheck_outcome(Some(&[judged, empty])),
             CheckOutcome::Unknown { .. }
         ));
+    }
+    #[test]
+    fn snapshot_index_cache_reuses_identity_and_never_passes_unread() {
+        // Build once per identity, lookup after: the second
+        // submission names the same identity with no target
+        // supplied and judges against the cached index,
+        // verdict identical to the supplied-target run. A
+        // new identity with no target, an identity for
+        // another cell, and an identity with no source
+        // checksum all read Unknown, never Pass.
+        let cache = SnapshotCache::new();
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["/usr/bin/bar".to_string()];
+        let mut first = cell(
+            vec![cand.clone()],
+            vec![pkg("foo", "1.0-1"), pkg("bar", "1.0-1")],
+        );
+        first.target_identity = Some(identity("snap-1"));
+        assert_eq!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&first)), &cache),
+            CheckOutcome::Pass
+        );
+        assert_eq!(cache.stats(), (1, 0, 1));
+        let mut second = cell(vec![cand.clone()], Vec::new());
+        second.target_identity = Some(identity("snap-1"));
+        assert_eq!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&second)), &cache),
+            CheckOutcome::Pass
+        );
+        assert_eq!(cache.stats(), (1, 1, 1));
+        // A changed identity is a changed snapshot: no
+        // cached index and no supplied target is unread.
+        let mut changed = cell(vec![cand.clone()], Vec::new());
+        changed.target_identity = Some(identity("snap-2"));
+        assert!(matches!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&changed)), &cache),
+            CheckOutcome::Unknown { .. }
+        ));
+        // An identity naming another project does not bind
+        // this cell, supplied target or not.
+        let mut foreign = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1")]);
+        let mut foreign_identity = identity("snap-1");
+        foreign_identity.project = "openSUSE:Leap".to_string();
+        foreign.target_identity = Some(foreign_identity);
+        assert!(matches!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&foreign)), &cache),
+            CheckOutcome::Unknown { .. }
+        ));
+        // No source checksum material binds nothing.
+        let mut empty = cell(vec![cand], vec![pkg("foo", "1.0-1")]);
+        let mut empty_identity = identity("snap-3");
+        empty_identity.sources.clear();
+        empty.target_identity = Some(empty_identity);
+        assert!(matches!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&empty)), &cache),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn snapshot_index_cache_evicts_beyond_judged_cells() {
+        // The cache is bounded: past the resident cap the
+        // least-recently-used index is evicted and its
+        // identity without a supplied target reads Unknown
+        // again, never a stale Pass.
+        let cache = SnapshotCache::new();
+        for at in 0..=MAX_CACHED_SNAPSHOTS {
+            let mut judged = cell(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1")]);
+            judged.target_identity = Some(identity(&format!("evict-{at}")));
+            assert_eq!(
+                installcheck_outcome_with_cache(Some(std::slice::from_ref(&judged)), &cache),
+                CheckOutcome::Pass
+            );
+        }
+        assert_eq!(cache.stats().2, MAX_CACHED_SNAPSHOTS);
+        let mut evicted = cell(vec![pkg("foo", "2.0-1")], Vec::new());
+        evicted.target_identity = Some(identity("evict-0"));
+        assert!(matches!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&evicted)), &cache),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut resident = cell(vec![pkg("foo", "2.0-1")], Vec::new());
+        resident.target_identity = Some(identity(&format!("evict-{MAX_CACHED_SNAPSHOTS}")));
+        assert_eq!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&resident)), &cache),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn snapshot_index_lookup_judges_file_conflicts_and_exemptions() {
+        // Candidate-path lookup over the cached index: a
+        // clashing survivor file fails, a survivor the
+        // candidate conflicts with is exempt, and a shared
+        // directory is not a conflict - the same verdicts
+        // the supplied-target judge gives, from the index.
+        let cache = SnapshotCache::new();
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![file("/usr/bin/foo"), file("/usr/share/doc")];
+        other.files[0].digest = Some("other-digest".to_string());
+        other.files[1].is_dir = true;
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files.push({
+            let mut dir = file("/usr/share/doc");
+            dir.is_dir = true;
+            dir
+        });
+        let mut judged = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1"), other.clone()]);
+        judged.target_identity = Some(identity("clash-1"));
+        assert!(matches!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&judged)), &cache),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut exempt = cand;
+        exempt.conflicts = vec!["other".to_string()];
+        let mut judged = cell(vec![exempt], Vec::new());
+        judged.target_identity = Some(identity("clash-1"));
+        assert_eq!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&judged)), &cache),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    #[ignore = "whole-distro scale measurement, run on demand"]
+    fn snapshot_index_scale_measurement() {
+        // Synthetic whole-distro shape: 30k binaries,
+        // 150 files each under shared directories. Build
+        // once, then judge candidate lookups against the
+        // cached index; timings and index bytes print for
+        // gate evidence.
+        let target: Vec<BinaryPackage> = (0..30_000)
+            .map(|at| {
+                let mut binary = pkg(&format!("pkg{at}"), "1.0-1");
+                binary.provides = vec![format!("libpkg{at}.so.1()(64bit)")];
+                binary.files = (0..150)
+                    .map(|file_at| file(&format!("/usr/lib64/pkg{}/file{file_at}", at % 500)))
+                    .collect();
+                binary
+            })
+            .collect();
+        let cache = SnapshotCache::new();
+        let mut cand = pkg("pkg0", "2.0-1");
+        cand.requires = vec!["libpkg29999.so.1()(64bit)".to_string()];
+        cand.files = vec![file("/usr/lib64/pkg0/file0")];
+        let mut judged = cell(vec![cand.clone()], target);
+        judged.target_identity = Some(identity("scale-1"));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&judged)), &cache),
+            CheckOutcome::Pass
+        );
+        let build = started.elapsed();
+        let mut lookup_cell = cell(vec![cand], Vec::new());
+        lookup_cell.target_identity = Some(identity("scale-1"));
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(
+                installcheck_outcome_with_cache(Some(std::slice::from_ref(&lookup_cell)), &cache),
+                CheckOutcome::Pass
+            );
+        }
+        let lookup = started.elapsed() / 100;
+        let inner = cache.lock();
+        let index = &inner.entries[0];
+        println!(
+            "scale: {} binaries, {} files, build+first judge {build:?}, cached judge {lookup:?}, index {} bytes ({:.1} B/file)",
+            index.binaries.len(),
+            index.files.len(),
+            index.index_bytes(),
+            index.index_bytes() as f64 / index.files.len() as f64
+        );
     }
 }
