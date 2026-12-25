@@ -7,7 +7,11 @@ digests (quadlet bookworm) must match registry/upstream latest;
 the rolling Tumbleweed base must carry no digest. Dependabot
 cannot see the ARGs or the env-example pins, so this is their
 freshness signal. A pin ahead of its registry also fails check
-mode.
+mode. Pin names and value spellings are validated fail-closed:
+a near-miss name or a non-canonical value spelling (missing or
+extra prefix/suffix, leading zeros) names a different tag than
+the version it compares against, so it fails instead of passing
+as checked.
 
 `--fix` rewrites pins behind their registry to latest, printing
 one `bumped:` line per change; ahead pins are skipped, never
@@ -140,6 +144,47 @@ def pin_action(pinned, current):
     return "bump" if pinned_key < current_key else "ahead"
 
 
+def canonical_version(version):
+    """True for a plain dotted-numeric version spelled canonically.
+
+    Leading zeros (``0.09.0``) order equal to the registry
+    version but name a different image tag, so they are not a
+    canonical spelling.
+    """
+    return bool(
+        re.fullmatch(r"(0|[1-9]\d{0,17})(?:\.(0|[1-9]\d{0,17}))*", version)
+    )
+
+
+def edit_distance(a, b):
+    """Levenshtein distance between two short pin names."""
+    row = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        prev, row[0] = row[0], i
+        for j, cb in enumerate(b, 1):
+            prev, row[j] = row[j], min(
+                row[j] + 1, row[j - 1] + 1, prev + (ca != cb)
+            )
+    return row[-1]
+
+
+def near_miss_pin(name, checked):
+    """True when `name` looks like a misspelling of a checked pin.
+
+    Any unchecked name carrying VERSION (plural, lowercase,
+    hyphenated) or within edit distance two of a checked pin
+    (transposed/typo'd suffix) is a dead line an operator can
+    edit believing it bumped the pin; it must fail closed
+    rather than escape the check.
+    """
+    if name in checked:
+        return False
+    upper = name.upper()
+    return "VERSION" in upper or any(
+        edit_distance(upper, pin) <= 2 for pin in checked
+    )
+
+
 def rewrite_env(text, var, new_value):
     """Rewrite the anchored `<var>=...` line in the env example."""
     pattern = re.compile(rf"(?m)^({re.escape(var)}=)\S+(\s*(?:#.*)?)$")
@@ -182,7 +227,7 @@ def main(argv=None):
     # hide behind the last duplicate) while compose still reads
     # it. Counted per variable, judged where failures collect.
     compose_assignments = re.findall(
-        r"(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*_VERSION)"
+        r"(?mi)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)"
         r"[ \t]*=.*$",
         compose_text,
     )
@@ -234,6 +279,7 @@ def main(argv=None):
     ]
     failures = []
     bumps = []  # (label, old, new) for the bump PR body
+    checked = {arg for arg, _, _ in checks}
     for path, text_ in ((DOCKERFILE, text), (quadlet, quadlet_text)):
         for line in text_.splitlines():
             if re.match(r"(?i)\s*ARG\s+[A-Za-z0-9_]+_VERSION\b", line) and not re.fullmatch(
@@ -242,7 +288,19 @@ def main(argv=None):
                 failures.append(
                     f"{path.name}: unparsable *_VERSION ARG (pin unchecked): {line.strip()}"
                 )
-    checked = {arg for arg, _, _ in checks}
+            arg_name = re.match(r"(?i)\s*ARG\s+([A-Za-z0-9_.-]+)", line)
+            if (
+                arg_name
+                and near_miss_pin(arg_name.group(1), checked)
+                and not re.fullmatch(
+                    r"[A-Z][A-Z0-9_]*_VERSION", arg_name.group(1)
+                )
+            ):
+                failures.append(
+                    f"{path.name}: ARG {arg_name.group(1)} looks like a"
+                    " misspelled tool pin; rename it to the checked pin"
+                    " or remove it"
+                )
     for arg in sorted(set(pins) - checked):
         failures.append(f"ARG {arg} has no registry check in this script; add one")
     for arg, value in sorted(quadlet_pins.items()):
@@ -260,6 +318,12 @@ def main(argv=None):
         if pinned is None:
             failures.append(f"{label}: ARG {arg} missing from Dockerfile")
             continue
+        if not canonical_version(pinned):
+            failures.append(
+                f"{label}: ARG {arg}={pinned} is not a canonical"
+                " version spelling; spell it as the registry does"
+            )
+            continue
         try:
             current = latest()
         except Exception as error:  # network/registry failure: report, keep checking
@@ -268,6 +332,12 @@ def main(argv=None):
         if not isinstance(current, str) or not current:
             failures.append(
                 f"{label}: registry returned no latest version ({current!r})"
+            )
+            continue
+        if not canonical_version(current):
+            failures.append(
+                f"{label}: registry latest {current!r} is not a"
+                " canonical version spelling; refusing to pin it"
             )
             continue
         action = pin_action(pinned, current)
@@ -316,6 +386,10 @@ def main(argv=None):
 
     compose_checked = {var for var, _, _, _, _ in compose_checks}
     for var in sorted(set(compose_assignments)):
+        if var not in compose_checked and not re.fullmatch(
+            r"[A-Z][A-Z0-9_]*_VERSION", var
+        ):
+            continue  # non-pin assignment; near-miss judged below
         assigned = compose_assignments.count(var)
         canonical = sum(1 for name, _ in compose_pin_list if name == var)
         if assigned != 1 or canonical != 1:
@@ -328,10 +402,28 @@ def main(argv=None):
         failures.append(
             f"compose {var} has no registry check in this script; add one"
         )
+    for var in sorted(set(compose_assignments)):
+        if near_miss_pin(var, compose_checked) and not re.fullmatch(
+            r"[A-Z][A-Z0-9_]*_VERSION", var
+        ):
+            failures.append(
+                f"compose {var} looks like a misspelled tool pin;"
+                " rename it to the checked pin or remove it"
+            )
     for var, label, latest, bare, spelled in compose_checks:
         pinned = compose_pins.get(var)
         if pinned is None:
             failures.append(f"{label}: {var} missing from compose .env.example")
+            continue
+        if pinned != spelled(bare(pinned)) or not canonical_version(
+            bare(pinned)
+        ):
+            failures.append(
+                f"{label}: {var}={pinned} is not the canonical"
+                f" spelling ({spelled('<version>')}); it names a"
+                " different image tag than the version it"
+                " compares against"
+            )
             continue
         try:
             current = latest()
@@ -341,6 +433,12 @@ def main(argv=None):
         if not isinstance(current, str) or not current:
             failures.append(
                 f"{label}: registry returned no latest version ({current!r})"
+            )
+            continue
+        if not canonical_version(current):
+            failures.append(
+                f"{label}: registry latest {current!r} is not a"
+                " canonical version spelling; refusing to pin it"
             )
             continue
         action = pin_action(bare(pinned), current)

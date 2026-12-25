@@ -83,11 +83,19 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           branch="tool-pin-bump"
+          # The pin files --fix may rewrite, defined once: both
+          # scope guards, the diff check and staging derive from
+          # this list, so a future pin file cannot be added to
+          # only some of them and be rejected or silently skipped.
+          pin_paths=(Dockerfile contrib/quadlet/Containerfile contrib/compose/.env.example)
+          pin_grep_args=()
+          for pin_path in "${pin_paths[@]}"; do
+            pin_grep_args+=(-e "${pin_path}")
+          done
           # Idempotency: a previous run may have pushed this branch
           # and opened the PR. The branch is automation-owned: its
           # diff vs the default branch must be pin files only
-          # (Dockerfile, quadlet Containerfile, compose
-          # .env.example). Anything else is a
+          # (pin_paths above). Anything else is a
           # maintainer commit; refuse rather than overwrite or
           # carry it. Reset to the current default branch first so
           # the bump is always computed from the live pins, never
@@ -107,7 +115,7 @@ jobs:
               if ! git diff --name-only "origin/${DEFAULT_BRANCH}...HEAD" -- . > /tmp/changed.txt; then
                 echo "::error::git diff against origin/${DEFAULT_BRANCH} failed" >&2; exit 1
               fi
-              others=$(grep -Fvx -e Dockerfile -e contrib/quadlet/Containerfile -e contrib/compose/.env.example /tmp/changed.txt || true)
+              others=$(grep -Fvx "${pin_grep_args[@]}" /tmp/changed.txt || true)
               if [ -n "${others}" ]; then echo "branch ${branch} carries non-pin changes; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; fi
               # Remember the exact SHA whose diff was just
               # verified: the registry lookups below take time,
@@ -133,13 +141,13 @@ jobs:
           if ! git status --porcelain=v1 --untracked-files=all > /tmp/status.txt; then
             echo "::error::git status failed after pin bump" >&2; exit 1
           fi
-          others=$(cut -c4- /tmp/status.txt | grep -Fvx -e Dockerfile -e contrib/quadlet/Containerfile -e contrib/compose/.env.example || true)
+          others=$(cut -c4- /tmp/status.txt | grep -Fvx "${pin_grep_args[@]}" || true)
           if [ -n "${others}" ]; then
             echo "::error::unexpected changed files after pin bump:" >&2
             printf '%s\n' "${others}" >&2
             exit 1
           fi
-          if git diff --quiet -- Dockerfile contrib/quadlet/Containerfile contrib/compose/.env.example; then
+          if git diff --quiet -- "${pin_paths[@]}"; then
             echo "tool pins already current (ahead declared pins skipped); no PR."
             if [ "${reused}" = "1" ]; then
               # The reused branch holds a stale bump and its PR is
@@ -149,7 +157,7 @@ jobs:
             fi
             exit 0
           fi
-          git add Dockerfile contrib/quadlet/Containerfile contrib/compose/.env.example
+          git add "${pin_paths[@]}"
           git commit -m "chore(deps): bump tool pins"
           if [ "${reused}" = "1" ]; then
             git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin "${branch}"
