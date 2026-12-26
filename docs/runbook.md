@@ -506,11 +506,16 @@ instead, and an unproven check reads UNKNOWN, never green.
 Copy `config.yaml` and edit it:
 
 ```yaml
-# Distributions to watch. Only `factory` runs; a Leap target
-# (e.g. `leap-16.0`) parses but the pipeline refuses to run it
-# (see docs/leap-and-cve.md).
+# Distributions to watch. Exactly one target runs. A maintained
+# Leap target (e.g. `leap-16.0`) runs in testing mode only, with
+# an explicit `packages` list and `leap_cves` entries naming the
+# CVEs to check (see docs/leap-and-cve.md).
 targets:
   - factory
+
+# Leap only: `package:CVE-YYYY-NNNN` per entry.
+#leap_cves:
+#  - curl:CVE-2026-12345
 
 # Watch only these packages (empty = only the packages the acting user
 # maintains, unless watch_all_packages is true).
