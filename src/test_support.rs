@@ -2436,6 +2436,16 @@ pub type CandidateBinariesCall = (
 pub type BinaryAbiByKey =
     BTreeMap<(String, String, String), Result<Option<Vec<crate::gates::BinaryAbi>>, GeectlError>>;
 
+/// Canned exported-symbol surfaces by (project, package,
+/// repository) for the abi-symbols warning leg, keyed like
+/// [`BinaryAbiByKey`].
+pub type BinarySymbolsByKey =
+    BTreeMap<(String, String, String), Result<crate::abi_symbols::SymbolSurface, GeectlError>>;
+
+/// One recorded `binary_symbols` call: (project, package,
+/// repository, (arch, filename) binaries named).
+pub type BinarySymbolsCall = (String, String, String, Vec<(String, String)>);
+
 pub struct FakeObsGateway {
     pub devel_project: Result<Option<(String, String)>, GeectlError>,
     /// Devel project by Factory package, checked before
@@ -2502,6 +2512,19 @@ pub struct FakeObsGateway {
     /// side, `None` every repository arch on the previous
     /// side.
     pub binary_abi_arch_calls: std::cell::RefCell<Vec<Option<Vec<String>>>>,
+    /// Exported-symbol surfaces by (project, package,
+    /// repository) for the abi-symbols warning leg.
+    /// Default: derived from the binaries the read names —
+    /// one empty symbol set per canonical judged soname —
+    /// so an unpinned filing passes the leg (both sides
+    /// retain the same empty sets) and only a test judging
+    /// a symbol removal or unjudgeable evidence pins the
+    /// candidate and previous surfaces here.
+    pub binary_symbols_by_key: BinarySymbolsByKey,
+    /// `binary_symbols` calls in call order, with the
+    /// binaries each named: pins that downloads happen only
+    /// for retained sonames on common arches, deduped.
+    pub binary_symbols_calls: std::cell::RefCell<Vec<BinarySymbolsCall>>,
     /// The canned candidate-binaries answer for the
     /// duplicated-binaries leg. Default: one complete binary;
     /// a test that judges a duplicate or an incomplete set pins
@@ -2857,6 +2880,8 @@ impl FakeObsGateway {
             binary_abi_by_key: BTreeMap::new(),
             binary_abi_calls: Default::default(),
             binary_abi_arch_calls: Default::default(),
+            binary_symbols_by_key: BTreeMap::new(),
+            binary_symbols_calls: Default::default(),
             candidate_binaries: Ok(crate::duplicated_binaries::CandidateBinaries {
                 binaries: vec![crate::duplicated_binaries::CandidateBinary {
                     name: "candidate".to_string(),
@@ -3326,6 +3351,7 @@ impl ObsGateway for FakeObsGateway {
                     .into_iter()
                     .map(|arch| crate::gates::BinaryAbi {
                         name: package.to_string(),
+                        filename: format!("{package}-1.0-1.{arch}.rpm"),
                         sonames: Vec::new(),
                         obsoletes: Vec::new(),
                         evr: Some("1.0-1".to_string()),
@@ -3333,6 +3359,56 @@ impl ObsGateway for FakeObsGateway {
                     })
                     .collect(),
             )),
+        }
+    }
+    fn binary_symbols(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        binaries: &[crate::gates::BinaryAbi],
+        _download_budget_bytes: usize,
+        _extracted_budget_bytes: u64,
+    ) -> Result<crate::abi_symbols::SymbolSurface, GeectlError> {
+        self.binary_symbols_calls.borrow_mut().push((
+            project.to_string(),
+            package.to_string(),
+            repository.to_string(),
+            binaries
+                .iter()
+                .map(|binary| (binary.arch.clone(), binary.filename.clone()))
+                .collect(),
+        ));
+        match self.binary_symbols_by_key.get(&(
+            project.to_string(),
+            package.to_string(),
+            repository.to_string(),
+        )) {
+            Some(canned) => canned.clone(),
+            None => {
+                let mut surface = crate::abi_symbols::SymbolSurface {
+                    binaries: binaries.len(),
+                    arches: binaries.iter().map(|binary| binary.arch.clone()).collect(),
+                    ..crate::abi_symbols::SymbolSurface::default()
+                };
+                for binary in binaries {
+                    for soname in &binary.sonames {
+                        let canonical = crate::abi_symbols::canonical_soname(soname);
+                        if !surface
+                            .entries
+                            .iter()
+                            .any(|entry| entry.soname == canonical && entry.arch == binary.arch)
+                        {
+                            surface.entries.push(crate::abi_symbols::SonameSymbols {
+                                soname: canonical,
+                                arch: binary.arch.clone(),
+                                symbols: std::collections::BTreeSet::new(),
+                            });
+                        }
+                    }
+                }
+                Ok(surface)
+            }
         }
     }
     fn dropped_name_rdeps(
