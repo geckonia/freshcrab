@@ -74,12 +74,12 @@ use crate::queue::{
 };
 use crate::review_queue::{
     ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewActionKind, ReviewQueue,
-    ReviewRecord, ReviewStage, act_accept_trivial, act_follow_up, acting_login, classify_records,
-    discover, dispatch_review_handovers, effective_obs_url_and_instances, enumerate_instances,
-    filing_obs_instance, format_cap, freshness_token, human_handoff_report, instance_clients,
-    is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
-    post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
-    review_stage_ready, route_hotfix_fix_work,
+    ReviewQueueError, ReviewRecord, ReviewStage, act_accept_trivial, act_follow_up, acting_login,
+    classify_records, discover, dispatch_review_handovers, effective_obs_url_and_instances,
+    enumerate_instances, filing_obs_instance, format_cap, freshness_token, human_handoff_report,
+    instance_clients, is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals,
+    own_filings, post_comments, reconcile_parked, record_pending_verdicts, refresh_signals,
+    request_changes, review_stage_ready, route_hotfix_fix_work,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -1145,6 +1145,7 @@ fn collect_runs(
         cap_stopped: 0,
         escalated: 0,
         save_failed: false,
+        review_classification: None,
         stuck: 0,
         parked: 0,
         held: 0,
@@ -4026,6 +4027,44 @@ fn poll_or_reconcile<T>(
     result
 }
 
+/// Record a review stage's ruleset load failure in the
+/// published classification health: classify sets the health
+/// first, and a later stage (verdict, handover dispatch,
+/// comment/request-changes/accept/follow-up) that then fails
+/// to load the same ruleset — the file changed mid-cycle, or
+/// classify never reached the load — must not leave the
+/// health reading healthy while the stage is dead. A stage
+/// error that is not a load failure leaves the health
+/// standing: it names the ruleset, not the stage.
+fn note_ruleset_stage_failure(
+    review_classification_out: &mut Option<crate::api_dto::ReviewClassificationHealthDto>,
+    review_ruleset_path: &str,
+    error: &ReviewQueueError,
+) {
+    if error.is_ruleset_load() {
+        *review_classification_out = Some(crate::api_dto::ReviewClassificationHealthDto::failed(
+            review_ruleset_path,
+            now_unix(),
+            error.to_string(),
+        ));
+    }
+}
+
+/// [`note_ruleset_stage_failure`] for a stage that reports
+/// its load failure as a string instead of returning it
+/// (handover dispatch defers and continues).
+fn note_ruleset_error(
+    review_classification_out: &mut Option<crate::api_dto::ReviewClassificationHealthDto>,
+    review_ruleset_path: &str,
+    error: String,
+) {
+    *review_classification_out = Some(crate::api_dto::ReviewClassificationHealthDto::failed(
+        review_ruleset_path,
+        now_unix(),
+        error,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
@@ -4386,7 +4425,8 @@ pub fn run_pipeline_once_with_state(
             filing_alias.as_deref(),
         );
         let feed = crate::feed::FeedReport::report_only(entries, &coverage, save_failed);
-        let mut report = finish_feed_observation(queue, &gateway, dry_run, feed, &mut save_failed)?;
+        let mut report =
+            finish_feed_observation(queue, &gateway, dry_run, feed, &mut save_failed, None)?;
         report.coverage = Some(coverage_health);
         return Ok(report);
     }
@@ -4711,6 +4751,7 @@ pub fn run_pipeline_once_with_state(
             }
         }
         Err(e) => {
+            note_ruleset_stage_failure(review_classification_out, review_ruleset_path, &e);
             auth_rejected =
                 auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue verdict recording failed: {e}");
@@ -4751,6 +4792,13 @@ pub fn run_pipeline_once_with_state(
                     review_ruleset_path,
                     queue.path(),
                 );
+                if let Some(error) = &report.ruleset_error {
+                    note_ruleset_error(
+                        review_classification_out,
+                        review_ruleset_path,
+                        error.clone(),
+                    );
+                }
                 if report.dispatched > 0 || report.deferred > 0 || report.retired > 0 {
                     eprintln!(
                         "review queue: {} review handover(s) written, {} already dispatched, {} deferred, {} skipped, {} retired",
@@ -4934,6 +4982,7 @@ pub fn run_pipeline_once_with_state(
                     cap_stopped: 0,
                     escalated: 0,
                     save_failed: true,
+                    review_classification: None,
                     stuck: 0,
                     parked: 0,
                     held: 0,
@@ -5110,6 +5159,7 @@ pub fn run_pipeline_once_with_state(
             }
         }
         Err(e) => {
+            note_ruleset_stage_failure(review_classification_out, review_ruleset_path, &e);
             auth_rejected =
                 auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue comment stage failed: {e}");
@@ -5192,6 +5242,7 @@ pub fn run_pipeline_once_with_state(
             }
         }
         Err(e) => {
+            note_ruleset_stage_failure(review_classification_out, review_ruleset_path, &e);
             auth_rejected =
                 auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue request-changes stage failed: {e}");
@@ -5305,6 +5356,7 @@ pub fn run_pipeline_once_with_state(
             }
         }
         Err(e) => {
+            note_ruleset_stage_failure(review_classification_out, review_ruleset_path, &e);
             auth_rejected =
                 auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue accept stage failed: {e}");
@@ -5408,6 +5460,7 @@ pub fn run_pipeline_once_with_state(
             }
         }
         Err(e) => {
+            note_ruleset_stage_failure(review_classification_out, review_ruleset_path, &e);
             auth_rejected =
                 auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue follow-up stage failed: {e}");
@@ -5494,10 +5547,15 @@ pub fn run_pipeline_once_with_state(
     let feed = config
         .report_only
         .then(|| crate::feed::FeedReport::report_only(entries, &coverage, save_failed));
-    if let Some(mut report) = finish_observation(queue, &gateway, dry_run, feed, &mut save_failed)?
-    {
+    if let Some(mut report) = finish_observation(
+        queue,
+        &gateway,
+        dry_run,
+        feed,
+        &mut save_failed,
+        review_classification_out.clone(),
+    )? {
         report.coverage = Some(coverage_health.clone());
-        report.review_classification = review_classification_out.clone();
         return Ok(report);
     }
 
@@ -5713,6 +5771,11 @@ pub fn run_pipeline_once_with_state(
     // in, so this ORs the discovery/delta flag without clobbering
     // it.
     report.save_failed |= save_failed;
+    // The classification health rides the stdout JSON the
+    // same way: a one-shot run whose ruleset failed to load
+    // at any review stage must not print a healthy-looking
+    // report with the failure only on stderr.
+    report.review_classification = review_classification_out.clone();
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("cannot serialize dispatch report: {e}"))?;
     Ok(PipelineReport {
@@ -5741,6 +5804,7 @@ fn finish_observation(
     dry_run: &DryRun,
     feed: Option<crate::feed::FeedReport>,
     save_failed: &mut bool,
+    review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
 ) -> Result<Option<PipelineReport>, String> {
     let Some(feed) = feed else {
         // Observation still reconciles and saves filing
@@ -5749,7 +5813,15 @@ fn finish_observation(
         reconcile_outcomes(queue, gateway, dry_run, save_failed)?;
         return Ok(None);
     };
-    finish_feed_observation(queue, gateway, dry_run, feed, save_failed).map(Some)
+    finish_feed_observation(
+        queue,
+        gateway,
+        dry_run,
+        feed,
+        save_failed,
+        review_classification,
+    )
+    .map(Some)
 }
 
 /// Reconcile filing outcomes and persist them, noting a save
@@ -5784,8 +5856,14 @@ fn finish_feed_observation(
     dry_run: &DryRun,
     mut feed: crate::feed::FeedReport,
     save_failed: &mut bool,
+    review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
 ) -> Result<PipelineReport, String> {
     reconcile_outcomes(queue, gateway, dry_run, save_failed)?;
+    // The classification health rides the feed envelope:
+    // a report-only one-shot whose ruleset failed to load
+    // must not print a healthy-looking feed with the
+    // failure only on stderr.
+    feed.review_classification = review_classification.clone();
     feed.save_failed |= *save_failed;
     let json = serde_json::to_string_pretty(&feed)
         .map_err(|e| format!("cannot serialize report-only feed: {e}"))?;
@@ -5818,7 +5896,7 @@ fn finish_feed_observation(
             }
             .bounded(),
         ),
-        review_classification: None,
+        review_classification,
         stdout_json: json,
     })
 }
@@ -19140,6 +19218,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 1,
             parked: 0,
             held: 0,
@@ -19296,6 +19375,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -19415,6 +19495,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -19527,6 +19608,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -19608,6 +19690,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -19744,6 +19827,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -19836,6 +19920,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -19916,6 +20001,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -19991,6 +20077,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -20066,6 +20153,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -20151,6 +20239,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -20228,6 +20317,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: true,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -20252,6 +20342,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -20330,6 +20421,7 @@ mod gate_tests {
             cap_stopped: 1,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -20440,6 +20532,7 @@ mod gate_tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -23617,6 +23710,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ruleset_stage_failure_degrades_the_classification_health() {
+        // A later review stage dying on the ruleset load
+        // degrades the published health even when classify
+        // already recorded it healthy; a stage error that is
+        // not a load failure leaves the health standing.
+        let mut health = Some(crate::api_dto::ReviewClassificationHealthDto::ok(
+            "review_ruleset.json",
+            42,
+        ));
+        note_ruleset_stage_failure(
+            &mut health,
+            "review_ruleset.json",
+            &ReviewQueueError("comment stage is not ready".to_string()),
+        );
+        assert!(!health.as_ref().unwrap().degraded());
+        note_ruleset_stage_failure(
+            &mut health,
+            "review_ruleset.json",
+            &ReviewQueueError("cannot read ruleset file review_ruleset.json: missing".to_string()),
+        );
+        let health = health.unwrap();
+        assert!(health.degraded());
+        assert!(
+            health
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("cannot read ruleset file"),
+            "{health:?}"
+        );
+    }
+
+    #[test]
     fn scoped_report_only_returns_feed_without_review_stages() {
         use crate::http::FakeHttpClient;
         let dir = test_dir("scoped-report-only");
@@ -23652,6 +23778,16 @@ pub(crate) mod tests {
         .unwrap();
         assert!(
             report.stdout_json.contains("\"entries\""),
+            "{}",
+            report.stdout_json
+        );
+        // The classification health rides the feed envelope
+        // additively; a scoped pass classifies nothing, so
+        // it reads null rather than absent.
+        assert!(
+            report
+                .stdout_json
+                .contains("\"review_classification\": null"),
             "{}",
             report.stdout_json
         );
@@ -23932,6 +24068,7 @@ pub(crate) mod tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -24073,21 +24210,44 @@ pub(crate) mod tests {
             ))
         };
         let mut save_failed = false;
+        let health = Some(crate::api_dto::ReviewClassificationHealthDto::failed(
+            "review_ruleset.json",
+            42,
+            "cannot read ruleset file review_ruleset.json: missing".to_string(),
+        ));
         finish_observation(
             &mut queue,
             &gateway,
             &DryRun::new(true),
             feed(),
             &mut save_failed,
+            health.clone(),
         )
         .unwrap();
         assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Open);
         crate::error::note_auth_rejection("rejected credentials".into());
-        assert!(finish_observation(&mut queue, &gateway, &live, feed(), &mut save_failed).is_err());
+        assert!(
+            finish_observation(
+                &mut queue,
+                &gateway,
+                &live,
+                feed(),
+                &mut save_failed,
+                health.clone()
+            )
+            .is_err()
+        );
         assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Open);
-        let report = finish_observation(&mut queue, &gateway, &live, feed(), &mut save_failed)
-            .unwrap()
-            .unwrap();
+        let report = finish_observation(
+            &mut queue,
+            &gateway,
+            &live,
+            feed(),
+            &mut save_failed,
+            health.clone(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!((report.dispatched, report.filed), (0, 0));
         assert!(!report.save_failed);
         queue.load().unwrap();
@@ -24096,19 +24256,38 @@ pub(crate) mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         queue.outcomes.obs_submits[0].state = Filing::Open;
-        let failed = finish_observation(&mut queue, &gateway, &live, feed(), &mut save_failed)
-            .unwrap()
-            .unwrap();
+        let failed = finish_observation(
+            &mut queue,
+            &gateway,
+            &live,
+            feed(),
+            &mut save_failed,
+            health.clone(),
+        )
+        .unwrap()
+        .unwrap();
         assert!(failed.save_failed);
         let envelope: serde_json::Value = serde_json::from_str(&failed.stdout_json).unwrap();
         assert_eq!(envelope["save_failed"], true);
+        assert_eq!(
+            envelope["review_classification"]["error"],
+            "cannot read ruleset file review_ruleset.json: missing"
+        );
+        assert!(failed.review_classification.unwrap().degraded());
         assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Accepted);
         queue.outcomes.obs_submits[0].state = Filing::Open;
         save_failed = false;
         assert!(
-            finish_observation(&mut queue, &gateway, &live, None, &mut save_failed)
-                .unwrap()
-                .is_none()
+            finish_observation(
+                &mut queue,
+                &gateway,
+                &live,
+                None,
+                &mut save_failed,
+                health.clone()
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(save_failed);
         std::fs::remove_dir(&path).unwrap();
@@ -31499,6 +31678,7 @@ pub(crate) mod tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -31778,6 +31958,7 @@ pub(crate) mod tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -36041,6 +36222,7 @@ pub(crate) mod tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -36056,6 +36238,7 @@ pub(crate) mod tests {
             cap_stopped: 1,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -36102,6 +36285,7 @@ pub(crate) mod tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -36117,6 +36301,7 @@ pub(crate) mod tests {
             cap_stopped: 1,
             escalated: 0,
             save_failed: true,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,

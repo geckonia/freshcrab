@@ -3609,6 +3609,19 @@ impl std::fmt::Display for ReviewQueueError {
 
 impl std::error::Error for ReviewQueueError {}
 
+impl ReviewQueueError {
+    /// True when this error is a ruleset load failure: the
+    /// only errors `Ruleset::load` / `Ruleset::load_text`
+    /// produce carry one of these two prefixes, and no other
+    /// construction site uses them. The pipeline uses this to
+    /// tell a stage that died on the ruleset (the published
+    /// classification health degrades) from a stage that
+    /// failed for its own reasons (the health stands).
+    pub fn is_ruleset_load(&self) -> bool {
+        self.0.starts_with("cannot read ruleset file") || self.0.starts_with("invalid ruleset file")
+    }
+}
+
 /// One record per (instance, ref): keep the most recently updated
 /// record for each key (latest `updated_at`, later position wins
 /// ties). Order follows first appearance, so a compacted file stays
@@ -13209,6 +13222,12 @@ pub struct ReviewHandoverDispatchReport {
     /// land. In dry-run this counts the files that would be
     /// retired.
     pub retired: usize,
+    /// The ruleset load failure that left escalated records
+    /// deferred this run, when the dispatch needed the loaded
+    /// ruleset version and could not load it. The caller
+    /// publishes it in the classification health, so the
+    /// failure is an operator surface, not only a log line.
+    pub ruleset_error: Option<String>,
 }
 
 /// The staged grades of one stored queue snapshot, prepared
@@ -13617,6 +13636,7 @@ fn dispatch_review_handovers_with_guard_hook(
                 eprintln!(
                     "review queue: review handover dispatch cannot load the ruleset ({e}): escalated records defer instead of dispatching on an unproven park"
                 );
+                report.ruleset_error = Some(e.to_string());
                 None
             }
         }
@@ -24072,6 +24092,42 @@ mod tests {
         assert_eq!(report.deferred, 0);
         assert_eq!(report.skipped, 0);
         assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_reports_a_ruleset_load_failure() {
+        // An escalated record needs the loaded ruleset version
+        // for the park proof; when the load fails the report
+        // carries the error so the caller can publish it in
+        // the classification health instead of leaving only
+        // the log line.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-ruleset-load-failure");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = dispatchable_record("obs:42", "foo", "fresh-1");
+        record.status = "escalated".to_string();
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        let ruleset_path = format!("{path}-missing-ruleset.json");
+        let report = dispatch_review_handovers(
+            &Config::default(),
+            &store,
+            &live,
+            None,
+            &dispatch_identities(),
+            "fresh-1",
+            &handover_dir,
+            "/srv/freshcrab/config.yaml",
+            &ruleset_path,
+            &path,
+        );
+        assert_eq!(report.dispatched, 0);
+        let error = report.ruleset_error.expect("load failure reported");
+        assert!(error.contains("cannot read ruleset file"), "{error}");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

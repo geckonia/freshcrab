@@ -577,10 +577,12 @@ the handover. See `docs/handover-watcher.md`.
   `status` invocation. A classify-stage load or classification
   failure surfaces in the daemon API state
   (`review_classification`, bannered in the UI) and degrades the
-  `status` verdict (`review-ruleset` reason); verdict-stage,
-  handover-dispatch, and comment/request-changes/accept/follow-up
-  stage load failures keep their log/defer behaviour, and
-  one-shot stdout JSON does not carry the health.
+  `status` verdict (`review-ruleset` reason). A load failure
+  at the verdict, handover-dispatch, or
+  comment/request-changes/accept/follow-up stage updates the
+  same published health, and one-shot stdout JSON carries it
+  additively (`review_classification` in both the dispatch
+  report and the report-only feed envelope).
 - Auto comments never quote raw submission text (see Safety).
 
 ## Ruleset signals

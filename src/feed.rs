@@ -81,6 +81,12 @@ pub struct FeedReport {
     pub entries: Vec<QueueEntry>,
     pub coverage: FeedCoverage,
     pub save_failed: bool,
+    /// The review classification's health this run, additive
+    /// within schema version 1: a ruleset that failed to
+    /// load at any review stage reads degraded here, not
+    /// only on stderr. `None` when the run classified
+    /// nothing (a paused run).
+    pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
     pub paused: bool,
     /// The override notes for this sweep, in package order. Additive
     /// within schema version 1: consumers ignore unknown fields,
@@ -102,6 +108,7 @@ impl FeedReport {
             entries,
             coverage: FeedCoverage::from_watch(coverage),
             save_failed,
+            review_classification: None,
             paused: false,
             notes: coverage.notes.clone(),
         }
@@ -126,6 +133,7 @@ impl FeedReport {
                 warnings: Vec::new(),
             },
             save_failed: false,
+            review_classification: None,
             paused: true,
             notes: Vec::new(),
         }
