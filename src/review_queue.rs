@@ -309,7 +309,10 @@ use geectl::pull_request::{
     PullRequestSearch, PullRequestSearchResult, PullRequestStatus, PullRequestSummary,
     ReviewComment, ReviewOpinion,
 };
-use geectl::validators::{EffectivePackage, ValidationCtx, ValidatorRegistry, target_kind_for};
+use geectl::validators::{
+    ByteContentValidator, EffectivePackage, SourceValidator, ValidationCtx, ValidatorRegistry,
+    target_kind_for,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2230,6 +2233,46 @@ fn read_validator_content(
     }
 }
 
+/// Read one byte-judged file's raw bytes into the validator
+/// view, under the same per-file cap and shared total budget
+/// as the text reads: an oversized patch/zip or a budget
+/// overrun fails closed to unknown, never a view whose byte
+/// rules skip silently beside a clean signal.
+#[allow(clippy::too_many_arguments)]
+fn read_validator_byte_file(
+    source: &dyn PullRequestSource,
+    project: &str,
+    package: &str,
+    file: &str,
+    rev: Option<&str>,
+    content_bytes: &mut u64,
+    read_errors: &mut Vec<String>,
+) -> Result<Vec<u8>, String> {
+    match source.source_file_bytes_capped(project, package, file, rev, MAX_VALIDATOR_FILE_BYTES) {
+        Ok(bytes) => {
+            *content_bytes = content_bytes.saturating_add(bytes.len() as u64);
+            if *content_bytes > MAX_VALIDATOR_CONTENT_BYTES {
+                let reason = format!(
+                    "validator: refusing {file:?}: the validator content reads for this submission exceed the {MAX_VALIDATOR_CONTENT_BYTES}-byte total budget"
+                );
+                read_errors.push(reason.clone());
+                return Err(reason);
+            }
+            Ok(bytes)
+        }
+        Err(e) if e.kind() == ErrorKind::ContentTooLarge => {
+            let reason = format!("validator: refusing {file:?} over the 1 MiB validator cap: {e}");
+            read_errors.push(reason.clone());
+            Err(reason)
+        }
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            read_errors.push(format!("validator: source file bytes {file}: {e}"));
+            Err(format!("validator: source file bytes read failed: {e}"))
+        }
+    }
+}
+
 /// Pre-count the `.spec`/`.changes` files one side names
 /// against the file-count cap (`MAX_DIFF_FILES`, the bound
 /// the diff path enforces): the count bounds the reads on
@@ -2313,6 +2356,10 @@ fn read_effective_package(
     }
     let linked = listing_is_link(listing);
     let mut files: Vec<(String, String)> = Vec::new();
+    // Source-side byte-judged files ride the view as raw
+    // bytes for `ByteContentValidator`; the target side
+    // feeds no byte rule and is not read.
+    let mut byte_files: Vec<(String, Vec<u8>)> = Vec::new();
     if linked {
         let expanded = match source.expand_link(project, package, pin) {
             Ok(expanded) => expanded,
@@ -2338,10 +2385,11 @@ fn read_effective_package(
         // when it carries no `.spec` file.
         if side == "source"
             && !names_have_spec(expanded.files.iter().map(|entry| entry.name.as_str()))
-            && !expanded
-                .files
-                .iter()
-                .any(|entry| entry.name == "_service" || entry.name.starts_with("_service:"))
+            && !expanded.files.iter().any(|entry| {
+                entry.name == "_service"
+                    || entry.name.starts_with("_service:")
+                    || crate::worker::byte_judged_name(&entry.name)
+            })
         {
             return Ok(EffectivePackage::new(
                 expanded
@@ -2358,7 +2406,10 @@ fn read_effective_package(
             expanded
                 .files
                 .iter()
-                .filter(|entry| validator_content_name(side, &entry.name))
+                .filter(|entry| {
+                    validator_content_name(side, &entry.name)
+                        || (side == "source" && crate::worker::byte_judged_name(&entry.name))
+                })
                 .count(),
             side,
             read_errors,
@@ -2401,6 +2452,38 @@ fn read_effective_package(
             } else {
                 String::new()
             };
+            if side == "source" && crate::worker::byte_judged_name(&entry.name) {
+                let Some((level_project, level_package, level_rev)) =
+                    expansion_provider(&expanded, &entry.name, entry.md5.as_deref())
+                else {
+                    read_errors.push(format!(
+                        "validator: no expansion level provides {}",
+                        entry.name
+                    ));
+                    return Err(format!(
+                        "validator: no expansion level provides {}",
+                        entry.name
+                    ));
+                };
+                let Some(level_rev) = level_rev else {
+                    let reason = format!(
+                        "validator: expansion level for {} carries no revision; refusing to read latest",
+                        entry.name
+                    );
+                    read_errors.push(reason.clone());
+                    return Err(reason);
+                };
+                let bytes = read_validator_byte_file(
+                    source,
+                    level_project,
+                    level_package,
+                    &entry.name,
+                    Some(&level_rev),
+                    content_bytes,
+                    read_errors,
+                )?;
+                byte_files.push((entry.name.clone(), bytes));
+            }
             files.push((entry.name.clone(), text));
         }
     } else {
@@ -2412,10 +2495,11 @@ fn read_effective_package(
         // empty contents before the count check.
         if side == "source"
             && !names_have_spec(listing.entries.iter().map(|entry| entry.name.as_str()))
-            && !listing
-                .entries
-                .iter()
-                .any(|entry| entry.name == "_service" || entry.name.starts_with("_service:"))
+            && !listing.entries.iter().any(|entry| {
+                entry.name == "_service"
+                    || entry.name.starts_with("_service:")
+                    || crate::worker::byte_judged_name(&entry.name)
+            })
         {
             return Ok(EffectivePackage::new(
                 listing
@@ -2432,7 +2516,10 @@ fn read_effective_package(
             listing
                 .entries
                 .iter()
-                .filter(|entry| validator_content_name(side, &entry.name))
+                .filter(|entry| {
+                    validator_content_name(side, &entry.name)
+                        || (side == "source" && crate::worker::byte_judged_name(&entry.name))
+                })
                 .count(),
             side,
             read_errors,
@@ -2451,10 +2538,22 @@ fn read_effective_package(
             } else {
                 String::new()
             };
+            if side == "source" && crate::worker::byte_judged_name(&entry.name) {
+                let bytes = read_validator_byte_file(
+                    source,
+                    project,
+                    package,
+                    &entry.name,
+                    pin,
+                    content_bytes,
+                    read_errors,
+                )?;
+                byte_files.push((entry.name.clone(), bytes));
+            }
             files.push((entry.name.clone(), text));
         }
     }
-    Ok(EffectivePackage::new(files))
+    Ok(EffectivePackage::new(files).with_file_bytes(byte_files))
 }
 
 /// The panic payload as text, when the payload carries one:
@@ -2653,7 +2752,29 @@ fn read_validator_signal(
                 return ValidatorSignal::unknown_with_stamps(Some(reason), source_srcmd5, None);
             }
         };
-        let findings = policy
+        // Byte rules judge spec-less too, as in the daemon
+        // leg: an empty patch/zip/signature in a spec-less
+        // submission is a finding, never clean-with-skip.
+        // The view carries the byte files read above; a
+        // failed byte read already returned unknown.
+        let byte_run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (
+                ByteContentValidator.validate(&source_view, None, ValidationCtx::default()),
+                ByteContentValidator.skipped(&source_view, None, ValidationCtx::default()),
+            )
+        }));
+        let (byte_findings, byte_skipped) = match byte_run {
+            Ok(pair) => pair,
+            Err(payload) => {
+                let reason = format!(
+                    "validator: byte-content run panicked: {}",
+                    panic_payload_message(&payload)
+                );
+                read_errors.push(reason.clone());
+                return ValidatorSignal::unknown_with_stamps(Some(reason), source_srcmd5, None);
+            }
+        };
+        let mut findings: Vec<ValidatorFinding> = policy
             .findings
             .iter()
             .map(|finding| ValidatorFinding {
@@ -2667,6 +2788,11 @@ fn read_validator_signal(
                 message: finding.message.clone(),
             }))
             .collect();
+        findings.extend(byte_findings.into_iter().map(|finding| ValidatorFinding {
+            rule: finding.rule.to_string(),
+            severity: finding.severity.as_str().to_string(),
+            message: finding.message,
+        }));
         let mut skipped = vec![format!(
             "skipped: source-vs-base validators: no .spec file in {source_project}/{source_package}"
         )];
@@ -2676,6 +2802,14 @@ fn read_validator_signal(
                 .iter()
                 .map(|unknown| format!("skipped: source-policy: {unknown}")),
         );
+        skipped.extend(byte_skipped);
+        let mut unknowns = policy.unknowns.clone();
+        unknowns.extend(
+            skipped
+                .iter()
+                .filter(|skip| skip.contains("byte-content"))
+                .cloned(),
+        );
         // A policy rule the evidence cannot judge is
         // unknown, never clean-with-skip: the recorded skip
         // lines name it, and the status preserves it unless
@@ -2683,7 +2817,7 @@ fn read_validator_signal(
         return ValidatorSignal::from_findings_and_unknowns(
             findings,
             skipped,
-            &policy.unknowns,
+            &unknowns,
             source_srcmd5,
             None,
         );
@@ -2842,7 +2976,13 @@ fn read_validator_signal(
     };
     // The source-policy judge beside the registry: `_service`
     // modes, stray generated files, and the Name/spec/target
-    // match, over the same source view. Its findings are
+    // match, over the same source view. The registry's
+    // byte-content rules judge the source view's byte files
+    // read above; a byte read that failed already returned
+    // unknown, and a byte-content skip (corrupt zip,
+    // unclassified armor) folds into the unknowns below,
+    // so no clean signal rides unjudged byte rules.
+    // Its findings are
     // errors; a rule the view cannot judge is unknown with
     // the reason recorded, never clean-with-skip and never a
     // silent pass. The URL enforce comparison stays
@@ -2887,7 +3027,17 @@ fn read_validator_signal(
     // registry order for the `rules` list, so no separate
     // partition call reorders them. The policy findings
     // follow the registry's.
-    let policy_unknowns = policy.unknowns.clone();
+    // Byte-content skips are unknowns on the spec path
+    // too, as in the daemon leg and the spec-less branch:
+    // corrupt/duplicate zip or unclassified armor with
+    // bytes read is unjudged, never clean/warnings.
+    let mut policy_unknowns = policy.unknowns.clone();
+    policy_unknowns.extend(
+        skipped
+            .iter()
+            .filter(|skip| skip.contains("byte-content"))
+            .cloned(),
+    );
     ValidatorSignal::from_findings_and_unknowns(
         findings
             .into_iter()
@@ -3512,7 +3662,8 @@ impl ValidatorSignal {
     }
 
     /// [`ValidatorSignal::from_findings`] with evidence the
-    /// run could not judge (the source-policy unknowns):
+    /// run could not judge (source-policy and byte-content
+    /// unknowns alike, named in the reason as recorded):
     /// a definite error still dominates and keeps its
     /// status, but clean and warnings never stand over
     /// unjudged evidence — the status is `unknown` with
@@ -3529,7 +3680,7 @@ impl ValidatorSignal {
         let mut signal = Self::from_findings(findings, skipped, source_srcmd5, target_srcmd5);
         if !unknowns.is_empty() && signal.status != "errors" {
             signal.status = "unknown".to_string();
-            signal.reason = Some(format!("source-policy unjudged: {}", unknowns.join("; ")));
+            signal.reason = Some(format!("unjudged: {}", unknowns.join("; ")));
         }
         signal
     }
@@ -7261,6 +7412,20 @@ pub trait PullRequestSource {
         rev: Option<&str>,
         max_bytes: usize,
     ) -> Result<String, GeectlError>;
+    /// One source file's raw bytes, bounded to `max_bytes`
+    /// through geectl's `SshObsClient::cat_bytes_capped`: the
+    /// byte-judged evidence read (patches, zips, signatures,
+    /// keyrings) for the registry's `ByteContentValidator`,
+    /// where the text read would refuse or mangle binary
+    /// content. Over the cap refuses with `ContentTooLarge`.
+    fn source_file_bytes_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError>;
     /// The expanded file set of `package` in `project` at
     /// revision `rev` (`None` reads the latest), through geectl's
     /// `SshObsClient::expand_link`: the link target resolved, the
@@ -7519,6 +7684,26 @@ impl<'a> PullRequestSource for SshPullRequestClient<'a> {
             })?;
             let spec = rev.map(RevisionSpec::parse).transpose()?;
             obs.cat_capped(project, package, file, spec, max_bytes)
+        })
+    }
+
+    fn source_file_bytes_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "source file bytes needs the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            let spec = rev.map(RevisionSpec::parse).transpose()?;
+            obs.cat_bytes_capped(project, package, file, spec, max_bytes)
         })
     }
 
@@ -21063,6 +21248,70 @@ mod tests {
     }
 
     #[test]
+    fn effective_read_carries_byte_files_for_registry() {
+        // The source view carries byte-judged raw bytes, so
+        // the registry byte rules judge instead of skipping
+        // beside a clean signal: an empty patch is a
+        // patch-empty error finding, no byte skip recorded.
+        let mut listing = stamp_listing(None);
+        listing.entries.push(SourceFile {
+            name: "fix.patch".to_string(),
+            size: Some(0),
+            mtime: None,
+            md5: Some("3".repeat(32)),
+        });
+        let spec = "Name: foo\nVersion: 1\nRelease: 0\nSummary: Foo\nLicense: MIT\nPatch0: fix.patch\n%description\nFoo.\n%prep\n%patch -P0\n";
+        let source = FakeSource::new(vec![])
+            .with_source_file(
+                "home:alice",
+                "foo",
+                "foo.spec",
+                Some(&"a".repeat(32)),
+                Ok(spec.to_string()),
+            )
+            .with_source_file(
+                "home:alice",
+                "foo",
+                "foo.changes",
+                Some(&"a".repeat(32)),
+                Ok("entry".to_string()),
+            )
+            .with_source_file_bytes(
+                "home:alice",
+                "foo",
+                "fix.patch",
+                Some(&"a".repeat(32)),
+                Vec::new(),
+            );
+        let mut read_errors = Vec::new();
+        let mut content_bytes = 0;
+        let view = read_effective_package(
+            &source,
+            "home:alice",
+            "foo",
+            &listing,
+            Some(&"a".repeat(32)),
+            "source",
+            &mut read_errors,
+            &mut content_bytes,
+        )
+        .expect("effective package");
+        assert_eq!(view.file_bytes("fix.patch"), Some(&[][..]));
+        let registry = ValidatorRegistry::new();
+        let ctx = ValidationCtx::default();
+        let findings = registry.run(&view, None, ctx);
+        assert!(
+            findings.iter().any(|finding| finding.rule == "patch-empty"),
+            "{findings:?}"
+        );
+        let skipped = registry.skipped(&view, None, ctx);
+        assert!(
+            !skipped.iter().any(|skip| skip.contains("byte-content")),
+            "{skipped:?}"
+        );
+    }
+
+    #[test]
     fn obs_stamp_inputs_defers_on_link_error_without_target() {
         // A `<linkinfo error="..."/>` without a project
         // parses to `linkinfo: None` with `link_error: Some`, and
@@ -34179,7 +34428,7 @@ mod tests {
                     .reason
                     .as_deref()
                     .unwrap_or_default()
-                    .contains("source-policy unjudged"),
+                    .contains("unjudged: the _service bytes were not read"),
                 "reason: {:?}",
                 signal.reason
             );
@@ -39771,6 +40020,310 @@ mod tests {
     }
 
     #[test]
+    fn read_signals_validator_spec_less_empty_patch_is_errors() {
+        // Spec-less byte rules judge: an empty patch with no
+        // spec and no service grades errors under
+        // patch-empty, never clean-with-skip; an oversized
+        // byte file grades unknown.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("config.kiwi", &"e".repeat(32)),
+                    ("fix.patch", &"b".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "fix.patch",
+            Some(&"a".repeat(32)),
+            Vec::new(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "errors",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "patch-empty"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("config.kiwi", &"e".repeat(32)),
+                    ("fix.patch", &"b".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "fix.patch",
+            Some(&"a".repeat(32)),
+            vec![b'x'; MAX_VALIDATOR_FILE_BYTES + 1],
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "unknown",
+            "validator: {:?}",
+            snapshot.validator
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_corrupt_zip_is_unknown_not_clean() {
+        // Spec path: a corrupt zip's byte-content skip is
+        // unknown, never clean beside the registry run.
+        let source_spec = validator_spec("1.2", "foo-1.2.tar.gz", false)
+            .replace("%changelog\n", "Source1:        data.zip\n%changelog\n");
+        let source = validator_both_sides_files(
+            &source_spec,
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("data.zip", &"z".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+            ],
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "data.zip",
+            Some(&"a".repeat(32)),
+            b"not a zip at all".to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "unknown",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .skipped
+                .iter()
+                .any(|skip| skip.contains("byte-content")),
+            "skipped: {:?}",
+            snapshot.validator.skipped
+        );
+        // The reason names the byte-content skip under a
+        // neutral unjudged label, never source-policy.
+        let reason = snapshot.validator.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("unjudged:") && reason.contains("byte-content"),
+            "reason: {reason}"
+        );
+        assert!(!reason.contains("source-policy"), "reason: {reason}");
+    }
+
+    #[test]
+    fn effective_read_pre_counts_byte_entries() {
+        // Byte-judged entries count toward the read cap
+        // before any read: an over-cap patch-only side is
+        // refused unread.
+        let listing = DirectoryListing {
+            entries: (0..=MAX_DIFF_FILES)
+                .map(|i| SourceFile {
+                    name: format!("p{i}.patch"),
+                    size: Some(0),
+                    mtime: None,
+                    md5: Some("1".repeat(32)),
+                })
+                .collect(),
+            linkinfo: None,
+            link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
+            link_xsrcmd5: None,
+            serviceinfo: None,
+            srcmd5: Some("a".repeat(32)),
+        };
+        let source = FakeSource::new(vec![]);
+        let mut read_errors = Vec::new();
+        let mut content_bytes = 0;
+        let result = read_effective_package(
+            &source,
+            "home:alice",
+            "foo",
+            &listing,
+            Some(&"a".repeat(32)),
+            "source",
+            &mut read_errors,
+            &mut content_bytes,
+        );
+        let Err(reason) = result else {
+            panic!("over-cap byte entries must refuse before reads");
+        };
+        assert!(reason.contains("more than"), "reason: {reason}");
+    }
+
+    #[test]
+    fn effective_read_pre_counts_linked_byte_entries() {
+        // Linked arm: byte-judged entries in the expanded
+        // tree count toward the read cap before any read,
+        // exactly as the unlinked listing does.
+        let listing = DirectoryListing {
+            entries: vec![SourceFile {
+                name: "_link".to_string(),
+                size: None,
+                mtime: None,
+                md5: Some("f".repeat(32)),
+            }],
+            linkinfo: None,
+            link_error: None,
+            link_present: true,
+            link_lsrcmd5: None,
+            link_xsrcmd5: None,
+            serviceinfo: None,
+            srcmd5: Some("a".repeat(32)),
+        };
+        let source = FakeSource::new(vec![]).with_expand_link(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(ExpandedLink {
+                files: (0..=MAX_DIFF_FILES)
+                    .map(|i| SourceFile {
+                        name: format!("p{i}.patch"),
+                        size: Some(0),
+                        mtime: None,
+                        md5: Some("1".repeat(32)),
+                    })
+                    .collect(),
+                target: Some(("home:alice".to_string(), "base".to_string())),
+                baserev: None,
+                branch: false,
+                levels: Vec::new(),
+            }),
+        );
+        let mut read_errors = Vec::new();
+        let mut content_bytes = 0;
+        let result = read_effective_package(
+            &source,
+            "home:alice",
+            "foo",
+            &listing,
+            Some(&"a".repeat(32)),
+            "source",
+            &mut read_errors,
+            &mut content_bytes,
+        );
+        let Err(reason) = result else {
+            panic!("over-cap linked byte entries must refuse before reads");
+        };
+        assert!(reason.contains("more than"), "reason: {reason}");
+        assert_eq!(content_bytes, 0, "no byte read ran");
+    }
+
+    #[test]
+    fn read_signals_validator_linked_spec_less_empty_patch_is_errors() {
+        // Linked arm: a spec-less expanded tree carrying
+        // only an empty patch falls through to the byte
+        // reads and grades patch-empty, never clean.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[("_link", &"f".repeat(32)), ("fix.patch", &"b".repeat(32))],
+                Some(("home:alice", "base")),
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_expand_link(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(ExpandedLink {
+                files: vec![
+                    SourceFile {
+                        name: "config.kiwi".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("e".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "fix.patch".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("b".repeat(32)),
+                    },
+                ],
+                target: Some(("home:alice".to_string(), "base".to_string())),
+                baserev: None,
+                branch: false,
+                levels: vec![ExpandedLinkLevel {
+                    project: "home:alice".to_string(),
+                    package: "foo".to_string(),
+                    rev: Some(RevisionSpec::Md5("a".repeat(32))),
+                    files: [
+                        ("config.kiwi".to_string(), Some("e".repeat(32))),
+                        ("fix.patch".to_string(), Some("b".repeat(32))),
+                    ]
+                    .into_iter()
+                    .collect(),
+                }],
+            }),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "fix.patch",
+            Some(&"a".repeat(32)),
+            Vec::new(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "errors",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "patch-empty"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+    }
+
+    #[test]
     fn read_signals_validator_policy_unknown_is_unknown_not_clean() {
         // A macro-bearing Name: leaves the Name/target rule
         // unjudged beside the registry run: the signal is
@@ -39962,6 +40515,13 @@ mod tests {
                 ("foo.changes", &"f".repeat(32)),
                 ("foo-1.1.tar.gz", &"g".repeat(32)),
             ],
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz.asc",
+            Some(&"a".repeat(32)),
+            b"-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
         );
         let snapshot = validator_snapshot(&source);
         assert_eq!(
@@ -39997,6 +40557,13 @@ mod tests {
                 &[("foo.spec", &"e".repeat(32))],
                 None,
             )),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz.asc",
+            Some(&"a".repeat(32)),
+            b"-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
         );
         let snapshot = validator_snapshot(&source);
         assert_eq!(

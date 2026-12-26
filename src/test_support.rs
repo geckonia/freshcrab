@@ -2641,6 +2641,13 @@ pub struct FakeObsGateway {
     /// `source_file`: tests that need distinct branch vs target
     /// content pin it here instead of the single canned file.
     pub source_file_by_key: BTreeMap<(String, String, String), String>,
+    /// Raw byte contents by (project, package, file) for the
+    /// byte-judged evidence read; absent reads the text
+    /// canned answer's bytes.
+    pub source_file_bytes_by_key: BTreeMap<(String, String, String), Vec<u8>>,
+    /// Raw blob bytes by (owner, repo, sha) for the Gitea
+    /// byte-judged evidence read.
+    pub gitea_blob_bytes_by_key: BTreeMap<(String, String, String), Vec<u8>>,
     /// File errors by (project, package, file), checked before
     /// `source_file_by_key`: tests that need one side's read to
     /// fail (a target read erroring beside a readable branch)
@@ -2893,6 +2900,8 @@ impl FakeObsGateway {
             source_file_revs: std::cell::RefCell::new(Vec::new()),
             source_file_failures: std::cell::RefCell::new(0),
             source_file_by_key: BTreeMap::new(),
+            source_file_bytes_by_key: BTreeMap::new(),
+            gitea_blob_bytes_by_key: BTreeMap::new(),
             source_file_err_by_key: BTreeMap::new(),
             display_listings: BTreeMap::new(),
             public_files: BTreeMap::new(),
@@ -3831,6 +3840,37 @@ impl ObsGateway for FakeObsGateway {
         self.gitea_file.clone()
     }
 
+    fn source_file_bytes(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        let bytes = match self.source_file_bytes_by_key.get(&(
+            project.to_string(),
+            package.to_string(),
+            file.to_string(),
+        )) {
+            Some(bytes) => bytes.clone(),
+            None => self.source_file(project, package, file, None)?.into_bytes(),
+        };
+        if bytes.len() > max_bytes {
+            return Err(GeectlError::new(
+                ErrorKind::ContentTooLarge,
+                "byte read over cap",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn gitea_blob_bytes(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+        self.gitea_blob_bytes_by_key
+            .get(&(owner.to_string(), repo.to_string(), sha.to_string()))
+            .cloned()
+            .ok_or_else(|| GeectlError::new(ErrorKind::NotFound, "no canned blob"))
+    }
+
     fn maintained_instances(
         &self,
         package: &str,
@@ -4009,6 +4049,10 @@ pub type SourceFileAnswer = (
     Result<String, GeectlError>,
 );
 
+/// A canned `source_file_bytes_capped` answer, as
+/// ((project, package, file, rev), bytes).
+pub type SourceFileBytesAnswer = ((String, String, String, Option<String>), Vec<u8>);
+
 /// A canned `expand_link` answer, as ((project, package, rev),
 /// answer).
 pub type ExpandLinkAnswer = (
@@ -4061,6 +4105,10 @@ pub struct FakeSource {
     /// package, file, rev), answer) tuples: the file contents
     /// a validator run reads through the fake.
     source_file_answers: Vec<SourceFileAnswer>,
+    /// Canned `source_file_bytes_capped` answers by
+    /// (project, package, file, rev); absent reads the text
+    /// answer's bytes.
+    source_file_bytes_answers: Vec<SourceFileBytesAnswer>,
     /// Default `source_file_capped` content for files with no canned
     /// answer, when a test needs every read to succeed (a
     /// listing too large to answer file by file).
@@ -4166,6 +4214,7 @@ impl FakeSource {
             list_files_calls: std::cell::Cell::new(0),
             source_file_calls: std::cell::Cell::new(0),
             source_file_answers: Vec::new(),
+            source_file_bytes_answers: Vec::new(),
             source_file_default: None,
             expand_link_answers: Vec::new(),
             whoami_login: "freshcrab".to_string(),
@@ -4258,6 +4307,26 @@ impl FakeSource {
                 rev.map(str::to_string),
             ),
             answer,
+        ));
+        self
+    }
+
+    pub fn with_source_file_bytes(
+        mut self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Self {
+        self.source_file_bytes_answers.push((
+            (
+                project.to_string(),
+                package.to_string(),
+                file.to_string(),
+                rev.map(str::to_string),
+            ),
+            bytes,
         ));
         self
     }
@@ -4903,6 +4972,36 @@ impl PullRequestSource for FakeSource {
             ErrorKind::NotFound,
             format!("fake source has no source_file_capped answer for {project}/{package}/{file}"),
         ))
+    }
+
+    fn source_file_bytes_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        for ((stored_project, stored_package, stored_file, stored_rev), bytes) in
+            &self.source_file_bytes_answers
+        {
+            if stored_project == project
+                && stored_package == package
+                && stored_file == file
+                && stored_rev.as_deref() == rev
+            {
+                if bytes.len() > max_bytes {
+                    return Err(GeectlError::new(
+                        ErrorKind::ContentTooLarge,
+                        format!("file {project}/{package}/{file} exceeds the {max_bytes}-byte cap"),
+                    ));
+                }
+                return Ok(bytes.clone());
+            }
+        }
+        // Fall back to the text answer's bytes.
+        self.source_file_capped(project, package, file, rev, max_bytes)
+            .map(String::into_bytes)
     }
 
     fn expand_link(

@@ -995,6 +995,23 @@ pub trait ObsGateway {
         file: &str,
         rev: Option<RevisionSpec>,
     ) -> Result<String, GeectlError>;
+    /// One source file's raw bytes, capped at `max_bytes`:
+    /// the byte-judged evidence read (patches, zips,
+    /// signatures, keyrings), where a text read would refuse
+    /// or mangle binary content. Over the cap is an error,
+    /// never truncated bytes judged as whole.
+    fn source_file_bytes(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError>;
+    /// One Gitea git blob's raw bytes by its listing SHA:
+    /// the Gitea arm's byte-judged evidence read, pinned to
+    /// the exact tree the listing stamped. Needs the Gitea
+    /// arm; without one it fails closed.
+    fn gitea_blob_bytes(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError>;
     /// The files of a package, by name, with their source md5s
     /// (a file the listing carries no md5 for reads `"-"`, like
     /// the gate stamp's missing-file mark). The worker reads the
@@ -3737,6 +3754,26 @@ impl ObsGateway for GeectlObsGateway<'_> {
         rev: Option<RevisionSpec>,
     ) -> Result<String, GeectlError> {
         self.obs.cat(project, package, file, rev)
+    }
+    fn source_file_bytes(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.obs
+                .cat_bytes_capped(project, package, file, None, max_bytes)
+        })
+    }
+    fn gitea_blob_bytes(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            let Some(gitea) = self.gitea else {
+                return Err(missing_gitea_arm());
+            };
+            gitea.repo_blob(owner, repo, sha)
+        })
     }
     fn display_listing(
         &self,

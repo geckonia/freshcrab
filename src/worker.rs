@@ -5095,76 +5095,91 @@ impl<'a> Worker<'a> {
         // the branch snapshot (see `changelog_outcome`): the
         // executor generates the real entry from upstream, so no
         // plan-entry match is asked for.
-        let (files, changelog, local_snapshot, target_snapshot, pin) = match maintenance_target {
-            Some(MaintenanceTarget::Gitea {
-                owner,
-                repo,
-                options,
-                ..
-            }) => {
-                let Some((login, branch)) = options.head.split_once(':') else {
-                    return Err(GateRecordFailure::Error(GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!(
-                            "cannot record the gate run for {}: malformed Gitea head {:?}",
-                            plan.package, options.head
-                        ),
-                    )));
-                };
-                let branch_tree = gateway
-                    .gitea_branch_tree(login, repo, branch)
-                    .map_err(|e| {
-                        GeectlError::new(
-                            e.kind(),
-                            format!("gate tree read failed for {}: {e}", plan.package),
-                        )
-                    })?;
-                if !crate::obs_gateway::is_commit_sha(&branch_tree.head_sha) {
-                    return Err(GateRecordFailure::Error(GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!(
-                            "cannot record the gate run for {}: the fork branch head {:?} is not a commit SHA to pin",
-                            plan.package, branch_tree.head_sha
-                        ),
-                    )));
-                }
-                let pin = CheckedPin::Gitea(branch_tree.head_sha.clone());
-                let files = branch_tree.files;
-                let (changelog, local_snapshot, target_snapshot) = self.gitea_changelog_outcome(
-                    plan,
-                    gateway,
-                    login,
-                    repo,
-                    branch,
+        let (files, changelog, local_snapshot, target_snapshot, pin, byte_files) =
+            match maintenance_target {
+                Some(MaintenanceTarget::Gitea {
                     owner,
-                    &options.base,
-                    &files,
-                )?;
-                (files, changelog, local_snapshot, target_snapshot, pin)
-            }
-            _ => {
-                let branch_project = plan.branch_project.as_deref().ok_or_else(|| {
-                    GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!(
-                            "cannot record the gate run for {}: no branch project resolved",
-                            plan.package
-                        ),
+                    repo,
+                    options,
+                    ..
+                }) => {
+                    let Some((login, branch)) = options.head.split_once(':') else {
+                        return Err(GateRecordFailure::Error(GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!(
+                                "cannot record the gate run for {}: malformed Gitea head {:?}",
+                                plan.package, options.head
+                            ),
+                        )));
+                    };
+                    let branch_tree =
+                        gateway
+                            .gitea_branch_tree(login, repo, branch)
+                            .map_err(|e| {
+                                GeectlError::new(
+                                    e.kind(),
+                                    format!("gate tree read failed for {}: {e}", plan.package),
+                                )
+                            })?;
+                    if !crate::obs_gateway::is_commit_sha(&branch_tree.head_sha) {
+                        return Err(GateRecordFailure::Error(GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!(
+                                "cannot record the gate run for {}: the fork branch head {:?} is not a commit SHA to pin",
+                                plan.package, branch_tree.head_sha
+                            ),
+                        )));
+                    }
+                    let pin = CheckedPin::Gitea(branch_tree.head_sha.clone());
+                    let files = branch_tree.files;
+                    let (changelog, local_snapshot, target_snapshot) = self
+                        .gitea_changelog_outcome(
+                            plan,
+                            gateway,
+                            login,
+                            repo,
+                            branch,
+                            owner,
+                            &options.base,
+                            &files,
+                        )?;
+                    let byte_files = read_byte_evidence(
+                        gateway,
+                        &files,
+                        ByteEvidenceArm::Gitea { owner: login, repo },
+                    );
+                    (
+                        files,
+                        changelog,
+                        local_snapshot,
+                        target_snapshot,
+                        pin,
+                        byte_files,
                     )
-                })?;
-                let source_tree = gateway
-                    .source_tree(branch_project, branch_package)
-                    .map_err(|e| {
+                }
+                _ => {
+                    let branch_project = plan.branch_project.as_deref().ok_or_else(|| {
                         GeectlError::new(
-                            e.kind(),
-                            format!("gate tree read failed for {}: {e}", plan.package),
+                            ErrorKind::InternalError,
+                            format!(
+                                "cannot record the gate run for {}: no branch project resolved",
+                                plan.package
+                            ),
                         )
                     })?;
-                // The pin comes from the same listing that stamps
-                // the tree: a listing with no expanded srcmd5
-                // cannot name the checked revision, so the gate
-                // cannot stamp a filing that would file unpinned.
-                let pin = CheckedPin::Obs(
+                    let source_tree = gateway
+                        .source_tree(branch_project, branch_package)
+                        .map_err(|e| {
+                            GeectlError::new(
+                                e.kind(),
+                                format!("gate tree read failed for {}: {e}", plan.package),
+                            )
+                        })?;
+                    // The pin comes from the same listing that stamps
+                    // the tree: a listing with no expanded srcmd5
+                    // cannot name the checked revision, so the gate
+                    // cannot stamp a filing that would file unpinned.
+                    let pin = CheckedPin::Obs(
                     source_tree
                         .srcmd5
                         .clone()
@@ -5179,23 +5194,38 @@ impl<'a> Worker<'a> {
                             )
                         })?,
                 );
-                let files = source_tree.files;
-                let baseline = maintenance_target.is_none().then(|| {
-                    crate::filing_diff::pin(gateway, plan, changelog_target, branch_package)
-                });
-                let (changelog, local_snapshot, target_snapshot) = self.changelog_outcome(
-                    plan,
-                    gateway,
-                    branch_project,
-                    branch_package,
-                    local_stem,
-                    changelog_target,
-                    &files,
-                )?;
-                comparison = baseline.map(|pin| (pin, target_snapshot.clone()));
-                (files, changelog, local_snapshot, target_snapshot, pin)
-            }
-        };
+                    let files = source_tree.files;
+                    let baseline = maintenance_target.is_none().then(|| {
+                        crate::filing_diff::pin(gateway, plan, changelog_target, branch_package)
+                    });
+                    let (changelog, local_snapshot, target_snapshot) = self.changelog_outcome(
+                        plan,
+                        gateway,
+                        branch_project,
+                        branch_package,
+                        local_stem,
+                        changelog_target,
+                        &files,
+                    )?;
+                    comparison = baseline.map(|pin| (pin, target_snapshot.clone()));
+                    let byte_files = read_byte_evidence(
+                        gateway,
+                        &files,
+                        ByteEvidenceArm::Obs {
+                            project: branch_project,
+                            package: branch_package,
+                        },
+                    );
+                    (
+                        files,
+                        changelog,
+                        local_snapshot,
+                        target_snapshot,
+                        pin,
+                        byte_files,
+                    )
+                }
+            };
         // Bind the captured pin to the gate stamp's identity
         // before stamping: on the collect path the completion
         // carries the identity the gate evidence judged, and
@@ -5542,6 +5572,7 @@ impl<'a> Worker<'a> {
                 downgrade_overrides: self.downgrade_overrides,
                 duplicated_binaries: duplicated_binaries.clone(),
                 installcheck: installcheck.clone(),
+                byte_files: byte_files.as_ref(),
             },
             &LegEvidence::grader_unavailable("daemon grader pending".to_string()),
             &spec_notices,
@@ -7733,6 +7764,136 @@ fn filing_for_maintenance_gitea(
     }
 }
 
+/// Whether a plain file name is byte-judged by geectl's
+/// `ByteContentValidator`: patches, zips, signatures, and
+/// keyrings. The suffix set mirrors geectl's
+/// `is_byte_judged_file` (not exported); drift fails closed —
+/// a byte-judged file this set misses reports skipped in the
+/// validator and the source leg reads Unknown, never Pass.
+pub(crate) fn byte_judged_name(name: &str) -> bool {
+    // Byte-tail comparison: a multibyte listing name must
+    // miss cleanly, never panic on a char boundary.
+    let name = name.as_bytes();
+    [
+        ".patch", ".diff", ".dif", ".zip", ".sig", ".sign", ".asc", ".minisig", ".keyring",
+    ]
+    .iter()
+    .any(|suffix| {
+        name.len() >= suffix.len()
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    })
+}
+
+/// The arm a byte-evidence read runs on.
+enum ByteEvidenceArm<'a> {
+    Obs { project: &'a str, package: &'a str },
+    Gitea { owner: &'a str, repo: &'a str },
+}
+
+/// Read every byte-judged listing entry's raw bytes for the
+/// source leg, verified against the listing hash (OBS md5,
+/// Gitea blob SHA) so the judged bytes are the stamped
+/// tree's. Keyed by plain name (service-generated entries
+/// under their plain names, as the validator view names
+/// them). Any failed, oversized, hashless, or mismatched
+/// read returns `None`: the byte rules report skipped and
+/// the leg reads Unknown, never a partial Pass. The per-file
+/// cap matches geectl's validator bound (100 MiB); the
+/// aggregate evidence is bounded too (64 MiB total, 1024
+/// entries), past which the read is no evidence.
+fn read_byte_evidence(
+    gateway: &dyn ObsGateway,
+    listing: &BTreeMap<String, String>,
+    arm: ByteEvidenceArm<'_>,
+) -> Option<BTreeMap<String, Vec<u8>>> {
+    const MAX_BYTE_FILE_BYTES: usize = 100 * 1024 * 1024;
+    const MAX_BYTE_EVIDENCE_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_BYTE_EVIDENCE_FILES: usize = 1024;
+    // Pre-count every byte-judged entry, duplicates
+    // included: the read count is bounded before any read,
+    // not by the distinct plain names held afterwards.
+    let byte_entries = listing
+        .keys()
+        .filter(|name| {
+            !matches!(
+                crate::validate::listing_metadata(name),
+                Some(
+                    crate::validate::ListingMetadata::Link
+                        | crate::validate::ListingMetadata::Aggregate
+                )
+            ) && byte_judged_name(
+                crate::validate::generated_plain_name(name).unwrap_or(name.as_str()),
+            )
+        })
+        .count();
+    if byte_entries > MAX_BYTE_EVIDENCE_FILES {
+        return None;
+    }
+    let mut bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total = 0usize;
+    for (name, listed) in listing {
+        if matches!(
+            crate::validate::listing_metadata(name),
+            Some(
+                crate::validate::ListingMetadata::Link
+                    | crate::validate::ListingMetadata::Aggregate
+            )
+        ) {
+            continue;
+        }
+        let plain = crate::validate::generated_plain_name(name).unwrap_or(name.as_str());
+        if !byte_judged_name(plain) {
+            continue;
+        }
+        if listed == "-" {
+            return None;
+        }
+        let read = match &arm {
+            ByteEvidenceArm::Obs { project, package } => {
+                gateway.source_file_bytes(project, package, name, MAX_BYTE_FILE_BYTES)
+            }
+            ByteEvidenceArm::Gitea { owner, repo } => gateway.gitea_blob_bytes(owner, repo, listed),
+        };
+        let content = read.ok()?;
+        if content.len() > MAX_BYTE_FILE_BYTES {
+            return None;
+        }
+        let hash = match &arm {
+            ByteEvidenceArm::Obs { .. } => format!("{:x}", md5::compute(&content)),
+            ByteEvidenceArm::Gitea { .. } => gitea_blob_sha_bytes(&content),
+        };
+        if hash != *listed {
+            return None;
+        }
+        // Every read counts toward the aggregate, duplicates
+        // of a held plain name included: they are read and
+        // hash-verified before being discarded, so exempting
+        // them would let duplicate entries read unbounded
+        // bytes under a bounded total.
+        total = total.checked_add(content.len())?;
+        if total > MAX_BYTE_EVIDENCE_BYTES
+            || (!bytes.contains_key(plain) && bytes.len() >= MAX_BYTE_EVIDENCE_FILES)
+        {
+            return None;
+        }
+        bytes.entry(plain.to_string()).or_insert(content);
+    }
+    Some(bytes)
+}
+
+/// The git blob SHA of raw file bytes.
+fn gitea_blob_sha_bytes(content: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", content.len()).as_bytes());
+    hasher.update(content);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// The OBS source md5 of file content: the listing's per-file hash.
 pub(crate) fn obs_content_md5(content: &str) -> String {
     format!("{:x}", md5::compute(content.as_bytes()))
@@ -8187,6 +8348,264 @@ mod tests {
             gitea_blob_sha(""),
             "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
         );
+    }
+
+    #[test]
+    fn read_byte_evidence_verifies_listing_hash() {
+        // Byte-judged entries read raw and verify against
+        // the listing md5; a mismatched read is no evidence
+        // (None), never judged bytes from another tree.
+        let patch = b"--- a/x\n+++ b/x\n".to_vec();
+        let listing = BTreeMap::from([
+            (
+                "fix.patch".to_string(),
+                format!("{:x}", md5::compute(&patch)),
+            ),
+            ("foo.spec".to_string(), "a".repeat(32)),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "home:fluff:branches:openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "fix.patch".to_string(),
+            ),
+            patch.clone(),
+        );
+        let bytes = read_byte_evidence(
+            &gateway,
+            &listing,
+            ByteEvidenceArm::Obs {
+                project: "home:fluff:branches:openSUSE:Factory",
+                package: "foo",
+            },
+        )
+        .expect("verified byte evidence");
+        assert_eq!(bytes.get("fix.patch"), Some(&patch));
+        assert_eq!(bytes.len(), 1);
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "home:fluff:branches:openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "fix.patch".to_string(),
+            ),
+            b"other".to_vec(),
+        );
+        assert!(
+            read_byte_evidence(
+                &gateway,
+                &listing,
+                ByteEvidenceArm::Obs {
+                    project: "home:fluff:branches:openSUSE:Factory",
+                    package: "foo",
+                },
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn byte_judged_name_multibyte_misses_cleanly() {
+        // A multibyte listing name must miss, never panic on
+        // a char boundary; an ASCII suffix still matches.
+        assert!(!byte_judged_name("\u{e9}\u{e9}\u{e9}"));
+        assert!(byte_judged_name("x\u{e9}.patch"));
+        assert!(byte_judged_name("FOO.ZIP"));
+        assert!(!byte_judged_name("foo.tar.gz"));
+    }
+
+    #[test]
+    fn read_byte_evidence_gitea_generated_and_hashless() {
+        // Gitea arm verifies the blob SHA; a generated entry
+        // keys by plain name; a hashless entry is no evidence.
+        let patch = b"--- a/x\n+++ b/x\n".to_vec();
+        let sha = gitea_blob_sha_bytes(&patch);
+        let listing = BTreeMap::from([("fix.patch".to_string(), sha.clone())]);
+        let mut gateway = FakeObsGateway::default();
+        gateway
+            .gitea_blob_bytes_by_key
+            .insert(("alice".to_string(), "foo".to_string(), sha), patch.clone());
+        let bytes = read_byte_evidence(
+            &gateway,
+            &listing,
+            ByteEvidenceArm::Gitea {
+                owner: "alice",
+                repo: "foo",
+            },
+        )
+        .expect("gitea byte evidence");
+        assert_eq!(bytes.get("fix.patch"), Some(&patch));
+
+        let generated = BTreeMap::from([(
+            "_service:download_files:fix.patch".to_string(),
+            format!("{:x}", md5::compute(&patch)),
+        )]);
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "devel:foo".to_string(),
+                "foo".to_string(),
+                "_service:download_files:fix.patch".to_string(),
+            ),
+            patch.clone(),
+        );
+        let bytes = read_byte_evidence(
+            &gateway,
+            &generated,
+            ByteEvidenceArm::Obs {
+                project: "devel:foo",
+                package: "foo",
+            },
+        )
+        .expect("generated byte evidence");
+        assert_eq!(bytes.get("fix.patch"), Some(&patch));
+
+        let hashless = BTreeMap::from([("fix.patch".to_string(), "-".to_string())]);
+        assert!(
+            read_byte_evidence(
+                &gateway,
+                &hashless,
+                ByteEvidenceArm::Obs {
+                    project: "devel:foo",
+                    package: "foo",
+                },
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn read_byte_evidence_bounds_and_duplicate_plain_name() {
+        // Aggregate oversize and entry-count oversize are
+        // no evidence; a generated duplicate keys by plain
+        // name and its bytes are the judged ones (first in
+        // listing order wins).
+        let big = vec![b'x'; 40 * 1024 * 1024];
+        let listing = BTreeMap::from([
+            ("a.patch".to_string(), format!("{:x}", md5::compute(&big))),
+            ("b.patch".to_string(), format!("{:x}", md5::compute(&big))),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        for name in ["a.patch", "b.patch"] {
+            gateway.source_file_bytes_by_key.insert(
+                ("devel:foo".to_string(), "foo".to_string(), name.to_string()),
+                big.clone(),
+            );
+        }
+        assert!(
+            read_byte_evidence(
+                &gateway,
+                &listing,
+                ByteEvidenceArm::Obs {
+                    project: "devel:foo",
+                    package: "foo",
+                },
+            )
+            .is_none(),
+            "aggregate over 64 MiB is no evidence"
+        );
+
+        // Duplicates of one plain name count toward the
+        // aggregate too: generated + committed at 40 MiB
+        // each is no evidence, exactly as distinct names.
+        let dup_listing = BTreeMap::from([
+            (
+                "_service:download_files:fix.patch".to_string(),
+                format!("{:x}", md5::compute(&big)),
+            ),
+            ("fix.patch".to_string(), format!("{:x}", md5::compute(&big))),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        for name in ["_service:download_files:fix.patch", "fix.patch"] {
+            gateway.source_file_bytes_by_key.insert(
+                ("devel:foo".to_string(), "foo".to_string(), name.to_string()),
+                big.clone(),
+            );
+        }
+        assert!(
+            read_byte_evidence(
+                &gateway,
+                &dup_listing,
+                ByteEvidenceArm::Obs {
+                    project: "devel:foo",
+                    package: "foo",
+                },
+            )
+            .is_none(),
+            "duplicate plain-name reads over 64 MiB aggregate are no evidence"
+        );
+
+        // Duplicates of one plain name, every read canned
+        // to succeed: only the pre-count refuses, the
+        // distinct-name bound never triggers.
+        let patch = b"--- a/x\n+++ b/x\n".to_vec();
+        let many: BTreeMap<String, String> = (0..1025)
+            .map(|i| {
+                (
+                    format!("_service:s{i}:fix.patch"),
+                    format!("{:x}", md5::compute(&patch)),
+                )
+            })
+            .collect();
+        let mut gateway = FakeObsGateway::default();
+        for name in many.keys() {
+            gateway.source_file_bytes_by_key.insert(
+                ("devel:foo".to_string(), "foo".to_string(), name.clone()),
+                patch.clone(),
+            );
+        }
+        assert!(
+            read_byte_evidence(
+                &gateway,
+                &many,
+                ByteEvidenceArm::Obs {
+                    project: "devel:foo",
+                    package: "foo",
+                },
+            )
+            .is_none(),
+            "entry count over the bound is refused before reads"
+        );
+
+        let generated = b"--- a/x\n+++ b/x\n".to_vec();
+        let committed = b"--- a/y\n+++ b/y\n".to_vec();
+        let listing = BTreeMap::from([
+            (
+                "_service:download_files:fix.patch".to_string(),
+                format!("{:x}", md5::compute(&generated)),
+            ),
+            (
+                "fix.patch".to_string(),
+                format!("{:x}", md5::compute(&committed)),
+            ),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "devel:foo".to_string(),
+                "foo".to_string(),
+                "_service:download_files:fix.patch".to_string(),
+            ),
+            generated.clone(),
+        );
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "devel:foo".to_string(),
+                "foo".to_string(),
+                "fix.patch".to_string(),
+            ),
+            committed,
+        );
+        let bytes = read_byte_evidence(
+            &gateway,
+            &listing,
+            ByteEvidenceArm::Obs {
+                project: "devel:foo",
+                package: "foo",
+            },
+        )
+        .expect("duplicate byte evidence");
+        assert_eq!(bytes.get("fix.patch"), Some(&generated));
     }
 
     #[test]

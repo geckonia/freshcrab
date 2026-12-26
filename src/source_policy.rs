@@ -40,12 +40,14 @@
 //! (`45-stale-changes`), forbidden `%files` paths
 //! (`60-spec-filelist`), `baselibs.conf` references
 //! (`70-baselibs`), and the rust audit warnings
-//! (`80-rust-enforce-audit-capability`). Not ingested, with
-//! reason: signature verification (`25`), empty or
-//! non-validating patches and encrypted zips (`20`) judge
-//! file bytes this view does not carry — they need a
-//! byte-carrying validator view in geectl, not a shell-out
-//! here; the interactive special-file prompts and the
+//! (`80-rust-enforce-audit-capability`). Byte-judging
+//! rules — empty or non-validating patches,
+//! encrypted/empty zips (`20`), signature/keyring shape
+//! (`25`) — run beside this judge in geectl's
+//! `ByteContentValidator` over the daemon evidence bytes;
+//! skipped byte rules read Unknown. Not ingested, with
+//! reason: full signature verification (`25`) is not
+//! implemented in geectl; the interactive special-file prompts and the
 //! `setBadness` rpmlintrc prompt (`20`) are review prompts,
 //! not filing rules, and `setBadness` is rpmcrab's; the
 //! `%doc` COPYING/LICENSE warning (`60`) is rpmcrab's
