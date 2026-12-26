@@ -8146,6 +8146,110 @@ mod tests {
     }
 
     #[test]
+    fn pending_filing_sle_branch_outcomes() {
+        // The SLE/SLFO re-check in `file_pending_filing` at the
+        // outcome level (the helper alone is pinned by
+        // `sle_routing_refusal_judges_membership`): an SLE-base
+        // verdict is Fatal naming the redirect, a membership
+        // read failure is Retryable with the fresh lock's
+        // attempt restored, an auth failure stops as
+        // AuthFailed; every arm releases the lock and nothing
+        // reaches a POST.
+        let dry = live();
+        let setup = |gateway: FakeObsGateway| {
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", submit_filing(tree), &dry)
+                .expect("record filing");
+            let entry = queue.find("foo").expect("entry").clone();
+            let filing = entry.pending_filing.clone().expect("filing");
+            let outcome = file_pending_filing(
+                &mut queue,
+                &gateway,
+                &config(None),
+                &entry,
+                &filing,
+                None,
+                &dry,
+            );
+            assert_eq!(
+                gateway.sle_membership_calls(),
+                vec![("openSUSE:Factory".to_string(), "foo".to_string())],
+                "the re-check consults the entry target"
+            );
+            assert!(
+                gateway.file_submit_payloads.borrow().is_empty(),
+                "no arm reaches the POST"
+            );
+            let entry = queue.find("foo").expect("entry");
+            assert!(entry.lock.is_none(), "the lock is released");
+            (outcome, entry.attempts)
+        };
+
+        // SLE-base verdict: Fatal with the redirect named; the
+        // attempt the fresh lock spent is not restored (the
+        // filing was judged and refused, not deferred).
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        let (outcome, attempts) = setup(gateway);
+        match outcome {
+            FileOutcome::Fatal { reason } => {
+                assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+                assert!(reason.contains("SLE workflow"), "{reason}");
+            }
+            _ => panic!("expected Fatal for an SLE-base verdict"),
+        }
+        assert_eq!(attempts, 1, "a judged refusal spends the attempt");
+
+        // Membership read failure: Retryable fail-closed, the
+        // fresh lock's attempt restored (nothing was judged
+        // or attempted).
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "malformed OSRT:Config",
+        ));
+        let (outcome, attempts) = setup(gateway);
+        match outcome {
+            FileOutcome::Retryable {
+                reason,
+                reached_post,
+                unresolved,
+                validator_refusal_rule: None,
+            } => {
+                assert!(!reached_post, "the re-check runs before the POST");
+                assert!(!unresolved, "a pre-POST failure is never unresolved");
+                assert!(
+                    reason.contains("cannot judge the SLE/SLFO membership for foo"),
+                    "{reason}"
+                );
+            }
+            _ => panic!("expected Retryable for a membership read failure"),
+        }
+        assert_eq!(attempts, 0, "the fresh lock's attempt comes back");
+
+        // Auth failure: AuthFailed stops the run, never a
+        // retryable deferral.
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Err(GeectlError::new(ErrorKind::AuthFailed, "bad credentials"));
+        let (outcome, attempts) = setup(gateway);
+        assert!(
+            matches!(
+                outcome,
+                FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: false
+                }
+            ),
+            "expected AuthFailed for an auth error"
+        );
+        assert_eq!(attempts, 1, "an auth stop spends the attempt");
+    }
+
+    #[test]
     fn maintenance_named_release_project_must_match_entry_target() {
         // The release project derives from the entry target only:
         // a filing naming a different one escalates on both

@@ -311,7 +311,8 @@ change, not in the gates:
   packagelist coordinates. A membership read that fails
   escalates/defers fail-closed — unjudgeable is never not-SLE
   and never defaults to Factory or community Leap filing.
-  Freshcrab does not file the SLE incident itself: the
+  Freshcrab does not file the SLE incident itself
+  (tracked in https://github.com/geckonia/freshcrab/issues/1168): the
   existing payload targets `openSUSE:Maintenance` with the
   Leap release project derived from the entry target, and
   neither maintained-instance discovery for an SLE update
