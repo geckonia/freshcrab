@@ -61,7 +61,9 @@ use crate::metrics::{
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::reclaim_for_cycle;
-use crate::queue::{CleanupBackoff, HygieneFirstSeen, Queue, ReclaimSummary, now_unix};
+use crate::queue::{
+    CleanupBackoff, HygieneFirstSeen, Queue, ReclaimSummary, StageProgress, now_unix,
+};
 use crate::review_queue::{
     CheckEntry, Instance, ReviewEntry, ReviewQueue, ReviewQueueError, ReviewRecord,
     credential_ref_for, enumerate_instances,
@@ -1869,13 +1871,20 @@ impl PollAttempt {
     /// internal down set dropped, so cloning it inside the
     /// publication RCU never clones the down set.
     pub fn into_record(self) -> PollAttemptRecord {
+        self.record()
+    }
+
+    /// The publishable form of a retained attempt: a stage
+    /// boundary publishes the record while the cycle keeps the
+    /// attempt for its end-of-cycle publish and dispatch.
+    pub fn record(&self) -> PollAttemptRecord {
         match self {
             PollAttempt::Succeeded { at, summary } => PollAttemptRecord::Succeeded {
-                at,
-                counters: PollCounters::from_summary(&summary),
+                at: *at,
+                counters: PollCounters::from_summary(summary),
             },
-            PollAttempt::Failed { at, reason } => PollAttemptRecord::Failed { at, reason },
-            PollAttempt::Skipped { at, reason } => PollAttemptRecord::Skipped { at, reason },
+            PollAttempt::Failed { at, reason } => PollAttemptRecord::Failed { at: *at, reason },
+            PollAttempt::Skipped { at, reason } => PollAttemptRecord::Skipped { at: *at, reason },
         }
     }
 }
@@ -3339,6 +3348,20 @@ fn clear_breaker_after_poll(
     }
 }
 
+/// Publish a known poll attempt at its stage boundary, with
+/// the queue snapshot, instead of leaving the previous
+/// cycle's poll standing until the cycle-end publish. A
+/// requested wake records no poll attempt and publishes
+/// nothing here.
+fn stage_publish_poll(queue: &mut Queue, poll: &Option<PollAttempt>) {
+    if let Some(attempt) = poll {
+        queue.report_stage_progress(StageProgress {
+            poll: Some(attempt.record()),
+            coverage: None,
+        });
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn cycle(
@@ -3466,6 +3489,11 @@ fn cycle_with_state(
     let now = now_unix();
     breaker.sync_broker_auth_latch(broker_state, now, fingerprint, generation_stamp);
     if config.kill_switch {
+        let poll = (!requested).then_some(PollAttempt::Skipped {
+            at: now,
+            reason: "kill switch on",
+        });
+        stage_publish_poll(queue, &poll);
         // The brake drains: finished in-flight runs collect
         // into the testing hold and recorded filings are held,
         // so lifting the switch cannot file them unreviewed.
@@ -3495,15 +3523,7 @@ fn cycle_with_state(
         }
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
         let queue_clean = queue_clean && clean;
-        return (
-            CycleOutcome::Paused,
-            queue_clean,
-            (!requested).then_some(PollAttempt::Skipped {
-                at: now,
-                reason: "kill switch on",
-            }),
-            None,
-        );
+        return (CycleOutcome::Paused, queue_clean, poll, None);
     }
     // The budget gate runs every cycle, not just at startup: a
     // live cycle must not run with an unlimited budget, however
@@ -3606,16 +3626,13 @@ fn cycle_with_state(
         Ok(BudgetDecision::Proceed(_)) => {}
         Ok(BudgetDecision::Throttled { reason }) => {
             eprintln!("budget throttled: {reason}; cancellation collection only");
+            let poll = (!requested).then_some(PollAttempt::Skipped {
+                at: now,
+                reason: "budget throttled",
+            });
+            stage_publish_poll(queue, &poll);
             let clean = reconcile(queue, observer);
-            return (
-                CycleOutcome::Continue,
-                queue_clean && clean,
-                (!requested).then_some(PollAttempt::Skipped {
-                    at: now,
-                    reason: "budget throttled",
-                }),
-                None,
-            );
+            return (CycleOutcome::Continue, queue_clean && clean, poll, None);
         }
         Ok(BudgetDecision::BudgetExhausted { reason }) => {
             return (
@@ -3651,16 +3668,13 @@ fn cycle_with_state(
             "auth circuit breaker open ({reason}): poll, pipeline and cleanup stopped until the credentials change or the {}s probe interval elapses",
             AUTH_BREAKER_PROBE_SECONDS
         );
+        let poll = (!requested).then_some(PollAttempt::Skipped {
+            at: now,
+            reason: "auth circuit breaker open",
+        });
+        stage_publish_poll(queue, &poll);
         let clean = reconcile(queue, observer);
-        return (
-            CycleOutcome::Continue,
-            queue_clean && clean,
-            (!requested).then_some(PollAttempt::Skipped {
-                at: now,
-                reason: "auth circuit breaker open",
-            }),
-            None,
-        );
+        return (CycleOutcome::Continue, queue_clean && clean, poll, None);
     }
     if requested {
         // Only a scheduled poll can probe and clear a tripped breaker.
@@ -3692,6 +3706,10 @@ fn cycle_with_state(
         ) {
             Ok(discovery) => {
                 let coverage = discovery.coverage.health(now_unix());
+                queue.report_stage_progress(StageProgress {
+                    poll: None,
+                    coverage: Some(coverage.clone()),
+                });
                 return (CycleOutcome::Continue, queue_clean, None, Some(coverage));
             }
             Err(e) => {
@@ -3703,6 +3721,10 @@ fn cycle_with_state(
                     now_unix(),
                     format!("requested discovery failed: {e}"),
                 );
+                queue.report_stage_progress(StageProgress {
+                    poll: None,
+                    coverage: Some(coverage.clone()),
+                });
                 return (CycleOutcome::Continue, false, None, Some(coverage));
             }
         }
@@ -3793,11 +3815,11 @@ fn cycle_with_state(
         }
     };
     drop(poll_timer);
-    // Stage-boundary snapshot progress: the published snapshot
-    // advances between stages instead of only at saves and
-    // cycle end, so a long pipeline stage does not leave the
-    // dashboard minutes stale.
-    queue.report_progress();
+    // Stage-boundary snapshot progress: entries and this
+    // cycle's poll advance together before the pipeline, so a
+    // long pipeline stage does not leave the dashboard
+    // serving the previous cycle's poll beside fresh entries.
+    stage_publish_poll(queue, &poll_summary);
     let mut last_cycle_changed = false;
     let pipeline_timer = metrics.timer(STAGE_PIPELINE);
     // A poll auth rejection this cycle stops the pipeline too:
@@ -3871,10 +3893,15 @@ fn cycle_with_state(
                 } else {
                     eprintln!("pipeline failed ({e}): continuing next cycle");
                 }
-                coverage = Some(crate::api_dto::CoverageHealthDto::failed_sweep(
-                    now_unix(),
-                    format!("pipeline failed before coverage could publish: {e}"),
-                ));
+                // A failure after the discovery boundary keeps
+                // that sweep's coverage; only a failure before
+                // it banners as a failed sweep.
+                coverage = Some(queue.stage_coverage().cloned().unwrap_or_else(|| {
+                    crate::api_dto::CoverageHealthDto::failed_sweep(
+                        now_unix(),
+                        format!("pipeline failed before coverage could publish: {e}"),
+                    )
+                }));
                 (true, false)
             }
         }
@@ -5256,6 +5283,63 @@ mod tests {
             })
         ));
         assert!(breaker.is_tripped());
+    }
+
+    #[test]
+    fn breaker_cycle_stage_publishes_skipped_poll() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let mut queue = Queue::open(queue_path).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = std::sync::Arc::clone(&seen);
+        queue.on_progress = Some(Box::new(move |_queue, progress| {
+            seen_hook.lock().unwrap().push(progress.clone());
+        }));
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000);
+        let config = load_config_text("report_only: true\n").unwrap();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let http = crate::http::UreqClient::new();
+        let fake = FakeHttpClient::new();
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry_run = DryRun::new(true);
+        let watcher = Watcher::new(&fake, factory, None, &dry_run);
+        let testing = Testing::new(false);
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(now_unix(), FP, "obs rejected".to_string());
+        let (outcome, _clean, _poll, _coverage) = cycle(
+            &geectl_http,
+            &http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            &mut observer,
+            queue_path,
+            "review-ruleset.json",
+            &dry_run,
+            &testing,
+            true,
+            &Metrics::new(),
+            &mut breaker,
+            FP,
+            false,
+            true,
+        );
+        assert!(matches!(outcome, CycleOutcome::Continue), "{outcome:?}");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|progress| matches!(
+                &progress.poll,
+                Some(PollAttemptRecord::Skipped {
+                    reason: "auth circuit breaker open",
+                    ..
+                })
+            )),
+            "skipped poll stage-published: {seen:?}"
+        );
     }
 
     #[test]

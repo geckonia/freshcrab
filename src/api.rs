@@ -50,8 +50,10 @@
 //!
 //! Reads render from the daemon-published snapshot, never the
 //! live queue: `ArcSwap<PublishedState>` seeded at startup,
-//! refreshed during worker runs via the queue `on_progress`
-//! hook, re-published at cycle end. Before the first publish
+//! refreshed during worker runs and at cycle stage boundaries
+//! (poll, discovery, classify) via the queue `on_progress`
+//! hook — entries, poll and coverage advancing together —
+//! and re-published at cycle end. Before the first publish
 //! `/api/state` answers 503; the other reads keep the
 //! per-request fallback take. `/api/metrics` is one of those:
 //! before the first publication it answers 200 from that
@@ -598,9 +600,9 @@ impl ApiState {
             refresh_published_snapshot(&self.published, queue);
         }
         let state = Arc::downgrade(self);
-        queue.on_progress = Some(Box::new(move |queue| {
+        queue.on_progress = Some(Box::new(move |queue, progress| {
             if let Some(state) = state.upgrade() {
-                refresh_published_snapshot(&state.published, queue);
+                refresh_published_stage(&state.published, queue, progress);
             }
         }));
     }
@@ -734,6 +736,20 @@ impl ApiState {
 /// stage-boundary progress never un-records a decision the
 /// daemon save has not merged yet.
 fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue) {
+    refresh_published_stage(published, queue, &crate::queue::StageProgress::default());
+}
+
+/// One stage-boundary publication: the rebuilt snapshot and
+/// the boundary's poll and coverage swap in together, so a
+/// read never mixes this stage's entries with the previous
+/// cycle's poll or coverage. The cycle status and budget take
+/// are preserved; unmerged disk overlays reapply onto the
+/// rebuilt snapshot exactly as a plain progress refresh does.
+fn refresh_published_stage(
+    published: &ArcSwap<PublishedState>,
+    queue: &Queue,
+    progress: &crate::queue::StageProgress,
+) {
     let now = now_unix();
     published.rcu(|current| {
         let budget_at = current.budget.as_ref().map_or(now, |budget| budget.at);
@@ -741,6 +757,18 @@ fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue
         let mut next = (**current).clone();
         apply_overlays(&mut snapshot, &mut next.overlays);
         next.snapshot = Some(Arc::new(snapshot));
+        if let Some(attempt) = &progress.poll {
+            next.poll = Some(match next.poll.take() {
+                Some(mut state) => {
+                    state.record_published(attempt.clone());
+                    state
+                }
+                None => PollState::from_record(attempt.clone()),
+            });
+        }
+        if let Some(coverage) = &progress.coverage {
+            next.coverage = Some(coverage.clone());
+        }
         Arc::new(next)
     });
 }
@@ -13467,6 +13495,92 @@ mod tests {
             .find(|e| e.package == "grad-pkg")
             .unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().step.as_deref(), Some("build"));
+    }
+
+    #[test]
+    fn stage_progress_publishes_entries_poll_and_coverage_together() {
+        let (state, _dir, _path) = decide_test_state();
+        let mut queue = state.queue.lock().unwrap();
+        let observer = state.observer.lock().unwrap();
+        state.publish(
+            &queue,
+            &observer,
+            Some(PollAttempt::succeeded(
+                1_700_000_000,
+                crate::daemon::PollSummary {
+                    items: 7,
+                    ..Default::default()
+                },
+            )),
+            CycleStatus::default(),
+        );
+        drop(observer);
+        state.mark_cycle_started(123);
+        state.watch_cycle(&mut queue, false);
+        let live = DryRun::new(false);
+        queue.lock_entry("grad-pkg", "worker", 123, &live).unwrap();
+        let coverage = crate::api_dto::CoverageHealthDto {
+            verdict: "partial".to_string(),
+            checked: 3,
+            lost: vec!["repology".to_string()],
+            at: 1_700_000_100,
+            ..Default::default()
+        };
+        queue.report_stage_progress(crate::queue::StageProgress {
+            poll: Some(
+                PollAttempt::succeeded(
+                    1_700_000_100,
+                    crate::daemon::PollSummary {
+                        items: 9,
+                        ..Default::default()
+                    },
+                )
+                .record(),
+            ),
+            coverage: Some(coverage.clone()),
+        });
+        let during = state.read_published().unwrap();
+        assert!(during.cycle.in_progress);
+        assert_eq!(during.cycle.started_at, Some(123));
+        let poll = during.poll.expect("stage poll published");
+        assert_eq!(poll.latest.at, 1_700_000_100);
+        assert_eq!(poll.last_success.unwrap().counters.items, 9);
+        assert_eq!(during.coverage, Some(coverage));
+        let entry = during
+            .snapshot
+            .entries
+            .iter()
+            .find(|e| e.package == "grad-pkg")
+            .unwrap();
+        assert!(entry.lock.is_some(), "stage entries published");
+    }
+
+    #[test]
+    fn unpublished_queue_without_reload_does_not_publish_stage_progress() {
+        let (state, _dir, _) = decide_test_state();
+        let mut queue = state.queue.lock().unwrap();
+        let before = state.read_published().unwrap();
+        queue
+            .lock_entry("grad-pkg", "worker", 123, &DryRun::new(false))
+            .unwrap();
+        state.watch_cycle(&mut queue, false);
+        queue.report_stage_progress(crate::queue::StageProgress {
+            poll: Some(
+                PollAttempt::Skipped {
+                    at: 1_700_000_100,
+                    reason: "auth circuit breaker open",
+                }
+                .record(),
+            ),
+            coverage: Some(crate::api_dto::CoverageHealthDto::failed_sweep(
+                1_700_000_100,
+                "sweep failed".to_string(),
+            )),
+        });
+        let after = state.read_published().unwrap();
+        assert_eq!(after.snapshot.entries, before.snapshot.entries);
+        assert_eq!(after.poll, before.poll);
+        assert_eq!(after.coverage, before.coverage);
     }
 
     /// The row for one handle in a `GET /api/queue` body: the

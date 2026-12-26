@@ -18075,7 +18075,7 @@ mod tests {
             record.signal_snapshot = fingerprint.then(|| serde_json::json!({}));
             queue.reviews_mut().push(record);
             queue.save(&live()).unwrap();
-            queue.on_progress = Some(Box::new(move |queue| {
+            queue.on_progress = Some(Box::new(move |queue, _progress| {
                 let saved = Queue::open_read(queue.path()).unwrap();
                 let record = &saved.reviews()[0];
                 if record.testing_factory_package.is_some() {
