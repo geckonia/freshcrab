@@ -1944,8 +1944,13 @@ deployment, the daemon bearer token server-side (see Auth).
   on `api_bind:api_port` (defaults `127.0.0.1:8081`; `api_port: 0`
   is a headless daemon with no API listener). A bind failure is
   fatal to the daemon when the API is enabled. The daemon seeds a
-  snapshot at startup and re-publishes one at the end of every
-  cycle (snapshot + budget take + cycle status + poll summary),
+  snapshot at startup, publishes stage boundaries during a
+  cycle (entries with the poll attempt after the poll, with
+  discovery coverage after discovery, and after review
+  discovery and classification, each in one swap so a read
+  never mixes stages), and re-publishes one at the end of
+  every cycle (snapshot + budget take + cycle status + poll
+  summary),
   so `GET /api/state` answers the daemon's state as-is — an empty
   queue is a state to display, not a 503 — with the snapshot time
   shown on the page; before any snapshot was ever published it

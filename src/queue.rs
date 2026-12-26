@@ -5696,6 +5696,12 @@ pub struct Queue {
     pub on_progress: Option<ProgressHook>,
     // Runtime only: the current config must still identify the daemon's bound OBS client.
     pub(crate) check_instance: Option<String>,
+    /// The coverage the current pipeline run stage-published at
+    /// its discovery boundary, retained so a later stage
+    /// failure reports that sweep instead of replacing it with
+    /// a failed-sweep banner. Cleared when a pipeline run
+    /// starts; runtime only, never persisted.
+    stage_coverage: Option<crate::api_dto::CoverageHealthDto>,
     pub(crate) check_wake: Option<std::sync::mpsc::SyncSender<()>>,
     pub(crate) update_checks: Vec<Check>,
     path: String,
@@ -5858,7 +5864,20 @@ pub struct Queue {
     notifier: Notifier,
 }
 
-pub(crate) type ProgressHook = Box<dyn Fn(&Queue) + Send + Sync>;
+/// What one stage boundary publishes beside the queue snapshot:
+/// the poll attempt and the discovery coverage known at that
+/// boundary, so a long cycle advances all three together
+/// instead of leaving poll and coverage at the previous cycle
+/// until the cycle-end publish. Either half is `None` at a
+/// boundary that produced neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct StageProgress {
+    pub poll: Option<crate::daemon::PollAttemptRecord>,
+    pub coverage: Option<crate::api_dto::CoverageHealthDto>,
+}
+
+pub(crate) type ProgressHook = Box<dyn Fn(&Queue, &StageProgress) + Send + Sync>;
 
 /// One unreadable wait cleared by `clear_unreadable_waits`.
 pub struct ClearedWait {
@@ -6961,9 +6980,39 @@ pub(crate) fn is_routine_phase(overrides: &PreparedPriorityOverrides, entry: &Qu
 
 impl Queue {
     pub(crate) fn report_progress(&self) {
-        if let Some(report) = &self.on_progress {
-            report(self);
+        self.report_stage(&StageProgress::default());
+    }
+
+    /// Publish one stage boundary: the queue snapshot plus the
+    /// poll and coverage the boundary produced, in the one
+    /// hook call, so the published state never mixes this
+    /// stage's entries with the previous cycle's poll or
+    /// coverage. Coverage is retained on the store for the
+    /// pipeline-failure report (see `stage_coverage`).
+    pub(crate) fn report_stage_progress(&mut self, progress: StageProgress) {
+        if let Some(coverage) = &progress.coverage {
+            self.stage_coverage = Some(coverage.clone());
         }
+        self.report_stage(&progress);
+    }
+
+    fn report_stage(&self, progress: &StageProgress) {
+        if let Some(report) = &self.on_progress {
+            report(self, progress);
+        }
+    }
+
+    /// The coverage stage-published by the current pipeline
+    /// run, if its discovery boundary was reached.
+    pub(crate) fn stage_coverage(&self) -> Option<&crate::api_dto::CoverageHealthDto> {
+        self.stage_coverage.as_ref()
+    }
+
+    /// Forget the previous run's stage coverage: a pipeline
+    /// run that fails before its discovery boundary reports a
+    /// failed sweep, never the previous sweep as current.
+    pub(crate) fn clear_stage_coverage(&mut self) {
+        self.stage_coverage = None;
     }
 
     /// Open the queue at `path`. A missing file is an empty queue.
@@ -7202,6 +7251,7 @@ impl Queue {
     fn empty(path: &str, lock_file: Option<std::fs::File>) -> Self {
         Queue {
             on_progress: None,
+            stage_coverage: None,
             shadow: crate::dry_run::is_shadow_path(Path::new(path)),
             path: path.to_string(),
             staged_comparison: None,

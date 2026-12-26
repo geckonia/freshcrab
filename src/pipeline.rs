@@ -4166,6 +4166,7 @@ pub fn run_pipeline_once_with_state(
     scope_git_failures: &[crate::hygiene::GitScopeFailure],
     broker_state: &std::sync::Arc<crate::worker_broker::BrokerState>,
 ) -> Result<PipelineReport, String> {
+    queue.clear_stage_coverage();
     // A mid-cycle safe flip: the shared gate no longer
     // mutates while this cycle's config snapshot still does.
     // Acting stages judge by a report-only clone, dispatch
@@ -4331,6 +4332,15 @@ pub fn run_pipeline_once_with_state(
         now_unix(),
         broker_state,
     )?;
+    // Discovery boundary: coverage and the discovered entries
+    // publish together before the review stages, and the
+    // report carries this same coverage — its timestamp is
+    // the sweep's, not the pipeline's end.
+    let coverage_health = coverage.health(now_unix());
+    queue.report_stage_progress(crate::queue::StageProgress {
+        poll: None,
+        coverage: Some(coverage_health.clone()),
+    });
     let maintained = maintained.as_ref();
     if packages.is_none() && config.packages.is_empty() && !config.watch_all_packages {
         queue
@@ -4365,7 +4375,7 @@ pub fn run_pipeline_once_with_state(
         );
         let feed = crate::feed::FeedReport::report_only(entries, &coverage, save_failed);
         let mut report = finish_feed_observation(queue, &gateway, dry_run, feed, &mut save_failed)?;
-        report.coverage = Some(coverage.health(now_unix()));
+        report.coverage = Some(coverage_health);
         return Ok(report);
     }
     // The review queue discovers submissions across all configured
@@ -4455,6 +4465,7 @@ pub fn run_pipeline_once_with_state(
         }
     }
     drop(discovery_timer);
+    queue.report_progress();
     auth_stop(&mut auth_rejected)?;
 
     // Reviewer discovery: the OBS and
@@ -4649,6 +4660,7 @@ pub fn run_pipeline_once_with_state(
         }
     }
     drop(classify_timer);
+    queue.report_progress();
     auth_stop(&mut auth_rejected)?;
 
     // The daemon reviewer stage: once per run,
@@ -5460,7 +5472,9 @@ pub fn run_pipeline_once_with_state(
     let feed = config
         .report_only
         .then(|| crate::feed::FeedReport::report_only(entries, &coverage, save_failed));
-    if let Some(report) = finish_observation(queue, &gateway, dry_run, feed, &mut save_failed)? {
+    if let Some(mut report) = finish_observation(queue, &gateway, dry_run, feed, &mut save_failed)?
+    {
+        report.coverage = Some(coverage_health.clone());
         return Ok(report);
     }
 
@@ -5691,7 +5705,7 @@ pub fn run_pipeline_once_with_state(
         dispatch_by_forge: report.dispatch_by_forge,
         save_failed: report.save_failed,
         auth_rejected,
-        coverage: Some(coverage.health(now_unix())),
+        coverage: Some(coverage_health),
         stdout_json: json,
     })
 }
@@ -23726,6 +23740,56 @@ pub(crate) mod tests {
             coverage.verdict
         );
         assert!(coverage.at > 0, "coverage carries its sweep time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_coverage_stage_publishes_at_discovery_boundary() {
+        use crate::http::FakeHttpClient;
+        let dir = test_dir("discovery-coverage-stage");
+        let mut queue = tmp_queue(&dir);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = std::sync::Arc::clone(&seen);
+        queue.on_progress = Some(Box::new(move |_queue, progress| {
+            seen_hook.lock().unwrap().push(progress.clone());
+        }));
+        let mut config = test_config();
+        config.report_only = true;
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let fake = FakeHttpClient::new();
+        let http = &fake as &dyn crate::http::HttpClient;
+        let live = crate::test_support::live();
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(http, factory, None, &live);
+        let metrics = Metrics::new();
+        let report = run_pipeline_once(
+            &geectl_http,
+            http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            Some(&[]),
+            "review-ruleset.json",
+            &live,
+            &Testing::new(false),
+            None,
+            Sweep::OneShot,
+            DownSet::default(),
+            &metrics,
+            &[],
+        )
+        .unwrap();
+        let coverage = report.coverage.expect("report coverage");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|progress| progress.coverage.as_ref() == Some(&coverage)),
+            "discovery coverage stage-published as reported: {seen:?}"
+        );
+        assert_eq!(queue.stage_coverage(), Some(&coverage));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
