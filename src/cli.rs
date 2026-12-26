@@ -61,7 +61,7 @@ pub struct Cli {
     #[arg(long, value_name = "path", default_value = "queue.json")]
     pub queue: String,
 
-    /// path to the review ruleset file
+    /// path to the review ruleset file (default: review_ruleset.json in the working directory, else beside the config file)
     #[arg(long, value_name = "path", default_value = "review_ruleset.json")]
     pub review_ruleset: String,
 

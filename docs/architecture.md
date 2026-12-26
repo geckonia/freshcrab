@@ -2103,7 +2103,8 @@ deployment, the daemon bearer token server-side (see Auth).
   page carries one operator-health banner: kill switch,
   config error with its detail, partial or failed discovery
   coverage with its sweep age (lost sources,
-  undetermined/failed packages, warnings),
+  undetermined/failed packages, warnings), failed review
+  classification with its age and ruleset path,
   latest poll failure or skip, budget degradation,
   instance-scan failure, and cycle-in-progress or stale
   snapshot age — each its own line, none hiding another; the

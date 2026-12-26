@@ -11148,6 +11148,52 @@ struct RulesetFile {
     pub rules: Vec<RulesetRule>,
 }
 
+/// The default ruleset file name: the `--review-ruleset`
+/// default, resolved by [`resolve_review_ruleset_path`].
+pub const DEFAULT_REVIEW_RULESET_PATH: &str = "review_ruleset.json";
+
+/// Resolve the ruleset path one run loads. An explicit
+/// `--review-ruleset` is used as given. The default resolves
+/// to the working directory's `review_ruleset.json` when that
+/// file exists, else to the file beside the config: a
+/// deployment that mounts config and ruleset together (and
+/// runs from a working directory without one) classifies
+/// without restating the path. When neither exists the
+/// working-directory default stands, so the load failure
+/// names the path the operator must provide.
+pub fn resolve_review_ruleset_path(
+    ruleset_path: &str,
+    explicit: bool,
+    config_path: &str,
+) -> String {
+    resolve_review_ruleset_path_with(
+        ruleset_path,
+        explicit,
+        config_path,
+        Path::new(DEFAULT_REVIEW_RULESET_PATH).is_file(),
+    )
+}
+
+fn resolve_review_ruleset_path_with(
+    ruleset_path: &str,
+    explicit: bool,
+    config_path: &str,
+    cwd_ruleset_is_file: bool,
+) -> String {
+    if explicit || cwd_ruleset_is_file {
+        return ruleset_path.to_string();
+    }
+    if let Some(dir) = Path::new(config_path).parent()
+        && !dir.as_os_str().is_empty()
+    {
+        let beside_config = dir.join(DEFAULT_REVIEW_RULESET_PATH);
+        if beside_config.is_file() {
+            return beside_config.display().to_string();
+        }
+    }
+    ruleset_path.to_string()
+}
+
 /// A loaded, validated ruleset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ruleset {
@@ -41721,6 +41767,67 @@ mod tests {
         assert_eq!(record.matched_rule.as_deref(), Some("failed-read"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn resolve_review_ruleset_path_prefers_explicit_then_cwd_then_config_dir() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let config_path = dir.path().join("config.yaml");
+        let beside_config = dir.path().join(DEFAULT_REVIEW_RULESET_PATH);
+        // Neither candidate exists: the default stands, so the
+        // load failure names it.
+        assert_eq!(
+            resolve_review_ruleset_path_with(
+                DEFAULT_REVIEW_RULESET_PATH,
+                false,
+                config_path.to_str().unwrap(),
+                false,
+            ),
+            DEFAULT_REVIEW_RULESET_PATH
+        );
+        fs::write(&beside_config, "{}").unwrap();
+        // No working-directory file: the file beside the
+        // config resolves.
+        assert_eq!(
+            resolve_review_ruleset_path_with(
+                DEFAULT_REVIEW_RULESET_PATH,
+                false,
+                config_path.to_str().unwrap(),
+                false,
+            ),
+            beside_config.display().to_string()
+        );
+        // A working-directory file wins over the config dir.
+        assert_eq!(
+            resolve_review_ruleset_path_with(
+                DEFAULT_REVIEW_RULESET_PATH,
+                false,
+                config_path.to_str().unwrap(),
+                true,
+            ),
+            DEFAULT_REVIEW_RULESET_PATH
+        );
+        // An explicit path is used as given, existing or not.
+        assert_eq!(
+            resolve_review_ruleset_path_with(
+                "/elsewhere/rules.json",
+                true,
+                config_path.to_str().unwrap(),
+                false,
+            ),
+            "/elsewhere/rules.json"
+        );
+        // A bare config name has no directory to resolve
+        // beside: the default stands.
+        assert_eq!(
+            resolve_review_ruleset_path_with(
+                DEFAULT_REVIEW_RULESET_PATH,
+                false,
+                "config.yaml",
+                false,
+            ),
+            DEFAULT_REVIEW_RULESET_PATH
+        );
     }
 
     #[test]

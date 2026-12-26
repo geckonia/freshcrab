@@ -29,7 +29,7 @@ complete -c freshcrab -n "__fish_freshcrab_needs_command" -l packages -d 'check 
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l packages-file -d 'check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global: available after a subcommand too' -r
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l maintainer -d 'check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global: available after a subcommand too' -r
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l queue -d 'path to the queue state file' -r
-complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-ruleset -d 'path to the review ruleset file' -r
+complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-ruleset -d 'path to the review ruleset file (default: review_ruleset.json in the working directory, else beside the config file)' -r
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l review-decide -d 'record a human decision (approved | declined | dismissed) on a review item and exit; dry-run by default records in the shadow preview, --live writes live' -r
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l dry-run -d 'force dry-run mode (default; state writes go to the .dry-run shadow preview, external actions are would-do)'
 complete -c freshcrab -n "__fish_freshcrab_needs_command" -l live -d 'force live mode (writes the live queue; overrides config and env)'

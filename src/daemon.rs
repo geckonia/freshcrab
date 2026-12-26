@@ -3388,6 +3388,7 @@ fn cycle(
     bool,
     Option<PollAttempt>,
     Option<crate::api_dto::CoverageHealthDto>,
+    Option<crate::api_dto::ReviewClassificationHealthDto>,
 ) {
     let broker_state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
         crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()),
@@ -3441,6 +3442,7 @@ fn cycle_with_state(
     bool,
     Option<PollAttempt>,
     Option<crate::api_dto::CoverageHealthDto>,
+    Option<crate::api_dto::ReviewClassificationHealthDto>,
 ) {
     // Publish this cycle's credential generation before any
     // latch sync: a broker rejection binds to the generation
@@ -3523,7 +3525,7 @@ fn cycle_with_state(
         }
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
         let queue_clean = queue_clean && clean;
-        return (CycleOutcome::Paused, queue_clean, poll, None);
+        return (CycleOutcome::Paused, queue_clean, poll, None, None);
     }
     // The budget gate runs every cycle, not just at startup: a
     // live cycle must not run with an unlimited budget, however
@@ -3563,6 +3565,7 @@ fn cycle_with_state(
                 reason: "config reload failed",
             }),
             None,
+            None,
         );
     }
     if let Err(e) = observer.require_finite_for_live(live).and_then(|_| {
@@ -3587,6 +3590,7 @@ fn cycle_with_state(
                 reason: "budget gate refused the cycle",
             }),
             None,
+            None,
         );
     }
     if requested
@@ -3597,7 +3601,7 @@ fn cycle_with_state(
                 .iter()
                 .any(|c| c.outcome == crate::queue::checks::Outcome::Pending))
     {
-        return (CycleOutcome::Continue, queue_clean, None, None);
+        return (CycleOutcome::Continue, queue_clean, None, None, None);
     }
     // Neither a throttle nor an open breaker should strand a local worker.
     let reconcile = |queue: &mut Queue, observer: &mut Observer| {
@@ -3632,7 +3636,13 @@ fn cycle_with_state(
             });
             stage_publish_poll(queue, &poll);
             let clean = reconcile(queue, observer);
-            return (CycleOutcome::Continue, queue_clean && clean, poll, None);
+            return (
+                CycleOutcome::Continue,
+                queue_clean && clean,
+                poll,
+                None,
+                None,
+            );
         }
         Ok(BudgetDecision::BudgetExhausted { reason }) => {
             return (
@@ -3642,6 +3652,7 @@ fn cycle_with_state(
                     at: now,
                     reason: "budget exhausted",
                 }),
+                None,
                 None,
             );
         }
@@ -3653,6 +3664,7 @@ fn cycle_with_state(
                     at: now,
                     reason: "budget check failed",
                 }),
+                None,
                 None,
             );
         }
@@ -3674,12 +3686,18 @@ fn cycle_with_state(
         });
         stage_publish_poll(queue, &poll);
         let clean = reconcile(queue, observer);
-        return (CycleOutcome::Continue, queue_clean && clean, poll, None);
+        return (
+            CycleOutcome::Continue,
+            queue_clean && clean,
+            poll,
+            None,
+            None,
+        );
     }
     if requested {
         // Only a scheduled poll can probe and clear a tripped breaker.
         if breaker.is_tripped() {
-            return (CycleOutcome::Continue, queue_clean, None, None);
+            return (CycleOutcome::Continue, queue_clean, None, None, None);
         }
         // A wake grants discovery only, never another dispatch or submission pass.
         let pool_host = (!config.maintenance_gitea_host.is_empty())
@@ -3710,7 +3728,13 @@ fn cycle_with_state(
                     poll: None,
                     coverage: Some(coverage.clone()),
                 });
-                return (CycleOutcome::Continue, queue_clean, None, Some(coverage));
+                return (
+                    CycleOutcome::Continue,
+                    queue_clean,
+                    None,
+                    Some(coverage),
+                    None,
+                );
             }
             Err(e) => {
                 if let Some(reason) = crate::error::auth_rejection_reason(&e) {
@@ -3725,7 +3749,7 @@ fn cycle_with_state(
                     poll: None,
                     coverage: Some(coverage.clone()),
                 });
-                return (CycleOutcome::Continue, false, None, Some(coverage));
+                return (CycleOutcome::Continue, false, None, Some(coverage), None);
             }
         }
     }
@@ -3828,6 +3852,7 @@ fn cycle_with_state(
     breaker.sync_broker_auth_latch(broker_state, now_unix(), fingerprint, generation_stamp);
     let auth_stopped = breaker.blocks(now_unix(), fingerprint).is_some();
     let mut coverage = None;
+    let mut review_classification = None;
     let (pipeline_failed, pipeline_save_failed) = if auth_stopped {
         (true, !reconcile(queue, observer))
     } else {
@@ -3849,6 +3874,7 @@ fn cycle_with_state(
             metrics,
             &[],
             broker_state,
+            &mut review_classification,
         ) {
             Ok(report) => {
                 eprintln!(
@@ -3879,6 +3905,7 @@ fn cycle_with_state(
                     eprintln!("pipeline stage auth rejection: auth circuit breaker tripped");
                 }
                 coverage = report.coverage.clone();
+                review_classification = report.review_classification.clone();
                 last_cycle_changed =
                     queue.record_last_cycle_dispatch(now_unix(), report.dispatch_by_forge, dry_run);
                 (false, report.save_failed)
@@ -3902,6 +3929,16 @@ fn cycle_with_state(
                         format!("pipeline failed before coverage could publish: {e}"),
                     )
                 }));
+                // A classification that ran already recorded
+                // its health through the out-param, failure
+                // included. Only a pipeline that errored before
+                // classify leaves it unset: reload the ruleset
+                // so a dead classification banners instead of
+                // the retained seed reading healthy while the
+                // breaker blocks later cycles.
+                if review_classification.is_none() {
+                    review_classification = Some(classification_health(review_ruleset_path));
+                }
                 (true, false)
             }
         }
@@ -3975,7 +4012,13 @@ fn cycle_with_state(
             "metrics cycle={cycle_no} total_ms={total_ms} slowest={slowest} slowest_ms={slowest_ms}"
         );
     }
-    (CycleOutcome::Continue, queue_clean, poll_summary, coverage)
+    (
+        CycleOutcome::Continue,
+        queue_clean,
+        poll_summary,
+        coverage,
+        review_classification,
+    )
 }
 
 /// Persist the auth breaker at a cycle end, logging a failure:
@@ -4125,6 +4168,24 @@ fn daemon_startup_budget_check(
 /// clients are rebuilt every cycle from the current credential
 /// resolution (see [`build_default_obs_client`]), so credential
 /// rotation reaches every stage without a restart.
+/// The classification health one ruleset load proves: ok
+/// when it loads, the bounded failure when it does not. The
+/// startup seed and the pipeline-error arm record it, so a
+/// missing or invalid ruleset banners even when no
+/// classification ran to report it.
+fn classification_health(
+    review_ruleset_path: &str,
+) -> crate::api_dto::ReviewClassificationHealthDto {
+    match crate::review_queue::Ruleset::load(review_ruleset_path) {
+        Ok(_) => crate::api_dto::ReviewClassificationHealthDto::ok(review_ruleset_path, now_unix()),
+        Err(e) => crate::api_dto::ReviewClassificationHealthDto::failed(
+            review_ruleset_path,
+            now_unix(),
+            e.to_string(),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_daemon(
     geectl_http: &UreqClient,
@@ -4133,6 +4194,7 @@ pub fn run_daemon(
     config_path: &str,
     queue_path: &str,
     review_ruleset_path: &str,
+    review_ruleset_explicit: bool,
     dry_run: &DryRun,
     dry_run_override: Option<bool>,
     testing: &Testing,
@@ -4278,6 +4340,18 @@ pub fn run_daemon(
         None,
         CycleStatus::default(),
     );
+    // Seed the classification health from a ruleset load, so
+    // a missing or invalid ruleset banners from startup —
+    // including a paused daemon that never reaches the
+    // classify stage — instead of only after the first cycle
+    // that classifies. Each classification replaces it.
+    api_state.record_review_classification(Some(classification_health(
+        &crate::review_queue::resolve_review_ruleset_path(
+            review_ruleset_path,
+            review_ruleset_explicit,
+            config_path,
+        ),
+    )));
     // The daemon API listener (JSON/mutations for the
     // standalone UI): fatal on bind failure when enabled,
     // disabled explicitly by `api_port: 0` (headless).
@@ -4456,7 +4530,7 @@ pub fn run_daemon(
             }
             watcher = watcher.with_forge_tokens_from_env();
             let fingerprint = credential_fingerprint(&current, auth_breaker.salt());
-            let (outcome, mut clean, poll, coverage) = cycle_with_state(
+            let (outcome, mut clean, poll, coverage, review_classification) = cycle_with_state(
                 geectl_http,
                 http,
                 &obs,
@@ -4466,7 +4540,16 @@ pub fn run_daemon(
                 &mut queue,
                 &mut observer,
                 queue_path,
-                review_ruleset_path,
+                // Resolved per cycle, like status per
+                // invocation: a ruleset mounted beside the
+                // config after startup classifies without a
+                // restart, and the two surfaces never disagree
+                // on which file is in force.
+                &crate::review_queue::resolve_review_ruleset_path(
+                    review_ruleset_path,
+                    review_ruleset_explicit,
+                    config_path,
+                ),
                 dry_run,
                 testing,
                 queue_clean,
@@ -4512,6 +4595,7 @@ pub fn run_daemon(
                 }
             }
             api_state.record_coverage(coverage);
+            api_state.record_review_classification(review_classification);
             api_state.publish(
                 &queue,
                 &observer,
@@ -4614,6 +4698,18 @@ mod tests {
             .local_addr()
             .unwrap()
             .port()
+    }
+
+    #[test]
+    fn classification_health_names_a_missing_ruleset() {
+        let missing = classification_health("/nonexistent/review_ruleset.json");
+        assert!(missing.degraded());
+        assert_eq!(missing.ruleset_path, "/nonexistent/review_ruleset.json");
+        let shipped = classification_health(&format!(
+            "{}/review_ruleset.json",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        assert!(!shipped.degraded());
     }
 
     #[test]
@@ -5199,7 +5295,7 @@ mod tests {
         let watcher = Watcher::new(&fake, factory, None, &dry);
         let mut breaker = AuthBreaker::default();
         breaker.trip(now_unix(), FP, "obs rejected".into());
-        let (outcome, _, _, _) = cycle(
+        let (outcome, _, _, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5253,7 +5349,7 @@ mod tests {
         let testing = Testing::new(false);
         let mut breaker = AuthBreaker::default();
         breaker.trip(now_unix(), FP, "obs rejected".to_string());
-        let (outcome, clean, poll, _) = cycle(
+        let (outcome, clean, poll, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5308,7 +5404,7 @@ mod tests {
         let testing = Testing::new(false);
         let mut breaker = AuthBreaker::default();
         breaker.trip(now_unix(), FP, "obs rejected".to_string());
-        let (outcome, _clean, _poll, _coverage) = cycle(
+        let (outcome, _clean, _poll, _coverage, _classification) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5390,7 +5486,7 @@ mod tests {
             let watcher = Watcher::new(&fake, factory, None, &dry_run);
             let mut breaker = AuthBreaker::default();
             breaker.trip(now_unix(), FP, "obs rejected".to_string());
-            let (outcome, clean, _poll, _coverage) = cycle(
+            let (outcome, clean, _poll, _coverage, _) = cycle(
                 &geectl_http,
                 &http,
                 &obs,
@@ -5466,7 +5562,7 @@ mod tests {
                     "expired".into(),
                 );
             }
-            let (outcome, _, poll, _) = cycle(
+            let (outcome, _, poll, _, _) = cycle(
                 &UreqClient::new(geectl::http::Timeout::default()).unwrap(),
                 &crate::http::UreqClient::new(),
                 &obs,
@@ -5528,7 +5624,7 @@ mod tests {
         metrics.record_observation(STAGE_CYCLE, 110, now);
         let before = metrics.snapshot();
         let summary = metrics.cycle_summary().unwrap();
-        let (outcome, clean, poll, _) = cycle(
+        let (outcome, clean, poll, _, _) = cycle(
             &UreqClient::new(geectl::http::Timeout::default()).unwrap(),
             &crate::http::UreqClient::new(),
             &obs,
@@ -5596,7 +5692,7 @@ mod tests {
                 observer: settings(100, 1_000_000_000),
                 ..Config::default()
             };
-            let (outcome, _, _, _) = cycle(
+            let (outcome, _, _, _, _) = cycle(
                 &geectl_http,
                 &http,
                 &obs,
@@ -5728,7 +5824,7 @@ mod tests {
             config.kill_switch = kill;
             let watcher = Watcher::new(&fake, factory, None, &dry_run);
             let metrics = Metrics::new();
-            let (outcome, clean, poll, _) = cycle(
+            let (outcome, clean, poll, _, _) = cycle(
                 &geectl_http,
                 &http,
                 &obs,
@@ -5837,7 +5933,7 @@ mod tests {
         let factory = FactoryClient::new(&obs);
         let dry = live();
         let watcher = Watcher::new(&fake, factory, None, &dry);
-        let (outcome, clean, poll, _) = cycle(
+        let (outcome, clean, poll, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5877,7 +5973,7 @@ mod tests {
         // which is the cycle continuing, not pausing).
         let preview = DryRun::new(true);
         let watcher = Watcher::new(&fake, factory, None, &preview);
-        let (outcome, _, poll, _) = cycle(
+        let (outcome, _, poll, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5940,7 +6036,7 @@ mod tests {
         // operator fixing the budget. The gate is deferred,
         // not waived: the next live cycle, once the config
         // loads again, stops on it below before acting.
-        let (outcome, clean, poll, _) = cycle(
+        let (outcome, clean, poll, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5975,7 +6071,7 @@ mod tests {
             ),
             "{poll:?}"
         );
-        let (outcome, clean, _, _) = cycle(
+        let (outcome, clean, _, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -6026,7 +6122,7 @@ mod tests {
         let dry_run = live();
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
         let testing = Testing::new(false);
-        let (outcome, clean, _, _) = cycle(
+        let (outcome, clean, _, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,

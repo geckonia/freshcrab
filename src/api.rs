@@ -503,6 +503,9 @@ pub struct PublishedState {
     /// The last discovery sweep's coverage health, retained
     /// across publishes like the poll state.
     pub coverage: Option<crate::api_dto::CoverageHealthDto>,
+    /// The last review classification's health, retained
+    /// across publishes like the coverage.
+    pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -517,6 +520,7 @@ pub struct PublishedRead {
     pub cycle: CycleStatus,
     pub poll: Option<PollState>,
     pub coverage: Option<crate::api_dto::CoverageHealthDto>,
+    pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -709,6 +713,25 @@ impl ApiState {
         });
     }
 
+    /// Record one review classification's health: retained
+    /// across publishes (like the coverage) so a failed
+    /// classification banners until a later one replaces it.
+    /// A cycle that ran no classification leaves the last
+    /// health in place.
+    pub fn record_review_classification(
+        &self,
+        health: Option<crate::api_dto::ReviewClassificationHealthDto>,
+    ) {
+        let Some(health) = health else {
+            return;
+        };
+        self.published.rcu(|current| {
+            let mut next = (**current).clone();
+            next.review_classification = Some(health.clone());
+            Arc::new(next)
+        });
+    }
+
     /// Read the last published dashboard state, if any: a
     /// lock-free load of the latest publication, so a read never
     /// blocks on a publish — or 503s because one is in flight.
@@ -724,6 +747,7 @@ impl ApiState {
             cycle: published.cycle.clone(),
             poll: published.poll.clone(),
             coverage: published.coverage.clone(),
+            review_classification: published.review_classification.clone(),
             tool_metrics: published.tool_metrics.clone(),
             efficiency_metrics: published.efficiency_metrics.clone(),
         })
@@ -1953,6 +1977,7 @@ impl FallbackCache {
             cycle: CycleStatus::default(),
             poll: None,
             coverage: state.published.load().coverage.clone(),
+            review_classification: state.published.load().review_classification.clone(),
             tool_metrics: tool_metrics(&state.metrics),
             efficiency_metrics: EfficiencyMetricsDto::from(&state.metrics.snapshot()),
         })
@@ -2059,6 +2084,7 @@ pub struct DashboardSnapshot {
     pub cycle: CycleStatus,
     pub poll: Option<PollState>,
     pub coverage: Option<crate::api_dto::CoverageHealthDto>,
+    pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -6861,6 +6887,7 @@ fn route_connection(
             cycle: published.cycle,
             poll: published.poll,
             coverage: published.coverage,
+            review_classification: published.review_classification,
             tool_metrics: published.tool_metrics,
             efficiency_metrics: published.efficiency_metrics,
         },
@@ -7146,6 +7173,7 @@ pub fn state_dto(
         efficiency_metrics: dashboard.efficiency_metrics.clone(),
         mutation_token_configured,
         coverage: dashboard.coverage.clone(),
+        review_classification: dashboard.review_classification.clone(),
     }
 }
 
@@ -8755,6 +8783,7 @@ mod tests {
             cycle: CycleStatus::default(),
             poll: None,
             coverage: None,
+            review_classification: None,
             tool_metrics: ToolMetricsDto::default(),
             efficiency_metrics: EfficiencyMetricsDto::default(),
         }
@@ -13316,6 +13345,7 @@ mod tests {
                 cycle: published.cycle,
                 poll: published.poll,
                 coverage: published.coverage,
+                review_classification: published.review_classification,
                 tool_metrics: published.tool_metrics,
                 efficiency_metrics: published.efficiency_metrics,
             })

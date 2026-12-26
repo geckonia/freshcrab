@@ -1429,10 +1429,12 @@ freshcrab status --in-flight [--json]
 
 `status --json` lists open items with their board phase, step,
 agent, blocker, ask, options, stale flag and journal, plus
-counts, the budget breakdown, the queue/config/ledger paths
-read, and a `verdict`: `ok`, or `degraded` with one reason per
-failed surface (missing or unreadable queue store, unreadable
-config, unreadable budget ledger). A missing queue store is
+counts, the budget breakdown, the queue/config/ledger/
+review-ruleset paths read, `review_ruleset_error`, and a
+`verdict`: `ok`, or `degraded` with one reason per failed
+surface (missing or unreadable queue store, unreadable
+config, unreadable budget ledger, unloadable review
+ruleset). A missing queue store is
 not an empty one. The text view ends with the same verdict and
 adds failed live legs. Either form exits 1 when degraded and 0
 only when the verdict is `ok`, so a script never reads a

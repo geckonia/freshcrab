@@ -142,6 +142,11 @@ pub struct PipelineReport {
     /// instead of living only in the log. `None` when the pass
     /// ran no sweep.
     pub coverage: Option<crate::api_dto::CoverageHealthDto>,
+    /// The review classification's health: the daemon
+    /// publishes it so a ruleset that fails to load banners
+    /// in the UI instead of living only in the log. `None`
+    /// when the pass ran no classification.
+    pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
     /// The stdout JSON: the dispatch report, or the watcher
     /// entries in report-only mode.
     pub stdout_json: String,
@@ -4063,6 +4068,7 @@ pub fn run_pipeline_once(
         metrics,
         scope_git_failures,
         &broker_state,
+        &mut None,
     )
 }
 
@@ -4165,6 +4171,12 @@ pub fn run_pipeline_once_with_state(
     // scope's own failures.
     scope_git_failures: &[crate::hygiene::GitScopeFailure],
     broker_state: &std::sync::Arc<crate::worker_broker::BrokerState>,
+    // The classification health, written the moment classify
+    // returns: a later stage error returns no report, and the
+    // daemon must still publish this cycle's health instead
+    // of a retained seed or a loadability reload masking a
+    // classification failure.
+    review_classification_out: &mut Option<crate::api_dto::ReviewClassificationHealthDto>,
 ) -> Result<PipelineReport, String> {
     queue.clear_stage_coverage();
     // A mid-cycle safe flip: the shared gate no longer
@@ -4634,6 +4646,10 @@ pub fn run_pipeline_once_with_state(
         Some(&freshness),
     ) {
         Ok(report) => {
+            *review_classification_out = Some(crate::api_dto::ReviewClassificationHealthDto::ok(
+                review_ruleset_path,
+                now_unix(),
+            ));
             eprintln!(
                 "review queue: classified {} records ({} auto, {} mid, {} human; {} skipped: {} terminal, {} escalated, {} without snapshot, {} no longer open, {} not refreshed this run)",
                 report.classified,
@@ -4654,6 +4670,12 @@ pub fn run_pipeline_once_with_state(
             );
         }
         Err(e) => {
+            *review_classification_out =
+                Some(crate::api_dto::ReviewClassificationHealthDto::failed(
+                    review_ruleset_path,
+                    now_unix(),
+                    e.to_string(),
+                ));
             auth_rejected =
                 auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue classification failed: {e}");
@@ -5475,6 +5497,7 @@ pub fn run_pipeline_once_with_state(
     if let Some(mut report) = finish_observation(queue, &gateway, dry_run, feed, &mut save_failed)?
     {
         report.coverage = Some(coverage_health.clone());
+        report.review_classification = review_classification_out.clone();
         return Ok(report);
     }
 
@@ -5706,6 +5729,7 @@ pub fn run_pipeline_once_with_state(
         save_failed: report.save_failed,
         auth_rejected,
         coverage: Some(coverage_health),
+        review_classification: review_classification_out.clone(),
         stdout_json: json,
     })
 }
@@ -5794,6 +5818,7 @@ fn finish_feed_observation(
             }
             .bounded(),
         ),
+        review_classification: None,
         stdout_json: json,
     })
 }

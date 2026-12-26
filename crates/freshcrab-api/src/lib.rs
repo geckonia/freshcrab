@@ -219,7 +219,15 @@ mod tests {
                 )]),
             },
             mutation_token_configured: true,
-            coverage: None,
+            coverage: Some(CoverageHealthDto::failed_sweep(
+                1_700_000_300,
+                "partial".to_string(),
+            )),
+            review_classification: Some(ReviewClassificationHealthDto::failed(
+                "review_ruleset.json",
+                1_700_000_300,
+                "cannot read ruleset file review_ruleset.json: missing".to_string(),
+            )),
             tool_metrics: ToolMetricsDto {
                 geectl: GeectlMetricsDto {
                     http_requests: 100,
