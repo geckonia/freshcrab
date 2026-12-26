@@ -2,22 +2,36 @@
 # image with both. The skill's container image held an agent
 # server and its tools; this one holds only the daemon and
 # dashboard binaries — one image, two units.
-# TLS roots are bundled with the binary (ureq rustls +
-# webpki-roots), never read from a system store, so the runtime
-# image ships no CA certificates. The daemon builds nothing
-# locally — packages build in OBS — so no build root, no compiler,
-# and no sandbox tooling ships here. The external tools OBS
-# Signature auth shells out to are `ssh-keygen` and `ssh-add`:
-# geectl signs with the first and lists agent keys with
-# the second (`ssh-add -L`) when the key is selected by
-# fingerprint, and the Quadlet deployment is SSH-only, so the
-# runtime copies both (and libcrypto, the one library in their
-# closure BCI minimal lacks — libselinux, libpcre2,
-# libjitterentropy, libz and glibc already ship there) from the
-# build stage. The CI workflow and the update service smoke
-# offline signing with a disposable key and the ssh-add agent
-# probe in the final image, so a closure change fails the smoke
-# instead of OBS login.
+# The daemon's own TLS roots are bundled with the binary (ureq
+# rustls + webpki-roots), never read from a system store. The
+# daemon builds nothing locally — packages build in OBS — so no
+# build root, no compiler, and no sandbox tooling ships here.
+# The external tools it shells out to are `ssh-keygen` and
+# `ssh-add` for OBS Signature auth (geectl signs with the first
+# and lists agent keys with the second, `ssh-add -L`, when the
+# key is selected by fingerprint; the Quadlet deployment is
+# SSH-only) and `git` with `ssh` for daemon-side working-copy
+# writes: an approved review-queue follow-up checks out and
+# commits a scmsync/git-backed package through geectl, which
+# clones over https and fetches and pushes over https or ssh.
+# The runtime therefore copies git (exec dir and templates),
+# ssh with the helpers it invokes for security-key and PKCS#11
+# keys, the ssh and Kerberos client config, the DEFAULT
+# crypto-policy back-ends and OpenSSL config both read, and
+# the CA bundle and hashed cert dirs the https transport
+# verifies against — the daemon's bundled roots do not cover
+# the external git process — plus every library in their
+# closure BCI minimal lacks (libselinux, libpcre2,
+# libjitterentropy, libz, libzstd, libresolv and glibc already
+# ship there), all from the build stage. A library soname bump
+# in the rolling build stage fails the copy until the list
+# below moves with it. `scp`, `sftp`, `ssh-agent` and
+# `ssh-keyscan` do not ship: the daemon never shells out to
+# them. The CI workflow and the update service smoke offline
+# signing, the ssh-add agent probe, ssh config resolution,
+# the https transport helper, and a local git
+# clone/commit/push in the final image, so a closure change
+# fails the smoke instead of OBS login or a follow-up write.
 #
 # The Quadlet units build this file locally. The build stage
 # uses the rolling openSUSE Tumbleweed base, like the root
@@ -29,7 +43,7 @@
 # freshness failing on a stale one (scripts/check-tool-pins.py).
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
 RUN zypper --non-interactive refresh && \
-    zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust openssh-clients \
+    zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust git-core openssh-clients \
     && zypper clean --all
 WORKDIR /src
 COPY . .
@@ -47,7 +61,45 @@ COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab
 COPY --from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 COPY --from=build /usr/bin/ssh-keygen /usr/bin/ssh-keygen
 COPY --from=build /usr/bin/ssh-add /usr/bin/ssh-add
+COPY --from=build /usr/bin/ssh /usr/bin/ssh
+COPY --from=build /usr/libexec/ssh/ssh-sk-helper /usr/libexec/ssh/ssh-sk-helper
+COPY --from=build /usr/libexec/ssh/ssh-pkcs11-helper /usr/libexec/ssh/ssh-pkcs11-helper
+COPY --from=build /usr/libexec/git /usr/libexec/git
+COPY --from=build /usr/share/git-core/templates /usr/share/git-core/templates
+COPY --from=build /usr/etc/ssh/ssh_config /usr/etc/ssh/ssh_config
+COPY --from=build /usr/etc/ssh/ssh_config.d/50-suse.conf /usr/etc/ssh/ssh_config.d/50-suse.conf
+COPY --from=build /usr/etc/ssh/moduli /usr/etc/ssh/moduli
+COPY --from=build /usr/etc/krb5.conf /usr/etc/krb5.conf
+COPY --from=build /usr/share/crypto-policies/DEFAULT/openssh.txt /etc/crypto-policies/back-ends/openssh.config
+COPY --from=build /usr/share/crypto-policies/DEFAULT/opensslcnf.txt /etc/crypto-policies/back-ends/opensslcnf.config
+COPY --from=build /etc/ssl/openssl.cnf /etc/ssl/openssl.cnf
+COPY --from=build /var/lib/ca-certificates/ca-bundle.pem /var/lib/ca-certificates/ca-bundle.pem
+COPY --from=build /var/lib/ca-certificates/openssl /var/lib/ca-certificates/openssl
+COPY --from=build /var/lib/ca-certificates/pem /var/lib/ca-certificates/pem
+COPY --from=build /usr/lib64/libcbor.so.0.15 /usr/lib64/libcbor.so.0.15
+COPY --from=build /usr/lib64/libcom_err.so.2 /usr/lib64/libcom_err.so.2
 COPY --from=build /usr/lib64/libcrypto.so.3 /usr/lib64/libcrypto.so.3
+COPY --from=build /usr/lib64/libcurl.so.4 /usr/lib64/libcurl.so.4
+COPY --from=build /usr/lib64/libexpat.so.1 /usr/lib64/libexpat.so.1
+COPY --from=build /usr/lib64/libfido2.so.1 /usr/lib64/libfido2.so.1
+COPY --from=build /usr/lib64/libgssapi_krb5.so.2 /usr/lib64/libgssapi_krb5.so.2
+COPY --from=build /usr/lib64/libidn2.so.0 /usr/lib64/libidn2.so.0
+COPY --from=build /usr/lib64/libk5crypto.so.3 /usr/lib64/libk5crypto.so.3
+COPY --from=build /usr/lib64/libkeyutils.so.1 /usr/lib64/libkeyutils.so.1
+COPY --from=build /usr/lib64/libkrb5.so.3 /usr/lib64/libkrb5.so.3
+COPY --from=build /usr/lib64/libkrb5support.so.0 /usr/lib64/libkrb5support.so.0
+COPY --from=build /usr/lib64/libnghttp2.so.14 /usr/lib64/libnghttp2.so.14
+COPY --from=build /usr/lib64/libnghttp3.so.9 /usr/lib64/libnghttp3.so.9
+COPY --from=build /usr/lib64/libngtcp2.so.16 /usr/lib64/libngtcp2.so.16
+COPY --from=build /usr/lib64/libngtcp2_crypto_ossl.so.0 /usr/lib64/libngtcp2_crypto_ossl.so.0
+COPY --from=build /usr/lib64/libpsl.so.5 /usr/lib64/libpsl.so.5
+COPY --from=build /usr/lib64/libsha1detectcoll.so.1 /usr/lib64/libsha1detectcoll.so.1
+COPY --from=build /usr/lib64/libssl.so.3 /usr/lib64/libssl.so.3
+COPY --from=build /usr/lib64/libudev.so.1 /usr/lib64/libudev.so.1
+COPY --from=build /usr/lib64/libunistring.so.5 /usr/lib64/libunistring.so.5
+# /usr/bin/git is a symlink to the exec-dir binary in the
+# build stage; recreate it instead of copying a second git.
+RUN ln -s ../libexec/git/git /usr/bin/git
 ENTRYPOINT ["/usr/local/bin/freshcrab"]
 # Default args: the daemon, with the queue store named in the
 # state volume and the review ruleset in the config volume. The

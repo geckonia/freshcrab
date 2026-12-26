@@ -2443,7 +2443,7 @@ mod tests {
             ),
             (
                 "RUN",
-                "zypper --non-interactive refresh && zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust openssh-clients && zypper clean --all",
+                "zypper --non-interactive refresh && zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust git-core openssh-clients && zypper clean --all",
             ),
             ("WORKDIR", "/src"),
             ("COPY", ". ."),
@@ -2469,10 +2469,142 @@ mod tests {
                 "--from=build /usr/bin/ssh-keygen /usr/bin/ssh-keygen",
             ),
             ("COPY", "--from=build /usr/bin/ssh-add /usr/bin/ssh-add"),
+            ("COPY", "--from=build /usr/bin/ssh /usr/bin/ssh"),
+            (
+                "COPY",
+                "--from=build /usr/libexec/ssh/ssh-sk-helper /usr/libexec/ssh/ssh-sk-helper",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/libexec/ssh/ssh-pkcs11-helper /usr/libexec/ssh/ssh-pkcs11-helper",
+            ),
+            ("COPY", "--from=build /usr/libexec/git /usr/libexec/git"),
+            (
+                "COPY",
+                "--from=build /usr/share/git-core/templates /usr/share/git-core/templates",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/etc/ssh/ssh_config /usr/etc/ssh/ssh_config",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/etc/ssh/ssh_config.d/50-suse.conf /usr/etc/ssh/ssh_config.d/50-suse.conf",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/etc/ssh/moduli /usr/etc/ssh/moduli",
+            ),
+            ("COPY", "--from=build /usr/etc/krb5.conf /usr/etc/krb5.conf"),
+            (
+                "COPY",
+                "--from=build /usr/share/crypto-policies/DEFAULT/openssh.txt /etc/crypto-policies/back-ends/openssh.config",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/share/crypto-policies/DEFAULT/opensslcnf.txt /etc/crypto-policies/back-ends/opensslcnf.config",
+            ),
+            (
+                "COPY",
+                "--from=build /etc/ssl/openssl.cnf /etc/ssl/openssl.cnf",
+            ),
+            (
+                "COPY",
+                "--from=build /var/lib/ca-certificates/ca-bundle.pem /var/lib/ca-certificates/ca-bundle.pem",
+            ),
+            (
+                "COPY",
+                "--from=build /var/lib/ca-certificates/openssl /var/lib/ca-certificates/openssl",
+            ),
+            (
+                "COPY",
+                "--from=build /var/lib/ca-certificates/pem /var/lib/ca-certificates/pem",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libcbor.so.0.15 /usr/lib64/libcbor.so.0.15",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libcom_err.so.2 /usr/lib64/libcom_err.so.2",
+            ),
             (
                 "COPY",
                 "--from=build /usr/lib64/libcrypto.so.3 /usr/lib64/libcrypto.so.3",
             ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libcurl.so.4 /usr/lib64/libcurl.so.4",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libexpat.so.1 /usr/lib64/libexpat.so.1",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libfido2.so.1 /usr/lib64/libfido2.so.1",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libgssapi_krb5.so.2 /usr/lib64/libgssapi_krb5.so.2",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libidn2.so.0 /usr/lib64/libidn2.so.0",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libk5crypto.so.3 /usr/lib64/libk5crypto.so.3",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libkeyutils.so.1 /usr/lib64/libkeyutils.so.1",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libkrb5.so.3 /usr/lib64/libkrb5.so.3",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libkrb5support.so.0 /usr/lib64/libkrb5support.so.0",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libnghttp2.so.14 /usr/lib64/libnghttp2.so.14",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libnghttp3.so.9 /usr/lib64/libnghttp3.so.9",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libngtcp2.so.16 /usr/lib64/libngtcp2.so.16",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libngtcp2_crypto_ossl.so.0 /usr/lib64/libngtcp2_crypto_ossl.so.0",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libpsl.so.5 /usr/lib64/libpsl.so.5",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libsha1detectcoll.so.1 /usr/lib64/libsha1detectcoll.so.1",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libssl.so.3 /usr/lib64/libssl.so.3",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libudev.so.1 /usr/lib64/libudev.so.1",
+            ),
+            (
+                "COPY",
+                "--from=build /usr/lib64/libunistring.so.5 /usr/lib64/libunistring.so.5",
+            ),
+            ("RUN", "ln -s ../libexec/git/git /usr/bin/git"),
             ("ENTRYPOINT", "[\"/usr/local/bin/freshcrab\"]"),
             (
                 "CMD",
@@ -4017,7 +4149,7 @@ mod tests {
                 (
                     "Service",
                     "ExecStart",
-                    "/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >/tmp/ssh-smoke/agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>/tmp/ssh-smoke/agent-err || true; sort /tmp/ssh-smoke/agent-expected >/tmp/ssh-smoke/agent-expected-sorted; sort /tmp/ssh-smoke/agent-err >/tmp/ssh-smoke/agent-err-sorted; comm -12 /tmp/ssh-smoke/agent-expected-sorted /tmp/ssh-smoke/agent-err-sorted >/tmp/ssh-smoke/agent-match; test -s /tmp/ssh-smoke/agent-match; rm -rf /tmp/ssh-smoke\"",
+                    "/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/tool-smoke; mkdir /tmp/tool-smoke; cd /tmp/tool-smoke; ssh-keygen -q -t ed25519 -N '' -f key; printf freshcrab-smoke >msg; ssh-keygen -q -Y sign -f key -n freshcrab-smoke msg; test -s msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>agent-err || true; sort agent-expected >agent-expected-sorted; sort agent-err >agent-err-sorted; comm -12 agent-expected-sorted agent-err-sorted >agent-match; test -s agent-match; ssh -V 2>ssh-version; test -s ssh-version; ssh -G smoke.invalid >ssh-config; test -s ssh-config; test -s /var/lib/ca-certificates/ca-bundle.pem; printf 'capabilities\\n\\n' | /usr/libexec/git/git-remote-https https://smoke.invalid/repo.git >https-caps; test -s https-caps; git --version >git-version; test -s git-version; git init -q --bare -b main origin.git; git clone -q file:///tmp/tool-smoke/origin.git work; git -C work config user.name smoke; git -C work config user.email smoke@example.invalid; printf smoke >work/file; git -C work add file; git -C work commit -q -m smoke; git -C work push -q origin HEAD:main; git clone -q file:///tmp/tool-smoke/origin.git verify; test -s verify/file; test -s verify/.git/hooks/pre-commit.sample; cd /tmp; rm -rf /tmp/tool-smoke\"",
                 ),
                 (
                     "Service",
@@ -4080,7 +4212,7 @@ mod tests {
                 "",
             ),
             service.replace(
-                "ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >/tmp/ssh-smoke/agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>/tmp/ssh-smoke/agent-err || true; sort /tmp/ssh-smoke/agent-expected >/tmp/ssh-smoke/agent-expected-sorted; sort /tmp/ssh-smoke/agent-err >/tmp/ssh-smoke/agent-err-sorted; comm -12 /tmp/ssh-smoke/agent-expected-sorted /tmp/ssh-smoke/agent-err-sorted >/tmp/ssh-smoke/agent-match; test -s /tmp/ssh-smoke/agent-match; rm -rf /tmp/ssh-smoke\"\n",
+                "ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/tool-smoke; mkdir /tmp/tool-smoke; cd /tmp/tool-smoke; ssh-keygen -q -t ed25519 -N '' -f key; printf freshcrab-smoke >msg; ssh-keygen -q -Y sign -f key -n freshcrab-smoke msg; test -s msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>agent-err || true; sort agent-expected >agent-expected-sorted; sort agent-err >agent-err-sorted; comm -12 agent-expected-sorted agent-err-sorted >agent-match; test -s agent-match; ssh -V 2>ssh-version; test -s ssh-version; ssh -G smoke.invalid >ssh-config; test -s ssh-config; test -s /var/lib/ca-certificates/ca-bundle.pem; printf 'capabilities\\n\\n' | /usr/libexec/git/git-remote-https https://smoke.invalid/repo.git >https-caps; test -s https-caps; git --version >git-version; test -s git-version; git init -q --bare -b main origin.git; git clone -q file:///tmp/tool-smoke/origin.git work; git -C work config user.name smoke; git -C work config user.email smoke@example.invalid; printf smoke >work/file; git -C work add file; git -C work commit -q -m smoke; git -C work push -q origin HEAD:main; git clone -q file:///tmp/tool-smoke/origin.git verify; test -s verify/file; test -s verify/.git/hooks/pre-commit.sample; cd /tmp; rm -rf /tmp/tool-smoke\"\n",
                 "",
             ),
         ] {
@@ -4130,15 +4262,22 @@ mod tests {
     }
 
     #[test]
-    fn containerfile_ships_no_system_ca_store() {
-        // TLS roots come from the Cargo tree (ureq rustls +
-        // webpki-roots), never the system store: a ca-certificates
-        // layer is dead weight and a CVE surface, so the
-        // Containerfile must not install it.
+    fn containerfile_copies_ca_bundle_for_git_https() {
+        // The daemon's TLS roots come from the Cargo tree (ureq
+        // rustls + webpki-roots), never the system store, but the
+        // external git https transport verifies through OpenSSL's
+        // system store: without the copied bundle a scmsync clone
+        // fails certificate verification in the quadlet image
+        // while the compose image works. The bundle is copied
+        // from the build stage, not installed as a package in
+        // either stage.
         let containerfile = deployment_file("Containerfile");
         assert!(
-            !containerfile.contains("ca-certificates"),
-            "Containerfile installs ca-certificates, but TLS uses the bundled webpki-roots"
+            containerfile.contains(
+                "COPY --from=build /var/lib/ca-certificates/ca-bundle.pem \
+                 /var/lib/ca-certificates/ca-bundle.pem"
+            ),
+            "Containerfile does not copy the CA bundle git https verifies against"
         );
     }
 
