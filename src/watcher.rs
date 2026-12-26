@@ -132,15 +132,6 @@ impl QueueEntry {
     }
 }
 
-/// The watcher. It holds the HTTP client (collectors are built per
-/// package, because PyPI needs the mapped PyPI name), the Factory client,
-/// an optional upstream checker for direct confirmation, and the dry-run
-/// mode (in dry-run it records what it WOULD queue in the shadow).
-///
-/// The target defaults to Factory; `with_target` selects a
-/// Leap release and `with_leap_cves` supplies its listed CVEs.
-/// The update policy defaults per target (Factory version
-/// comparison, Leap backport-aware); `with_policy` replaces it.
 /// Which override applied to a package: the value the feed
 /// reports for a note (see `WatcherNote`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -411,6 +402,15 @@ impl ForgeTokens {
     }
 }
 
+/// The watcher. It holds the HTTP client (collectors are built per
+/// package, because PyPI needs the mapped PyPI name), the Factory client,
+/// an optional upstream checker for direct confirmation, and the dry-run
+/// mode (in dry-run it records what it WOULD queue in the shadow).
+///
+/// The target defaults to Factory; `with_target` selects a
+/// Leap release and `with_leap_cves` supplies its listed CVEs.
+/// The update policy defaults per target (Factory version
+/// comparison, Leap backport-aware); `with_policy` replaces it.
 pub struct Watcher<'a> {
     http: &'a dyn HttpClient,
     repology: RepologyCollector<'a>,
