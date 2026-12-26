@@ -9161,6 +9161,38 @@ pub(crate) fn discover_updates(
                 Ok(None)
             }
         };
+        // Queue entries are keyed by package: an existing entry
+        // for another target (a Factory entry left from a
+        // previous run, or the reverse) must never refresh
+        // into this target's work. Skip loudly; the operator
+        // clears the old entry or restarts on its target.
+        if let Some(old) = queue
+            .entries()
+            .iter()
+            .find(|old| old.package == package && old.target != entry.target)
+        {
+            eprintln!(
+                "warning: discovery: {package} is already queued for {}; skipping the {} entry",
+                old.target, entry.target
+            );
+            if let Some(i) = check {
+                results[i].1 = Outcome::Deferred;
+            }
+            continue;
+        }
+        // The devel/open-SR dedup is Factory filing dedup: a
+        // Leap entry files a maintenance update, and its dedup
+        // is the changelog policy that produced it plus the
+        // open-incident check at filing time.
+        let dedup = if entry.target.is_leap() {
+            DedupChecks::none()
+        } else {
+            DedupChecks {
+                devel_version: Some(&devel_version),
+                devel_package: Some(&devel_package),
+                has_open_sr: Some(&has_open_sr),
+            }
+        };
         match queue.add(
             QueueEntry::new(
                 package,
@@ -9169,12 +9201,9 @@ pub(crate) fn discover_updates(
                 &entry.source,
                 &entry.target,
                 entry.kind,
-            ),
-            DedupChecks {
-                devel_version: Some(&devel_version),
-                devel_package: Some(&devel_package),
-                has_open_sr: Some(&has_open_sr),
-            },
+            )
+            .with_cves(entry.cves.clone()),
+            dedup,
             dry_run,
         ) {
             Ok(added) => {
@@ -14515,6 +14544,176 @@ mod discovery_tests {
             assert_eq!(queue.update_checks[0].outcome, Outcome::Pending);
         }
         assert!(fake.gets().is_empty() && fake.authed_gets().is_empty());
+    }
+
+    #[test]
+    fn leap_discovery_queues_security_entry_with_cves() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let fake = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo":"fedora_41","version":"2.0","status":"newest"},{"repo":"debian_12","version":"2.0","status":"newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            );
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let leap_cves = vec![crate::config::LeapCve {
+            package: "foo".to_string(),
+            cve: "CVE-2026-12345".to_string(),
+        }];
+        let watcher = Watcher::new(&fake, factory, None, &live)
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(leap_cves.clone());
+        let config = Config {
+            report_only: false,
+            packages: vec!["foo".into()],
+            targets: vec![Target::Leap {
+                version: "16.0".to_string(),
+            }],
+            leap_cves,
+            testing: true,
+            ..Config::default()
+        };
+        let discovery = discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &live,
+            Sweep::OneShot,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(discovery.entries.len(), 1);
+        let queued = &queue.entries()[0];
+        assert_eq!(
+            queued.target,
+            Target::Leap {
+                version: "16.0".to_string()
+            }
+        );
+        assert_eq!(queued.kind, UpdateKind::Security);
+        assert_eq!(queued.cves, vec!["CVE-2026-12345".to_string()]);
+        assert_eq!(queued.factory_version, "1.9");
+        assert_eq!(queued.upstream_version, "2.0");
+        // No Factory dedup reads: the devel and open-SR checks
+        // never present for a Leap entry.
+        assert!(
+            !fake
+                .authed_gets()
+                .iter()
+                .any(|url| url.contains("devel") || url.contains("search")),
+            "{:?}",
+            fake.authed_gets()
+        );
+    }
+
+    #[test]
+    fn leap_discovery_skips_package_queued_for_factory() {
+        // Queue entries are keyed by package: a Factory entry
+        // left from a previous run must not refresh into Leap
+        // work.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        let fake = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo":"fedora_41","version":"2.0","status":"newest"},{"repo":"debian_12","version":"2.0","status":"newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            );
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let leap_cves = vec![crate::config::LeapCve {
+            package: "foo".to_string(),
+            cve: "CVE-2026-12345".to_string(),
+        }];
+        let watcher = Watcher::new(&fake, factory, None, &live)
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(leap_cves.clone());
+        let config = Config {
+            report_only: false,
+            packages: vec!["foo".into()],
+            targets: vec![Target::Leap {
+                version: "16.0".to_string(),
+            }],
+            leap_cves,
+            testing: true,
+            ..Config::default()
+        };
+        discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &live,
+            Sweep::OneShot,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(queue.entries().len(), 1);
+        assert_eq!(queue.entries()[0].target, Target::Factory);
+        assert!(queue.entries()[0].cves.is_empty());
     }
 
     #[test]

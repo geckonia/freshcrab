@@ -1,9 +1,11 @@
-# Leap and CVE validation (planned)
+# Leap and CVE validation
 
-This is the design for extending freshcrab beyond Factory: validate
-CVEs and submit updates to Leap. It is a **plan + scaffold**; the Leap
-watcher logic and the CVE data-source integration are the remaining
-work. Leap maintenance filing is implemented in the worker
+freshcrab validates CVEs and submits updates to Leap beside
+Factory. The Leap watcher produces security entries for the
+configured `leap_cves` on a maintained Leap release, in testing
+mode; the CVE data-source integration (fetching the CVE list
+from the SUSE CVE database) is the remaining producer work.
+Leap maintenance filing is implemented in the worker
 (see "Worker brief changes for Leap" below): the forge routes by
 release (`Target::maintenance_route`, one helper shared by the
 filing and the executor's branch step) — an OBS incident for a
@@ -11,12 +13,14 @@ release with a known update project (15.6), a Gitea pull request
 for git-maintained 16.x (16.0/16.1), and NotMaintained for anything
 else (15.5/15.4 are end-of-life; an unknown version has no
 maintenance to file to), refused before any listing lookup —
-through geectl's unified maintenance submission; the watcher that
-produces Leap entries is the remaining step. The extension points are:
-`src/target.rs` (distribution targets + the per-target update-policy
-hook), `src/cve.rs` (the CVE validation rule), the target/kind
-on queue entries with security-first
-ordering, and the config `targets:` list with Leap gated off.
+through geectl's unified maintenance submission. The watcher
+reads the Leap spec and changelog from the Leap project and
+queues a security entry when a newer upstream release exists
+and a listed CVE is absent from the changelog. The pieces are:
+`src/target.rs` (distribution targets + the per-target update
+policy), `src/cve.rs` (the CVE validation rule), the target/kind
+on queue entries with security-first ordering, and the config
+`targets:` / `leap_cves:` lists with Leap gated to testing mode.
 
 ## Security first
 
@@ -147,7 +151,9 @@ question was asked and answered.
 CVE validation needs two inputs per (Leap release, package):
 
 - **The CVE list: which CVEs affect this package on this release.**
-  The source is the **SUSE CVE database**
+  The operator lists them in the config `leap_cves:` entries
+  (`package:CVE-YYYY-NNNN`). The data-source integration reads
+  the **SUSE CVE database**
   (`suse.com/security/cve/CVE-YYYY-NNNN`): each CVE page carries the
   "Status of this issue by product and package" table (e.g. Already
   fixed / Released / Not affected), the SUSE Bugzilla entries, and
@@ -155,7 +161,8 @@ CVE validation needs two inputs per (Leap release, package):
   fix. That table is the per-product, per-package answer to "does
   this CVE affect us, and is it fixed". The exact machine-readable
   access to it (API vs the per-CVE pages) is still open — verify an
-  endpoint before assuming it.
+  endpoint before assuming it; until it lands, the operator list
+  is the CVE input and no endpoint is assumed.
 - **The package changelog: what the Leap package actually
   contains.** The `.changes` file from OBS for the package on the
   Leap project (authenticated read — same as the Factory
@@ -175,37 +182,50 @@ The Leap SR target per release is routed by the worker: a maintenance
 incident for 15.6, a Gitea pull request for git-maintained 16.x (see
 "Different SR target" below).
 
-## Planned components
+## Components
 
 ### Per-distribution target model
 
 `src/target.rs`: a `Target` is `Factory` or `Leap { version }`
 (`"factory"`, `"leap-16.0"`, `"leap-15.6"`), with `obs_project()`
-(`openSUSE:Factory`, `openSUSE:Leap:16.0`) and `is_implemented()`.
-Config gains a `targets:` list (default `[factory]`). Only Factory
-is implemented; a Leap target parses but the pipeline refuses to
-run it. The queue entry carries its
-target, so Factory and Leap entries can coexist in one queue.
+(`openSUSE:Factory`, `openSUSE:Leap:16.0`) and `is_implemented()`
+(Factory, and a Leap release with a maintenance route). Config
+carries a `targets:` list (default `[factory]`). Exactly one
+target runs: queue entries are keyed by package, so a Factory
+and a Leap entry for one package would collide on one entry —
+the startup gate refuses more than one target, a Leap target
+outside testing mode, and a Leap target without listed CVEs
+and an explicit package list. A discovery entry whose package
+is already queued for another target is skipped with a warning,
+never refreshed into the other target's work.
 
 ### CVE validation step in the pipeline
 
 Where it sits: the watcher, per target.
 
 ```
-watcher (per target)
+watcher (one target)
   Factory: collectors -> confirm -> version compare -> queue entry
-  Leap:    CVE list -> changelog check -> queue entry (security kind)
-queue (dedup: devel already fixed? open SR? in flight?)
+  Leap:    listed CVEs -> Leap spec + changelog -> collectors ->
+           confirm -> backport-aware policy -> security entry
+queue (Factory dedup: devel already fixed? open SR? in flight?)
 dispatcher (security first, then routine; SR cap consumed security-first)
 worker (backport patch + .changes naming the CVE, or version bump)
 ```
 
 For Factory, the version comparison alone decides. For Leap, the
-CVE check decides: a CVE whose changelog already names it is fixed
-and produces no entry; a CVE absent from the changelog produces
-a security-kind queue entry. The check is `changelog_names_cve`
-in `src/cve.rs`; the data-source-backed Leap integration is the
-remaining work and builds on that rule directly.
+backport-aware policy decides: a newer upstream release queues
+only while a listed CVE is absent from the Leap changelog; a
+changelog naming every listed CVE is the backport already
+landed and queues nothing, however new upstream is. The entry
+carries the unfixed CVEs. A package with no listed CVE is not
+Leap work and is not probed; an unread changelog fails the
+check closed. The rule is `changelog_names_cve` /
+`unfixed_cves` in `src/cve.rs`. Leap entries skip the Factory
+devel/open-SR dedup: their dedup is the changelog policy plus
+geectl's open-incident check at filing time. The
+data-source-backed CVE list is the remaining producer work and
+builds on the same rule.
 
 ### Queue ordering: security first
 
@@ -295,37 +315,47 @@ change, not in the gates:
   not apply, or a fix that changes behaviour escalates to a human
   — same as any other judgment call.
 
-## Extension points in the code (this scaffold)
+## Extension points in the code
 
 - `src/target.rs` — `Target` (Factory / Leap), `obs_project()`,
-  `is_implemented()` gate, and the `UpdatePolicy` trait with
-  `FactoryPolicy` (plain version comparison). The Leap policy will
-  be backport-aware and will apply the CVE changelog rule.
-- `src/cve.rs` — `CveId` (re-exported from geectl) and the
-  `changelog_names_cve` check (implemented + tested). No validator
+  the `is_implemented()` gate, and the `UpdatePolicy` trait with
+  `FactoryPolicy` (plain version comparison) and `LeapPolicy`
+  (backport-aware: newer upstream plus an unfixed listed CVE).
+- `src/cve.rs` — `CveId` (re-exported from geectl), the
+  `changelog_names_cve` check, and `unfixed_cves`. No validator
   trait seam: the Leap integration builds on the rule directly.
-- `src/watcher.rs` — the watcher carries its `target` and a
-  replaceable `policy` (`with_policy`). A Leap target fails loudly.
-- `src/queue.rs` — entries carry `target` and `kind`
-  (`UpdateKind::Routine` / `UpdateKind::Security`); `pending()`
-  orders security first. Queue files without target/kind fields
-  load with Factory/Routine defaults.
+- `src/watcher.rs` — the watcher carries its `target`, the
+  listed `leap_cves`, and a replaceable `policy` (`with_policy`,
+  tests). An unmaintained Leap release fails loudly before any
+  network I/O.
+- `src/factory.rs` — the project-parameterized OBS reads
+  (`get_spec_from`, `get_changes_from`, `get_service_from`,
+  `list_packages_from`) the Leap watcher reads the Leap project
+  through; the Factory forms wrap them.
+- `src/queue.rs` — entries carry `target`, `kind`
+  (`UpdateKind::Routine` / `UpdateKind::Security`), and `cves`;
+  `pending()` orders security first. Queue files without
+  target/kind fields load with Factory/Routine defaults.
 - `src/config.rs` / `config.yaml` — the `targets:` list (default
-  `[factory]`); `src/main.rs` fails fast on an unimplemented target.
+  `[factory]`) and `leap_cves:`; `Config::validate_targets` is
+  the startup gate, and a config reload cannot switch targets
+  (the mode boundary holds the startup list).
 
-## Not in this scaffold
+## Remaining work
 
-- The Leap watcher logic (a Leap client reading the Leap project,
-  the backport-aware policy implementation).
-- The CVE data-source integration (fetching the CVE list from the
-  SUSE CVE database and the changelog from OBS, and applying
-  `changelog_names_cve` to them).
-- The dispatcher (not part of this scaffold for Factory either).
+- The CVE data-source integration (fetching the CVE list from
+  the SUSE CVE database; the changelog read and the rule are in
+  place), including a CVE fixed only in an unreleased commit or
+  a same-version patch, which the newer-upstream policy does
+  not produce.
 - Live verification of the maintenance path end to end, and the
   maintenance-discovery question above (listing vs explicit
-  `:Update` branch).
-
-Those are the remaining work. Leap maintenance filing itself
-is already implemented in the worker (see above) — what is still
-missing is the producer of Leap entries, the Leap watcher, so
-`leap-*` targets remain refused at startup.
+  `:Update` branch). Leap runs in testing mode until it lands:
+  filings hold for human approval.
+- More than one target at once (Factory beside Leap, or two
+  Leap releases): the queue entry identity must carry the
+  target first.
+- A maintained-only Leap scope: the explicit `packages:` list
+  is the Leap sweep scope.
+- A same-version CVE-set refresh: a queued entry whose listed
+  CVE set grows while the upstream version stands still.

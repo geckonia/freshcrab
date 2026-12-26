@@ -1109,8 +1109,17 @@ mod tests {
         // Non-mode refusals first: once a mode flip ratchets
         // the boundary, every later case would refuse on the
         // mode branch instead of its own.
+        // A reload naming other targets is refused by the
+        // mode boundary: the startup targets stand, so the
+        // check still admits against them.
+        std::fs::write(
+            &config,
+            format!("{live}targets:\n  - factory\n  - factory\n"),
+        )
+        .unwrap();
+        assert_eq!(send(BODY, local).status, 200);
+        std::fs::write(&config, live).unwrap();
         for mode in [
-            "targets:\n  - factory\n  - factory",
             "exclusions:\n  - foo",
             "dry_run: true",
             "report_only: true",

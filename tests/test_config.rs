@@ -416,8 +416,9 @@ fn targets_parse_and_gate() {
     let cfg = load_config_text("").unwrap();
     assert_eq!(cfg.targets, vec![Target::Factory]);
 
-    // A Leap target parses but is planned (see
-    // docs/leap-and-cve.md).
+    // A maintained Leap target is implemented and gated to
+    // testing mode with listed CVEs and an explicit package
+    // list (see docs/leap-and-cve.md).
     let cfg = load_config_text("targets:\n  - leap-16.0\n").unwrap();
     assert_eq!(
         cfg.targets,
@@ -425,7 +426,14 @@ fn targets_parse_and_gate() {
             version: "16.0".to_string()
         }]
     );
-    assert!(!cfg.targets[0].is_implemented());
+    assert!(cfg.targets[0].is_implemented());
+    assert!(cfg.validate_targets(true).is_err());
+    let cfg = load_config_text(
+        "targets:\n  - leap-16.0\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
+    )
+    .unwrap();
+    assert!(cfg.validate_targets(false).is_err());
+    assert_eq!(cfg.validate_targets(true).unwrap(), cfg.target());
 
     assert!(load_config_text("targets:\n  - sles\n").is_err());
     assert!(load_config_text("targets: factory\n").is_err());

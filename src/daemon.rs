@@ -4524,7 +4524,9 @@ pub fn run_daemon(
                 .notifier()
                 .set_ui_base_url(current.ui_base_url.clone());
             let factory = FactoryClient::new(&obs);
-            let mut watcher = Watcher::new(http, FactoryClient::new(&obs), None, dry_run);
+            let mut watcher = Watcher::new(http, FactoryClient::new(&obs), None, dry_run)
+                .with_target(current.target())
+                .with_leap_cves(current.leap_cves.clone());
             if let Some(dir) = crate::watcher::repology_state_dir(queue_path) {
                 watcher = watcher.with_repology_state_dir(dir, queue.is_shadow());
             }

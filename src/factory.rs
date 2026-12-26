@@ -1,6 +1,8 @@
-//! Factory client: the current version of a package on openSUSE Factory.
+//! Factory client: the current version of a package on openSUSE Factory,
+//! and the same reads for a Leap project (the Leap watcher reads the
+//! Leap spec and changelog through the project-parameterized forms).
 //!
-//! The Factory reads go through the credentialed client:
+//! The reads go through the credentialed client:
 //! geectl's `cat` for the spec and `list_packages` for the
 //! package list, both over `/source/...` with the client's
 //! credentials. The client is freshcrab's SSH-only
@@ -36,15 +38,33 @@ impl<'a> FactoryClient<'a> {
 
     /// Return the raw spec text for `package` on Factory.
     pub fn get_spec(&self, package: &str) -> Result<String, GeectlError> {
+        self.get_spec_from(FACTORY_PROJECT, package)
+    }
+
+    /// Return the raw spec text for `package` in `project`
+    /// (the Leap watcher's read of the Leap project).
+    pub fn get_spec_from(&self, project: &str, package: &str) -> Result<String, GeectlError> {
         let file = format!("{package}.spec");
-        self.obs.cat(FACTORY_PROJECT, package, &file, None)
+        self.obs.cat(project, package, &file, None)
+    }
+
+    /// Return the raw `.changes` text for `package` in
+    /// `project`: the Leap changelog the CVE rule reads.
+    pub fn get_changes_from(&self, project: &str, package: &str) -> Result<String, GeectlError> {
+        let file = format!("{package}.changes");
+        self.obs.cat(project, package, &file, None)
     }
 
     /// Return the raw `_service` file for `package` on Factory.
     /// The watcher reads it only as the `_service` obs_scm fallback,
     /// when the spec's `URL:` / `Source0:` resolve to no upstream.
     pub fn get_service(&self, package: &str) -> Result<String, GeectlError> {
-        self.obs.cat(FACTORY_PROJECT, package, "_service", None)
+        self.get_service_from(FACTORY_PROJECT, package)
+    }
+
+    /// Return the raw `_service` file for `package` in `project`.
+    pub fn get_service_from(&self, project: &str, package: &str) -> Result<String, GeectlError> {
+        self.obs.cat(project, package, "_service", None)
     }
 
     /// Return the Factory Version of `package`, or None.
@@ -54,7 +74,12 @@ impl<'a> FactoryClient<'a> {
 
     /// Return the list of package names on Factory.
     pub fn list_packages(&self) -> Result<Vec<String>, GeectlError> {
-        self.obs.list_packages(FACTORY_PROJECT)
+        self.list_packages_from(FACTORY_PROJECT)
+    }
+
+    /// Return the list of package names in `project`.
+    pub fn list_packages_from(&self, project: &str) -> Result<Vec<String>, GeectlError> {
+        self.obs.list_packages(project)
     }
 }
 
@@ -638,6 +663,31 @@ mod tests {
         assert_eq!(
             factory.get_version("foo").unwrap(),
             Some("1.2.3".to_string())
+        );
+    }
+
+    #[test]
+    fn project_reads_name_the_leap_project() {
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let factory = FactoryClient::new(&obs);
+        assert_eq!(
+            factory.get_spec_from("openSUSE:Leap:16.0", "foo").unwrap(),
+            "Name: foo\nVersion: 1.9\n"
+        );
+        assert_eq!(
+            factory
+                .get_changes_from("openSUSE:Leap:16.0", "foo")
+                .unwrap(),
+            "- Update to 1.9.\n"
         );
     }
 
