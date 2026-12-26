@@ -32,7 +32,12 @@
 //! target), and NotMaintained for anything else — and the update is
 //! filed through the gateway's one maintenance operation (geectl's
 //! unified maintenance submission behind it) instead of a submit
-//! request. There is no devel project, no devel-version check, and
+//! request. Before either arm, the SLE/SLFO membership of the
+//! package in the Leap target is consulted (geectl's
+//! `sle_membership` leaf): an SLE-base or SLFO package refuses
+//! with the SLE-workflow / feature-request redirect named, and
+//! an unjudgeable membership escalates — never a default to the
+//! community Leap route. There is no devel project, no devel-version check, and
 //! no open-SR check on that path — the open-incident dedup lives in
 //! geectl's filing path.
 //!
@@ -90,7 +95,7 @@ use crate::rdeps::dropped_names;
 use crate::scope::{
     RepositoryArm, ValidationContext, repository_arm, repository_identity, specified_repository,
 };
-use crate::target::{MaintenanceRoute, Target};
+use crate::target::{MaintenanceRoute, Target, sle_routing};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, JudgedCellDisposition, judged_main_cells};
 use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
@@ -4604,6 +4609,46 @@ impl<'a> Worker<'a> {
         // after the plan is built, and a failure there escalates
         // with the plan discarded.
         let gateway = self.gateway_for(entry)?;
+        // A not-maintained release refuses before any read: no
+        // membership verdict can give it a maintenance route.
+        if matches!(
+            entry.target.maintenance_route(),
+            MaintenanceRoute::NotMaintained
+        ) {
+            return Err(WorkerOutcome::NotMaintained {
+                reason: format!(
+                    "{} is not a maintained Leap release: no update project and not git-maintained, so no maintenance update can be filed for it",
+                    entry.target
+                ),
+            });
+        }
+        // SLE/SLFO membership before the listing, the pool, or
+        // any branch: an SLE-base package belongs to the SLE
+        // workflow (maintenance incident to the SLE update
+        // project) and an SLFO package to a Leap feature
+        // request, so neither files through the community Leap
+        // route. A membership read that fails escalates
+        // fail-closed — unjudgeable is never NotSle and never
+        // defaults to community filing.
+        match gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package) {
+            Ok(kind) => {
+                if let Some(reason) =
+                    sle_routing(&kind).refusal_reason(&entry.target, &entry.package)
+                {
+                    return Err(WorkerOutcome::NotMaintained { reason });
+                }
+            }
+            Err(e) => {
+                return Err(self.escalate_failure(
+                    entry,
+                    &e,
+                    &format!("SLE/SLFO membership lookup failed for {}", entry.package),
+                    AuthForge::Obs,
+                    "sle-membership",
+                    None,
+                ));
+            }
+        }
         let (maintained_project, instances) = match entry.target.maintenance_route() {
             MaintenanceRoute::Obs { update_project } => {
                 let instances = match gateway
@@ -4626,13 +4671,10 @@ impl<'a> Worker<'a> {
             // No known update project: the Gitea arm, which reads
             // the pool, not the OBS listing.
             MaintenanceRoute::Gitea => (None, Vec::new()),
+            // Refused above before the membership read; the
+            // route is deterministic for the entry target.
             MaintenanceRoute::NotMaintained => {
-                return Err(WorkerOutcome::NotMaintained {
-                    reason: format!(
-                        "{} is not a maintained Leap release: no update project and not git-maintained, so no maintenance update can be filed for it",
-                        entry.target
-                    ),
-                });
+                unreachable!("not-maintained release refused before membership read")
             }
         };
         // 2. Maintained instances (OBS arm only): the read that
@@ -18463,6 +18505,83 @@ mod tests {
     }
 
     #[test]
+    fn run_maintenance_sle_base_refuses_before_listing() {
+        // Leap 15.6 bash is SLE-base (live: SUSE:SLE-15-SP6:GA):
+        // the community incident route refuses naming the SLE
+        // update project, before any maintained-instances
+        // listing is spent on it.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_entry("bash"), &mut test_queue()) {
+            WorkerOutcome::NotMaintained { reason } => {
+                assert!(reason.contains("SLE-base"), "{reason}");
+                assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+            }
+            other => panic!("expected NotMaintained, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.sle_membership_calls(),
+            vec![("openSUSE:Leap:15.6".to_string(), "bash".to_string())]
+        );
+        assert!(gateway.maintained_instances_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_slfo_refuses_before_pool() {
+        // Leap 16.0 bash is SLFO (live packagelist verdict):
+        // no community pool pull request; the refusal names
+        // the feature-request route, before any pool read.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::Slfo {
+            pseudometa_project: "openSUSE:Leap:16.0:Staging".to_string(),
+            pseudometa_package: "dashboard".to_string(),
+            packagelist_file: "SLFO_Packagelist.group".to_string(),
+        });
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("bash"), &mut test_queue()) {
+            WorkerOutcome::NotMaintained { reason } => {
+                assert!(reason.contains("SLFO"), "{reason}");
+                assert!(
+                    reason.contains("https://code.opensuse.org/leap/features/issues"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NotMaintained, got {other:?}"),
+        }
+        assert!(gateway.maintenance_pool_calls().is_empty());
+        assert!(gateway.maintained_instances_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_unjudgeable_membership_escalates() {
+        // A membership read failure is fail-closed: escalate,
+        // never default to the community route or spend the
+        // listing lookup.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "malformed OSRT:Config",
+        ));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("SLE/SLFO membership"), "{reason}");
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert!(gateway.maintained_instances_calls().is_empty());
+    }
+
+    #[test]
     fn run_maintenance_no_instance_for_target_escalates() {
         // The package is maintained, but only on another release
         // (15.5): no instance matches this entry's 15.6 target.
@@ -18572,6 +18691,9 @@ mod tests {
             other => panic!("expected NotMaintained, got {other:?}"),
         }
         assert!(gateway.maintained_instances_calls().is_empty());
+        // The refusal precedes the SLE/SLFO membership read too:
+        // an EOL target never escalates on a membership failure.
+        assert!(gateway.sle_membership_calls().is_empty());
     }
 
     #[test]

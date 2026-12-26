@@ -31,7 +31,7 @@ use geectl::obs::{
     AddRepositoryOutcome, BuildResults, ChangeDevelPayload, DeletePayload, FiledRequest,
     HistoryEntry, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole,
     Owner, PackageDeps, Person, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec,
-    SrFiling, SrPayload,
+    SleMembershipKind, SrFiling, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1088,6 +1088,18 @@ pub trait ObsGateway {
         package: &str,
         options: &MaintenanceBranchOptions,
     ) -> Result<Vec<MaintainedInstance>, GeectlError>;
+    /// The SLE/SLFO membership verdict for `package` in the
+    /// target project (geectl's `sle_membership` leaf over the
+    /// target's `OSRT:Config` routing): `NotSle` only when the
+    /// config was read (or proven absent) and neither decline
+    /// applies. A failed or malformed read is an error, never
+    /// `NotSle`: the caller refuses filing fail-closed instead
+    /// of defaulting to the Factory/community Leap route.
+    fn sle_membership_kind(
+        &self,
+        target_project: &str,
+        package: &str,
+    ) -> Result<SleMembershipKind, GeectlError>;
     fn file_submit(
         &self,
         payload: &SrPayload,
@@ -4015,6 +4027,14 @@ impl ObsGateway for GeectlObsGateway<'_> {
         options: &MaintenanceBranchOptions,
     ) -> Result<Vec<MaintainedInstance>, GeectlError> {
         self.obs.maintained_instances(package, options)
+    }
+
+    fn sle_membership_kind(
+        &self,
+        target_project: &str,
+        package: &str,
+    ) -> Result<SleMembershipKind, GeectlError> {
+        Ok(self.obs.sle_membership(target_project, package)?.kind)
     }
 
     fn file_submit(
@@ -7135,6 +7155,10 @@ mod tests {
                 .with(
                     "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
                     "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:languages:python/_meta",
+                    "<project name=\"devel:languages:python\"><title>python</title></project>",
                 )
                 .with(
                     "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/x86_64/_builddepinfo?view=revpkgnames&package=foo",

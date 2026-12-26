@@ -91,7 +91,7 @@ use crate::queue::{
 use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_forward_intent};
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
-use crate::target::MaintenanceRoute;
+use crate::target::{MaintenanceRoute, sle_routing};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
 use crate::worker::{
@@ -1603,6 +1603,20 @@ fn record_filing_intent(
     Ok(())
 }
 
+/// The SLE/SLFO refusal for one pending filing, or `None`
+/// when the community route stands: membership is read for
+/// the entry's target project (Factory for a submit, the Leap
+/// release for a maintenance filing) and decided by
+/// `crate::target::sle_routing`. A read failure is an error:
+/// the caller defers fail-closed, never files unjudged.
+fn sle_routing_refusal(
+    gateway: &dyn ObsGateway,
+    entry: &QueueEntry,
+) -> Result<Option<String>, GeectlError> {
+    let kind = gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)?;
+    Ok(sle_routing(&kind).refusal_reason(&entry.target, &entry.package))
+}
+
 fn file_pending_filing(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -1700,6 +1714,40 @@ fn file_pending_filing(
                 "unreconciled dispatch intent (run {run_id}) distinct from the spawn record"
             ),
         };
+    }
+    // The SLE/SLFO routing re-check, before the stamp and
+    // parity reads and any POST: the worker consulted
+    // membership when the filing was built, but a filing
+    // persisted before the guard (or a membership that moved
+    // since) must not file to Factory or community Leap. An
+    // SLE-base/SLFO verdict is Fatal with the redirect named;
+    // a membership read that fails defers fail-closed (auth
+    // stops the run) — unjudgeable never defaults to filing.
+    match sle_routing_refusal(gateway, entry) {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            return FileOutcome::Fatal { reason };
+        }
+        Err(err) => {
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            if is_auth_error(&err) {
+                return FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: false,
+                };
+            }
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
+            return FileOutcome::Retryable {
+                reason: format!(
+                    "cannot judge the SLE/SLFO membership for {} on {}: {err}; refusing to file unjudged",
+                    entry.package, entry.target
+                ),
+                validator_refusal_rule: None,
+                reached_post: false,
+                unresolved: false,
+            };
+        }
     }
     // The exact-tree check: the entry's gate stamp exists, names
     // the filing's tree, and carries a GREEN build + PASS review —
@@ -3511,6 +3559,7 @@ fn post_failure_ambiguous(err: &FilingError) -> bool {
         | ErrorKind::TooManyRepositories
         | ErrorKind::MaintainedProductWrite
         | ErrorKind::ScmsyncFedTarget
+        | ErrorKind::SleRoutedTarget
         | ErrorKind::DevelProjectWrite
         | ErrorKind::DerivedDirectoryRedirected => false,
     }
@@ -8022,6 +8071,182 @@ mod tests {
             let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
             assert!(err.contains("cleanup"), "{source}: {err}");
         }
+    }
+
+    #[test]
+    fn sle_routing_refusal_judges_membership() {
+        let entry_for = |target: Target| {
+            QueueEntry::new(
+                "bash",
+                "1.9",
+                "2.0",
+                "repology",
+                &target,
+                crate::queue::UpdateKind::Routine,
+            )
+        };
+        // NotSle: the community route stands.
+        let gateway = crate::test_support::FakeObsGateway::new();
+        assert_eq!(
+            sle_routing_refusal(&gateway, &entry_for(Target::Factory)).unwrap(),
+            None
+        );
+        // SLE-base on Leap 15.6: refused, SLE update named.
+        let mut gateway = crate::test_support::FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        let reason = sle_routing_refusal(
+            &gateway,
+            &entry_for(Target::Leap {
+                version: "15.6".to_string(),
+            }),
+        )
+        .unwrap()
+        .expect("SLE-base filing refuses");
+        assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+        assert_eq!(
+            gateway.sle_membership_calls(),
+            vec![("openSUSE:Leap:15.6".to_string(), "bash".to_string())]
+        );
+        // SLFO on Leap 16.0: refused, feature request named.
+        let mut gateway = crate::test_support::FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::Slfo {
+            pseudometa_project: "openSUSE:Leap:16.0:Staging".to_string(),
+            pseudometa_package: "dashboard".to_string(),
+            packagelist_file: "SLFO_Packagelist.group".to_string(),
+        });
+        let reason = sle_routing_refusal(
+            &gateway,
+            &entry_for(Target::Leap {
+                version: "16.0".to_string(),
+            }),
+        )
+        .unwrap()
+        .expect("SLFO filing refuses");
+        assert!(
+            reason.contains("https://code.opensuse.org/leap/features/issues"),
+            "{reason}"
+        );
+        // Unjudgeable membership is an error, never None.
+        let mut gateway = crate::test_support::FakeObsGateway::new();
+        gateway.sle_membership = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "malformed OSRT:Config",
+        ));
+        assert!(
+            sle_routing_refusal(
+                &gateway,
+                &entry_for(Target::Leap {
+                    version: "15.6".to_string(),
+                }),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pending_filing_sle_branch_outcomes() {
+        // The SLE/SLFO re-check in `file_pending_filing` at the
+        // outcome level (the helper alone is pinned by
+        // `sle_routing_refusal_judges_membership`): an SLE-base
+        // verdict is Fatal naming the redirect, a membership
+        // read failure is Retryable with the fresh lock's
+        // attempt restored, an auth failure stops as
+        // AuthFailed; every arm releases the lock and nothing
+        // reaches a POST.
+        let dry = live();
+        let setup = |gateway: FakeObsGateway| {
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", submit_filing(tree), &dry)
+                .expect("record filing");
+            let entry = queue.find("foo").expect("entry").clone();
+            let filing = entry.pending_filing.clone().expect("filing");
+            let outcome = file_pending_filing(
+                &mut queue,
+                &gateway,
+                &config(None),
+                &entry,
+                &filing,
+                None,
+                &dry,
+            );
+            assert_eq!(
+                gateway.sle_membership_calls(),
+                vec![("openSUSE:Factory".to_string(), "foo".to_string())],
+                "the re-check consults the entry target"
+            );
+            assert!(
+                gateway.file_submit_payloads.borrow().is_empty(),
+                "no arm reaches the POST"
+            );
+            let entry = queue.find("foo").expect("entry");
+            assert!(entry.lock.is_none(), "the lock is released");
+            (outcome, entry.attempts)
+        };
+
+        // SLE-base verdict: Fatal with the redirect named; the
+        // attempt the fresh lock spent is not restored (the
+        // filing was judged and refused, not deferred).
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        let (outcome, attempts) = setup(gateway);
+        match outcome {
+            FileOutcome::Fatal { reason } => {
+                assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+                assert!(reason.contains("SLE workflow"), "{reason}");
+            }
+            _ => panic!("expected Fatal for an SLE-base verdict"),
+        }
+        assert_eq!(attempts, 1, "a judged refusal spends the attempt");
+
+        // Membership read failure: Retryable fail-closed, the
+        // fresh lock's attempt restored (nothing was judged
+        // or attempted).
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "malformed OSRT:Config",
+        ));
+        let (outcome, attempts) = setup(gateway);
+        match outcome {
+            FileOutcome::Retryable {
+                reason,
+                reached_post,
+                unresolved,
+                validator_refusal_rule: None,
+            } => {
+                assert!(!reached_post, "the re-check runs before the POST");
+                assert!(!unresolved, "a pre-POST failure is never unresolved");
+                assert!(
+                    reason.contains("cannot judge the SLE/SLFO membership for foo"),
+                    "{reason}"
+                );
+            }
+            _ => panic!("expected Retryable for a membership read failure"),
+        }
+        assert_eq!(attempts, 0, "the fresh lock's attempt comes back");
+
+        // Auth failure: AuthFailed stops the run, never a
+        // retryable deferral.
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Err(GeectlError::new(ErrorKind::AuthFailed, "bad credentials"));
+        let (outcome, attempts) = setup(gateway);
+        assert!(
+            matches!(
+                outcome,
+                FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: false
+                }
+            ),
+            "expected AuthFailed for an auth error"
+        );
+        assert_eq!(attempts, 1, "an auth stop spends the attempt");
     }
 
     #[test]

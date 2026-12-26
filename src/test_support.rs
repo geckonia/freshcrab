@@ -18,7 +18,7 @@ use geectl::maintainership::Maintainership;
 use geectl::obs::{
     ChangeDevelPayload, DeletePayload, ExpandedLink, FiledRequest, MaintainedInstance,
     MaintenanceBranchOptions, MaintenanceBranchResult, Owner, Request, RequestSearch, RevisionSpec,
-    SrPayload,
+    SleMembershipKind, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::BTreeMap;
@@ -2782,6 +2782,16 @@ pub struct FakeObsGateway {
     pub maintenance_branch_gitea: Result<Option<GiteaMaintenanceBranchResult>, GeectlError>,
     pub file_change_devel: Result<Option<String>, GeectlError>,
     pub file_delete_request: Result<Option<String>, GeectlError>,
+    /// The canned SLE/SLFO membership verdict. Default:
+    /// `NotSle`, so an unpinned filing takes the community
+    /// route it took before the guard; a test that judges the
+    /// SLE/SLFO routing pins the verdict (or the read failure)
+    /// here.
+    pub sle_membership: Result<SleMembershipKind, GeectlError>,
+    /// (target project, package) pairs `sle_membership_kind`
+    /// was called with, in call order (test pin: the guard
+    /// consults the entry target, before any listing lookup).
+    pub sle_membership_calls: std::cell::RefCell<Vec<(String, String)>>,
     /// Packages `maintained_instances` was called for, in call order
     /// (test pin: routing must refuse a not-maintained release before
     /// any listing lookup, so no round-trip is spent on it).
@@ -2976,6 +2986,8 @@ impl FakeObsGateway {
             has_open_sr_calls: std::cell::RefCell::new(Vec::new()),
             maintainership_calls: std::cell::RefCell::new(Vec::new()),
             workflow_reviewers_calls: std::cell::RefCell::new(Vec::new()),
+            sle_membership: Ok(SleMembershipKind::NotSle),
+            sle_membership_calls: std::cell::RefCell::new(Vec::new()),
             maintained_instances_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
@@ -3038,6 +3050,12 @@ impl FakeObsGateway {
     /// (owner, repo) pairs `workflow_reviewers` was called for, in call order.
     pub fn workflow_reviewers_calls(&self) -> Vec<(String, String)> {
         self.workflow_reviewers_calls.borrow().clone()
+    }
+
+    /// (target project, package) pairs `sle_membership_kind`
+    /// was called with, in call order.
+    pub fn sle_membership_calls(&self) -> Vec<(String, String)> {
+        self.sle_membership_calls.borrow().clone()
     }
 
     /// Packages `maintained_instances` was called for, in call order.
@@ -3950,6 +3968,17 @@ impl ObsGateway for FakeObsGateway {
             .get(&(owner.to_string(), repo.to_string(), sha.to_string()))
             .cloned()
             .ok_or_else(|| GeectlError::new(ErrorKind::NotFound, "no canned blob"))
+    }
+
+    fn sle_membership_kind(
+        &self,
+        target_project: &str,
+        package: &str,
+    ) -> Result<SleMembershipKind, GeectlError> {
+        self.sle_membership_calls
+            .borrow_mut()
+            .push((target_project.to_string(), package.to_string()));
+        self.sle_membership.clone()
     }
 
     fn maintained_instances(

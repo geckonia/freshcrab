@@ -19,6 +19,7 @@
 
 use crate::cve::{CveId, unfixed_cves};
 use crate::version::{is_newer, strip_version_prefix};
+use geectl::obs::SleMembershipKind;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -146,6 +147,114 @@ pub enum MaintenanceRoute {
     Gitea,
     /// Not a maintained release: refuse, do not file anywhere.
     NotMaintained,
+}
+
+/// Where a package's update routes once its SLE/SLFO membership
+/// in the entry target is known (geectl's `sle_membership` leaf,
+/// mirroring check_source's routing decline). Only `Community`
+/// may file through freshcrab's Factory submit or community Leap
+/// maintenance routes. An SLE-base package routes through the
+/// SLE workflow and an SLFO package through a Leap feature
+/// request; freshcrab files neither itself — the existing
+/// maintenance payload targets `openSUSE:Maintenance` with the
+/// Leap release project derived from the entry target, and no
+/// maintained-instance discovery or SLE maintenance target is
+/// proven live (see `docs/leap-and-cve.md`) — so both refuse
+/// before any listing, branch, or filing, naming the redirect
+/// instead of filing a request check_source would decline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SleRouting {
+    /// Neither decline applies: the community route stands.
+    Community,
+    /// The package exists in the SLE project: the SLE workflow
+    /// owns it. `update_project` is the SLE update project the
+    /// maintenance incident belongs in, when the SLE project
+    /// name proves it (`SUSE:SLE-15-SP6:GA` ->
+    /// `SUSE:SLE-15-SP6:Update`); any other shape names no
+    /// update project rather than guessing one.
+    SleWorkflow {
+        sle_project: String,
+        update_project: Option<String>,
+    },
+    /// The package is listed in the SLFO packagelist: updating
+    /// it from SLFO goes through a Leap feature request.
+    SlfoFeatureRequest {
+        pseudometa_project: String,
+        pseudometa_package: String,
+        packagelist_file: String,
+    },
+}
+
+/// The routing decision for one membership verdict: the typed
+/// input is geectl's leaf verdict, never a local re-derivation
+/// of the `OSRT:Config` rules.
+pub fn sle_routing(kind: &SleMembershipKind) -> SleRouting {
+    match kind {
+        SleMembershipKind::NotSle => SleRouting::Community,
+        SleMembershipKind::SleBase { sle_project } => SleRouting::SleWorkflow {
+            update_project: sle_update_project(sle_project),
+            sle_project: sle_project.clone(),
+        },
+        SleMembershipKind::Slfo {
+            pseudometa_project,
+            pseudometa_package,
+            packagelist_file,
+        } => SleRouting::SlfoFeatureRequest {
+            pseudometa_project: pseudometa_project.clone(),
+            pseudometa_package: pseudometa_package.clone(),
+            packagelist_file: packagelist_file.clone(),
+        },
+    }
+}
+
+/// The SLE update project beside a proven-shape SLE GA
+/// project (`SUSE:SLE-<digits>:GA` or
+/// `SUSE:SLE-<digits>-SP<digits>:GA`), or `None` for any
+/// other shape: the derivation is the one verified live
+/// (`SUSE:SLE-15-SP6:GA` / `SUSE:SLE-15-SP6:Update`), never
+/// a guess from an arbitrary configured project name.
+fn sle_update_project(sle_project: &str) -> Option<String> {
+    let release = sle_project.strip_prefix("SUSE:SLE-")?.strip_suffix(":GA")?;
+    let (major, service_pack) = match release.split_once("-SP") {
+        Some((major, service_pack)) => (major, Some(service_pack)),
+        None => (release, None),
+    };
+    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    if digits(major) && service_pack.is_none_or(digits) {
+        Some(format!("SUSE:SLE-{release}:Update"))
+    } else {
+        None
+    }
+}
+
+impl SleRouting {
+    /// Why this routing refuses a community filing for
+    /// `package` on `target`, naming the redirect, or `None`
+    /// when the community route stands.
+    pub fn refusal_reason(&self, target: &Target, package: &str) -> Option<String> {
+        match self {
+            SleRouting::Community => None,
+            SleRouting::SleWorkflow {
+                sle_project,
+                update_project: Some(update_project),
+            } => Some(format!(
+                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow, as a maintenance incident to {update_project}, instead"
+            )),
+            SleRouting::SleWorkflow {
+                sle_project,
+                update_project: None,
+            } => Some(format!(
+                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; submit it to {sle_project} through the SLE workflow instead"
+            )),
+            SleRouting::SlfoFeatureRequest {
+                pseudometa_project,
+                pseudometa_package,
+                packagelist_file,
+            } => Some(format!(
+                "{package} is an SLFO package on {target} (listed in {pseudometa_project}/{pseudometa_package}/{packagelist_file}): no Factory or community Leap filing; create a feature request at https://code.opensuse.org/leap/features/issues for updating it from SLFO instead"
+            )),
+        }
+    }
 }
 
 /// A Leap release number: `major.minor`, e.g. `"16.0"`, `"15.6"`.
@@ -370,6 +479,100 @@ mod tests {
         assert_eq!(
             Target::Factory.maintenance_route(),
             MaintenanceRoute::NotMaintained
+        );
+    }
+
+    #[test]
+    fn sle_routing_decides_from_membership_kind() {
+        assert_eq!(
+            sle_routing(&SleMembershipKind::NotSle),
+            SleRouting::Community
+        );
+        // The live Leap 15.6 verdict for bash: SLE-base in
+        // SUSE:SLE-15-SP6:GA, whose update project is the
+        // verified SUSE:SLE-15-SP6:Update.
+        let sle = sle_routing(&SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        assert_eq!(
+            sle,
+            SleRouting::SleWorkflow {
+                sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+                update_project: Some("SUSE:SLE-15-SP6:Update".to_string()),
+            }
+        );
+        let reason = sle
+            .refusal_reason(
+                &Target::Leap {
+                    version: "15.6".to_string(),
+                },
+                "bash",
+            )
+            .expect("SLE-base refuses the community route");
+        assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+        assert!(reason.contains("SLE workflow"), "{reason}");
+        // An SLE project shape with no proven update sibling
+        // names no update project: the refusal redirects to
+        // the SLE project itself, never a guessed project.
+        let odd = sle_routing(&SleMembershipKind::SleBase {
+            sle_project: "SUSE:Something:GA".to_string(),
+        });
+        assert_eq!(
+            odd,
+            SleRouting::SleWorkflow {
+                sle_project: "SUSE:Something:GA".to_string(),
+                update_project: None,
+            }
+        );
+        // Only the proven release shape derives an update
+        // project: SLE-<digits> and SLE-<digits>-SP<digits>.
+        // Anything else under SUSE:SLE- names no update
+        // project rather than guessing one.
+        for (project, update) in [
+            ("SUSE:SLE-15:GA", Some("SUSE:SLE-15:Update")),
+            ("SUSE:SLE-12-SP5:GA", Some("SUSE:SLE-12-SP5:Update")),
+            ("SUSE:SLE-foo:GA", None),
+            ("SUSE:SLE-15-SP6:GA:GA", None),
+            ("SUSE:SLE-15-SP:GA", None),
+            ("SUSE:SLE-15-SP6x:GA", None),
+            ("SUSE:SLE-:GA", None),
+            ("SUSE:SLE-15-SP6:Update", None),
+        ] {
+            assert_eq!(
+                sle_routing(&SleMembershipKind::SleBase {
+                    sle_project: project.to_string(),
+                }),
+                SleRouting::SleWorkflow {
+                    sle_project: project.to_string(),
+                    update_project: update.map(str::to_string),
+                },
+                "{project}"
+            );
+        }
+        // The live Leap 16.0 verdict for bash: SLFO, refused
+        // to the feature-request route with the packagelist
+        // coordinates named.
+        let slfo = sle_routing(&SleMembershipKind::Slfo {
+            pseudometa_project: "openSUSE:Leap:16.0:Staging".to_string(),
+            pseudometa_package: "dashboard".to_string(),
+            packagelist_file: "SLFO_Packagelist.group".to_string(),
+        });
+        let reason = slfo
+            .refusal_reason(
+                &Target::Leap {
+                    version: "16.0".to_string(),
+                },
+                "bash",
+            )
+            .expect("SLFO refuses the community route");
+        assert!(
+            reason.contains("https://code.opensuse.org/leap/features/issues"),
+            "{reason}"
+        );
+        assert!(reason.contains("SLFO_Packagelist.group"), "{reason}");
+        assert_eq!(
+            SleRouting::Community.refusal_reason(&Target::Factory, "bash"),
+            None
         );
     }
 

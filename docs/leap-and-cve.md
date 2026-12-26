@@ -293,6 +293,34 @@ change, not in the gates:
   dedup identity carries no fix/CVE identity, so the open incident
   may be another maintainer's or for a different CVE), and there is
   no worker-side open-incident check.
+  - **SLE/SLFO routing.** Before either maintenance arm (and
+  again in the submitter before any direct filing, submit or
+  maintenance), the package's SLE/SLFO membership in the entry
+  target is read through geectl's `sle_membership` leaf (the
+  target's `OSRT:Config` routing, mirroring check_source's
+  decline; live verdicts: Leap 15.6 `bash` is SLE-base in
+  `SUSE:SLE-15-SP6:GA`, Leap 16.0 `bash` is SLFO, Factory
+  `bash` is not SLE). Only a not-SLE verdict takes the
+  community route. An SLE-base package refuses naming the SLE
+  workflow and its maintenance-incident update project
+  (`SUSE:SLE-15-SP6:GA` -> `SUSE:SLE-15-SP6:Update`; an SLE
+  project shape with no proven update sibling names the SLE
+  project itself, never a guessed project); an SLFO package
+  refuses naming the Leap feature-request route
+  (https://code.opensuse.org/leap/features/issues) with its
+  packagelist coordinates. A membership read that fails
+  escalates/defers fail-closed — unjudgeable is never not-SLE
+  and never defaults to Factory or community Leap filing.
+  Freshcrab does not file the SLE incident itself
+  (tracked in https://github.com/geckonia/freshcrab/issues/1168): the
+  existing payload targets `openSUSE:Maintenance` with the
+  Leap release project derived from the entry target, and
+  neither maintained-instance discovery for an SLE update
+  project nor an SLE maintenance target is proven live (see
+  the caveat below), so the refusal with the redirect named
+  is the routing, not a claimed SLE filing. The forward hop
+  to Factory carries geectl's own live SLE/SLFO filing
+  refusal.
   - **Live verification caveat (2026-11-21).** The path is
   implemented against geectl's API contract and tested against
   it, but it is not verified end to end against
