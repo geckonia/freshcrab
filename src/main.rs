@@ -2443,21 +2443,11 @@ fn main() -> ExitCode {
             }
         }
     }
-    let mut watcher = Watcher::new(&http, factory, None, &dry_run);
-    // The Repology limiter counts per UTC day and the dump cache
-    // live beside the queue file, so they survive restarts; the
-    // watcher owns the one limiter every Repology request goes
-    // through. A bare queue file name (`queue.json`) has parent
-    // `""`, so the state dir is the working directory — beside the
-    // queue file. Only a path with no parent at all keeps the
-    // in-memory limiter and a disabled dump fallback.
-    if let Some(dir) = freshcrab::watcher::repology_state_dir(&queue_path) {
-        // One-shot: the queue opens for this same mode below
-        // (and the daemon builds its own watcher per cycle
-        // with the store namespace), so gate and namespace
-        // match by construction here.
-        watcher = watcher.with_repology_state_dir(dir, dry_run.enabled());
-    }
+    let watcher = Watcher::new(&http, factory, None, &dry_run);
+    // This watcher serves the operator-invoked one-shot
+    // check (the daemon builds its own per cycle and never
+    // opts in): see `with_one_shot_repology`.
+    let mut watcher = with_one_shot_repology(watcher, &queue_path, &dry_run);
     // Upstream confirmation presents the configured forge
     // tokens: unauthenticated GitHub reads cap at 60/hour and
     // cannot confirm a sweep.
@@ -2574,6 +2564,32 @@ fn main() -> ExitCode {
 /// `--maintainer`) takes no final save, so its failure still fails the run.
 fn save_failure_fails_run(final_save_succeeded: bool, save_failed: bool) -> bool {
     save_failed && !final_save_succeeded
+}
+
+/// Wire the one-shot watcher's Repology state: the limiter
+/// counts per UTC day and the dump cache live beside the
+/// queue file, so they survive restarts; the watcher owns
+/// the one limiter every Repology request goes through. A
+/// bare queue file name (`queue.json`) has parent `""`, so
+/// the state dir is the working directory — beside the
+/// queue file. Only a path with no parent at all keeps the
+/// in-memory limiter and a disabled dump fallback. Gate and
+/// namespace match by construction here (the queue opens
+/// for this same mode, and the daemon builds its own
+/// watcher per cycle with the store namespace), and the
+/// operator-invoked check opts in to downloading the dump
+/// inline — the operator's explicit cost, named in the
+/// log. A daemon poll cycle defers to its background
+/// prefetch instead.
+fn with_one_shot_repology<'a>(
+    mut watcher: Watcher<'a>,
+    queue_path: &str,
+    dry_run: &freshcrab::dry_run::DryRun,
+) -> Watcher<'a> {
+    if let Some(dir) = freshcrab::watcher::repology_state_dir(queue_path) {
+        watcher = watcher.with_repology_state_dir(dir, dry_run.enabled());
+    }
+    watcher.allow_inline_repology_download()
 }
 
 /// The gate a live `claim` judges by: the resolved testing
@@ -3684,6 +3700,37 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
 mod tests {
     use super::*;
     use freshcrab::review_queue::Instance;
+
+    #[test]
+    fn one_shot_watcher_opts_in_to_inline_repology_download() {
+        // The operator-invoked one-shot check is the only
+        // inline shape: its watcher downloads the Repology
+        // dump inside a lookup, with state beside the queue
+        // file (shadow-seeded in dry-run). Daemon cycles
+        // build their own deferred watcher per cycle.
+        use freshcrab::collectors::repology_dump::DumpDownloadPolicy;
+        let dir = freshcrab::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let http: &'static freshcrab::http::FakeHttpClient =
+            Box::leak(Box::new(freshcrab::http::FakeHttpClient::new()));
+        let obs: &'static _ = Box::leak(Box::new(freshcrab::test_support::test_obs_client(http)));
+        let dry_run: &'static freshcrab::dry_run::DryRun =
+            Box::leak(Box::new(freshcrab::dry_run::DryRun::new(true)));
+        let watcher = Watcher::new(http, FactoryClient::new(obs), None, dry_run);
+        assert_eq!(
+            watcher.repology_download_policy(),
+            DumpDownloadPolicy::Deferred
+        );
+        let watcher = with_one_shot_repology(watcher, queue_path.to_str().unwrap(), dry_run);
+        assert_eq!(
+            watcher.repology_download_policy(),
+            DumpDownloadPolicy::Inline
+        );
+        assert!(
+            dir.path().join("repology.dry-run").is_dir(),
+            "dry one-shot seeds the shadow Repology state"
+        );
+    }
 
     #[test]
     fn claim_gate_uses_the_resolved_testing_mode() {

@@ -480,6 +480,42 @@ impl<'a> Watcher<'a> {
         self
     }
 
+    /// The daemon-cycle shape of `with_repology_state_dir`:
+    /// the dump handle is shared across cycles and with the
+    /// background prefetch thread, so a prefetched dump
+    /// answers from the warmed map and no cycle rescans or
+    /// downloads it. Lookups stay deferred.
+    pub fn with_repology_shared_dump(
+        mut self,
+        dir: std::path::PathBuf,
+        namespace_shadow: bool,
+        shared: &crate::collectors::repology_dump::RepologyDump<'a>,
+    ) -> Self {
+        self.repology = RepologyCollector::with_state_dir_and_shared_dump(
+            self.http,
+            dir,
+            namespace_shadow,
+            self.dry_run.matches_shadow(namespace_shadow),
+            shared,
+        );
+        self
+    }
+
+    /// Opt in to downloading the Repology dump inside a
+    /// lookup: the operator-invoked one-shot check only,
+    /// never a daemon poll cycle.
+    pub fn allow_inline_repology_download(mut self) -> Self {
+        self.repology.allow_inline_download();
+        self
+    }
+
+    /// The Repology dump download policy this watcher's
+    /// lookups run under: deferred for daemon cycles,
+    /// inline only for the operator-invoked one-shot check.
+    pub fn repology_download_policy(&self) -> crate::collectors::repology_dump::DumpDownloadPolicy {
+        self.repology.dump_download_policy()
+    }
+
     /// Check one package. Returns a QueueEntry, or None when it is up to
     /// date, unconfirmed, or when a version is unavailable. In dry-run,
     /// prints what it WOULD queue and returns the entry (the caller
@@ -1958,6 +1994,95 @@ mod tests {
             watcher_with_http(http, dry()).with_repology_state_dir(dir.path().to_path_buf(), true);
         drop(watcher);
         assert!(dir.path().join("repology.dry-run").is_dir());
+    }
+
+    #[test]
+    fn repology_shared_dump_mismatch_and_match() {
+        // The daemon-cycle watcher shape: the shared dump
+        // handle is warmed by the background prefetch and
+        // cycle lookups stay deferred. A gate/namespace
+        // mismatch answers from the warmed map read-only
+        // and seeds no shadow state; matching shadow seeds
+        // the shadow dir; the one-shot opt-in is the only
+        // inline shape.
+        use crate::collectors::repology::dump_for_state_dir;
+        use crate::collectors::repology_dump::{
+            DUMP_BASE_URL, DUMP_LATEST_FILE, DumpDownloadPolicy,
+        };
+        let sql = "COPY repology.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        let body = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
+        let dump_url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let api_url = "https://repology.org/api/v1/project/tmux";
+        // Mismatch: dry gate over the live namespace.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http: &'static FakeHttpClient = Box::leak(Box::new(
+            FakeHttpClient::new()
+                .with_status(api_url, 403, "forbidden")
+                .with_bytes(&dump_url, 200, body.clone()),
+        ));
+        let shared = dump_for_state_dir(http, dir.path().to_path_buf(), false);
+        shared.prefetch().unwrap();
+        let watcher = watcher_with_http(http, dry()).with_repology_shared_dump(
+            dir.path().to_path_buf(),
+            false,
+            &shared,
+        );
+        assert_eq!(
+            watcher.repology_download_policy(),
+            DumpDownloadPolicy::Deferred
+        );
+        assert_eq!(
+            watcher
+                .repology
+                .latest_version("tmux")
+                .unwrap()
+                .candidate()
+                .unwrap()
+                .version,
+            "3.8a"
+        );
+        assert!(
+            !dir.path().join("repology.dry-run").exists(),
+            "mismatch must not seed shadow Repology state"
+        );
+        // Matching shadow namespace seeds the shadow dir
+        // and answers from the warmed shadow map.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http: &'static FakeHttpClient = Box::leak(Box::new(
+            FakeHttpClient::new()
+                .with_status(api_url, 403, "forbidden")
+                .with_bytes(&dump_url, 200, body.clone()),
+        ));
+        let shared = dump_for_state_dir(http, dir.path().to_path_buf(), true);
+        shared.prefetch().unwrap();
+        let watcher = watcher_with_http(http, dry()).with_repology_shared_dump(
+            dir.path().to_path_buf(),
+            true,
+            &shared,
+        );
+        assert_eq!(
+            watcher.repology_download_policy(),
+            DumpDownloadPolicy::Deferred
+        );
+        assert!(dir.path().join("repology.dry-run").is_dir());
+        assert_eq!(
+            watcher
+                .repology
+                .latest_version("tmux")
+                .unwrap()
+                .candidate()
+                .unwrap()
+                .version,
+            "3.8a"
+        );
+        // The one-shot opt-in flips only this watcher to
+        // inline; a fresh daemon-shape watcher stays
+        // deferred.
+        let watcher = watcher_with_http(http, live()).allow_inline_repology_download();
+        assert_eq!(
+            watcher.repology_download_policy(),
+            DumpDownloadPolicy::Inline
+        );
     }
 
     #[test]

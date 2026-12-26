@@ -5476,6 +5476,24 @@ impl SharedModeBoundary {
             .unwrap_or(crate::live_gate::LiveGate::KillSwitch)
     }
 
+    /// Whether a background writer may write into the
+    /// startup namespace (`namespace_shadow` is that
+    /// namespace's fork) under the boundary's current
+    /// gate: dry over shadow and live/report-only/testing
+    /// over live may write; dry over live, live over
+    /// shadow, and the kill switch over either pause.
+    /// Namespace-aware, so a flip the API reload ratchets
+    /// binds the next background attempt at once instead
+    /// of at the next daemon cycle.
+    pub fn allows_namespace_writes(&self, namespace_shadow: bool) -> bool {
+        use crate::live_gate::LiveGate;
+        match self.gate() {
+            LiveGate::KillSwitch => false,
+            LiveGate::DryRun => namespace_shadow,
+            LiveGate::ReportOnly | LiveGate::Testing | LiveGate::Live => !namespace_shadow,
+        }
+    }
+
     /// Seed the shared boundary from the startup config and
     /// the startup dry-run/testing overrides.
     pub fn new(
@@ -5608,6 +5626,36 @@ pub fn load_config_text(text: &str) -> Result<Config, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_boundary_namespace_writes_are_gate_and_namespace_aware() {
+        // Background writers (the Repology prefetch) check
+        // the boundary itself: dry over shadow and
+        // live/report-only/testing over live may write;
+        // dry over live, live over shadow, and the kill
+        // switch over either pause.
+        let boundary = |dry_run, report_only, kill_switch, testing| {
+            SharedModeBoundary::new(
+                &Config {
+                    dry_run,
+                    report_only,
+                    kill_switch,
+                    testing,
+                    ..Config::default()
+                },
+                None,
+                None,
+            )
+        };
+        assert!(boundary(false, false, false, false).allows_namespace_writes(false));
+        assert!(!boundary(false, false, false, false).allows_namespace_writes(true));
+        assert!(boundary(true, false, false, false).allows_namespace_writes(true));
+        assert!(!boundary(true, false, false, false).allows_namespace_writes(false));
+        assert!(boundary(false, true, false, false).allows_namespace_writes(false));
+        assert!(boundary(false, false, false, true).allows_namespace_writes(false));
+        assert!(!boundary(false, false, true, false).allows_namespace_writes(false));
+        assert!(!boundary(true, false, true, false).allows_namespace_writes(true));
+    }
 
     #[test]
     fn mode_boundary_refuses_every_away_from_safe_flip() {
