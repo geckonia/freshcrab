@@ -2623,6 +2623,18 @@ fn guarded_source_policy(
     .map_err(|message| format!("validator: source-policy run panicked: {message}"))
 }
 
+/// Whether a registry skip line names a rule the run could
+/// not judge, as the daemon leg reads it: a patches-applied,
+/// spec-shape, or byte-content skip is unknown on both
+/// paths, never clean beside the rules that did run. Other
+/// recorded skips (an authorized downgrade, a first
+/// submission) are decisions, not unjudged evidence.
+fn unjudged_validator_skip(skip: &str) -> bool {
+    ["patches-applied", "spec-shape", "byte-content"]
+        .iter()
+        .any(|rule| skip.contains(rule))
+}
+
 /// The validator signal for a single-submit OBS request: the
 /// registry run over the submission's file sets, read from OBS
 /// at the reviewed rev (source) and current rev (target). The
@@ -2807,7 +2819,7 @@ fn read_validator_signal(
         unknowns.extend(
             skipped
                 .iter()
-                .filter(|skip| skip.contains("byte-content"))
+                .filter(|skip| unjudged_validator_skip(skip))
                 .cloned(),
         );
         // A policy rule the evidence cannot judge is
@@ -3027,15 +3039,16 @@ fn read_validator_signal(
     // registry order for the `rules` list, so no separate
     // partition call reorders them. The policy findings
     // follow the registry's.
-    // Byte-content skips are unknowns on the spec path
+    // Unjudged-rule skips are unknowns on the spec path
     // too, as in the daemon leg and the spec-less branch:
-    // corrupt/duplicate zip or unclassified armor with
-    // bytes read is unjudged, never clean/warnings.
+    // a macro patch number, an unjudgeable spec shape, or
+    // a corrupt/duplicate zip is unjudged, never
+    // clean/warnings.
     let mut policy_unknowns = policy.unknowns.clone();
     policy_unknowns.extend(
         skipped
             .iter()
-            .filter(|skip| skip.contains("byte-content"))
+            .filter(|skip| unjudged_validator_skip(skip))
             .cloned(),
     );
     ValidatorSignal::from_findings_and_unknowns(
@@ -3662,7 +3675,7 @@ impl ValidatorSignal {
     }
 
     /// [`ValidatorSignal::from_findings`] with evidence the
-    /// run could not judge (source-policy and byte-content
+    /// run could not judge (source-policy and unjudged-rule
     /// unknowns alike, named in the reason as recorded):
     /// a definite error still dominates and keeps its
     /// status, but clean and warnings never stand over
@@ -40146,6 +40159,60 @@ mod tests {
             "reason: {reason}"
         );
         assert!(!reason.contains("source-policy"), "reason: {reason}");
+    }
+
+    #[test]
+    fn read_signals_validator_macro_patch_is_unknown_not_clean() {
+        // Spec path: a macro patch number the patches-applied
+        // rule cannot judge is unknown, as in the daemon leg,
+        // never clean beside the registry run.
+        let source_spec = validator_spec("1.2", "foo-1.2.tar.gz", false).replace(
+            "%changelog\n",
+            "Patch0:         fix.patch\n%prep\n%patch%{n} -p1\n%changelog\n",
+        );
+        let source = validator_both_sides_files(
+            &source_spec,
+            &validator_changes_history("1.2", "1.1").replacen(
+                "Do the thing",
+                "Add fix.patch for the crash",
+                1,
+            ),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("fix.patch", &"p".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+            ],
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "fix.patch",
+            Some(&"a".repeat(32)),
+            b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-foo\n+bar\n".to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "unknown",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .skipped
+                .iter()
+                .any(|skip| skip.contains("patches-applied")),
+            "skipped: {:?}",
+            snapshot.validator.skipped
+        );
     }
 
     #[test]
