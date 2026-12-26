@@ -4042,6 +4042,9 @@ pub struct FakeSource {
     /// `maintainers` calls served, same pin as `build_calls`.
     maintainers_calls: std::cell::Cell<u32>,
     project_maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
+    /// Canned `_maintainership.json` answers, as
+    /// ((owner, repo), answer) pairs: the Gitea grace-tier read.
+    maintainership_answers: Vec<((String, String), Result<Maintainership, GeectlError>)>,
     comments_answers: Vec<(String, Vec<ReviewComment>)>,
     /// Canned comment-read errors, as (ref, error) pairs: a
     /// comment read the verifier performs that fails.
@@ -4159,6 +4162,7 @@ impl FakeSource {
             maintainers_answers: Vec::new(),
             maintainers_calls: std::cell::Cell::new(0),
             project_maintainers_answers: Vec::new(),
+            maintainership_answers: Vec::new(),
             comments_answers: Vec::new(),
             comments_errors: Vec::new(),
             obs_request_answers: Vec::new(),
@@ -4434,6 +4438,17 @@ impl FakeSource {
         self
     }
 
+    pub fn with_maintainership(
+        mut self,
+        owner: &str,
+        repo: &str,
+        answer: Result<Maintainership, GeectlError>,
+    ) -> Self {
+        self.maintainership_answers
+            .push(((owner.to_string(), repo.to_string()), answer));
+        self
+    }
+
     pub fn with_comments(mut self, reference: &str, comments: Vec<ReviewComment>) -> Self {
         self.comments_answers
             .push((reference.to_string(), comments));
@@ -4693,6 +4708,23 @@ impl PullRequestSource for FakeSource {
         Err(GeectlError::new(
             ErrorKind::NotFound,
             format!("fake source has no project maintainers answer for {key}"),
+        ))
+    }
+
+    fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError> {
+        for ((stored_owner, stored_repo), answer) in &self.maintainership_answers {
+            if stored_owner == owner && stored_repo == repo {
+                return match answer {
+                    Ok(file) => Ok(file.clone()),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no maintainership answer for {owner}/{repo}"),
         ))
     }
 

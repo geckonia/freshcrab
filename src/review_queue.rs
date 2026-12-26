@@ -204,10 +204,7 @@
 //! authority gate is not consulted here (nor in the accept
 //! stage): whether the acting account holds an explicit
 //! reviewer role on the package or project is not read — the
-//! discovery read exists, the stage never uses it. On Gitea
-//! the follow-up cannot run at all (the accept stage escalates
-//! every Gitea record), so a Gitea record that reaches the
-//! stage is escalated for a human. The tier is a
+//! discovery read exists, the stage never uses it. The tier is a
 //! read, not a guess: the maintainers of the target package
 //! (`maintainers(project, package)`, the union of the OBS
 //! `_meta` and git `_maintainership.json` indexes) and of the
@@ -218,9 +215,17 @@
 //! expanded project login and the expanded project logins are
 //! non-empty; the factory tier (1 day) when both expanded
 //! login lists are empty; a failed maintainer read fails closed
-//! and the item is skipped. On Gitea the tier cannot be resolved through
-//! the existing reads at all, so the record is escalated for a
-//! human instead of acted on. The pull request is re-read right
+//! and the item is skipped. On Gitea the same tiers resolve from
+//! the target repo's `_maintainership.json` (the package names
+//! against the project names, unexpanded); a repo with no file
+//! proves nothing and the item is skipped. The follow-up write
+//! lands the same way on both arms: the changed files read from
+//! the source at the reviewed revision into a target checkout at
+//! the recorded target revision, committed through geectl's
+//! working-copy `commit` — on Gitea the source read is the head
+//! commit's raw file and the target checkout must prove it is
+//! the scmsync-backed target repo on the pull request's target
+//! branch. The pull request is re-read right
 //! before acting and must be Open with the exact recorded
 //! binding, like the comment stage. Idempotency is the
 //! fingerprint plus the recorded action, like the comment
@@ -300,6 +305,7 @@ use geectl::auth::{Credentials, EnvGiteaAuth, EnvObsAuth, ResolvedCredential, sa
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaClient, GiteaUser};
+use geectl::maintainership::Maintainership;
 use geectl::obs::{
     BuildResults, CveId, DevelGuardBypass, DirectoryListing, ExpandedLink, NamedRole, OBS_API_BASE,
     Request, RequestAction, ResultsQuery, RevisionSpec,
@@ -7179,6 +7185,19 @@ pub trait PullRequestSource {
     /// the list, so a name here maintains the project or an
     /// ancestor project.
     fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError>;
+    /// The maintainers recorded in the target repo's
+    /// `_maintainership.json`, through geectl's
+    /// `GiteaClient::maintainership` — the Gitea arm's grace-tier
+    /// read: the project maintainers and the per-package
+    /// maintainers the file records. A repo without the file is
+    /// `NotFound`, never an empty maintainership.
+    fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError> {
+        let _ = (owner, repo);
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "maintainership needs the Gitea arm: this client has no Gitea backend",
+        ))
+    }
     /// Post a comment on the pull request (step 5), through
     /// geectl's `PullRequestClient::comment`. Returns the created
     /// comment, or `None` in dry-run.
@@ -7424,6 +7443,18 @@ impl<'a> PullRequestSource for SshPullRequestClient<'a> {
                 )
             })?;
             obs.project_maintainers(project)
+        })
+    }
+
+    fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            let gitea = self.gitea().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "maintainership needs the Gitea arm: this client has no Gitea backend",
+                )
+            })?;
+            gitea.maintainership(owner, repo)
         })
     }
 
@@ -16670,8 +16701,8 @@ pub struct AcceptReport {
     /// from `skipped` and `cap_stopped` so a canary pause is
     /// never read as cap exhaustion.
     pub canary_stopped: usize,
-    /// Items escalated because the grace tier could not be
-    /// resolved on this backend (Gitea: no maintainer read).
+    /// Items escalated for a human: an ungraded validator run
+    /// the freshness guard refuses to accept on.
     pub escalated: usize,
 }
 
@@ -16759,10 +16790,8 @@ pub struct FollowUpReport {
     /// from `skipped` and `cap_stopped` so a canary pause is
     /// never read as cap exhaustion.
     pub canary_stopped: usize,
-    /// Items escalated for a human: a Gitea record the follow-up
-    /// cannot run on (the accept stage escalates every Gitea
-    /// record, so a Gitea record with an expired grace needs a
-    /// human), an unreconciled action intent, or a failed write
+    /// Items escalated for a human: an unreconciled action
+    /// intent, or a failed write
     /// (validation: deterministic, needs repair; commit: ambiguous,
     /// may have landed). A failed commit counts in both `failed`
     /// and `escalated`: it failed and a human owns it now.
@@ -18037,10 +18066,9 @@ pub fn request_changes_on(
 /// expanded project logins, is the project tier (3 days);
 /// empty expanded login lists are the factory tier (1 day); a
 /// failed maintainer read fails closed and the item is skipped,
-/// retried next run.
-/// On Gitea the tier
-/// cannot be resolved through the existing reads at all, so the
-/// record is escalated for a human instead of acted on. A
+/// retried next run. On Gitea the tier resolves from the target
+/// repo's `_maintainership.json` instead (see
+/// `resolve_grace_tier_gitea`). A
 /// re-run acts only on change: a comment already recorded for
 /// the current fingerprint skips, and a comment already on the
 /// server is adopted — but a grace already running for the same
@@ -18414,6 +18442,65 @@ fn resolve_grace_tier(
     }
 }
 
+/// Resolve the trivial-fix grace tier for a Gitea snapshot from
+/// the target repo's `_maintainership.json`: the package names
+/// recorded for the target package against the project names.
+/// The file keeps users and `@`-groups in separate lists, so a
+/// name is never ambiguous the way the flattened OBS lists are,
+/// and the comparison runs over the recorded names folded under
+/// the Gitea identity rule, unexpanded: a package name the
+/// project list does not hold is the package tier, every package
+/// name also a project name with a non-empty project list is the
+/// project tier, and both lists empty is the factory tier.
+/// Unexpanded can only lengthen the grace against the expanded
+/// reading — a package maintainer reached only through a project
+/// group reads package here — never shorten it. A package with
+/// no entry in the file holds no package names; a repo with no
+/// file at all proves nothing about its maintainers, so the
+/// read fails closed and the caller skips, like a failed OBS
+/// maintainer read. The error names why the tier could not be
+/// resolved.
+fn resolve_grace_tier_gitea(
+    source: &dyn PullRequestSource,
+    snapshot: &SignalSnapshot,
+    grace_periods: &GracePeriods,
+) -> Result<(&'static str, u64), String> {
+    let Some((owner, repo)) = split_repository(ForgeKind::Gitea, &snapshot.target_repository)
+    else {
+        return Err(format!(
+            "target repository {:?} does not split into owner/repo",
+            snapshot.target_repository
+        ));
+    };
+    let file = match source.maintainership(owner, repo) {
+        Ok(file) => file,
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            return Err(format!("maintainership read failed: {e}"));
+        }
+    };
+    let package_names = match file.package_maintainers(repo) {
+        Ok(names) => names,
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("maintainership read failed: {e}")),
+    };
+    let project_names: BTreeSet<String> = file
+        .project_maintainers()
+        .iter()
+        .map(|name| crate::ident::identity_name(ForgeKind::Gitea, name))
+        .collect();
+    let package_only = package_names
+        .iter()
+        .any(|name| !project_names.contains(&crate::ident::identity_name(ForgeKind::Gitea, name)));
+    if package_only {
+        Ok(("package", grace_periods.package_maintainer_days))
+    } else if !project_names.is_empty() {
+        Ok(("project", grace_periods.project_maintainer_days))
+    } else {
+        Ok(("factory", grace_periods.factory_maintainer_days))
+    }
+}
+
 /// The grace deadline `days` after `now`: `now + days * 86_400`,
 /// checked. The days come from the record's grace periods, which
 /// are deserialized from the hand-editable queue store, so an
@@ -18557,10 +18644,9 @@ fn select_fresh_approval<'a>(
 /// project login with non-empty expanded project logins is the
 /// project tier (3 days), and empty expanded login lists are
 /// the factory tier (1 day); a failed maintainer read fails
-/// closed and the item is skipped.
-/// On Gitea the tier cannot be
-/// resolved through the existing reads at all, so the record is
-/// escalated for a human instead of acted on. A re-run acts only
+/// closed and the item is skipped. On Gitea the tier resolves
+/// from the target repo's `_maintainership.json` (see
+/// `resolve_grace_tier_gitea`). A re-run acts only
 /// on change: a comment already recorded for the current
 /// fingerprint is skipped, and a comment already on the server
 /// is adopted into the action history instead of posted again —
@@ -18754,29 +18840,23 @@ pub fn accept_trivial_on(
                 continue;
             }
         }
-        // The grace tier is a read, not a guess. On Gitea no
-        // maintainer read covers the arm, so the record is
-        // escalated for a human instead of acted on.
-        if !matches!(backend, PullRequestBackend::Obs) {
-            let reason =
-                "cannot resolve the grace tier on Gitea: no maintainer read covers the Gitea arm";
-            queue.escalate(
-                instance_alias,
-                &record.reference,
-                reason,
-                verdict.question.as_deref(),
-                &fingerprint,
-            );
-            report.escalated += 1;
-            continue;
-        }
-        let (tier, days) = match resolve_grace_tier(
-            record_forge(record),
-            source,
-            &snapshot,
-            &record.grace_periods,
-            &mut memberships,
-        ) {
+        // The grace tier is a read, not a guess: the OBS arm
+        // reads the authority indexes, the Gitea arm reads the
+        // target repo's `_maintainership.json`. A failed read
+        // fails closed and the item is skipped, retried next run.
+        let tier_result = match backend {
+            PullRequestBackend::Obs => resolve_grace_tier(
+                record_forge(record),
+                source,
+                &snapshot,
+                &record.grace_periods,
+                &mut memberships,
+            ),
+            PullRequestBackend::Gitea => {
+                resolve_grace_tier_gitea(source, &snapshot, &record.grace_periods)
+            }
+        };
+        let (tier, days) = match tier_result {
             Ok(tier) => tier,
             Err(reason) => {
                 eprintln!(
@@ -19155,9 +19235,12 @@ fn act_follow_up_with_scan(
 /// `commit` (see `follow_up_write_obs`): the changed files are
 /// read whole from the source package at the reviewed revision and
 /// written into a target checkout at the recorded target revision.
-/// On Gitea the follow-up cannot run at all — the accept stage
-/// escalates every Gitea record, so a Gitea record that reaches
-/// the stage is escalated for a human instead of acted on. The
+/// On Gitea the write is the same landing through
+/// `follow_up_write_gitea`: the changed files read from the
+/// source repo at the recorded head commit into a checkout of
+/// the target package at the recorded base commit, proven to be
+/// the scmsync-backed target repo on the target branch before
+/// any file is written. The
 /// stage takes the assignment lock on each record before the server
 /// act (`lock_record`, executor `reviewer`) and releases it once
 /// the outcome is recorded, mirroring the dispatcher's queue-item
@@ -19349,21 +19432,6 @@ pub fn follow_up_trivial_on(
                 continue;
             }
         };
-        // On Gitea the follow-up cannot run: the accept stage
-        // escalates every Gitea record, so a Gitea record with
-        // an expired grace needs a human, never a write.
-        if !matches!(backend, PullRequestBackend::Obs) {
-            let reason = "cannot apply the follow-up on Gitea: the accept stage escalates every Gitea record, so a Gitea record with an expired grace needs a human";
-            queue.escalate(
-                instance_alias,
-                &record.reference,
-                reason,
-                verdict.question.as_deref(),
-                &fingerprint,
-            );
-            report.escalated += 1;
-            continue;
-        }
         // The approval, read from the same fresh snapshot: the
         // review signal must be `approved` (an approval with no
         // outstanding ask or changes-requested) and the approver
@@ -19638,7 +19706,14 @@ pub fn follow_up_trivial_on(
                     record_forge(record),
                     stored_binding,
                     &fresh_diff.files,
-                ) {
+                )
+                .and_then(|_| match backend {
+                    PullRequestBackend::Obs => Ok(()),
+                    PullRequestBackend::Gitea => validate_gitea_follow_up_inputs(
+                        stored_binding,
+                        fresh_again.target.branch.as_deref(),
+                    ),
+                }) {
                     eprintln!(
                         "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
                         record.reference
@@ -19690,14 +19765,26 @@ pub fn follow_up_trivial_on(
                     "Apply the approved trivial fix for {} (approved by {})",
                     record.reference, approver.reviewer
                 );
-                match follow_up_write_obs(
-                    http,
-                    instance,
-                    stored_binding,
-                    &fresh_diff.files,
-                    &message,
-                    &geectl_dry,
-                ) {
+                let write_result = match backend {
+                    PullRequestBackend::Obs => follow_up_write_obs(
+                        http,
+                        instance,
+                        stored_binding,
+                        &fresh_diff.files,
+                        &message,
+                        &geectl_dry,
+                    ),
+                    PullRequestBackend::Gitea => follow_up_write_gitea(
+                        http,
+                        instance,
+                        stored_binding,
+                        fresh_again.target.branch.as_deref(),
+                        &fresh_diff.files,
+                        &message,
+                        &geectl_dry,
+                    ),
+                };
+                match write_result {
                     Ok(landed) => {
                         // The dedup key is the content fingerprint (see
                         // the check above): the write is for this content,
@@ -20021,6 +20108,225 @@ fn read_follow_up_file(
                 ))
             }
         })
+}
+
+/// The deterministic inputs a Gitea follow-up write needs beyond
+/// `validate_follow_up_inputs`: both recorded commits present as
+/// git SHAs (the approval binds the head commit, and the target
+/// checkout pins the base commit — a missing or non-SHA commit
+/// proves neither) and the target branch the write must land on.
+/// Checked before the intent is persisted, like the shared
+/// validation, so a record that fails it escalates without
+/// leaving an intent behind.
+fn validate_gitea_follow_up_inputs(
+    binding: &ReviewBinding,
+    target_branch: Option<&str>,
+) -> Result<(), FollowUpWriteError> {
+    for (side, commit) in [
+        ("source", &binding.source_commit),
+        ("target", &binding.target_commit),
+    ] {
+        match commit.as_deref().map(RevisionSpec::parse) {
+            Some(Ok(RevisionSpec::Sha(_))) => {}
+            _ => {
+                return Err(FollowUpWriteError::Validation(format!(
+                    "the {side} commit {commit:?} is not a recorded git SHA"
+                )));
+            }
+        }
+    }
+    match target_branch {
+        Some(branch) if !branch.is_empty() => Ok(()),
+        _ => Err(FollowUpWriteError::Validation(
+            "the pull request names no target branch".to_string(),
+        )),
+    }
+}
+
+/// Write the submission's trivial diff into the target package
+/// of a Gitea pull request through geectl's working-copy
+/// `commit`, the same landing the OBS write makes: the changed
+/// files are read from the source repo at the recorded head
+/// commit through geectl's `GiteaClient::raw_file` (refused over
+/// the follow-up size cap) and written into a checkout of the
+/// target package at the recorded base commit, then committed
+/// with the service and changelog gates running. The target
+/// owner/repo is the OBS project/package of a scmsync-backed
+/// devel repo, checked out through the filing OBS instance; the
+/// checkout must prove it is that repo — git-backed, its
+/// scmsync URL naming the target owner/repo, on the pull
+/// request's target branch — before any file is written, so a
+/// target with no such package, or a base branch the tracked
+/// branch is not, refuses instead of landing elsewhere. The
+/// push authenticates with the arm's Gitea token, scoped to the
+/// arm instance. Failures split like the OBS write:
+/// `Validation` is deterministic for the record, `Commit` is
+/// everything else.
+fn follow_up_write_gitea(
+    http: &dyn geectl::http::HttpClient,
+    instance: &Instance,
+    binding: &ReviewBinding,
+    target_branch: Option<&str>,
+    files: &[String],
+    message: &str,
+    dry_run: &geectl::obs::DryRun,
+) -> Result<String, FollowUpWriteError> {
+    let inputs = validate_follow_up_inputs(ForgeKind::Gitea, binding, files)?;
+    validate_gitea_follow_up_inputs(binding, target_branch)?;
+    let target_branch = target_branch.expect("validated above");
+    let source_commit = binding.source_commit.as_deref().expect("validated above");
+    let target_commit = binding.target_commit.as_deref().expect("validated above");
+    let Some(gitea_creds) = &instance.gitea_credentials else {
+        return Err(FollowUpWriteError::Commit(
+            "no Gitea credentials for the instance".to_string(),
+        ));
+    };
+    let gitea = GiteaClient::with_base(http, &instance.url, gitea_creds.clone())
+        .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the Gitea client: {e}")))?;
+    let mut contents: Vec<(&String, String)> = Vec::new();
+    for file in files {
+        let text = crate::error::guarded_geectl(|| {
+            gitea.raw_file(
+                &inputs.source.0,
+                &inputs.source.1,
+                file,
+                Some(source_commit),
+            )
+        })
+        .map_err(|e| {
+            FollowUpWriteError::Commit(format!(
+                "cannot read {file} from {}/{}: {e}",
+                inputs.source.0, inputs.source.1
+            ))
+        })?;
+        if text.len() > MAX_FOLLOW_UP_FILE_BYTES {
+            return Err(FollowUpWriteError::Validation(format!(
+                "refusing {file:?} over the 1 MiB follow-up cap ({} bytes at the head commit)",
+                text.len()
+            )));
+        }
+        contents.push((file, text));
+    }
+    // The target checkout goes through the filing OBS instance:
+    // the arm instance is the Gitea host and carries no OBS
+    // credentials to check the package out with.
+    let scan = enumerate_instances().map_err(|e| {
+        FollowUpWriteError::Commit(format!("cannot enumerate geectl instances: {e}"))
+    })?;
+    let (filing_url, _) = effective_obs_url_and_instances().map_err(|e| {
+        FollowUpWriteError::Commit(format!("cannot resolve the filing OBS instance: {e}"))
+    })?;
+    let Some(obs_instance) = filing_obs_instance(&scan, &filing_url) else {
+        return Err(FollowUpWriteError::Commit(
+            "no filing OBS instance to check the target package out through".to_string(),
+        ));
+    };
+    let Some(obs_creds) = &obs_instance.obs_credentials else {
+        return Err(FollowUpWriteError::Commit(
+            "no OBS credentials for the filing instance".to_string(),
+        ));
+    };
+    let client =
+        SshObsClient::with_base_and_credentials(http, &obs_instance.url, obs_creds.clone())
+            .and_then(|obs| {
+                crate::obs_gateway::with_devel_gitea_credentials(
+                    obs,
+                    obs_instance.devel_gitea_credentials.as_ref(),
+                )
+            })
+            .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the OBS client: {e}")))?;
+    let token = match gitea_creds {
+        Credentials::Bearer { token } => Some(token),
+        _ => None,
+    };
+    let auth = geectl::working_copy::GiteaAuth {
+        token,
+        url: &instance.url,
+        ssh_key: None,
+    };
+    let config = geectl_config::load_config()
+        .map_err(|e| FollowUpWriteError::Commit(format!("cannot load geectl config: {e}")))?;
+    let dir = TempDir::new().map_err(|e| {
+        FollowUpWriteError::Commit(format!("cannot create the checkout scratch dir: {e}"))
+    })?;
+    let target_rev = RevisionSpec::parse(target_commit).map_err(|e| {
+        FollowUpWriteError::Validation(format!("cannot parse the target revision: {e}"))
+    })?;
+    let mut wc = crate::error::guarded_geectl(|| {
+        geectl::working_copy::checkout(
+            client.as_obs(),
+            &inputs.target.0,
+            &inputs.target.1,
+            Some(&target_rev),
+            dir.path(),
+            Some(&auth),
+            dry_run,
+        )
+    })
+    .map_err(|e| {
+        FollowUpWriteError::Commit(format!(
+            "cannot check out {}/{}: {e}",
+            inputs.target.0, inputs.target.1
+        ))
+    })?
+    .ok_or_else(|| {
+        FollowUpWriteError::Commit("checkout returned nothing in live mode".to_string())
+    })?;
+    // The checkout must prove it is the pull request's target
+    // repo on its target branch before any file is written.
+    let scmsync_repo = wc
+        .scmsync_url
+        .as_deref()
+        .and_then(crate::obs_gateway::scmsync_owner_repo);
+    let repo_matches = scmsync_repo.as_ref().is_some_and(|(owner, repo)| {
+        crate::ident::identity_equal(ForgeKind::Gitea, owner, &inputs.target.0)
+            && crate::ident::identity_equal(ForgeKind::Gitea, repo, &inputs.target.1)
+    });
+    if wc.backend != geectl::working_copy::Backend::Git || !repo_matches {
+        return Err(FollowUpWriteError::Validation(format!(
+            "the {}/{} checkout is not the scmsync-backed target repo",
+            inputs.target.0, inputs.target.1
+        )));
+    }
+    let branch = geectl::working_copy::current_branch(&wc)
+        .map_err(|e| FollowUpWriteError::Commit(format!("cannot read the checkout branch: {e}")))?;
+    if branch != target_branch {
+        return Err(FollowUpWriteError::Validation(format!(
+            "the target checkout is on branch {branch:?}, not the pull request target branch {target_branch:?}"
+        )));
+    }
+    for (file, text) in &contents {
+        crate::atomic::write_regular_file_no_follow(&wc.root.join(file), text.as_bytes())
+            .map_err(FollowUpWriteError::Commit)?;
+    }
+    let report = crate::error::guarded_geectl(|| {
+        geectl::working_copy::commit(
+            &mut wc,
+            Some(client.as_obs()),
+            &obs_instance.url,
+            &config,
+            message,
+            geectl::working_copy::ServiceSkips::none(),
+            true,
+            false,
+            Some(&auth),
+            dry_run,
+            DevelGuardBypass::Enforce,
+        )
+    })
+    .map_err(|e| FollowUpWriteError::Commit(format!("commit failed: {e}")))?
+    .ok_or_else(|| {
+        FollowUpWriteError::Commit("commit returned nothing in live mode".to_string())
+    })?;
+    if let Some(head) = report.landed.as_git() {
+        Ok(head.to_string())
+    } else if let Some((rev, _)) = report.landed.as_obs() {
+        Ok(rev.to_string())
+    } else {
+        Err(FollowUpWriteError::Commit(
+            "commit landed on an unknown base".to_string(),
+        ))
+    }
 }
 
 /// Write the submission's trivial diff into the target package
@@ -48349,6 +48655,25 @@ mod tests {
         snapshot
     }
 
+    /// A `_maintainership.json` naming `project_users` for the
+    /// project and `package_users` for package `foo`.
+    fn maintainership_file(project_users: &[&str], package_users: &[&str]) -> Maintainership {
+        Maintainership {
+            version: "1.0".to_string(),
+            project: geectl::maintainership::MaintainerInfo {
+                users: project_users.iter().map(|u| u.to_string()).collect(),
+                groups: Vec::new(),
+            },
+            packages: BTreeMap::from([(
+                "foo".to_string(),
+                geectl::maintainership::MaintainerInfo {
+                    users: package_users.iter().map(|u| u.to_string()).collect(),
+                    groups: Vec::new(),
+                },
+            )]),
+        }
+    }
+
     /// The trivial snapshot with a graded validator run over the
     /// standard stamps (`a` source, `d` target): the snapshot
     /// the accept tests grade on, so the freshness guard passes
@@ -48526,6 +48851,72 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn grace_tier_gitea_resolves_package_project_and_factory() {
+        // The Gitea tier reads the target repo's
+        // `_maintainership.json`: a package name the project list
+        // does not hold is the package tier, every package name
+        // also a project name is the project tier, and both lists
+        // empty is the factory tier. Names fold under the Gitea
+        // identity rule, and a group name is compared unexpanded:
+        // a package group the project list does not name reads
+        // package, the longer grace.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let resolve = |file: Maintainership| {
+            let source = FakeSource::new(vec![]).with_maintainership("devel:foo", "foo", Ok(file));
+            resolve_grace_tier_gitea(&source, &snapshot, &GracePeriods::default())
+        };
+        assert_eq!(
+            resolve(maintainership_file(&["bob"], &["alice"])),
+            Ok(("package", 7))
+        );
+        assert_eq!(
+            resolve(maintainership_file(&["alice", "bob"], &["Alice"])),
+            Ok(("project", 3))
+        );
+        assert_eq!(resolve(maintainership_file(&[], &[])), Ok(("factory", 1)));
+        // No package entry at all: the project names alone decide.
+        let mut file = maintainership_file(&["bob"], &[]);
+        file.packages.clear();
+        assert_eq!(resolve(file), Ok(("project", 3)));
+        // A package group unexpanded against project users.
+        let mut file = maintainership_file(&["bob"], &[]);
+        file.packages.get_mut("foo").expect("package entry").groups = vec!["team".to_string()];
+        assert_eq!(resolve(file), Ok(("package", 7)));
+    }
+
+    #[test]
+    fn grace_tier_gitea_missing_file_fails_closed() {
+        // A repo with no `_maintainership.json` proves nothing
+        // about its maintainers: the tier read fails closed, it
+        // never guesses the factory tier.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![]);
+        assert!(resolve_grace_tier_gitea(&source, &snapshot, &GracePeriods::default()).is_err());
+    }
+
+    #[test]
+    fn gitea_follow_up_inputs_need_recorded_shas_and_branch() {
+        // The Gitea write pins both recorded commits and lands on
+        // the target branch: a missing commit, a non-SHA commit,
+        // or a missing branch is a deterministic refusal.
+        let mut binding = ReviewBinding {
+            source_repository: "someone/foo".to_string(),
+            source_commit: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: Some("89abcdef0123456789abcdef0123456789abcdef".to_string()),
+        };
+        assert!(validate_gitea_follow_up_inputs(&binding, Some("factory")).is_ok());
+        assert!(validate_gitea_follow_up_inputs(&binding, None).is_err());
+        assert!(validate_gitea_follow_up_inputs(&binding, Some("")).is_err());
+        binding.source_commit = None;
+        assert!(validate_gitea_follow_up_inputs(&binding, Some("factory")).is_err());
+        binding.source_commit = Some("12345".to_string());
+        assert!(validate_gitea_follow_up_inputs(&binding, Some("factory")).is_err());
     }
 
     #[test]
@@ -50891,12 +51282,13 @@ mod tests {
     }
 
     #[test]
-    fn follow_up_trivial_on_escalates_gitea() {
-        // A Gitea record with an expired grace needs a human:
-        // the accept stage escalates every Gitea record, so the
-        // follow-up never writes on Gitea.
+    fn follow_up_trivial_on_plans_gitea_under_fresh_approval() {
+        // A Gitea record with an expired grace and a fresh
+        // non-self approval reaches the follow-up write under
+        // the same approval binding as OBS: dry-run plans it.
         let path = tmp_path("follow-up-gitea");
         let live_run = live();
+        let dry_run = dry();
         let reference = PullRequestRef::Gitea {
             owner: "someone".to_string(),
             repo: "foo".to_string(),
@@ -50938,14 +51330,20 @@ mod tests {
             queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let pr = fake_pr(
+        let mut pr = fake_pr(
             reference.clone(),
             PullRequestStatus::Open,
             "devel:foo/foo",
             None,
         );
-        let source =
-            with_guard_answers(FakeSource::new(vec![])).with_show(&reference.to_string(), Ok(pr));
+        pr.reviews = vec![review_opinion_at(
+            "alice",
+            OpinionState::Approved,
+            FOLLOW_UP_APPROVED_AT,
+        )];
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show(&reference.to_string(), Ok(pr))
+            .with_diff(&reference.to_string(), Ok(TRIVIAL_CHANGES_DIFF.to_string()));
         let http = FakeHttpClient::new();
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
@@ -50956,23 +51354,104 @@ mod tests {
             &mut queue,
             &test_config(),
             FOLLOW_UP_NOW,
-            &live_run,
+            &dry_run,
             &ruleset,
             &ActionBudget::for_tests(),
             None,
             &http,
         );
-        assert_eq!(report.escalated, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.awaiting_approval, 0);
+        assert_eq!(report.planned, 1);
         assert_eq!(report.followed_up, 0);
-        let record = queue.find("default", &reference.to_string()).unwrap();
-        assert_eq!(record.status, "escalated");
-        assert!(
-            record
-                .escalation_reason
-                .as_deref()
-                .unwrap()
-                .contains("Gitea")
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn follow_up_trivial_on_gitea_waits_on_self_approval() {
+        // A Gitea record whose only approval is the acting
+        // identity itself waits: the approval binding excludes
+        // self-approval on the Gitea arm like OBS.
+        let path = tmp_path("follow-up-gitea-self");
+        let live_run = live();
+        let dry_run = dry();
+        let reference = PullRequestRef::Gitea {
+            owner: "someone".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        };
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                &reference.to_string(),
+                "default",
+                "gitea",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                &reference.to_string(),
+                serde_json::to_value(graded_trivial_snapshot()).unwrap(),
+            );
+            assert!(queue.set_classification(
+                "default",
+                &reference.to_string(),
+                "auto",
+                "accept-trivial",
+                Some("trivial-changelog-only"),
+                "2"
+            ));
+            let fingerprint = follow_up_fingerprint();
+            assert!(queue.set_grace(
+                "default",
+                &reference.to_string(),
+                FOLLOW_UP_GRACE_UNTIL,
+                "package",
+                &fingerprint,
+                FOLLOW_UP_GRACE_STARTED
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let mut pr = fake_pr(
+            reference.clone(),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
         );
+        pr.reviews = vec![review_opinion_at(
+            "freshcrab",
+            OpinionState::Approved,
+            FOLLOW_UP_APPROVED_AT,
+        )];
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show(&reference.to_string(), Ok(pr))
+            .with_diff(&reference.to_string(), Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.awaiting_approval, 1);
+        assert_eq!(report.planned, 0);
+        assert_eq!(report.followed_up, 0);
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -52159,7 +52638,7 @@ mod tests {
     }
 
     #[test]
-    fn accept_trivial_on_escalates_gitea() {
+    fn accept_trivial_on_seeds_package_grace_on_gitea() {
         let path = tmp_path("accept-gitea");
         let live_run = live();
         let reference = PullRequestRef::Gitea {
@@ -52200,8 +52679,13 @@ mod tests {
             "devel:foo/foo",
             None,
         );
-        let source =
-            with_guard_answers(FakeSource::new(vec![])).with_show(&reference.to_string(), Ok(pr));
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show(&reference.to_string(), Ok(pr))
+            .with_maintainership(
+                "devel:foo",
+                "foo",
+                Ok(maintainership_file(&["bob"], &["alice"])),
+            );
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -52216,20 +52700,19 @@ mod tests {
             &ActionBudget::for_tests(),
             None,
         );
-        assert_eq!(report.posted, 0);
-        assert_eq!(report.graces_started, 0);
-        assert_eq!(report.escalated, 1);
-        assert!(source.posted().is_empty());
-        let record = queue.find("default", &reference.to_string()).unwrap();
-        assert_eq!(record.status, "escalated");
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(source.posted().len(), 1);
         assert!(
-            record
-                .escalation_reason
-                .as_deref()
-                .unwrap()
-                .contains("Gitea")
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 7 days (package maintainer)")
         );
-        assert!(record.grace_until.is_none());
+        let record = queue.find("default", &reference.to_string()).unwrap();
+        assert_eq!(record.grace_tier.as_deref(), Some("package"));
+        assert_eq!(record.grace_until.as_deref(), Some("605800"));
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

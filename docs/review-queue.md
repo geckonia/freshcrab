@@ -143,7 +143,7 @@ call the matrix does not allow. It is not a convention.
 | accept | via review-approve, which itself accepts | via approve review — the human approval gate; merge itself stays human-only | no — human-only |
 | decline | human-only | human-only | no — a decline match escalates to a human with a comment |
 | merge | maps to accept | merges the PR | no — human-only, never auto |
-| direct commit / push to PR branch | direct commit to the accepted package | push to the PR branch | yes, only as a trivial-fix follow-up after a human approval |
+| direct commit | direct commit to the accepted package | direct commit to the target package | yes, only as a trivial-fix follow-up after a human approval |
 | withdraw / reopen | yes | yes | no — human-only |
 | labels | n/a | Gitea-only library operation, not queue surface | no |
 
@@ -475,12 +475,20 @@ All signals are read through geectl:
 - Trivial means changelog wording and format only. Every other
   checklist finding changes what gets built or shipped and is
   non-trivial.
-- Gitea: after the human approval, the agent fixes the trivial item
-  directly — push to the PR branch where it has access, or a
-  follow-up PR. (Not yet: the accept stage escalates every Gitea
-  record — the grace tier is unresolvable there — so no Gitea
-  record reaches the follow-up with a grace; the direct fix waits
-  on tier resolution.)
+- Gitea: the grace tier resolves from the target repo's
+  `_maintainership.json` — the package names recorded for the
+  target package against the project names, unexpanded, so a
+  package maintainer reached only through a project group reads
+  as the package tier (the longer grace, never the shorter). A
+  repo with no file proves nothing about its maintainers: the
+  accept stage skips the record and retries, it never guesses a
+  tier. After the grace expires and a human approves, the agent
+  applies the trivial fix as a direct commit to the target
+  package: the changed files read from the source repo at the
+  recorded head commit into a checkout of the target package at
+  the recorded base commit, proven to be the scmsync-backed
+  target repo on the pull request's target branch before any
+  file is written.
 - OBS: the agent cannot rewrite another author's request, so the
   trivial fix lands after the human approval: the agent commits it
   directly to the accepted package, bound to the pinned reviewed
@@ -1081,12 +1089,12 @@ implementing PR requires maintainer review before landing.
    pull-request review-level act; the OBS arm also needs the
    per-action target revision and diff (see Discovery). Stage 3.
 7. Trivial-fix follow-up: after a human approval bound to the exact
-   reviewed revision, the agent applies the trivial fix (Gitea push
-   to the PR branch or follow-up PR; OBS direct commit to the
-   accepted package, or refile where the submission is freshcrab's
-   own). Needs the geectl pull-request review-level act and
-   PR-level act; the Gitea push needs the working-copy layer.
-   Stage 4.
+   reviewed revision, the agent applies the trivial fix as a
+   direct commit to the target package on both arms (or refile
+   where the submission is freshcrab's own). Needs the geectl
+   pull-request review-level act and the working-copy layer; the
+   Gitea grace tier reads the target repo's
+   `_maintainership.json`. Stage 4.
 8. Parked follow-up reconcile: a daemon-cycle pass over parked
    records carrying a follow-up intent re-reads the server diff
    for the intent's refs. An empty diff records the follow-up
