@@ -7,8 +7,11 @@ Type=oneshot
 # candidate, then restart both units on it. --pull=always refreshes
 # the rolling Tumbleweed builder when the registry has moved; the
 # digest-pinned runtime stays exact. The smokes cover both
-# binaries and offline SSH signing with a disposable key (geectl
-# Signature auth shells out to ssh-keygen in this image). A failed
+# binaries, offline SSH signing with a disposable key, and the
+# ssh-add agent probe (geectl Signature auth shells out to both
+# in this image; with no agent socket ssh-add must fail with its
+# exact connection line, matched via sort/comm because BCI
+# minimal ships no grep). A failed
 # smoke leaves the running image tagged latest and the units
 # untouched.
 # %h/src/freshcrab is the checkout the operator keeps; the
@@ -16,6 +19,6 @@ Type=oneshot
 ExecStart=/usr/bin/podman build --pull=always -t localhost/freshcrab:candidate --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab
 ExecStart=/usr/bin/podman run --rm localhost/freshcrab:candidate --version
 ExecStart=/usr/bin/podman run --rm --entrypoint /usr/local/bin/freshcrab-ui localhost/freshcrab:candidate --version
-ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c "set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig"
+ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c "set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; printf 'Could not open a connection to your authentication agent.\n' >/tmp/ssh-smoke/agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>/tmp/ssh-smoke/agent-err || true; sort /tmp/ssh-smoke/agent-expected >/tmp/ssh-smoke/agent-expected-sorted; sort /tmp/ssh-smoke/agent-err >/tmp/ssh-smoke/agent-err-sorted; comm -12 /tmp/ssh-smoke/agent-expected-sorted /tmp/ssh-smoke/agent-err-sorted >/tmp/ssh-smoke/agent-match; test -s /tmp/ssh-smoke/agent-match; rm -rf /tmp/ssh-smoke"
 ExecStart=/usr/bin/podman tag localhost/freshcrab:candidate localhost/freshcrab:latest
 ExecStart=/usr/bin/systemctl --user try-restart freshcrab.service freshcrab-ui.service

@@ -1,8 +1,9 @@
-# Build the quadlet image and smoke both binaries and offline
-# SSH signing in the final image. A runtime digest bump
-# (tool-pin-bump) or Containerfile change must prove the shipped
-# image starts and can sign (geectl Signature auth shells out
-# to ssh-keygen), not just that the pin spelling is fresh.
+# Build the quadlet image and smoke both binaries, offline SSH
+# signing, and the ssh-add agent probe in the final image. A
+# runtime digest bump (tool-pin-bump) or Containerfile change
+# must prove the shipped image starts and can sign (geectl
+# Signature auth shells out to ssh-keygen and ssh-add), not just
+# that the pin spelling is fresh.
 # worker/** is an input: the daemon embeds worker/brief.md and
 # the spawn/delegate templates with include_str!.
 name: Build quadlet image
@@ -77,4 +78,4 @@ jobs:
         run: |
           docker run --rm freshcrab-quadlet:ci --version
           docker run --rm --entrypoint /usr/local/bin/freshcrab-ui freshcrab-quadlet:ci --version
-          docker run --rm --entrypoint /bin/sh freshcrab-quadlet:ci -c "set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig"
+          docker run --rm --entrypoint /bin/sh freshcrab-quadlet:ci -c "set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; printf 'Could not open a connection to your authentication agent.\n' >/tmp/ssh-smoke/agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>/tmp/ssh-smoke/agent-err || true; sort /tmp/ssh-smoke/agent-expected >/tmp/ssh-smoke/agent-expected-sorted; sort /tmp/ssh-smoke/agent-err >/tmp/ssh-smoke/agent-err-sorted; comm -12 /tmp/ssh-smoke/agent-expected-sorted /tmp/ssh-smoke/agent-err-sorted >/tmp/ssh-smoke/agent-match; test -s /tmp/ssh-smoke/agent-match; rm -rf /tmp/ssh-smoke"

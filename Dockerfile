@@ -148,10 +148,12 @@ LABEL org.opencontainers.image.description="Automatic updater and validator for 
 # python and rpm) because they must match the image's rpm, not a
 # PyPI pin. The rest is rpmcrab's
 # runtime set, explicit now that no distro rpmcrab package pulls it
-# in: `openssh-clients` provides `ssh-keygen`, which geectl's
-# Signature auth shells out to for signing — without it a
-# Signature-only deployment cannot authenticate from the daemon
-# or the worker. `rpm`/`rpm-build` provide librpm/librpmbuild (linked, and
+# in: `openssh-clients` provides `ssh-keygen` and `ssh-add`,
+# which geectl's Signature auth shells out to for signing and
+# for listing agent keys (`ssh-add -L`) when the key is
+# selected by fingerprint — without them a Signature-only
+# deployment cannot authenticate from the daemon or the
+# worker. `rpm`/`rpm-build` provide librpm/librpmbuild (linked, and
 # SpecCheck), and appstream-glib, bash, binutils, bzip2,
 # checkbashisms, dash, desktop-file-utils, file, gzip, tar, xz and
 # zstd are the external tools its checks shell out to — without them those checks silently
@@ -199,7 +201,7 @@ COPY --from=builder /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 # /usr/share/doc/freshcrab/worker-tool-versions.txt in the image —
 # a later regression is traceable without rebuilding to inspect.
 RUN set -euo pipefail; \
-    for tool in rpmcrab spec-cleaner geectl ocr freshcrab freshcrab-ui git ssh-keygen; do \
+    for tool in rpmcrab spec-cleaner geectl ocr freshcrab freshcrab-ui git ssh-keygen ssh-add; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
     done; \
     for tool in bugwarden opencode; do \
@@ -222,10 +224,11 @@ RUN set -euo pipefail; \
     GEECTL_ACTUAL="${GEECTL_ACTUAL%%$'\n'*}"; \
     [ "${GEECTL_ACTUAL}" = "geectl ${GEECTL_VERSION}" ] || { echo "worker image: geectl version '${GEECTL_ACTUAL}' != pinned ${GEECTL_VERSION}" >&2; exit 1; }; \
     geectl --help >/dev/null || { echo "worker image: geectl --help failed" >&2; exit 1; }; \
-    { set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; } || { echo "worker image: ssh-keygen offline signing failed" >&2; exit 1; }; \
+    { set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; { env -u SSH_AUTH_SOCK ssh-add -L 2>&1 || true; } | grep -q 'Could not open a connection to your authentication agent'; rm -rf /tmp/ssh-smoke; } || { echo "worker image: ssh-keygen/ssh-add offline signing smoke failed" >&2; exit 1; }; \
     rpmcrab --help >/dev/null || { echo "worker image: rpmcrab --help failed" >&2; exit 1; }; \
     printf '%s\n' 'Name:           smoke' 'Version:        1.0' 'Release:        0' 'Summary:        Smoke package' 'License:        MIT' 'BuildArch:      noarch' '' '%description' 'Smoke.' '' '%prep' '' '%build' '' '%install' '' '%files' '' '%changelog' > /tmp/spec-cleaner-smoke.spec; \
     spec-cleaner -i --remove-groups --suse-copyright /tmp/spec-cleaner-smoke.spec >/dev/null || { echo "worker image: spec-cleaner full mode failed on a real spec" >&2; exit 1; }; \
+    rm -f /tmp/spec-cleaner-smoke.spec; \
     SPEC_CLEANER_DEPS="$(/opt/spec-cleaner/bin/python -c 'import importlib.metadata as m, pyrpm, rpm; assert not pyrpm.__file__.startswith("/opt/spec-cleaner/"), pyrpm.__file__; assert not rpm.__file__.startswith("/opt/spec-cleaner/"), rpm.__file__; print(m.version("python-rpm-spec"), rpm.__version__)')" || { echo "worker image: spec-cleaner distro dependencies failed to import from system site-packages" >&2; exit 1; }; \
     PYTHON_RPM_SPEC_VERSION="${SPEC_CLEANER_DEPS%% *}"; \
     RPM_BINDINGS_VERSION="${SPEC_CLEANER_DEPS##* }"; \
