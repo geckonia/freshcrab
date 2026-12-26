@@ -50,7 +50,8 @@ pub const HANDOVER_STATE_REQUESTED: &str = "requested";
 pub const HANDOVER_STATE_COMPLETED: &str = "completed";
 
 /// The handover state the daemon writes on collect: the run
-/// was collected, so reclaim and the watcher leave it parked.
+/// was collected and its file archived under `done/`, so
+/// reclaim and the watcher leave it parked.
 pub const HANDOVER_STATE_COLLECTED: &str = "collected";
 
 /// The handover state the daemon writes on reclaim: the run
@@ -3953,6 +3954,43 @@ fn sweep_revoke_trash(dir: &Path) {
     }
 }
 
+/// Why putting a moved handover file back failed: the live
+/// path is taken again, or the link itself failed. Either way
+/// the moved copy stays where it is for human triage.
+enum RestoreMovedError {
+    Taken,
+    Failed(std::io::Error),
+}
+
+/// Put a moved handover file back at its live path without
+/// clobbering a file written there since the move: the link
+/// lands only while the live path is still absent, and the
+/// moved name is unlinked after the link lands.
+fn restore_moved_handover(moved: &Path, live: &Path) -> Result<(), RestoreMovedError> {
+    // No stat pre-check: a non-NotFound stat error must not read
+    // as "path taken" when the path is not taken at all.
+    // The link attempt itself is the check — `hard_link` fails
+    // with EEXIST exactly when the live path is taken again.
+    if let Err(e) = std::fs::hard_link(moved, live) {
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            RestoreMovedError::Taken
+        } else {
+            RestoreMovedError::Failed(e)
+        });
+    }
+    if let Err(e) = std::fs::remove_file(moved) {
+        // The file is back at its live path; only the moved
+        // name litters, so say so loudly instead of escalating
+        // a restored file.
+        eprintln!(
+            "handover file {} put back at {} but the moved-aside copy could not be removed: {e}; the moved-aside copy is left behind",
+            moved.display(),
+            live.display()
+        );
+    }
+    Ok(())
+}
+
 /// Put a moved-aside handover file back at its recorded path:
 /// the moved bytes were not the validated ones (the watcher
 /// replaced the path before the move), so the file belongs back.
@@ -3963,40 +4001,26 @@ fn sweep_revoke_trash(dir: &Path) {
 /// would clobber it. The trash name is unlinked after the link
 /// lands; the file then lives only at its recorded path.
 fn restore_removed_handover(trash: &Path, live: &Path) -> Result<RevokeAttempt, RevokeError> {
-    // No stat pre-check: a non-NotFound stat error must not read
-    // as "path taken" when the path is not taken at all.
-    // The link attempt itself is the check — `hard_link` fails
-    // with EEXIST exactly when the recorded path is taken again.
-    if let Err(e) = std::fs::hard_link(trash, live) {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
+    match restore_moved_handover(trash, live) {
+        Ok(()) => Ok(RevokeAttempt::Changed),
+        Err(RestoreMovedError::Taken) => {
             eprintln!(
                 "handover file {} replaced while revoking; moved-aside copy {} left for human triage",
                 live.display(),
                 trash.display()
             );
-            return Err(RevokeError::Permanent(format!(
+            Err(RevokeError::Permanent(format!(
                 "handover file {} changed while revoking and the recorded path is taken again; moved-aside copy {} left for human triage",
                 live.display(),
                 trash.display()
-            )));
+            )))
         }
-        return Err(RevokeError::Permanent(format!(
+        Err(RestoreMovedError::Failed(e)) => Err(RevokeError::Permanent(format!(
             "cannot put moved-aside handover file {} back at {}: {e}; left for human triage",
             trash.display(),
             live.display()
-        )));
+        ))),
     }
-    if let Err(e) = std::fs::remove_file(trash) {
-        // The file is back at its recorded path; only the trash
-        // name litters, so say so loudly and retry the revoke
-        // next cycle instead of escalating a restored file.
-        eprintln!(
-            "handover file {} put back at {} but the moved-aside copy could not be removed: {e}; the moved-aside copy is left behind",
-            trash.display(),
-            live.display()
-        );
-    }
-    Ok(RevokeAttempt::Changed)
 }
 
 /// Remove a freshly re-checked `requested` file at its recorded
@@ -4147,7 +4171,7 @@ fn remove_unclaimed_handover(
 }
 
 /// What marking a handover file `collected` does: the run
-/// was collected, so the watcher archives the file; a file
+/// was collected and its file archived under `done/`; a file
 /// already gone needs nothing; a file no longer `completed` is
 /// left in place — the watcher moved it, and the mark must not
 /// clobber the terminal state it moved to.
@@ -4158,42 +4182,256 @@ pub enum MarkCollectedOutcome {
     NotCompleted,
 }
 
-/// Write `collected` into the handover file at `path`: the
-/// daemon's own collect mark, written once the
-/// outcome was routed, so the watcher archives the file and a
-/// later cycle never collects the run twice. The read goes
-/// through the live reader, not the path probe — a claimed
-/// directory or FIFO is corruption, and the reader surfaces it
-/// as an error instead of routing around it to the recorded
-/// path and reporting the run gone. The read is bounded and
-/// symlink-safe — an unbounded `read_to_string` would let a
-/// watcher-written file of any size (or a symlink out of the
-/// handover dir) into the daemon — and the write is atomic and
-/// conditional (the guarded write, refusing when the file moved
-/// since the read) and preserves every other field. The
-/// transition runs out of `completed` as read:
-/// a watcher failed/revoked transition that landed before the
-/// read is left in place, not clobbered to collected, so the
-/// terminal state stands for the watcher — and a transition
-/// landing between the read and the write refuses the same way,
-/// mapping to `NotCompleted`, instead of clobbering the new
-/// terminal state. A file already gone is
-/// already gone: the inner NotFound maps to Gone, like
-/// `read_live` does, instead of erroring on a file that vanished
-/// in between. A malformed file errors: it stays for human
-/// triage, never silently deleted. Only the routed tail calls
-/// this: crash-pathed runs keep their terminal state, and a
-/// cap-stopped run stays parked, unmarked. The mark is bound to
-/// `run_id`: a file naming another run is left in place
-/// (`NotCompleted`) instead of stamping `collected` onto a run
-/// collect never routed — the read here is fresh, so a
-/// replacement landing after collect's own read must not be
-/// marked.
+/// The archive path for a collected handover: `done/` beside
+/// the live file, under the recorded name — the `.claimed`
+/// marker names in-flight work and does not survive into the
+/// archive. A file already under `done/` archives to itself.
+fn done_handover_path(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let name = path.file_name()?.to_str()?;
+    let name = match name.strip_suffix(".claimed.json") {
+        Some(stem) => format!("{stem}.json"),
+        None => name.to_string(),
+    };
+    if parent.file_name().is_some_and(|dir| dir == "done") {
+        return Some(parent.join(name));
+    }
+    Some(parent.join("done").join(name))
+}
+
+/// Sync both directory entries an archive rename moves: the
+/// `done/` entry it creates and the live entry it removes.
+/// Both syncs run even when the first fails, so a replay only
+/// has the failed side left to confirm.
+fn sync_archive_dirs(live: &Path, archived: &Path) -> bool {
+    let archived_synced = crate::atomic::sync_parent(archived);
+    let live_synced = crate::atomic::sync_parent(live);
+    archived_synced && live_synced
+}
+
+/// Confirm a collected handover already at its archive path:
+/// the replay after an archive rename landed but its directory
+/// sync failed, or after the pending mark outlived the move.
+/// `None` when no archive stands there — the run is gone. An
+/// archive naming another run, holding another state, or
+/// unreadable errors instead of clearing the mark: the archive
+/// is the audit record and a mismatch is triage, not absence.
+fn confirm_archived_handover(
+    path: &Path,
+    run_id: &str,
+) -> Option<Result<MarkCollectedOutcome, String>> {
+    let archived = done_handover_path(path)?;
+    if archived != path {
+        let done_dir = archived.parent().expect("archive path has a parent");
+        match std::fs::symlink_metadata(done_dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Some(Err(format!(
+                    "handover archive {} is not a real directory; left for human triage",
+                    done_dir.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                return Some(Err(format!(
+                    "cannot read handover archive {}: {e}",
+                    done_dir.display()
+                )));
+            }
+        }
+    }
+    let text = match read_bounded_handover(&archived) {
+        Ok(text) => text,
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err((_, e)) => return Some(Err(e.to_string())),
+    };
+    let file: HandoverFile = match serde_json::from_str(&text) {
+        Ok(file) => file,
+        Err(e) => {
+            return Some(Err(format!(
+                "cannot parse handover file {}: {e}",
+                archived.display()
+            )));
+        }
+    };
+    if file.run_id != run_id || file.state != HANDOVER_STATE_COLLECTED {
+        return Some(Err(format!(
+            "archived handover file {} names run {} in state {}, not collected run {run_id}; left for human triage",
+            archived.display(),
+            file.run_id,
+            file.state
+        )));
+    }
+    Some(if sync_archive_dirs(path, &archived) {
+        Ok(MarkCollectedOutcome::Marked)
+    } else {
+        Err("handover directory sync failed".into())
+    })
+}
+
+/// Move a collected handover at `live` into the `done/`
+/// archive beside it, by atomic rename on the same
+/// filesystem. The archive dir must be a real directory — a
+/// symlink or file standing there refuses and leaves the
+/// collected file in place, never archiving through a link
+/// out of the handover dir. An archive already standing at
+/// the target refuses too: the rename must not clobber the
+/// audit record of an earlier collect. The moved file is read
+/// back against the collected bytes the caller validated: a
+/// watcher transition landing between that validation and
+/// the rename is caught after the fact and put back, so the
+/// terminal state it moved to stands at the live path instead
+/// of being archived as collected.
+fn archive_collected_handover(
+    live: &Path,
+    expected_text: &str,
+) -> Result<MarkCollectedOutcome, String> {
+    let Some(archived) = done_handover_path(live) else {
+        return Err(format!(
+            "handover file {} has no archive path; collected file left in place",
+            live.display()
+        ));
+    };
+    if archived == live {
+        return if crate::atomic::sync_parent(live) {
+            Ok(MarkCollectedOutcome::Marked)
+        } else {
+            Err("handover directory sync failed".into())
+        };
+    }
+    let done_dir = archived.parent().expect("archive path has a parent");
+    match std::fs::symlink_metadata(done_dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "handover archive {} is not a real directory; collected file {} left in place",
+                done_dir.display(),
+                live.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(done_dir) {
+                Ok(()) => {}
+                // A concurrent collect created it first: the
+                // re-check below judges what stands there.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match std::fs::symlink_metadata(done_dir) {
+                        Ok(metadata) if metadata.is_dir() => {}
+                        _ => {
+                            return Err(format!(
+                                "handover archive {} is not a real directory; collected file {} left in place",
+                                done_dir.display(),
+                                live.display()
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot create handover archive {}: {e}; collected file {} left in place",
+                        done_dir.display(),
+                        live.display()
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot read handover archive {}: {e}; collected file {} left in place",
+                done_dir.display(),
+                live.display()
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(&archived) {
+        Ok(_) => {
+            return Err(format!(
+                "archived handover file {} already stands; collected file {} left in place",
+                archived.display(),
+                live.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot read archived handover file {}: {e}; collected file {} left in place",
+                archived.display(),
+                live.display()
+            ));
+        }
+    }
+    std::fs::rename(live, &archived).map_err(|e| {
+        format!(
+            "cannot archive collected handover file {} to {}: {e}",
+            live.display(),
+            archived.display()
+        )
+    })?;
+    let moved_matches = read_bounded_handover(&archived)
+        .is_ok_and(|text| hash_bytes(text.as_bytes()) == hash_bytes(expected_text.as_bytes()));
+    if !moved_matches {
+        return match restore_moved_handover(&archived, live) {
+            Ok(()) => Ok(MarkCollectedOutcome::NotCompleted),
+            Err(RestoreMovedError::Taken) => Err(format!(
+                "handover file {} changed while archiving and the live path is taken again; archived copy {} left for human triage",
+                live.display(),
+                archived.display()
+            )),
+            Err(RestoreMovedError::Failed(e)) => Err(format!(
+                "cannot put archived handover file {} back at {}: {e}; left for human triage",
+                archived.display(),
+                live.display()
+            )),
+        };
+    }
+    if sync_archive_dirs(live, &archived) {
+        Ok(MarkCollectedOutcome::Marked)
+    } else {
+        Err("handover directory sync failed".into())
+    }
+}
+
+/// Write `collected` into the handover file at `path` and
+/// archive it under `done/`: the daemon's own collect mark,
+/// written once the outcome was routed, so the terminal file
+/// leaves the claimed scan and a later cycle never collects
+/// the run twice. The read goes through the live reader, not
+/// the path probe — a claimed directory or FIFO is
+/// corruption, and the reader surfaces it as an error instead
+/// of routing around it to the recorded path and reporting
+/// the run gone. The read is bounded and symlink-safe — an
+/// unbounded `read_to_string` would let a watcher-written
+/// file of any size (or a symlink out of the handover dir)
+/// into the daemon — and the write is atomic and conditional
+/// (the guarded write, refusing when the file moved since
+/// the read) and preserves every other field. The transition
+/// runs out of `completed` as read: a watcher failed/revoked
+/// transition that landed before the read is left in place,
+/// not clobbered to collected, so the terminal state stands
+/// for the watcher — and a transition landing between the
+/// read and the write refuses the same way, mapping to
+/// `NotCompleted`, instead of clobbering the new terminal
+/// state. A file already `collected` at the live path — a
+/// replay after the mark landed but the archive or its sync
+/// did not — archives on the replay. A live file already
+/// gone confirms the archive when one stands for this run,
+/// and is otherwise already gone. A malformed file errors:
+/// it stays for human triage, never silently deleted. Only
+/// the routed tail calls this: crash-pathed runs keep their
+/// terminal state, and a cap-stopped run stays parked,
+/// unmarked. The mark is bound to `run_id`: a file naming
+/// another run is left in place (`NotCompleted`) instead of
+/// stamping `collected` onto a run collect never routed —
+/// the read here is fresh, so a replacement landing after
+/// collect's own read must not be marked.
 pub fn mark_handover_collected(path: &Path, run_id: &str) -> Result<MarkCollectedOutcome, String> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MarkCollectedOutcome::Gone);
+            return match confirm_archived_handover(path, run_id) {
+                Some(outcome) => outcome,
+                None => Ok(MarkCollectedOutcome::Gone),
+            };
         }
         Err((_, e)) => return Err(e.to_string()),
     };
@@ -4202,17 +4440,18 @@ pub fn mark_handover_collected(path: &Path, run_id: &str) -> Result<MarkCollecte
 }
 
 /// Write `collected` into a handover file read as `text` at
-/// `live`, but only while the file still holds that text: the
-/// write is conditional on the mtime and content hash the
-/// caller read, so a watcher failed/revoked transition
-/// landing after the read refuses instead of being clobbered
-/// to collected — the caller maps the refusal to
-/// `NotCompleted` and leaves the terminal state standing for
-/// the watcher. Split from the read so a test can drive the
-/// race by sequencing: read, mutate, write. The mark is bound
-/// to `run_id`: a file naming another run refuses with
-/// `NotCompleted`, like a state move — collect's read verified
-/// the run, and this write must not stamp a replacement.
+/// `live`, archive it under `done/`, but only while the file
+/// still holds that text: the write is conditional on the
+/// mtime and content hash the caller read, so a watcher
+/// failed/revoked transition landing after the read refuses
+/// instead of being clobbered to collected — the caller maps
+/// the refusal to `NotCompleted` and leaves the terminal
+/// state standing for the watcher. Split from the read so a
+/// test can drive the race by sequencing: read, mutate,
+/// write. The mark is bound to `run_id`: a file naming
+/// another run refuses with `NotCompleted`, like a state
+/// move — collect's read verified the run, and this write
+/// must not stamp a replacement.
 fn write_collected_mark(
     live: &Path,
     text: &str,
@@ -4225,12 +4464,10 @@ fn write_collected_mark(
         return Ok(MarkCollectedOutcome::NotCompleted);
     }
     if file.state == HANDOVER_STATE_COLLECTED {
-        // A previous rename may be visible even though its directory sync failed.
-        return if crate::atomic::sync_parent(live) {
-            Ok(MarkCollectedOutcome::Marked)
-        } else {
-            Err("handover directory sync failed".into())
-        };
+        // A previous mark may be visible even though the
+        // archive rename or its directory sync failed: the
+        // replay archives the collected file as read.
+        return archive_collected_handover(live, text);
     }
     if file.state != HANDOVER_STATE_COMPLETED {
         return Ok(MarkCollectedOutcome::NotCompleted);
@@ -4246,7 +4483,7 @@ fn write_collected_mark(
         Some(hash_bytes(text.as_bytes())),
         Some(MAX_COMPLETION_FILE_BYTES),
     )? {
-        GuardedWrite::Durable => Ok(MarkCollectedOutcome::Marked),
+        GuardedWrite::Durable => archive_collected_handover(live, &new_text),
         GuardedWrite::Renamed => Err("handover directory sync failed".into()),
         GuardedWrite::Changed => Ok(MarkCollectedOutcome::NotCompleted),
     }
@@ -8084,8 +8321,9 @@ always `null`
             mark_handover_collected(&completed, "run-1").unwrap(),
             MarkCollectedOutcome::Marked
         );
+        assert!(!completed.exists());
         assert_eq!(
-            read_handover_file(&completed).state,
+            read_handover_file(&dir.path().join("done").join("run-1.json")).state,
             HANDOVER_STATE_COLLECTED
         );
         for state in [
@@ -8100,6 +8338,38 @@ always `null`
             );
             assert_eq!(read_handover_file(&path).state, state);
         }
+    }
+
+    #[test]
+    fn mark_collected_archives_claimed_handover_under_done() {
+        // The terminal location is `done/<run_id>.json`: the
+        // claimed name is the in-flight marker, so a collected
+        // run leaves the claimed scan and the archive keeps the
+        // collected state. A replay finds the archive instead
+        // of reporting the run gone.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        let claimed = dir.path().join("run-1.claimed.json");
+        std::fs::rename(&recorded, &claimed).unwrap();
+        assert_eq!(
+            mark_handover_collected(&recorded, "run-1").unwrap(),
+            MarkCollectedOutcome::Marked
+        );
+        assert!(!recorded.exists());
+        assert!(!claimed.exists());
+        let archived = dir.path().join("done").join("run-1.json");
+        assert_eq!(
+            read_handover_file(&archived).state,
+            HANDOVER_STATE_COLLECTED
+        );
+        assert_eq!(
+            mark_handover_collected(&recorded, "run-1").unwrap(),
+            MarkCollectedOutcome::Marked
+        );
+        assert_eq!(
+            read_handover_file(&archived).state,
+            HANDOVER_STATE_COLLECTED
+        );
     }
 
     #[test]
@@ -8122,25 +8392,103 @@ always `null`
             mark_handover_collected(&completed, "run-1").unwrap(),
             MarkCollectedOutcome::Marked
         );
+        assert!(!completed.exists());
         assert_eq!(
-            read_handover_file(&completed).state,
+            read_handover_file(&dir.path().join("done").join("run-1.json")).state,
             HANDOVER_STATE_COLLECTED
         );
     }
 
     #[test]
     fn collected_mark_requires_durable_rename_even_on_replay() {
+        // The mark rename and the archive rename each need
+        // their directory sync confirmed before the pending
+        // mark clears: a sync failure on either leaves the
+        // collected file for the replay, at the live path
+        // after the mark and under `done/` after the archive.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
-        for _ in 0..2 {
-            crate::atomic::FAIL_DIR_SYNC.replace(Some(path.clone()));
-            assert!(mark_handover_collected(&path, "run-1").is_err());
-            assert_eq!(read_handover_file(&path).state, HANDOVER_STATE_COLLECTED);
-        }
+        crate::atomic::FAIL_DIR_SYNC.replace(Some(path.clone()));
+        assert!(mark_handover_collected(&path, "run-1").is_err());
+        assert_eq!(read_handover_file(&path).state, HANDOVER_STATE_COLLECTED);
+        crate::atomic::FAIL_DIR_SYNC.replace(Some(path.clone()));
+        assert!(mark_handover_collected(&path, "run-1").is_err());
+        assert!(!path.exists());
+        let archived = dir.path().join("done").join("run-1.json");
+        assert_eq!(
+            read_handover_file(&archived).state,
+            HANDOVER_STATE_COLLECTED
+        );
         assert_eq!(
             mark_handover_collected(&path, "run-1").unwrap(),
             MarkCollectedOutcome::Marked
         );
+    }
+
+    #[test]
+    fn mark_collected_refuses_to_clobber_a_standing_archive() {
+        // An archive already standing at the target is the
+        // audit record of an earlier collect: the mark refuses
+        // and leaves the collected file at its live path
+        // instead of renaming over it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        std::fs::create_dir(dir.path().join("done")).unwrap();
+        let archived = dir.path().join("done").join("run-1.json");
+        std::fs::write(&archived, "earlier collect").unwrap();
+        let err = mark_handover_collected(&completed, "run-1").unwrap_err();
+        assert!(err.contains("already stands"), "{err}");
+        assert_eq!(
+            read_handover_file(&completed).state,
+            HANDOVER_STATE_COLLECTED
+        );
+        assert_eq!(
+            std::fs::read_to_string(&archived).unwrap(),
+            "earlier collect"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mark_collected_refuses_a_symlinked_archive_dir() {
+        // A symlinked `done/` would archive out of the
+        // handover dir: the mark refuses and leaves the
+        // collected file at its live path.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("done")).unwrap();
+        let err = mark_handover_collected(&completed, "run-1").unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+        assert_eq!(
+            read_handover_file(&completed).state,
+            HANDOVER_STATE_COLLECTED
+        );
+        assert!(!outside.join("run-1.json").exists());
+        // With the live file gone, a collected file behind the
+        // link confirms nothing: the replay errors for triage
+        // instead of clearing the mark through the symlink.
+        std::fs::copy(&completed, outside.join("run-1.json")).unwrap();
+        std::fs::remove_file(&completed).unwrap();
+        let err = mark_handover_collected(&completed, "run-1").unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+    }
+
+    #[test]
+    fn mark_collected_replay_refuses_an_archive_for_another_run() {
+        // The live file is gone and the archive names another
+        // run: that is corruption for triage, not a gone run
+        // whose pending mark may clear.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("done")).unwrap();
+        write_handover_file(
+            &dir.path().join("done"),
+            "run-1.json",
+            HANDOVER_STATE_COLLECTED,
+        );
+        let err = mark_handover_collected(&dir.path().join("run-1.json"), "run-2").unwrap_err();
+        assert!(err.contains("left for human triage"), "{err}");
     }
 
     #[test]

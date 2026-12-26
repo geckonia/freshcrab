@@ -1549,7 +1549,8 @@ agent:
 - In `<data-dir>/handover/`: `muse.alive` has a fresh
   mtime, a claimed run shows as `<run_id>.claimed.json`,
   and a finished run's handover reads `completed` until
-  the daemon collects it (`collected`). A `requested` file
+  the daemon collects it, after which it stands archived
+  at `done/<run_id>.json` reading `collected`. A `requested` file
   younger than the claim window, or older with a fresh
   `muse.alive`, is a busy watcher queueing internally, not
   an outage — the item stays queued with no fallback.
