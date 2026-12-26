@@ -221,19 +221,24 @@ impl UpdatePolicy for FactoryPolicy {
 /// queues nothing. With no listed CVE there is no Leap work:
 /// routine version bumps are not Leap maintenance.
 pub struct LeapPolicy {
-    cves: Vec<CveId>,
-    changelog: String,
+    /// The listed CVEs the changelog does not name, computed
+    /// once at construction: every candidate the watcher
+    /// judges reuses this set instead of re-scanning (and
+    /// re-lowercasing) the changelog per candidate.
+    unfixed: Vec<CveId>,
 }
 
 impl LeapPolicy {
     pub fn new(cves: Vec<CveId>, changelog: String) -> Self {
-        LeapPolicy { cves, changelog }
+        LeapPolicy {
+            unfixed: unfixed_cves(&changelog, &cves),
+        }
     }
 
     /// The listed CVEs the changelog does not name: the set a
     /// queued Leap entry carries.
-    pub fn unfixed(&self) -> Vec<CveId> {
-        unfixed_cves(&self.changelog, &self.cves)
+    pub fn unfixed(&self) -> &[CveId] {
+        &self.unfixed
     }
 }
 
@@ -434,7 +439,7 @@ mod tests {
         // Unfixed CVE and a newer upstream: queue the backport.
         let policy = LeapPolicy::new(vec![cve.clone()], "- Update to 1.9.\n".to_string());
         assert!(policy.needs_update("1.9", "2.0"));
-        assert_eq!(policy.unfixed(), vec![cve.clone()]);
+        assert_eq!(policy.unfixed(), [cve.clone()].as_slice());
         // The changelog names the CVE: the backport landed, a
         // newer upstream queues nothing.
         let policy = LeapPolicy::new(

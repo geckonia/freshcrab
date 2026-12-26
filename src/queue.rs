@@ -11130,12 +11130,19 @@ impl Queue {
         // elsewhere. A member known to have departed (ineligible,
         // refreshed to another version pair, stamp gone) prunes.
         let mut frozen: Vec<BatchRecord> = Vec::new();
+        // Entry rows a frozen record retains: only these rows
+        // keep the frozen stamp. A departed member's stamp
+        // clears, so the load repair (which rebuilds
+        // membership from stamps) cannot add it back.
+        let mut frozen_retained: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
         if min_size >= 2 {
             for batch in repaired.iter().filter(|b| b.regroupable()) {
-                let standing: Vec<&QueueEntry> = self
+                let standing: Vec<(usize, &QueueEntry)> = self
                     .entries
                     .iter()
-                    .filter(|e| {
+                    .enumerate()
+                    .filter(|(_, e)| {
                         e.batch_id.as_deref() == Some(batch.id.as_str())
                             && batch.members.contains(&e.package)
                             && crate::batch::eligible_inner(e, true)
@@ -11143,7 +11150,7 @@ impl Queue {
                             && e.upstream_version == batch.upstream_version
                     })
                     .collect();
-                let unknown_member = standing.iter().any(|e| {
+                let unknown_member = standing.iter().any(|(_, e)| {
                     resolutions
                         .get(&e.package)
                         .is_some_and(DevelResolution::is_unknown)
@@ -11168,25 +11175,29 @@ impl Queue {
                 if unknown && !standing.is_empty() {
                     let mut kept = batch.clone();
                     let mut members: Vec<String> =
-                        standing.iter().map(|e| e.package.clone()).collect();
+                        standing.iter().map(|(_, e)| e.package.clone()).collect();
                     members.sort();
                     members.dedup();
                     kept.members = members;
+                    frozen_retained.extend(standing.iter().map(|(index, _)| *index));
                     frozen.push(kept);
                 }
             }
         }
-        let held_ids: std::collections::HashSet<&str> = preserved
-            .iter()
-            .chain(frozen.iter())
-            .map(|b| b.id.as_str())
-            .collect();
-        for entry in &mut self.entries {
-            if entry
-                .batch_id
-                .as_deref()
-                .is_some_and(|id| !held_ids.contains(id))
-            {
+        // A preserved (dispatched) batch keeps every stamped
+        // row; a frozen batch keeps only its retained rows.
+        let preserved_ids: std::collections::HashSet<&str> =
+            preserved.iter().map(|b| b.id.as_str()).collect();
+        let frozen_ids: std::collections::HashSet<&str> =
+            frozen.iter().map(|b| b.id.as_str()).collect();
+        let stamp_held = |index: usize, entry: &QueueEntry| {
+            entry.batch_id.as_deref().is_some_and(|id| {
+                preserved_ids.contains(id)
+                    || (frozen_ids.contains(id) && frozen_retained.contains(&index))
+            })
+        };
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if entry.batch_id.is_some() && !stamp_held(index, entry) {
                 entry.batch_id = None;
             }
         }
@@ -11225,8 +11236,6 @@ impl Queue {
             .collect();
         let desired_ids: std::collections::HashSet<&str> =
             desired.iter().map(|b| b.id.as_str()).collect();
-        let frozen_ids: std::collections::HashSet<&str> =
-            frozen.iter().map(|b| b.id.as_str()).collect();
         let formed = desired_ids.difference(&old_ids).count();
         let preserved_dropped = old_batches
             .iter()
@@ -11242,12 +11251,8 @@ impl Queue {
             .iter()
             .flat_map(|b| b.members.iter().map(move |m| (m.as_str(), b.id.as_str())))
             .collect();
-        for entry in &mut self.entries {
-            if entry
-                .batch_id
-                .as_deref()
-                .is_some_and(|id| held_ids.contains(id))
-            {
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if stamp_held(index, entry) {
                 continue;
             }
             // Stamp only an entry that itself grouped: a

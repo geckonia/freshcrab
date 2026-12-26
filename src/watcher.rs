@@ -1241,7 +1241,11 @@ impl<'a> Watcher<'a> {
             // changelog already covers notes the landed
             // backport the same way.
             let mut notes: Vec<WatcherNote> = tag_note.into_iter().chain(registry_note).collect();
-            if let Some(leap_policy) = &leap_policy
+            // The backport note is the built-in Leap policy's
+            // reason: a custom policy that declines reports
+            // through its own decision, never this note.
+            if self.policy.is_none()
+                && let Some(leap_policy) = &leap_policy
                 && leap_policy.unfixed().is_empty()
             {
                 notes.push(WatcherNote {
@@ -2839,6 +2843,27 @@ mod tests {
                 .iter()
                 .any(|note| note.override_applied == OverrideKind::Leap
                     && note.reason.contains("backport landed")),
+            "{:?}",
+            check.notes
+        );
+    }
+
+    #[test]
+    fn leap_custom_policy_decline_emits_no_backport_note() {
+        // A custom policy replaces the Leap decision: its
+        // decline must not carry the built-in backport note,
+        // even when the changelog names every listed CVE.
+        let http: &'static FakeHttpClient = Box::leak(Box::new(leap_http(Some(
+            "- Backport the fix for CVE-2026-12345.\n",
+        ))));
+        let watcher = leap_watcher(http).with_policy(Box::new(NeverUpdate));
+        let check = watcher.check_package("foo").unwrap();
+        assert!(check.entry.is_none());
+        assert!(
+            check
+                .notes
+                .iter()
+                .all(|note| note.override_applied != OverrideKind::Leap),
             "{:?}",
             check.notes
         );

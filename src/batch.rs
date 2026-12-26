@@ -655,7 +655,7 @@ mod tests {
         assert!(report.changed);
         assert_eq!(queue.batches().len(), 1);
         assert_eq!(queue.batches()[0].members.len(), 7);
-        assert!(!queue.batches()[0].members.contains(&"pkg0".to_string()));
+        assert!(!queue.batches()[0].members.iter().any(|m| m == "pkg0"));
         let pending = queue.pending_prioritized(&crate::config::Config::default(), u64::MAX);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].package, "pkg0");
@@ -834,6 +834,23 @@ mod tests {
                 .pending_prioritized(&crate::config::Config::default(), u64::MAX)
                 .is_empty()
         );
+        // The departed member's stamp clears with its
+        // membership: the load repair rebuilds membership
+        // from stamps, so a kept stamp would add pkg0 back
+        // on reload.
+        let departed = queue
+            .entries()
+            .iter()
+            .find(|e| e.package == "pkg0")
+            .unwrap();
+        assert!(departed.batch_id.is_none());
+        queue.save(&crate::dry_run::DryRun::new(false)).unwrap();
+        let path = dir.path().join("queue.json");
+        drop(queue);
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(queue.batches().len(), 1);
+        assert_eq!(queue.batches()[0].members.len(), 7);
+        assert!(!queue.batches()[0].members.iter().any(|m| m == "pkg0"));
         drop(queue);
         drop(dir);
     }
@@ -920,7 +937,7 @@ mod tests {
         let queue = Queue::open(path.to_str().unwrap()).unwrap();
         assert_eq!(queue.batches().len(), 1);
         assert_eq!(queue.batches()[0].members.len(), 7);
-        assert!(!queue.batches()[0].members.contains(&"ghost".to_string()));
+        assert!(!queue.batches()[0].members.iter().any(|m| m == "ghost"));
         let pending = queue.pending_prioritized(&crate::config::Config::default(), u64::MAX);
         assert_eq!(pending.len(), 1);
         drop(queue);
