@@ -40,10 +40,13 @@
 //! script's `--limit 40` is the default `--limit`, and the cap is
 //! disclosed, never silent. A failed search leg warns loudly and
 //! the view shows the leg that worked. Two deadlines bound the
-//! view: all search legs share one search deadline (past it a
-//! leg fails as `search deadline reached`, like any other failed
-//! leg), and the detail phase carries the detail deadline, which
-//! gates only the per-item lookups (the detail budget).
+//! view: each search leg carries the search deadline from its
+//! own start (past it a leg fails as `search deadline reached`,
+//! like any other failed leg; legs sharing a credential run
+//! serialized, so a follower is never charged for its
+//! representative's latency), and the detail phase carries the
+//! detail deadline, which gates only the per-item lookups (the
+//! detail budget).
 //! STALE is not checked for multi-action requests or requests
 //! pinning no revision — those rows read "not checked" with the
 //! reason.
@@ -499,12 +502,19 @@ impl StatusData {
 }
 
 /// The status performance budget, in seconds: store sections
-/// render first with no forge reads, then the live phase gets
-/// [`STATUS_SEARCH_DEADLINE_SECS`] for every search leg together
-/// (legs run in parallel, partial results render past it) plus
-/// [`STATUS_DETAIL_BUDGET_SECS`] for STALE detail lookups. A
-/// status view answers in seconds, never minutes.
-pub const STATUS_SEARCH_DEADLINE_SECS: u64 = 8;
+/// render first with no forge reads, then each live search leg
+/// gets [`STATUS_SEARCH_DEADLINE_SECS`] from its own start plus
+/// [`STATUS_DETAIL_BUDGET_SECS`] for STALE detail lookups.
+/// Distinct credential groups run in parallel; legs sharing a
+/// credential run serialized, so a rejected credential is never
+/// re-presented in parallel and a follower's deadline starts
+/// when the follower does — a deadline shared across the
+/// serialized pair starves the follower before it starts. The
+/// per-leg budget is sized for a slow authenticated OBS search,
+/// which paginates and reads each item back. Partial results
+/// render past a leg's deadline. A status view answers in
+/// seconds, never minutes.
+pub const STATUS_SEARCH_DEADLINE_SECS: u64 = 15;
 pub const STATUS_DETAIL_BUDGET_SECS: u64 = 4;
 
 /// The deadline `secs` from now, checked: a caller-supplied
@@ -526,7 +536,7 @@ type ActingLoginCache = Arc<Mutex<HashMap<(usize, &'static str, u64), String>>>;
 
 /// Spawn one search leg (one instance, one backend) on a worker
 /// thread, returning its result channel: the caller collects
-/// legs in parallel against the shared search deadline and
+/// legs in parallel against each leg's own search deadline and
 /// abandons a leg past it as `search deadline reached`, warning
 /// in the view exactly like any other failed leg.
 ///
@@ -689,9 +699,10 @@ pub fn run_status_on(
     String::from_utf8(out).map_err(|e| e.to_string())
 }
 
-/// The `run_status_on` view with the search deadline explicit, in
-/// seconds: tests pin a short deadline to prove a stalled leg
-/// warns instead of stalling the view. The detail budget stays
+/// The `run_status_on` view with the per-leg search deadline
+/// explicit, in seconds from each leg's own start: tests pin a
+/// short deadline to prove a stalled leg warns instead of
+/// stalling the view. The detail budget stays
 /// [`STATUS_DETAIL_BUDGET_SECS`] regardless of this deadline. A
 /// deadline too large to represent as an `Instant` is an error,
 /// never a panic.
@@ -855,7 +866,6 @@ fn run_status_on_to(
         .write_all(store.as_bytes())
         .and_then(|()| writer.flush())
         .map_err(|e| e.to_string())?;
-    let search_deadline = deadline_after(search_deadline_secs, "search")?;
     for (alias, reason) in &scan.unscannable {
         eprintln!(
             "status: instance {} unscannable: {}",
@@ -889,10 +899,10 @@ fn run_status_on_to(
         out.push_str("no scannable instances\n");
     }
     // Search phase, then detail/render phase: every leg spawns
-    // and collects inside the one search deadline before any
+    // and collects against its own search deadline before any
     // STALE detail lookup runs, so detail work can never steal
-    // a later instance's search budget. The first instance is
-    // credential groups in parallel waves (below).
+    // a later instance's search budget. Credential groups run
+    // in parallel waves (below).
     let mut all_clients = Vec::new();
     let mut all_summaries: Vec<Vec<PullRequestSummary>> = Vec::new();
     let mut all_warnings: Vec<Vec<String>> = Vec::new();
@@ -967,41 +977,56 @@ fn run_status_on_to(
         PullRequestBackend,
         PullRequestStatus,
         u64,
+        std::time::Instant,
         Result<mpsc::Receiver<Result<PullRequestSearchResult, GeectlError>>, GeectlError>,
     );
     let login_cache: ActingLoginCache = Arc::new(Mutex::new(HashMap::new()));
-    let mut spawned: Vec<SpawnedLeg> = Vec::new();
-    for (index, backend, state, key) in representatives {
-        if std::time::Instant::now() >= search_deadline {
-            // Release the group so followers warn the same way
-            // instead of hanging the loop.
-            spawned.push((
+    // Each leg's deadline starts at its own spawn: a serialized
+    // follower is judged on its own latency, never charged for
+    // the representative it waited behind. A deadline that
+    // cannot be represented at spawn time (the `Instant`
+    // ceiling; the entry check already refused a count that was
+    // unrepresentable before streaming) fails the leg as a
+    // reached deadline instead of panicking, and still releases
+    // its group so followers warn the same way.
+    let spawn_leg = |index: usize,
+                     backend: PullRequestBackend,
+                     state: PullRequestStatus,
+                     key: u64|
+     -> SpawnedLeg {
+        match deadline_after(search_deadline_secs, "search") {
+            Ok(deadline) => (
                 index,
                 backend,
                 state,
                 key,
+                deadline,
+                spawn_search_leg(
+                    &geectl_http,
+                    index,
+                    &scan.instances[index],
+                    backend,
+                    state,
+                    key,
+                    &login_cache,
+                ),
+            ),
+            Err(_) => (
+                index,
+                backend,
+                state,
+                key,
+                std::time::Instant::now(),
                 Err(GeectlError::new(
                     ErrorKind::Timeout,
                     "search deadline reached",
                 )),
-            ));
-            continue;
-        }
-        spawned.push((
-            index,
-            backend,
-            state,
-            key,
-            spawn_search_leg(
-                &geectl_http,
-                index,
-                &scan.instances[index],
-                backend,
-                state,
-                key,
-                &login_cache,
             ),
-        ));
+        }
+    };
+    let mut spawned: Vec<SpawnedLeg> = Vec::new();
+    for (index, backend, state, key) in representatives {
+        spawned.push(spawn_leg(index, backend, state, key));
     }
     while !spawned.is_empty() || !followers.is_empty() {
         let mut progressed = false;
@@ -1011,11 +1036,11 @@ fn run_status_on_to(
             // thread: a timeout the thread itself reports (its
             // HTTP read timed out, it ended) or a leg that never
             // spawned leaves nothing presenting the credential.
-            let ready = match &spawned[index].4 {
+            let ready = match &spawned[index].5 {
                 Ok(rx) => match rx.try_recv() {
                     Ok(result) => Some((Ok(result), false)),
                     Err(mpsc::TryRecvError::Empty) => {
-                        if std::time::Instant::now() >= search_deadline {
+                        if std::time::Instant::now() >= spawned[index].4 {
                             Some((
                                 Err(GeectlError::new(
                                     ErrorKind::Timeout,
@@ -1048,7 +1073,7 @@ fn run_status_on_to(
                 continue;
             };
             progressed = true;
-            let (leg_index, backend, state, key, leg) = spawned.remove(index);
+            let (leg_index, backend, state, key, _deadline, leg) = spawned.remove(index);
             let result = match leg {
                 Err(e) => Err(e),
                 Ok(_) => result,
@@ -1113,30 +1138,9 @@ fn run_status_on_to(
                         follower_backend.as_str(),
                         state.as_str()
                     ));
-                } else if std::time::Instant::now() >= search_deadline {
-                    all_warnings[follower_index].push(format!(
-                        "{} {} {} search failed: search deadline reached before the leg started",
-                        follower.alias,
-                        follower_backend.as_str(),
-                        state.as_str()
-                    ));
                 } else {
                     released_one = true;
-                    spawned.push((
-                        follower_index,
-                        follower_backend,
-                        state,
-                        key,
-                        spawn_search_leg(
-                            &geectl_http,
-                            follower_index,
-                            follower,
-                            follower_backend,
-                            state,
-                            key,
-                            &login_cache,
-                        ),
-                    ));
+                    spawned.push(spawn_leg(follower_index, follower_backend, state, key));
                 }
             }
             followers = remaining;
@@ -3983,6 +3987,39 @@ mod tests {
     }
 
     #[test]
+    fn run_status_slow_serialized_legs_each_get_the_search_deadline() {
+        // Slow-but-healthy legs sharing one credential run
+        // serialized (open, then declined): each leg is judged
+        // against the search deadline from its own start, so a
+        // representative that spends most of the deadline does
+        // not starve its follower. Both legs answer in 600 ms
+        // against a 1 s deadline; a deadline shared across the
+        // serialized pair would abandon the follower.
+        let open_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let declined_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27declined%27%5D";
+        let http = FakeHttpClient::new()
+            .with(open_url, "<collection matches=\"0\"></collection>")
+            .with_delay(open_url, Duration::from_millis(600))
+            .with(declined_url, "<collection matches=\"0\"></collection>")
+            .with_delay(declined_url, Duration::from_millis(600));
+        let view = run_status_on_with_search_deadline(
+            Arc::new(http),
+            None,
+            40,
+            &obs_only_scan(None, None),
+            1,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(view.contains("0 row(s)"), "view was: {view}");
+        assert!(
+            !view.contains("search deadline reached"),
+            "slow serialized leg starved: {view}"
+        );
+    }
+
+    #[test]
     fn run_status_unresolved_acting_login_refuses_unbounded_search() {
         // No acting login, no search: the OBS fixture carries
         // a refused form (the SSH-only client refuses it at
@@ -4329,18 +4366,26 @@ mod tests {
 
     #[test]
     fn run_status_legs_parallel_partial_past_deadline() {
-        // Both legs stalled, one shared 1 s deadline: parallel
-        // legs finish near 1 s, not 2 s sequential, and both
-        // warn while the store sections still render.
+        // Every leg stalled, a 1 s deadline per leg: the two
+        // credential groups run in parallel and each group's
+        // serialized follower gets its own deadline, so the
+        // search phase finishes near 2 s (two waves), not 4 s
+        // sequential and not 1 s with the followers starved
+        // before they start. Every leg warns while the store
+        // sections still render.
         let obs_search = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let obs_declined = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27declined%27%5D";
         let gitea_search = "https://api.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50";
+        let gitea_closed = "https://api.opensuse.org/api/v1/repos/issues/search?type=pulls&state=closed&created_by=scarabeusiv&page=1&limit=50";
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/api/v1/user",
                 r#"{"login": "scarabeusiv"}"#,
             )
             .with_stalled(obs_search)
-            .with_stalled(gitea_search);
+            .with_stalled(obs_declined)
+            .with_stalled(gitea_search)
+            .with_stalled(gitea_closed);
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "default".to_string(),
@@ -4373,9 +4418,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            started.elapsed() < Duration::from_millis(1900),
-            "legs ran sequentially: {:?}",
+            started.elapsed() < Duration::from_millis(2900),
+            "credential groups ran sequentially: {:?}",
             started.elapsed()
+        );
+        assert!(
+            !view.contains("before the leg started"),
+            "follower starved by a shared deadline: {view}"
         );
         assert_eq!(
             view.matches("search deadline reached").count(),
@@ -4451,7 +4500,8 @@ mod tests {
     fn run_status_gitea_whoami_resolved_once_per_instance_credential() {
         // The open leg and its serialized closed follower share
         // one instance and credential: the successful whoami is
-        // reused, so the shared search budget pays it once.
+        // reused, so the follower's search budget does not pay
+        // it again.
         let http = Arc::new(
             FakeHttpClient::new()
                 .with(
@@ -4545,9 +4595,14 @@ mod tests {
 
     #[test]
     fn status_live_budget_is_seconds() {
-        // The whole live phase fits the budget: search legs in
-        // parallel plus detail lookups, in seconds not minutes.
-        assert_eq!(STATUS_SEARCH_DEADLINE_SECS + STATUS_DETAIL_BUDGET_SECS, 12);
+        // The whole live phase fits the budget: a serialized
+        // open/terminal pair per credential group, each leg on
+        // its own deadline, plus detail lookups — in seconds
+        // not minutes.
+        assert_eq!(
+            2 * STATUS_SEARCH_DEADLINE_SECS + STATUS_DETAIL_BUDGET_SECS,
+            34
+        );
     }
 
     #[test]
