@@ -23,6 +23,7 @@
 //!   never supersede.
 
 use geectl::obs::Owner;
+use geectl::obs::is_plausible_devel_target;
 
 #[cfg(test)]
 use geectl::obs::NamedRole;
@@ -269,7 +270,10 @@ pub enum DevelRelation {
     NotFactoryDevel,
     /// No contradiction: the package is not in Factory, or Factory
     /// names no devel project for it (`devel-of.sh` exits 3/4) —
-    /// the gate proceeds as if the project were the devel project.
+    /// the gate proceeds as if the project were the devel project,
+    /// unless the project could never be a devel project (a home,
+    /// branch, staging, release, or maintenance project), which
+    /// upstream check_source declines: that reads WrongDevel.
     NoContradiction,
 }
 
@@ -308,7 +312,11 @@ pub struct AutoforwardInput {
 /// package, or the package has no maintainer at all and the caller
 /// holds maintainer on the project. Anything else is NOT_YOURS. A
 /// devel-of answer of "nothing to contradict" (`NoContradiction`)
-/// is not wrong-devel: the gate proceeds.
+/// is not wrong-devel from a project that could be a devel
+/// project: the gate proceeds. From a home, branch, staging,
+/// release, or maintenance project it is wrong-devel: no recorded
+/// devel authorizes a Factory filing only from a devel project,
+/// and upstream check_source declines the rest.
 pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
     if input.project.trim().is_empty() || input.package.trim().is_empty() {
         return AutoforwardVerdict::UsageError;
@@ -317,6 +325,9 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
         return AutoforwardVerdict::Unreadable;
     }
     if input.devel == DevelRelation::NotFactoryDevel && !input.link_exception {
+        return AutoforwardVerdict::WrongDevel;
+    }
+    if input.devel == DevelRelation::NoContradiction && !is_plausible_devel_target(&input.project) {
         return AutoforwardVerdict::WrongDevel;
     }
     if input.reviewer_role != ReviewerRole::None {
@@ -892,6 +903,12 @@ pub fn gate_reason(input: &AutoforwardInput) -> String {
             input.project, input.package
         );
     }
+    if input.devel == DevelRelation::NoContradiction && !is_plausible_devel_target(&input.project) {
+        return format!(
+            "no devel project is recorded for {} and {} could never be one",
+            input.package, input.project
+        );
+    }
     if input.reviewer_role != ReviewerRole::None {
         let level = match input.reviewer_role {
             ReviewerRole::Package => "the package",
@@ -1127,6 +1144,30 @@ mod tests {
         let mut input = gate_input();
         input.devel = DevelRelation::NoContradiction;
         assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Eligible);
+    }
+
+    #[test]
+    fn gate_refuses_no_contradiction_from_a_non_devel_project() {
+        // No recorded devel authorizes a Factory filing only from
+        // a project that could be a devel project; upstream
+        // check_source declines a home/non-devel source.
+        for project in [
+            "home:alice",
+            "home:alice:branches:devel:tools",
+            "branches:devel:tools",
+            "openSUSE:Factory:Staging:A",
+            "openSUSE:Leap:16.0",
+            "openSUSE:Maintenance:123",
+        ] {
+            let mut input = gate_input();
+            input.project = project.to_string();
+            input.devel = DevelRelation::NoContradiction;
+            assert_eq!(
+                autoforward_gate(&input),
+                AutoforwardVerdict::WrongDevel,
+                "{project}"
+            );
+        }
     }
 
     #[test]
@@ -2009,6 +2050,30 @@ mod tests {
                     let mut input = gate_input();
                     input.devel = DevelRelation::NotFactoryDevel;
                     input.link_exception = true;
+                    input
+                },
+                AutoforwardVerdict::Eligible,
+                "caller holds maintainer",
+            ),
+            (
+                {
+                    // NoContradiction from a project that could
+                    // never be a devel project decides WrongDevel
+                    // before the reviewer-role branch: the reason
+                    // names that, not the reviewer role.
+                    let mut input = gate_input();
+                    input.project = "home:alice".to_string();
+                    input.devel = DevelRelation::NoContradiction;
+                    input.reviewer_role = ReviewerRole::Package;
+                    input
+                },
+                AutoforwardVerdict::WrongDevel,
+                "could never be one",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.devel = DevelRelation::NoContradiction;
                     input
                 },
                 AutoforwardVerdict::Eligible,
