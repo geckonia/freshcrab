@@ -181,9 +181,9 @@ use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::local_build::UrlDownloader;
 use geectl::validators::{
-    ChangelogInputs, ChangelogValidator, CopyrightHolderValidator, EffectivePackage,
-    PatchesAppliedValidator, Severity, SourceFilesValidator, SourceUrlValidator, SourceValidator,
-    SpecShapeValidator, ValidationCtx, target_kind_for,
+    ByteContentValidator, ChangelogInputs, ChangelogValidator, CopyrightHolderValidator,
+    EffectivePackage, PatchesAppliedValidator, Severity, SourceFilesValidator, SourceUrlValidator,
+    SourceValidator, SpecShapeValidator, ValidationCtx, target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -1659,6 +1659,15 @@ pub struct DaemonGateEvidence<'a> {
     /// source leg reads Unknown, never a proven Pass over
     /// them.
     pub target: Option<&'a PackageSnapshot>,
+    /// The byte-judged files' raw bytes by plain name
+    /// (patches, zips, signatures, keyrings), read from the
+    /// branch and verified against the listing hash, for
+    /// geectl's `ByteContentValidator`. `None` when the byte
+    /// read did not run or could not be verified: the byte
+    /// rules then report skipped and the source leg reads
+    /// Unknown, never a silent Pass. `Some` (possibly empty)
+    /// is a complete read of every byte-judged listing entry.
+    pub byte_files: Option<&'a BTreeMap<String, Vec<u8>>>,
     /// The filing target's project, naming the target the
     /// EVR downgrade guard judges against: the changelog
     /// target's project, or the Leap release project on the
@@ -1914,6 +1923,7 @@ fn unread_text_files(listing: &BTreeMap<String, String>, local: &PackageSnapshot
 fn listing_package(
     listing: &BTreeMap<String, String>,
     local: &PackageSnapshot,
+    byte_files: Option<&BTreeMap<String, Vec<u8>>>,
 ) -> EffectivePackage {
     let mut pairs: BTreeMap<String, String> = BTreeMap::new();
     for name in listing.keys() {
@@ -1927,7 +1937,15 @@ fn listing_package(
         let content = local.files.get(plain).cloned().unwrap_or_default();
         pairs.entry(plain.to_string()).or_insert(content);
     }
-    EffectivePackage::new(pairs.into_iter().collect())
+    let view = EffectivePackage::new(pairs.into_iter().collect());
+    match byte_files {
+        Some(bytes) => view.with_file_bytes(
+            bytes
+                .iter()
+                .map(|(name, bytes)| (name.clone(), bytes.clone())),
+        ),
+        None => view,
+    }
 }
 
 /// Whether one `source-urls` skipped line is a pure skip: a
@@ -1955,7 +1973,9 @@ fn url_skip_is_pure(line: &str) -> bool {
 
 /// The `source_validator` outcome, computed by the daemon through
 /// geectl's typed validators — copyright holder, source files
-/// (the unmentioned-file rule), patches applied, spec shape
+/// (the unmentioned-file rule), patches applied, byte content
+/// (empty/non-validating patch, encrypted/empty zip,
+/// signature/keyring shape over the evidence bytes), spec shape
 /// (`Name:`/`Version:` and the deprecated `rust-packaging`
 /// requirement) and the URL enforce
 /// comparison — beside freshcrab's EVR downgrade guard and
@@ -2031,12 +2051,22 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         );
     }
     if !local.files.keys().any(|name| is_spec_file(name)) {
-        if !policy.findings.is_empty() {
-            let pairs: Vec<(String, String)> = policy
+        // A proven byte-content refusal stands beside the
+        // policy findings even with no spec to judge.
+        let byte_view = listing_package(evidence.listing, local, evidence.byte_files);
+        let byte_pairs: Vec<(String, String)> = ByteContentValidator
+            .validate(&byte_view, None, ValidationCtx::default())
+            .into_iter()
+            .filter(|finding| finding.severity == Severity::Error)
+            .map(|finding| (finding.rule.to_string(), finding.message.clone()))
+            .collect();
+        if !policy.findings.is_empty() || !byte_pairs.is_empty() {
+            let mut pairs: Vec<(String, String)> = policy
                 .findings
                 .iter()
                 .map(|finding| (finding.rule.to_string(), finding.message.clone()))
                 .collect();
+            pairs.extend(byte_pairs);
             return CheckOutcome::Fail {
                 reason: fail_reason(
                     &pairs,
@@ -2118,6 +2148,14 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 proven.entry(plain.to_string()).or_insert(content);
             }
             let new_files = EffectivePackage::new(proven.into_iter().collect());
+            let new_files = match evidence.byte_files {
+                Some(bytes) => new_files.with_file_bytes(
+                    bytes
+                        .iter()
+                        .map(|(name, bytes)| (name.clone(), bytes.clone())),
+                ),
+                None => new_files,
+            };
             let base_files = evidence
                 .target
                 .map(|target| EffectivePackage::new(snapshot_pairs(target)));
@@ -2136,6 +2174,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                     &CopyrightHolderValidator as &dyn SourceValidator,
                     &SourceFilesValidator,
                     &PatchesAppliedValidator,
+                    &ByteContentValidator,
                     &SpecShapeValidator,
                     &SourceUrlValidator,
                 ]
@@ -2177,7 +2216,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             reason: reasons.join("; "),
         };
     }
-    let new_files = listing_package(evidence.listing, local);
+    let new_files = listing_package(evidence.listing, local, evidence.byte_files);
     let base_files = evidence
         .target
         .map(|target| EffectivePackage::new(snapshot_pairs(target)));
@@ -2195,6 +2234,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         &CopyrightHolderValidator as &dyn SourceValidator,
         &SourceFilesValidator,
         &PatchesAppliedValidator,
+        &ByteContentValidator,
         &SpecShapeValidator,
         &SourceUrlValidator,
     ]
@@ -2255,12 +2295,16 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             reason: policy.unknowns.join("; "),
         };
     }
-    // A patches-applied or spec-shape rule the scan could
-    // not judge is unknown, never a silent pass beside the
-    // findings that did run.
+    // A patches-applied, spec-shape, or byte-content rule
+    // the scan could not judge is unknown, never a silent
+    // pass beside the findings that did run. The byte rules
+    // skip when the evidence carries no bytes for a
+    // byte-judged file, or a zip/signature shape cannot be
+    // classified.
     let shape_skipped: Vec<String> = [
         &PatchesAppliedValidator as &dyn SourceValidator,
         &SpecShapeValidator,
+        &ByteContentValidator,
     ]
     .iter()
     .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))
@@ -2371,7 +2415,7 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     if generated.is_empty() && !evidence.listing.contains_key("_service") {
         return CheckOutcome::Pass;
     }
-    let new_files = listing_package(evidence.listing, local);
+    let new_files = listing_package(evidence.listing, local, None);
     let findings = SourceFilesValidator.validate(&new_files, None, ValidationCtx::default());
     let unreferenced: Vec<&str> = generated
         .iter()
@@ -4003,6 +4047,7 @@ mod tests {
             downgrade_overrides: &[],
             duplicated_binaries: CheckOutcome::Pass,
             installcheck: CheckOutcome::Pass,
+            byte_files: None,
         }
     }
 
@@ -4457,13 +4502,101 @@ mod tests {
             "foo.spec".to_string(),
             "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nSource1:        foo-2.0.tar.gz.asc\n\n%description\nFoo.\n".to_string(),
         );
+        let byte_files = BTreeMap::from([(
+            "foo-2.0.tar.gz.asc".to_string(),
+            b"-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
+        )]);
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.byte_files = Some(&byte_files);
+        assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn source_validator_byte_rules_judge_evidence_bytes() {
+        // An empty patch in the evidence bytes refuses; the
+        // same listing with no byte evidence reads Unknown
+        // (skipped byte rule), never Pass; a plausible patch
+        // passes.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("fix.patch".to_string(), "p".repeat(32));
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nPatch0:         fix.patch\n\n%description\nFoo.\n%prep\n%patch -P0\n".to_string(),
+        );
         let evidence = daemon_evidence(
             &listing,
             Some(&local),
             CheckOutcome::Pass,
             CheckOutcome::Pass,
         );
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Unknown { reason } if reason.contains("fix.patch")),
+            "{outcome:?}"
+        );
+        let empty = BTreeMap::from([("fix.patch".to_string(), Vec::new())]);
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.byte_files = Some(&empty);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("patch-empty")),
+            "{outcome:?}"
+        );
+        let good = BTreeMap::from([(
+            "fix.patch".to_string(),
+            b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n".to_vec(),
+        )]);
+        evidence.byte_files = Some(&good);
         assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn source_validator_byte_finding_fails_spec_less_and_unread() {
+        // A proven empty patch refuses even with no spec,
+        // and beside an unread spec/changes file.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("fix.patch".to_string(), "p".repeat(32));
+        let empty = BTreeMap::from([("fix.patch".to_string(), Vec::new())]);
+        // Spec-less: drop the spec from the snapshot.
+        local.files.remove("foo.spec");
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.byte_files = Some(&empty);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("patch-empty")),
+            "{outcome:?}"
+        );
+        // Unread: spec back, an unread changes beside it.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("fix.patch".to_string(), "p".repeat(32));
+        listing.insert("bar.changes".to_string(), "q".repeat(32));
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.byte_files = Some(&empty);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("patch-empty")),
+            "{outcome:?}"
+        );
     }
 
     #[test]
@@ -7770,7 +7903,7 @@ mod tests {
         listing.insert("_service:generate:_aggregate".to_string(), "f".repeat(32));
         listing.insert("_service:generate:_link".to_string(), "0".repeat(32));
         listing.insert("_service".to_string(), "1".repeat(32));
-        let package = listing_package(&listing, &local);
+        let package = listing_package(&listing, &local, None);
         let names = package.names();
         assert!(!names.contains(&"_aggregate"), "{names:?}");
         assert!(!names.contains(&"_link"), "{names:?}");
