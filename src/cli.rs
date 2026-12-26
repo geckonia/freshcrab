@@ -4149,7 +4149,7 @@ mod tests {
                 (
                     "Service",
                     "ExecStart",
-                    "/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/tool-smoke; mkdir /tmp/tool-smoke; cd /tmp/tool-smoke; ssh-keygen -q -t ed25519 -N '' -f key; printf freshcrab-smoke >msg; ssh-keygen -q -Y sign -f key -n freshcrab-smoke msg; test -s msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>agent-err || true; sort agent-expected >agent-expected-sorted; sort agent-err >agent-err-sorted; comm -12 agent-expected-sorted agent-err-sorted >agent-match; test -s agent-match; ssh -V 2>ssh-version; test -s ssh-version; ssh -G smoke.invalid >ssh-config; test -s ssh-config; test -s /var/lib/ca-certificates/ca-bundle.pem; printf 'capabilities\\n\\n' | /usr/libexec/git/git-remote-https https://smoke.invalid/repo.git >https-caps; test -s https-caps; git --version >git-version; test -s git-version; git init -q --bare -b main origin.git; git clone -q file:///tmp/tool-smoke/origin.git work; git -C work config user.name smoke; git -C work config user.email smoke@example.invalid; printf smoke >work/file; git -C work add file; git -C work commit -q -m smoke; git -C work push -q origin HEAD:main; git clone -q file:///tmp/tool-smoke/origin.git verify; test -s verify/file; test -s verify/.git/hooks/pre-commit.sample; cd /tmp; rm -rf /tmp/tool-smoke\"",
+                    "/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/tool-smoke; mkdir /tmp/tool-smoke; cd /tmp/tool-smoke; ssh-keygen -q -t ed25519 -N '' -f key; printf freshcrab-smoke >msg; ssh-keygen -q -Y sign -f key -n freshcrab-smoke msg; test -s msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>agent-err || true; sort agent-expected >agent-expected-sorted; sort agent-err >agent-err-sorted; comm -12 agent-expected-sorted agent-err-sorted >agent-match; test -s agent-match; ssh -V 2>ssh-version; test -s ssh-version; ssh -G smoke.invalid >ssh-config; test -s ssh-config; printf 'usage: ssh-sk-helper [-v]\\n' >sk-expected; /usr/libexec/ssh/ssh-sk-helper -x </dev/null 2>sk-err || true; sort sk-expected >sk-expected-sorted; sort sk-err >sk-err-sorted; comm -12 sk-expected-sorted sk-err-sorted >sk-match; test -s sk-match; printf 'usage: ssh-pkcs11-helper [-v]\\n' >pkcs11-expected; /usr/libexec/ssh/ssh-pkcs11-helper -x </dev/null 2>pkcs11-err || true; sort pkcs11-expected >pkcs11-expected-sorted; sort pkcs11-err >pkcs11-err-sorted; comm -12 pkcs11-expected-sorted pkcs11-err-sorted >pkcs11-match; test -s pkcs11-match; test -s /var/lib/ca-certificates/ca-bundle.pem; printf 'capabilities\\n\\n' | /usr/libexec/git/git-remote-https https://smoke.invalid/repo.git >https-caps; test -s https-caps; git --version >git-version; test -s git-version; git init -q --bare -b main origin.git; git clone -q file:///tmp/tool-smoke/origin.git work; git -C work config user.name smoke; git -C work config user.email smoke@example.invalid; printf smoke >work/file; git -C work add file; git -C work commit -q -m smoke; git -C work push -q origin HEAD:main; git clone -q file:///tmp/tool-smoke/origin.git verify; test -s verify/file; test -s verify/.git/hooks/pre-commit.sample; cd /tmp; rm -rf /tmp/tool-smoke\"",
                 ),
                 (
                     "Service",
@@ -4212,7 +4212,7 @@ mod tests {
                 "",
             ),
             service.replace(
-                "ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/tool-smoke; mkdir /tmp/tool-smoke; cd /tmp/tool-smoke; ssh-keygen -q -t ed25519 -N '' -f key; printf freshcrab-smoke >msg; ssh-keygen -q -Y sign -f key -n freshcrab-smoke msg; test -s msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>agent-err || true; sort agent-expected >agent-expected-sorted; sort agent-err >agent-err-sorted; comm -12 agent-expected-sorted agent-err-sorted >agent-match; test -s agent-match; ssh -V 2>ssh-version; test -s ssh-version; ssh -G smoke.invalid >ssh-config; test -s ssh-config; test -s /var/lib/ca-certificates/ca-bundle.pem; printf 'capabilities\\n\\n' | /usr/libexec/git/git-remote-https https://smoke.invalid/repo.git >https-caps; test -s https-caps; git --version >git-version; test -s git-version; git init -q --bare -b main origin.git; git clone -q file:///tmp/tool-smoke/origin.git work; git -C work config user.name smoke; git -C work config user.email smoke@example.invalid; printf smoke >work/file; git -C work add file; git -C work commit -q -m smoke; git -C work push -q origin HEAD:main; git clone -q file:///tmp/tool-smoke/origin.git verify; test -s verify/file; test -s verify/.git/hooks/pre-commit.sample; cd /tmp; rm -rf /tmp/tool-smoke\"\n",
+                "ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/tool-smoke; mkdir /tmp/tool-smoke; cd /tmp/tool-smoke; ssh-keygen -q -t ed25519 -N '' -f key; printf freshcrab-smoke >msg; ssh-keygen -q -Y sign -f key -n freshcrab-smoke msg; test -s msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>agent-err || true; sort agent-expected >agent-expected-sorted; sort agent-err >agent-err-sorted; comm -12 agent-expected-sorted agent-err-sorted >agent-match; test -s agent-match; ssh -V 2>ssh-version; test -s ssh-version; ssh -G smoke.invalid >ssh-config; test -s ssh-config; printf 'usage: ssh-sk-helper [-v]\\n' >sk-expected; /usr/libexec/ssh/ssh-sk-helper -x </dev/null 2>sk-err || true; sort sk-expected >sk-expected-sorted; sort sk-err >sk-err-sorted; comm -12 sk-expected-sorted sk-err-sorted >sk-match; test -s sk-match; printf 'usage: ssh-pkcs11-helper [-v]\\n' >pkcs11-expected; /usr/libexec/ssh/ssh-pkcs11-helper -x </dev/null 2>pkcs11-err || true; sort pkcs11-expected >pkcs11-expected-sorted; sort pkcs11-err >pkcs11-err-sorted; comm -12 pkcs11-expected-sorted pkcs11-err-sorted >pkcs11-match; test -s pkcs11-match; test -s /var/lib/ca-certificates/ca-bundle.pem; printf 'capabilities\\n\\n' | /usr/libexec/git/git-remote-https https://smoke.invalid/repo.git >https-caps; test -s https-caps; git --version >git-version; test -s git-version; git init -q --bare -b main origin.git; git clone -q file:///tmp/tool-smoke/origin.git work; git -C work config user.name smoke; git -C work config user.email smoke@example.invalid; printf smoke >work/file; git -C work add file; git -C work commit -q -m smoke; git -C work push -q origin HEAD:main; git clone -q file:///tmp/tool-smoke/origin.git verify; test -s verify/file; test -s verify/.git/hooks/pre-commit.sample; cd /tmp; rm -rf /tmp/tool-smoke\"\n",
                 "",
             ),
         ] {
@@ -4279,6 +4279,75 @@ mod tests {
             ),
             "Containerfile does not copy the CA bundle git https verifies against"
         );
+    }
+
+    #[test]
+    fn both_images_inventory_and_smoke_the_ssh_tools() {
+        // The daemon/worker working-copy write shells out to git
+        // with ssh as its transport in both images, and ssh itself
+        // invokes the security-key and PKCS#11 helpers for those
+        // key types. The root image installs openssh-clients by
+        // package, so its inventory and smoke must name ssh and
+        // execute the helpers: a package split moving any of them
+        // out of openssh-clients fails the build instead of
+        // breaking ssh clone/fetch/push. The quadlet image copies
+        // the helpers with their closure libraries by hand, so
+        // its CI and update-service smokes execute both helpers
+        // and match their exact usage line: a missing transitive
+        // library fails the smoke instead of the first
+        // security-key or PKCS#11 login. The two quadlet smokes
+        // are the same command, so neither can drift from the
+        // other.
+        let root =
+            std::fs::read_to_string(format!("{}/Dockerfile", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        for needle in [
+            "for tool in rpmcrab spec-cleaner geectl ocr freshcrab freshcrab-ui git ssh ssh-keygen ssh-add; do",
+            "ssh -V",
+            "ssh -G smoke.invalid",
+            "/usr/libexec/ssh/ssh-sk-helper -x",
+            "grep -qFx 'usage: ssh-sk-helper [-v]'",
+            "/usr/libexec/ssh/ssh-pkcs11-helper -x",
+            "grep -qFx 'usage: ssh-pkcs11-helper [-v]'",
+        ] {
+            assert!(
+                root.contains(needle),
+                "root Dockerfile does not pin {needle}"
+            );
+        }
+        let service = deployment_file("freshcrab-update.service");
+        let workflow = std::fs::read_to_string(format!(
+            "{}/.github/workflows/quadlet-image.yml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let smoke = |text: &str, what: &str| {
+            let line = text
+                .lines()
+                .find(|line| line.contains("/tmp/tool-smoke"))
+                .unwrap_or_else(|| panic!("{what} has no tool smoke"));
+            line.split_once("-c \"")
+                .unwrap_or_else(|| panic!("{what} tool smoke is not a -c command"))
+                .1
+                .trim_end_matches('"')
+                .to_string()
+        };
+        let service_smoke = smoke(&service, "freshcrab-update.service");
+        let workflow_smoke = smoke(&workflow, "quadlet-image.yml");
+        assert_eq!(
+            service_smoke, workflow_smoke,
+            "quadlet CI and update-service tool smokes differ"
+        );
+        for needle in [
+            "/usr/libexec/ssh/ssh-sk-helper -x",
+            "usage: ssh-sk-helper [-v]",
+            "/usr/libexec/ssh/ssh-pkcs11-helper -x",
+            "usage: ssh-pkcs11-helper [-v]",
+        ] {
+            assert!(
+                service_smoke.contains(needle),
+                "quadlet tool smoke does not pin {needle}"
+            );
+        }
     }
 
     #[test]
