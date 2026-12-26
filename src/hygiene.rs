@@ -74,6 +74,59 @@ fn check_sweep_deadline(deadline: Option<std::time::Instant>) -> Result<(), Geec
     Ok(())
 }
 
+/// Project metas read during one sweep run, keyed by project:
+/// `None` records a target that answered not-found. Swept
+/// projects path to the same targets (the distribution
+/// projects, shared devel bases), and a swept project is
+/// itself another project's path target, so one cache for
+/// the whole run reads each meta once instead of once per
+/// project that references it. The obsolete sweep, the
+/// Tumbleweed-indirection walk, and the swept project's own
+/// meta all share it, so a run judges one snapshot.
+type MetaCache = HashMap<String, Option<ProjectMeta>>;
+
+/// Accepted-request searches read during one sweep run, keyed
+/// by package: the search names the package alone and the
+/// project filter runs locally, so projects carrying the
+/// same candidate package share one search.
+type SearchCache = HashMap<String, Vec<Request>>;
+
+/// The reads one sweep run shares across projects: project
+/// metas, candidate-package searches, and the Factory
+/// package list (fetched on first need).
+#[derive(Default)]
+struct SweepCaches {
+    meta: MetaCache,
+    search: SearchCache,
+    factory: Option<HashSet<String>>,
+}
+
+/// The meta for `project` through `cache`: a cached meta is
+/// returned as read earlier in the run; a cached not-found
+/// answers `Ok(None)`; an uncached project is read once and
+/// recorded either way. Any other read failure fails the
+/// sweep and records nothing.
+fn cached_project_meta(
+    obs: &SshObsClient,
+    cache: &mut MetaCache,
+    project: &str,
+) -> Result<Option<ProjectMeta>, GeectlError> {
+    if let Some(meta) = cache.get(project) {
+        return Ok(meta.clone());
+    }
+    match obs.project_meta(project) {
+        Ok(meta) => {
+            cache.insert(project.to_string(), Some(meta.clone()));
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            cache.insert(project.to_string(), None);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The static error a failed maintained-projects lookup resolves
 /// to: the lookup's own error can name the login (the OBS search
 /// URL carries it) and the error is logged, so the lookup never
@@ -212,7 +265,7 @@ fn repo_is_tumbleweed_resolved(
     obs: &SshObsClient,
     project: &str,
     repo: &Repository,
-    cache: &mut HashMap<String, Option<ProjectMeta>>,
+    cache: &mut MetaCache,
     deadline: Option<std::time::Instant>,
 ) -> Result<bool, GeectlError> {
     let mut current_project = project.to_string();
@@ -243,18 +296,7 @@ fn repo_is_tumbleweed_resolved(
             // Cycle: cannot resolve; count the repo (fail-closed).
             return Ok(false);
         }
-        if !cache.contains_key(&path_project) {
-            match obs.project_meta(&path_project) {
-                Ok(target) => {
-                    cache.insert(path_project.clone(), Some(target));
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    cache.insert(path_project.clone(), None);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let Some(target_meta) = &cache[&path_project] else {
+        let Some(target_meta) = cached_project_meta(obs, cache, &path_project)? else {
             // Target not found: count the repo (fail-closed).
             return Ok(false);
         };
@@ -456,7 +498,7 @@ pub fn sweep_obsolete_repositories(
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
     require_credentials(obs)?;
     let meta = obs.project_meta(project)?;
-    sweep_obsolete_repositories_with_meta(obs, project, &meta, None)
+    sweep_obsolete_repositories_with_meta(obs, project, &meta, &mut MetaCache::new(), None)
 }
 
 /// The obsolete sweep over an already-fetched meta. The caller
@@ -466,9 +508,9 @@ fn sweep_obsolete_repositories_with_meta(
     obs: &SshObsClient,
     project: &str,
     meta: &ProjectMeta,
+    target_metas: &mut MetaCache,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
-    let mut target_metas: HashMap<String, Option<ProjectMeta>> = HashMap::new();
     // Seeded with the swept project's own meta, so a repo pathing to
     // the project itself does not re-fetch it over the API.
     target_metas.insert(project.to_string(), Some(meta.clone()));
@@ -480,18 +522,7 @@ fn sweep_obsolete_repositories_with_meta(
             // project with many targets cannot hold the sweep
             // past it.
             check_sweep_deadline(deadline)?;
-            if !target_metas.contains_key(path_project) {
-                match obs.project_meta(path_project) {
-                    Ok(target) => {
-                        target_metas.insert(path_project.clone(), Some(target));
-                    }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        target_metas.insert(path_project.clone(), None);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            match &target_metas[path_project] {
+            match cached_project_meta(obs, target_metas, path_project)? {
                 Some(target) => {
                     if !target
                         .repositories
@@ -544,13 +575,21 @@ fn sweep_obsolete_repositories_with_meta(
 /// with the package as a source; the project/branch filter runs here
 /// because a same-named package in another project, or a request
 /// whose submit action covers another package, must not count.
-fn ever_integrated(obs: &SshObsClient, project: &str, package: &str) -> Result<bool, GeectlError> {
-    let search = RequestSearch::new()
-        .source_packages(vec![package.to_string()])
-        .states(vec![RequestState::Accepted])
-        .types(vec!["submit".to_string()]);
-    let requests = obs.search_requests(&search)?;
-    Ok(requests
+fn ever_integrated(
+    obs: &SshObsClient,
+    cache: &mut SearchCache,
+    project: &str,
+    package: &str,
+) -> Result<bool, GeectlError> {
+    if !cache.contains_key(package) {
+        let search = RequestSearch::new()
+            .source_packages(vec![package.to_string()])
+            .states(vec![RequestState::Accepted])
+            .types(vec!["submit".to_string()]);
+        let requests = obs.search_requests(&search)?;
+        cache.insert(package.to_string(), requests);
+    }
+    Ok(cache[package]
         .iter()
         .any(|req| request_integrated_package(req, project, package)))
 }
@@ -563,8 +602,9 @@ fn ever_integrated(obs: &SshObsClient, project: &str, package: &str) -> Result<b
 /// failure evidence — missing, neutral, waiting, dirty, or a
 /// success — vetoes the listing, as does a duration that is
 /// unproven.
-/// `factory_packages` is the Factory package list, fetched once by
-/// the caller and shared across projects. A repository flagged
+/// The shared caches carry the Factory package list slot,
+/// fetched on first need and shared across projects. A
+/// repository flagged
 /// obsolete by the other sweep still counts here: the sweeps do not
 /// filter each other by construction, and the report carries both
 /// findings, so a reader can tell a platform-caused failure (the
@@ -578,7 +618,17 @@ pub fn sweep_long_broken(
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     require_credentials(obs)?;
     let meta = obs.project_meta(project)?;
-    sweep_long_broken_with_meta(obs, project, factory_packages, now_unix, &meta, None)
+    sweep_long_broken_with_meta(
+        obs,
+        project,
+        now_unix,
+        &meta,
+        &mut SweepCaches {
+            factory: Some(factory_packages.clone()),
+            ..Default::default()
+        },
+        None,
+    )
 }
 
 /// The long-broken sweep over an already-fetched meta. The caller
@@ -587,12 +637,18 @@ pub fn sweep_long_broken(
 fn sweep_long_broken_with_meta(
     obs: &SshObsClient,
     project: &str,
-    factory_packages: &HashSet<String>,
     now_unix: u64,
     meta: &ProjectMeta,
+    caches: &mut SweepCaches,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     check_sweep_deadline(deadline)?;
+    // No repositories: no package can carry settled failure
+    // evidence in every counting repository, so neither the
+    // package listing nor the build results are read.
+    if meta.repositories.is_empty() {
+        return Ok(Vec::new());
+    }
     let packages = obs.list_packages(project)?;
     // Multibuild flavors are separate entries in the listing
     // (`pkg:flavor`), but the matrix below is keyed by base package:
@@ -606,11 +662,26 @@ fn sweep_long_broken_with_meta(
         .filter(|package| seen.insert(package))
         .map(std::string::ToString::to_string)
         .collect();
+    // No packages: nothing can be listed, so neither the
+    // Factory package list nor the build results are read.
+    if packages.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The Factory package list is fetched on first need and
+    // shared for the rest of the run: a run whose projects
+    // carry nothing to judge never reads it.
+    if caches.factory.is_none() {
+        check_sweep_deadline(deadline)?;
+        caches.factory = Some(obs.list_packages(FACTORY_PROJECT)?.into_iter().collect());
+    }
     // The Factory listing carries multibuild flavors as separate
     // entries too (`pkg:flavor`): normalize the Factory set to base
     // packages the same way, so a Factory package present only as a
     // flavor still counts as in Factory.
-    let factory_packages: HashSet<String> = factory_packages
+    let factory_packages: HashSet<String> = caches
+        .factory
+        .as_ref()
+        .expect("factory packages fetched above")
         .iter()
         .map(|package| base_package(package).to_string())
         .collect();
@@ -633,15 +704,14 @@ fn sweep_long_broken_with_meta(
     // follows the first path transitively through the project's own
     // tree (a repo building against a subproject repo ultimately
     // builds against that repo's target), and may fetch subproject
-    // metas, cached. The cache is seeded with the swept project's
-    // own meta, so a repo pathing to the project itself does not
-    // re-fetch it over the API.
-    let mut meta_cache: HashMap<String, Option<ProjectMeta>> = HashMap::new();
-    meta_cache.insert(project.to_string(), Some(meta.clone()));
+    // metas, cached in the run's shared meta cache. The cache
+    // is seeded with the swept project's own meta, so a repo
+    // pathing to the project itself does not re-fetch it.
+    caches.meta.insert(project.to_string(), Some(meta.clone()));
     let mut is_tumbleweed: HashMap<String, bool> = HashMap::new();
     for repo in &meta.repositories {
         check_sweep_deadline(deadline)?;
-        let tw = repo_is_tumbleweed_resolved(obs, project, repo, &mut meta_cache, deadline)?;
+        let tw = repo_is_tumbleweed_resolved(obs, project, repo, &mut caches.meta, deadline)?;
         is_tumbleweed.insert(repo.name.clone(), tw);
     }
 
@@ -710,7 +780,7 @@ fn sweep_long_broken_with_meta(
         // integrated once is never long-broken, and most candidates
         // in a devel project were.
         check_sweep_deadline(deadline)?;
-        if ever_integrated(obs, project, package)? {
+        if ever_integrated(obs, &mut caches.search, project, package)? {
             continue;
         }
         // Sustained: no success in the threshold in any counting
@@ -723,7 +793,7 @@ fn sweep_long_broken_with_meta(
         let mut sustained = true;
         for failure in &mut failures {
             check_sweep_deadline(deadline)?;
-            let failing: Vec<(String, String)> = by_repo_package
+            let mut failing: Vec<(String, String)> = by_repo_package
                 .get(&(failure.repository.clone(), package.clone()))
                 .map(|entries| {
                     entries
@@ -733,6 +803,10 @@ fn sweep_long_broken_with_meta(
                         .collect()
                 })
                 .unwrap_or_default();
+            // One history read per distinct (architecture,
+            // flavor): a repeated cell must not re-read it.
+            failing.sort();
+            failing.dedup();
             let mut last_success: Option<u64> = None;
             for (arch, flavor_package) in failing {
                 // One job-history read per failing
@@ -787,39 +861,57 @@ pub fn sweep_project(
     factory_packages: &HashSet<String>,
     now_unix: u64,
 ) -> Result<ProjectHygiene, GeectlError> {
-    sweep_project_with_deadline(obs, project, factory_packages, now_unix, None)
+    sweep_project_with_deadline(
+        obs,
+        project,
+        now_unix,
+        &mut SweepCaches {
+            factory: Some(factory_packages.clone()),
+            ..Default::default()
+        },
+        None,
+    )
 }
 
 fn sweep_project_with_deadline(
     obs: &SshObsClient,
     project: &str,
-    factory_packages: &HashSet<String>,
     now_unix: u64,
+    caches: &mut SweepCaches,
     deadline: Option<std::time::Instant>,
 ) -> Result<ProjectHygiene, GeectlError> {
     require_credentials(obs)?;
     check_sweep_deadline(deadline)?;
-    let meta = obs.project_meta(project)?;
+    // Through the run's cache: a project another swept
+    // project already read as a path target is not re-read.
+    // A previously cached not-found re-reads, so the sweep
+    // fails with the read's own error instead of a cached
+    // verdict; a fresh miss propagates its own error
+    // directly, one read in total.
+    let meta = match caches.meta.get(project).cloned() {
+        Some(Some(meta)) => meta,
+        _ => {
+            let meta = obs.project_meta(project)?;
+            caches.meta.insert(project.to_string(), Some(meta.clone()));
+            meta
+        }
+    };
     let obsolete_repositories =
-        sweep_obsolete_repositories_with_meta(obs, project, &meta, deadline)?;
+        sweep_obsolete_repositories_with_meta(obs, project, &meta, &mut caches.meta, deadline)?;
     check_sweep_deadline(deadline)?;
     Ok(ProjectHygiene {
         project: project.to_string(),
         obsolete_repositories,
         long_broken_packages: sweep_long_broken_with_meta(
-            obs,
-            project,
-            factory_packages,
-            now_unix,
-            &meta,
-            deadline,
+            obs, project, now_unix, &meta, caches, deadline,
         )?,
     })
 }
 
 /// Both sweeps for each project, in the order given. Duplicate
 /// projects are swept once (first occurrence wins). The Factory
-/// package list is fetched once and shared across the projects.
+/// package list is fetched on first need and shared across
+/// the projects.
 pub fn run_hygiene(
     obs: &SshObsClient,
     projects: &[String],
@@ -833,8 +925,7 @@ pub fn run_hygiene(
 /// per-project fan-outs; past it the sweep fails whole (no
 /// partial report to enforce on).
 /// An empty project list is the zero-candidate path: it
-/// returns an empty report without fetching the Factory
-/// package list the full scan starts with.
+/// returns an empty report without any OBS read.
 pub fn run_hygiene_with_deadline(
     obs: &SshObsClient,
     projects: &[String],
@@ -849,9 +940,13 @@ pub fn run_hygiene_with_deadline(
         });
     }
     check_sweep_deadline(deadline)?;
-    let factory_packages: HashSet<String> =
-        obs.list_packages(FACTORY_PROJECT)?.into_iter().collect();
     let mut seen: HashSet<&str> = HashSet::new();
+    // One set of shared caches for the whole run: shared
+    // path targets and shared candidate packages are read
+    // once, however many projects reference them, and the
+    // Factory package list is fetched only when a project
+    // carries packages to judge.
+    let mut caches = SweepCaches::default();
     let mut report = HygieneReport {
         generated_unix: now_unix,
         projects: Vec::new(),
@@ -867,8 +962,8 @@ pub fn run_hygiene_with_deadline(
         report.projects.push(sweep_project_with_deadline(
             obs,
             project,
-            &factory_packages,
             now_unix,
+            &mut caches,
             deadline,
         )?);
     }
@@ -2502,7 +2597,7 @@ mod tests {
         let http = crate::http::FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/source/home:bob/_meta",
-                "<project name=\"home:bob\"><title>home:bob</title></project>",
+                "<project name=\"home:bob\"><title>home:bob</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"snapshot\"/><arch>x86_64</arch></repository></project>",
             )
             .with(
                 "https://api.opensuse.org/source/home:bob",
@@ -4778,14 +4873,14 @@ mod tests {
             "<collection matches=\"0\"></collection>",
         );
         let obs = crate::test_support::test_obs_client_as(&empty, "bob");
-        assert!(!ever_integrated(&obs, project, "foo").unwrap());
+        assert!(!ever_integrated(&obs, &mut SearchCache::new(), project, "foo").unwrap());
 
         let branch = crate::http::FakeHttpClient::new().with(
             &mut_search_url("foo"),
             &mut_accepted_xml("home:bob:branches:devel:foo", "foo"),
         );
         let obs = crate::test_support::test_obs_client_as(&branch, "bob");
-        assert!(ever_integrated(&obs, project, "foo").unwrap());
+        assert!(ever_integrated(&obs, &mut SearchCache::new(), project, "foo").unwrap());
 
         // An accepted request for the same package out of another
         // project, or for another package out of this project,
@@ -4795,16 +4890,16 @@ mod tests {
             &mut_accepted_xml("devel:bar", "foo"),
         );
         let obs = crate::test_support::test_obs_client_as(&other_project, "bob");
-        assert!(!ever_integrated(&obs, project, "foo").unwrap());
+        assert!(!ever_integrated(&obs, &mut SearchCache::new(), project, "foo").unwrap());
         let other_package = crate::http::FakeHttpClient::new()
             .with(&mut_search_url("foo"), &mut_accepted_xml(project, "bar"));
         let obs = crate::test_support::test_obs_client_as(&other_package, "bob");
-        assert!(!ever_integrated(&obs, project, "foo").unwrap());
+        assert!(!ever_integrated(&obs, &mut SearchCache::new(), project, "foo").unwrap());
 
         let failing =
             crate::http::FakeHttpClient::new().with_status(&mut_search_url("foo"), 500, "boom");
         let obs = crate::test_support::test_obs_client_as(&failing, "bob");
-        assert!(ever_integrated(&obs, project, "foo").is_err());
+        assert!(ever_integrated(&obs, &mut SearchCache::new(), project, "foo").is_err());
     }
 
     #[test]
@@ -4837,7 +4932,14 @@ mod tests {
                 &mut_meta_xml("SUSE:SLE-15-SP5:Update", &[("update", &[])]),
             );
         let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        let findings = sweep_obsolete_repositories_with_meta(&obs, project, &meta, None).unwrap();
+        let findings = sweep_obsolete_repositories_with_meta(
+            &obs,
+            project,
+            &meta,
+            &mut MetaCache::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             findings,
             vec![
@@ -4891,7 +4993,16 @@ mod tests {
             "boom",
         );
         let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        assert!(sweep_obsolete_repositories_with_meta(&obs, project, &meta, None).is_err());
+        assert!(
+            sweep_obsolete_repositories_with_meta(
+                &obs,
+                project,
+                &meta,
+                &mut MetaCache::new(),
+                None
+            )
+            .is_err()
+        );
         // The public sweep fetches the project meta itself and
         // reports the same finding.
         let http = crate::http::FakeHttpClient::new()
@@ -5006,9 +5117,12 @@ mod tests {
         let broken = sweep_long_broken_with_meta(
             &obs,
             "devel:foo",
-            &factory,
             MUT_NOW,
             &mut_long_broken_meta(),
+            &mut SweepCaches {
+                factory: Some(factory.clone()),
+                ..Default::default()
+            },
             None,
         )
         .unwrap();
@@ -5070,9 +5184,12 @@ mod tests {
         let broken = sweep_long_broken_with_meta(
             &obs,
             "devel:foo",
-            &factory,
             MUT_NOW,
             &mut_long_broken_meta(),
+            &mut SweepCaches {
+                factory: Some(factory.clone()),
+                ..Default::default()
+            },
             None,
         )
         .unwrap();
@@ -5080,6 +5197,46 @@ mod tests {
         // The Leap history already vetoes bar, so its
         // Tumbleweed history is never read.
         assert_eq!(get_count(&http, &mut_jobhist_url("tw", "bar")), 0);
+    }
+
+    #[test]
+    fn sweep_long_broken_reads_a_repeated_failure_cell_history_once() {
+        // The same settled failure cell reported twice for one
+        // repository is one (architecture, flavor) history:
+        // the duplicate must not re-read it.
+        let leap = mut_cell_xml(
+            "leap",
+            "devel:foo",
+            "published",
+            &[("foo", "failed"), ("bar", "failed")],
+        );
+        let results = format!(
+            "<resultlist state=\"abc\">{leap}{leap}{}</resultlist>",
+            mut_cell_xml(
+                "tw",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "failed")],
+            ),
+        );
+        let http = mut_long_broken_http(&results);
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let factory: HashSet<String> = ["bar".to_string()].into_iter().collect();
+        let broken = sweep_long_broken_with_meta(
+            &obs,
+            "devel:foo",
+            MUT_NOW,
+            &mut_long_broken_meta(),
+            &mut SweepCaches {
+                factory: Some(factory),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(broken.len(), 2, "{broken:?}");
+        assert_eq!(get_count(&http, &mut_jobhist_url("leap", "foo")), 1);
+        assert_eq!(get_count(&http, &mut_jobhist_url("leap", "bar")), 1);
     }
 
     #[test]
@@ -5186,9 +5343,12 @@ mod tests {
         let err = sweep_long_broken_with_meta(
             &obs,
             "devel:foo",
-            &factory,
             MUT_NOW,
             &mut_long_broken_meta(),
+            &mut SweepCaches {
+                factory: Some(factory.clone()),
+                ..Default::default()
+            },
             Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
         )
         .unwrap_err();
@@ -5247,6 +5407,354 @@ mod tests {
         let report =
             run_hygiene(&obs, &[project.to_string(), project.to_string()], MUT_NOW).unwrap();
         assert_eq!(report.projects.len(), 1);
+    }
+
+    #[test]
+    fn run_hygiene_zero_work_reads_shared_targets_once() {
+        // Zero-work fixture: eight projects, every package
+        // succeeding, every path target present, so the sweep
+        // finds nothing. The regression bound is the read
+        // count, asserted per URL below: shared path-target
+        // metas and the Factory list are read once for the
+        // whole run, not once per project.
+        let mut http = crate::http::FakeHttpClient::new().with(
+            "https://api.opensuse.org/source/openSUSE:Factory",
+            "<directory></directory>",
+        );
+        for target in ["openSUSE:Leap:15.6", "openSUSE:Tumbleweed"] {
+            http = http.with(
+                &mut_meta_url(target),
+                &mut_meta_xml(target, &[("standard", &[])]),
+            );
+        }
+        let mut projects = Vec::new();
+        for i in 0..8 {
+            let project = format!("devel:p{i}");
+            let results = format!(
+                "<resultlist state=\"abc\">{}{}</resultlist>",
+                mut_cell_xml("leap", &project, "published", &[("foo", "succeeded")],),
+                mut_cell_xml("tw", &project, "published", &[("foo", "succeeded")]),
+            );
+            http = http
+                .with(
+                    &mut_meta_url(&project),
+                    &mut_meta_xml(
+                        &project,
+                        &[
+                            ("leap", &[("openSUSE:Leap:15.6", "standard")]),
+                            ("tw", &[("openSUSE:Tumbleweed", "standard")]),
+                        ],
+                    ),
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/{project}"),
+                    "<directory><entry name=\"foo\"/></directory>",
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/build/{project}/_result?multibuild=1&locallink=1"
+                    ),
+                    &results,
+                );
+            projects.push(project);
+        }
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let report = run_hygiene(&obs, &projects, MUT_NOW).unwrap();
+        assert_eq!(report.projects.len(), 8);
+        assert!(
+            report
+                .projects
+                .iter()
+                .all(|p| p.obsolete_repositories.is_empty() && p.long_broken_packages.is_empty()),
+            "{report:?}"
+        );
+        for target in ["openSUSE:Leap:15.6", "openSUSE:Tumbleweed"] {
+            assert_eq!(
+                get_count(&http, &mut_meta_url(target)),
+                1,
+                "shared target {target} re-read per project"
+            );
+        }
+        // 27 reads in total: the Factory list and the two
+        // shared targets once each, plus each project's own
+        // meta, package listing, and build results.
+        // Re-reading the shared targets per project adds 14.
+        assert_eq!(
+            get_count(&http, "https://api.opensuse.org/source/openSUSE:Factory"),
+            1
+        );
+        for project in &projects {
+            assert_eq!(
+                get_count(&http, &mut_meta_url(project)),
+                1,
+                "{project} meta"
+            );
+            assert_eq!(
+                get_count(&http, &format!("https://api.opensuse.org/source/{project}")),
+                1,
+                "{project} listing"
+            );
+            assert_eq!(
+                get_count(
+                    &http,
+                    &format!(
+                        "https://api.opensuse.org/build/{project}/_result?multibuild=1&locallink=1"
+                    )
+                ),
+                1,
+                "{project} results"
+            );
+        }
+    }
+
+    #[test]
+    fn run_hygiene_searches_a_candidate_package_once() {
+        // The accepted-request search is keyed by package
+        // alone; the project filter runs locally. Two
+        // projects carrying the same failing package share
+        // one search, and each project still judges
+        // integration against itself.
+        let mut http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                "<directory></directory>",
+            )
+            .with(
+                &mut_meta_url("openSUSE:Leap:15.6"),
+                &mut_meta_xml("openSUSE:Leap:15.6", &[("standard", &[])]),
+            )
+            .with(&mut_search_url("foo"), &mut_accepted_xml("devel:p0", "foo"));
+        for project in ["devel:p0", "devel:p1"] {
+            let results = format!(
+                "<resultlist state=\"abc\">{}</resultlist>",
+                mut_cell_xml("leap", project, "published", &[("foo", "failed")]),
+            );
+            http = http
+                .with(
+                    &mut_meta_url(project),
+                    &mut_meta_xml(
+                        project,
+                        &[("leap", &[("openSUSE:Leap:15.6", "standard")])],
+                    ),
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/{project}"),
+                    "<directory><entry name=\"foo\"/></directory>",
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/build/{project}/_result?multibuild=1&locallink=1"
+                    ),
+                    &results,
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/build/{project}/leap/x86_64/_jobhistory?package=foo&limit=200"
+                    ),
+                    &mut_jobhist_xml(&[("failed", MUT_CUTOFF - 1000)]),
+                );
+        }
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let report = run_hygiene(
+            &obs,
+            &["devel:p0".to_string(), "devel:p1".to_string()],
+            MUT_NOW,
+        )
+        .unwrap();
+        assert!(report.projects[0].long_broken_packages.is_empty());
+        assert_eq!(report.projects[1].long_broken_packages.len(), 1);
+        assert_eq!(get_count(&http, &mut_search_url("foo")), 1);
+    }
+
+    #[test]
+    fn sweep_long_broken_skips_reads_with_nothing_to_judge() {
+        // No repositories: the package listing, the Factory
+        // list, and the build results are not read. No
+        // packages (known from the listing, canned empty
+        // below): the Factory list and the build results are
+        // not read. The results and Factory reads are not
+        // canned, so fetching either fails the sweep.
+        let http = crate::http::FakeHttpClient::new().with(
+            "https://api.opensuse.org/source/devel:empty",
+            "<directory></directory>",
+        );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let no_repos = mut_meta("devel:empty", Vec::new());
+        let broken = sweep_long_broken_with_meta(
+            &obs,
+            "devel:empty",
+            MUT_NOW,
+            &no_repos,
+            &mut SweepCaches::default(),
+            None,
+        )
+        .unwrap();
+        assert!(broken.is_empty());
+        let with_repo = mut_meta(
+            "devel:empty",
+            vec![repo_named(
+                "leap",
+                vec![mut_path("openSUSE:Leap:15.6", "standard")],
+            )],
+        );
+        let broken = sweep_long_broken_with_meta(
+            &obs,
+            "devel:empty",
+            MUT_NOW,
+            &with_repo,
+            &mut SweepCaches::default(),
+            None,
+        )
+        .unwrap();
+        assert!(broken.is_empty());
+    }
+
+    #[test]
+    fn run_hygiene_reads_a_swept_target_meta_once() {
+        // A project first read as another project's path
+        // target is swept from the cache: its own meta is
+        // not re-read.
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                &mut_meta_url("devel:p0"),
+                &mut_meta_xml("devel:p0", &[("leap", &[("devel:shared", "standard")])]),
+            )
+            .with(
+                &mut_meta_url("devel:shared"),
+                &mut_meta_xml(
+                    "devel:shared",
+                    &[("standard", &[("openSUSE:Leap:15.6", "standard")])],
+                ),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Leap:15.6"),
+                &mut_meta_xml("openSUSE:Leap:15.6", &[("standard", &[])]),
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:p0",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:shared",
+                "<directory></directory>",
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let report = run_hygiene(
+            &obs,
+            &["devel:p0".to_string(), "devel:shared".to_string()],
+            MUT_NOW,
+        )
+        .unwrap();
+        assert_eq!(report.projects.len(), 2);
+        assert_eq!(get_count(&http, &mut_meta_url("devel:shared")), 1);
+    }
+
+    #[test]
+    fn run_hygiene_rereads_a_cached_not_found_swept_project() {
+        // A target that answered not-found is cached as such
+        // for path judging, but sweeping that project itself
+        // re-reads it and fails with the read's own error.
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                &mut_meta_url("devel:p0"),
+                &mut_meta_xml("devel:p0", &[("leap", &[("devel:gone", "standard")])]),
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:p0",
+                "<directory></directory>",
+            )
+            .with_status(&mut_meta_url("devel:gone"), 404, "not found");
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let err = run_hygiene(
+            &obs,
+            &["devel:p0".to_string(), "devel:gone".to_string()],
+            MUT_NOW,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+        assert_eq!(get_count(&http, &mut_meta_url("devel:gone")), 2);
+    }
+
+    #[test]
+    fn run_hygiene_reads_a_lone_not_found_swept_project_once() {
+        // A swept project answering not-found on its first
+        // read fails with that read's error: one meta read,
+        // not a cached-None re-read.
+        let http = crate::http::FakeHttpClient::new().with_status(
+            &mut_meta_url("devel:gone"),
+            404,
+            "not found",
+        );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let err = run_hygiene(&obs, &["devel:gone".to_string()], MUT_NOW).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound, "{err:?}");
+        assert_eq!(get_count(&http, &mut_meta_url("devel:gone")), 1);
+    }
+
+    #[test]
+    fn run_hygiene_tumbleweed_walk_shares_the_run_meta_cache() {
+        // The repo paths through a subproject: the obsolete
+        // sweep reads the subproject meta as a path target,
+        // and the Tumbleweed-indirection walk in the
+        // long-broken sweep reuses that read instead of
+        // fetching the subproject meta again.
+        let results = format!(
+            "<resultlist state=\"abc\">{}</resultlist>",
+            mut_cell_xml("py", "devel:foo", "published", &[("foo", "failed")]),
+        );
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                &mut_meta_url("devel:foo"),
+                &mut_meta_xml("devel:foo", &[("py", &[("devel:foo:backports", "py")])]),
+            )
+            .with(
+                &mut_meta_url("devel:foo:backports"),
+                &mut_meta_xml(
+                    "devel:foo:backports",
+                    &[("py", &[("openSUSE:Tumbleweed", "snapshot")])],
+                ),
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:foo",
+                "<directory><entry name=\"foo\"/></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/build/devel:foo/_result?multibuild=1&locallink=1",
+                &results,
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let report = run_hygiene(&obs, &["devel:foo".to_string()], MUT_NOW).unwrap();
+        // Devel-only package, Tumbleweed repo: not counted,
+        // so nothing is long-broken.
+        assert!(report.projects[0].long_broken_packages.is_empty());
+        assert_eq!(
+            get_count(&http, &mut_meta_url("devel:foo:backports")),
+            1,
+            "subproject meta re-read by the Tumbleweed walk"
+        );
+    }
+
+    #[test]
+    fn run_hygiene_skips_the_factory_list_with_nothing_to_judge() {
+        // The only project carries no repositories, so no
+        // package can be judged and the Factory package
+        // list is never read. It is not canned, so reading
+        // it fails the sweep.
+        let project = "devel:empty";
+        let http = crate::http::FakeHttpClient::new()
+            .with(&mut_meta_url(project), &mut_meta_xml(project, &[]));
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let report = run_hygiene(&obs, &[project.to_string()], MUT_NOW).unwrap();
+        assert_eq!(report.projects.len(), 1);
+        assert!(report.projects[0].long_broken_packages.is_empty());
+        assert_eq!(
+            get_count(&http, "https://api.opensuse.org/source/openSUSE:Factory"),
+            0
+        );
     }
 
     #[test]
