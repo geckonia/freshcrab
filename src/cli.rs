@@ -2468,6 +2468,7 @@ mod tests {
                 "COPY",
                 "--from=build /usr/bin/ssh-keygen /usr/bin/ssh-keygen",
             ),
+            ("COPY", "--from=build /usr/bin/ssh-add /usr/bin/ssh-add"),
             (
                 "COPY",
                 "--from=build /usr/lib64/libcrypto.so.3 /usr/lib64/libcrypto.so.3",
@@ -4016,7 +4017,7 @@ mod tests {
                 (
                     "Service",
                     "ExecStart",
-                    "/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig\"",
+                    "/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >/tmp/ssh-smoke/agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>/tmp/ssh-smoke/agent-err || true; sort /tmp/ssh-smoke/agent-expected >/tmp/ssh-smoke/agent-expected-sorted; sort /tmp/ssh-smoke/agent-err >/tmp/ssh-smoke/agent-err-sorted; comm -12 /tmp/ssh-smoke/agent-expected-sorted /tmp/ssh-smoke/agent-err-sorted >/tmp/ssh-smoke/agent-match; test -s /tmp/ssh-smoke/agent-match; rm -rf /tmp/ssh-smoke\"",
                 ),
                 (
                     "Service",
@@ -4079,7 +4080,7 @@ mod tests {
                 "",
             ),
             service.replace(
-                "ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig\"\n",
+                "ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c \"set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; printf 'Could not open a connection to your authentication agent.\\n' >/tmp/ssh-smoke/agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>/tmp/ssh-smoke/agent-err || true; sort /tmp/ssh-smoke/agent-expected >/tmp/ssh-smoke/agent-expected-sorted; sort /tmp/ssh-smoke/agent-err >/tmp/ssh-smoke/agent-err-sorted; comm -12 /tmp/ssh-smoke/agent-expected-sorted /tmp/ssh-smoke/agent-err-sorted >/tmp/ssh-smoke/agent-match; test -s /tmp/ssh-smoke/agent-match; rm -rf /tmp/ssh-smoke\"\n",
                 "",
             ),
         ] {

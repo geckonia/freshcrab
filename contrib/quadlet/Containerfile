@@ -6,15 +6,18 @@
 # webpki-roots), never read from a system store, so the runtime
 # image ships no CA certificates. The daemon builds nothing
 # locally — packages build in OBS — so no build root, no compiler,
-# and no sandbox tooling ships here. The one external tool the
-# daemon shells out to is `ssh-keygen`: geectl's Signature auth
-# signs with it, and the Quadlet deployment is SSH-only, so the
-# runtime copies it (and libcrypto, the one library in its
+# and no sandbox tooling ships here. The external tools the
+# daemon shells out to are `ssh-keygen` and `ssh-add`: geectl's
+# Signature auth signs with the first and lists agent keys with
+# the second (`ssh-add -L`) when the key is selected by
+# fingerprint, and the Quadlet deployment is SSH-only, so the
+# runtime copies both (and libcrypto, the one library in their
 # closure BCI minimal lacks — libselinux, libpcre2,
 # libjitterentropy, libz and glibc already ship there) from the
 # build stage. The CI workflow and the update service smoke
-# offline signing with a disposable key in the final image, so
-# a closure change fails the smoke instead of OBS login.
+# offline signing with a disposable key and the ssh-add agent
+# probe in the final image, so a closure change fails the smoke
+# instead of OBS login.
 #
 # The Quadlet units build this file locally. The build stage
 # uses the rolling openSUSE Tumbleweed base, like the root
@@ -43,6 +46,7 @@ WORKDIR /var/lib/freshcrab
 COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab
 COPY --from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 COPY --from=build /usr/bin/ssh-keygen /usr/bin/ssh-keygen
+COPY --from=build /usr/bin/ssh-add /usr/bin/ssh-add
 COPY --from=build /usr/lib64/libcrypto.so.3 /usr/lib64/libcrypto.so.3
 ENTRYPOINT ["/usr/local/bin/freshcrab"]
 # Default args: the daemon, with the queue store named in the
