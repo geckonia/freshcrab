@@ -14036,6 +14036,61 @@ mod delta_watch_tests {
         assert!(!baseline_still_present(&current, "obs:43"));
     }
 
+    #[test]
+    fn baseline_display_shows_the_reference_half() {
+        // The display half is the reference: a keyed baseline key
+        // never displays its instance prefix, and a legacy bare
+        // key displays as-is.
+        assert_eq!(baseline_display("api::obs:42"), "obs:42");
+        assert_eq!(
+            baseline_display("api::gitea:devel/foo#1"),
+            "gitea:devel/foo#1"
+        );
+        assert_eq!(baseline_display("obs:42"), "obs:42");
+    }
+
+    #[test]
+    fn bare_key_unknown_and_deferred_only_when_an_instance_is() {
+        // A bare key may belong to any instance, so it reads
+        // unknown/deferred exactly when some instance is — with
+        // no failed/deferred instance it is known and adopted
+        // normally, never kept or skipped forever. A keyed key
+        // answers for its own instance only.
+        let none: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let failed: std::collections::HashSet<String> = ["api".to_string()].into_iter().collect();
+        assert!(!obs_key_unknown("obs:42", &none));
+        assert!(obs_key_unknown("obs:42", &failed));
+        assert!(obs_key_unknown("api::obs:42", &failed));
+        assert!(!obs_key_unknown("other::obs:42", &failed));
+        let no_deferred: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let deferred: std::collections::BTreeSet<String> =
+            ["api".to_string()].into_iter().collect();
+        assert!(!key_deferred("obs:42", &no_deferred));
+        assert!(key_deferred("obs:42", &deferred));
+        assert!(key_deferred("api::obs:42", &deferred));
+        assert!(!key_deferred("other::obs:42", &deferred));
+    }
+
+    #[test]
+    fn maintenance_index_matches_exact_and_bare_reference_only() {
+        // The exact key answers first; a bare previous key
+        // matches any instance's true maintenance reference; a
+        // keyed key for another instance never borrows it.
+        let map: std::collections::HashMap<String, bool> = [
+            ("api::obs:42".to_string(), true),
+            ("api::obs:43".to_string(), false),
+        ]
+        .into_iter()
+        .collect();
+        let index = MaintenanceIndex::prepare(&map);
+        assert!(index.is_maintenance("api::obs:42"));
+        assert!(!index.is_maintenance("api::obs:43"));
+        assert!(!index.is_maintenance("other::obs:42"));
+        assert!(index.is_maintenance("obs:42"));
+        assert!(!index.is_maintenance("obs:43"));
+        assert!(!index.is_maintenance("obs:44"));
+    }
+
     /// A bare-key old baseline migrates to keyed entries in the new
     /// baseline: the pre-existing PR is not NEW, and its bare key
     /// does not RESOLVE.
@@ -18468,6 +18523,35 @@ mod discovery_tests {
     }
 
     #[test]
+    fn unknown_discovery_instance_records_the_skip_warning() {
+        // An unscannable instance is recorded explicitly: every
+        // leg UNKNOWN with the reason, the unknown item carrying
+        // it, and the warning naming the skipped instance — the
+        // record must never read as a clean scan with nothing
+        // pending. The alias stays as-is (it is the stored key);
+        // only the rendered warning strips it, so a hostile alias
+        // cannot forge lines in the persisted record.
+        let instance = unknown_discovery_instance("api\nx", "scan failed");
+        assert_eq!(instance.alias, "api\nx");
+        assert_eq!(instance.user, "");
+        for leg in [
+            &instance.obs_leg,
+            &instance.gitea_leg,
+            &instance.github_leg,
+            &instance.gitlab_leg,
+        ] {
+            assert_eq!(leg, &LegOutcome::Unknown("scan failed".to_string()));
+        }
+        assert_eq!(instance.unknown_items.len(), 1);
+        assert_eq!(instance.unknown_items[0].handle, "");
+        assert_eq!(instance.unknown_items[0].reason, "scan failed");
+        assert_eq!(
+            instance.warnings,
+            vec!["reviewer discovery: apix skipped: scan failed".to_string()]
+        );
+    }
+
+    #[test]
     fn coverage_states_record_for_every_covered_entry() {
         let _clock = crate::observer::PinnedToday::pin();
         // The filing date lives in `filed_at`, which no store
@@ -21024,6 +21108,89 @@ mod gate_tests {
                 .input_errors
                 .iter()
                 .any(|e| e.contains("devel project lookup failed")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+    }
+
+    #[test]
+    fn gate_input_early_returns_name_the_package() {
+        // Every early GateInput return names the package it
+        // gates: a nameless input cannot be matched back to the
+        // queued entry, so its fail-closed error would attach to
+        // nothing. The no-devel return also carries
+        // devel_scmsync Some(false) (no devel project, not an
+        // unread one) and keeps the discovery error as its only
+        // input error; the failed-lookup return chains both
+        // errors and leaves devel_scmsync unread.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        // No OBS client for the entry's instance.
+        let mut tagged = gate_entry("1.9", "2.0");
+        tagged.instance = "missing".to_string();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source.gate_input(&queue, "foo", &tagged).unwrap();
+        assert_eq!(input.package, "foo");
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("no OBS client")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        // No devel project: the scope resolution records none.
+        let resolutions: std::collections::BTreeMap<String, Option<(String, String)>> =
+            [("foo".to_string(), None)].into_iter().collect();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        )
+        .with_devel_resolutions(resolutions);
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert_eq!(input.package, "foo");
+        assert_eq!(input.devel_scmsync, Some(false));
+        assert_eq!(
+            input.input_errors.len(),
+            1,
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("reviewer discovery: no record")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        // Devel lookup fails.
+        let source = PipelineGateSource::new(
+            broken_gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        let input = source
+            .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+            .unwrap();
+        assert_eq!(input.package, "foo");
+        assert_eq!(input.devel_scmsync, None);
+        assert_eq!(
+            input.input_errors.len(),
+            2,
             "input_errors was: {:?}",
             input.input_errors
         );
