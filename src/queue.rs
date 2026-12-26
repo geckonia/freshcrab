@@ -9891,7 +9891,8 @@ impl Queue {
 
     /// Read-only eligibility for the shared working transition:
     /// the entry must exist and be pending or in progress, no
-    /// filing may be pending, a stale lock must be takeable (see
+    /// filing may be pending, no batch stamp may hold it, a
+    /// stale lock must be takeable (see
     /// `stale_takeover_eligible`), and a lock held by another
     /// live holder refuses — the same refusals the live
     /// transition enforces, checked before the dry-run gate so
@@ -9920,6 +9921,16 @@ impl Queue {
         if entry.pending_filing.is_some() {
             return Err(QueueError(format!(
                 "cannot start work on {package}: a filing is pending; file it or clear it via collect/reclaim first"
+            )));
+        }
+        // A batch member is held from solo dispatch until the
+        // batch dispatches as one unit (see
+        // `pending_prioritized`): a solo claim or working event
+        // would break the coordinated release the same way, so
+        // it refuses here, in dry-run too.
+        if let Some(batch_id) = &entry.batch_id {
+            return Err(QueueError(format!(
+                "cannot start work on {package}: entry is held in batch {batch_id}; it dispatches with its batch, not solo"
             )));
         }
         // Crash-residue orphan runs other than the claimant's
@@ -9967,7 +9978,9 @@ impl Queue {
     /// the one shared transition, read by the claim and working
     /// event paths: a pending filing refuses the transition — the
     /// filing is prior work, and starting work would hide it from
-    /// the pending-only submitter — and a stale lock is
+    /// the pending-only submitter — a batch stamp
+    /// refuses it too, the member dispatches with its batch,
+    /// not solo — and a stale lock is
     /// reconciled before the lock is taken, never silently
     /// dropped. The dispatcher keeps its own lock-only path: it
     /// locks without flipping status, so a filing on a locked
@@ -45530,6 +45543,56 @@ third"
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert!(entry.pending_filing.is_some());
+        assert!(entry.lock.is_none());
+        assert!(entry.events.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn claim_and_working_event_refuse_a_batch_member() {
+        // A batch member is held from solo dispatch until the
+        // batch dispatches as one unit: claiming it or driving
+        // it to a working phase solo would break the coordinated
+        // release. Both refuse, and the stamp stays.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.entries[0].batch_id = Some("batch-1".to_string());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "", &board_event("updating"), &live())
+                .is_err()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.batch_id.as_deref(), Some("batch-1"));
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dry_run_claim_and_working_event_refuse_a_batch_member() {
+        // A dry-run claim or working event reports the batch
+        // hold like the live path, and leaves the entry
+        // untouched: no lock, no journal, stamp still standing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.entries[0].batch_id = Some("batch-1".to_string());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &dry())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "", &board_event("updating"), &dry())
+                .is_err()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.batch_id.as_deref(), Some("batch-1"));
         assert!(entry.lock.is_none());
         assert!(entry.events.is_empty());
         let _ = fs::remove_file(&path);
