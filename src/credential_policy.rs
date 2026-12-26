@@ -411,6 +411,13 @@ impl<'a> SshObsClient<'a> {
     ) -> Result<Vec<String>, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.open_requests_for_package(project, package))
     }
+    pub fn sle_membership(
+        &self,
+        target_project: &str,
+        package: &str,
+    ) -> Result<geectl::obs::SleMembership, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.sle_membership(target_project, package))
+    }
     pub fn maintained_instances(
         &self,
         package: &str,
