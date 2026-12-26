@@ -39,8 +39,14 @@
 //! (the submission must not drop a binary/subpackage name
 //! other packages still build-require; see `crate::rdeps`),
 //! `ownership`, `soname-abi`, `duplicated-binaries` and
-//! `installcheck`. Twenty-three red-able checks in all,
-//! twenty-five with the two non-red ones. The inventory is single-source: [`GateCheck::all`]
+//! `installcheck`, plus the daemon-side warning leg
+//! `abi-symbols` (exported symbols removed under a retained
+//! soname; see `crate::abi_symbols`). Twenty-three red-able
+//! checks in all, twenty-six with the three non-red ones
+//! (`parse-surface`, `changes-range`, `abi-symbols`): a Note
+//! or Unknown on a red-able leg would read NOT-PROVEN and
+//! block filing, so the warning leg is non-red-able like
+//! the two notes. The inventory is single-source: [`GateCheck::all`]
 //! is the list and [`GateCheck::red_able_count`] derives the
 //! count from it, so a leg landing after this one recounts
 //! by adding its variant and list entry — only the prose
@@ -253,6 +259,12 @@ pub enum GateCheck {
     /// covering its package, or an exact
     /// `soname_removal_allow:` entry for the package.
     SonameAbi,
+    /// No exported dynamic symbol disappears under a soname
+    /// the candidate still provides (see
+    /// `crate::abi_symbols`). A warning leg, never red:
+    /// removed symbols record a Note, unjudgeable evidence
+    /// Unknown, and neither reddens nor dead-legs the run.
+    AbiSymbols,
     /// No other source in the target repository produces a
     /// binary name the candidate produces for a colliding arch
     /// (see `crate::duplicated_binaries`).
@@ -297,6 +309,7 @@ impl GateCheck {
             GateCheck::SourceBinaries => "source-binaries",
             GateCheck::Ownership => "ownership",
             GateCheck::SonameAbi => "soname-abi",
+            GateCheck::AbiSymbols => "abi-symbols",
             GateCheck::DuplicatedBinaries => "duplicated-binaries",
             GateCheck::Installcheck => "installcheck",
             GateCheck::ParseSurface => "parse-surface",
@@ -304,11 +317,16 @@ impl GateCheck {
         }
     }
 
-    /// True when the check can turn a run RED. The other two
-    /// never redden a run — `parse-surface` and
-    /// `changes-range` are notes only.
+    /// True when the check can turn a run RED. The other
+    /// three never redden a run — `parse-surface` and
+    /// `changes-range` are notes only, and `abi-symbols` is
+    /// a warning leg whose Note/Unknown must not read
+    /// NOT-PROVEN and block filing.
     pub fn is_red_able(&self) -> bool {
-        !matches!(self, GateCheck::ParseSurface | GateCheck::ChangesRange)
+        !matches!(
+            self,
+            GateCheck::ParseSurface | GateCheck::ChangesRange | GateCheck::AbiSymbols
+        )
     }
 
     /// How many checks can turn a run RED, derived from the
@@ -348,6 +366,7 @@ impl GateCheck {
             GateCheck::SourceBinaries,
             GateCheck::Ownership,
             GateCheck::SonameAbi,
+            GateCheck::AbiSymbols,
             GateCheck::DuplicatedBinaries,
             GateCheck::Installcheck,
         ]
@@ -360,7 +379,8 @@ pub enum CheckOutcome {
     /// The check passed.
     Pass,
     /// The check failed: the run is RED. Only a red-able check may
-    /// report this — a Fail on `parse-surface` or `changes-range`
+    /// report this — a Fail on a never-red check (`parse-surface`,
+    /// `changes-range`, `abi-symbols`)
     /// is caller misuse and still reddens the run (fail-closed).
     Fail { reason: String },
     /// The check could not be proven from daemon evidence (no
@@ -1210,8 +1230,9 @@ impl GateRun {
 /// red-able check is present and passed: a red-able check that ends
 /// Unknown, Skipped, or Note — or that the run never recorded at
 /// all — leaves it NOT-PROVEN, naming the checks that are not
-/// proven. Notes and skips on the two never-red checks
-/// (`parse-surface`, `changes-range`) never redden a run and never
+/// proven. Notes, unknowns and skips on the three never-red
+/// checks (`parse-surface`, `changes-range`, `abi-symbols`)
+/// never redden a run and never
 /// prove it. A duplicated check is malformed input — the run
 /// records each check once, and the completeness check below reads
 /// the first match, so a duplicated check would make the verdict
@@ -1758,6 +1779,12 @@ pub struct DaemonGateEvidence<'a> {
     /// ([`soname_abi_outcome`], or Unknown when either read
     /// failed).
     pub soname_abi: CheckOutcome,
+    /// The abi-symbols warning outcome the daemon computed
+    /// from the candidate and previous RPM symbol surfaces
+    /// (`crate::abi_symbols::abi_symbols_outcome`, or
+    /// Unknown when either read failed). Non-red-able: a
+    /// Note or Unknown here never changes the verdict.
+    pub abi_symbols: CheckOutcome,
     /// The operator's recorded intentional-downgrade
     /// decisions from config: a proven downgrade one of them
     /// names exactly (package, target project, EVR pair) is
@@ -2865,6 +2892,12 @@ pub fn spec_cleaner_outcome(
 pub struct BinaryAbi {
     /// The binary package name.
     pub name: String,
+    /// The RPM file name in its cell listing
+    /// (`libfoo1-2.0-1.x86_64.rpm`): the exact file the
+    /// abi-symbols leg downloads for a soname-providing
+    /// binary, so the symbol surface judges the same RPM
+    /// the soname surface was read from.
+    pub filename: String,
     /// Soname provides as recorded, arch and symbol-version
     /// qualifiers kept (`libfoo.so.1()(64bit)`): stripping
     /// them would collapse distinct ABI.
@@ -3096,7 +3129,7 @@ fn soname_qualifier_class(soname: &str) -> Option<&str> {
 /// (`libfoo-devel-32bit`). A devel symlink provide is not
 /// the runtime library, and a previous devel binary's
 /// sonames are not judged surface.
-fn is_non_abi_binary(name: &str) -> bool {
+pub(crate) fn is_non_abi_binary(name: &str) -> bool {
     let name = name.strip_suffix("-32bit").unwrap_or(name);
     name.ends_with("-devel") || name.ends_with("-debuginfo") || name.ends_with("-debugsource")
 }
@@ -3640,6 +3673,10 @@ pub fn daemon_gate_outcomes(
             guard_siblings(evidence.soname_abi.clone()),
         ),
         GateOutcome::proven(
+            GateCheck::AbiSymbols,
+            guard_abi_symbols_siblings(evidence.abi_symbols.clone(), evidence.sibling_packages),
+        ),
+        GateOutcome::proven(
             GateCheck::DuplicatedBinaries,
             guard_siblings(evidence.duplicated_binaries),
         ),
@@ -3665,6 +3702,33 @@ fn guard_siblings_outcome(outcome: CheckOutcome, sibling_packages: &[String]) ->
                 sibling_packages.join(", ")
             ),
         }
+    }
+}
+
+/// The abi-symbols outcome judged against sibling source
+/// packages: only the Pass claim is guarded (a Pass over
+/// the branch package alone proves nothing about unjudged
+/// siblings and reads Unknown naming them). A proven Note
+/// is exact-bytes evidence like a Fail and stands, with
+/// the sibling caveat appended; an Unknown keeps its
+/// reason with the same caveat.
+fn guard_abi_symbols_siblings(outcome: CheckOutcome, sibling_packages: &[String]) -> CheckOutcome {
+    if sibling_packages.is_empty() {
+        return outcome;
+    }
+    let caveat = format!(
+        "sibling source packages the daemon gate did not judge: {}",
+        sibling_packages.join(", ")
+    );
+    match outcome {
+        CheckOutcome::Pass => CheckOutcome::Unknown { reason: caveat },
+        CheckOutcome::Note { detail } => CheckOutcome::Note {
+            detail: format!("{detail}; {caveat}"),
+        },
+        CheckOutcome::Unknown { reason } => CheckOutcome::Unknown {
+            reason: format!("{reason}; {caveat}"),
+        },
+        other => other,
     }
 }
 
@@ -4044,6 +4108,7 @@ mod tests {
             sibling_packages: &[],
             source_binaries_allow: &[],
             soname_abi: CheckOutcome::Pass,
+            abi_symbols: CheckOutcome::Pass,
             downgrade_overrides: &[],
             duplicated_binaries: CheckOutcome::Pass,
             installcheck: CheckOutcome::Pass,
@@ -5072,6 +5137,81 @@ mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
             size: bytes.len() as u64,
+        }
+    }
+
+    #[test]
+    fn daemon_gate_abi_symbols_note_survives_sibling_guard() {
+        // A proven symbol removal on the branch package is
+        // exact-bytes evidence: the sibling guard keeps the
+        // Note (with the sibling caveat), while a Pass claim
+        // over unjudged siblings still reads Unknown.
+        let (listing, local) = clean_listing_and_snapshot();
+        let siblings = vec!["bar.openSUSE_Leap_15.6_Update".to_string()];
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.sibling_packages = &siblings;
+        evidence.abi_symbols = CheckOutcome::Note {
+            detail: "exported symbol(s) removed under retained soname(s): \
+                     libfoo.so.1(64bit) (x86_64): foo_bar"
+                .to_string(),
+        };
+        let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
+        let abi = outcomes
+            .iter()
+            .find(|result| result.check == GateCheck::AbiSymbols)
+            .expect("abi-symbols outcome recorded");
+        match &abi.outcome {
+            CheckOutcome::Note { detail } => {
+                assert!(detail.contains("foo_bar"), "{detail}");
+                assert!(detail.contains("bar.openSUSE_Leap_15.6_Update"), "{detail}");
+            }
+            other => panic!("proven Note must stand, got {other:?}"),
+        }
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.sibling_packages = &siblings;
+        evidence.abi_symbols = CheckOutcome::Pass;
+        let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
+        let abi = outcomes
+            .iter()
+            .find(|result| result.check == GateCheck::AbiSymbols)
+            .expect("abi-symbols outcome recorded");
+        assert!(
+            matches!(abi.outcome, CheckOutcome::Unknown { .. }),
+            "Pass over siblings reads Unknown: {:?}",
+            abi.outcome
+        );
+        // An Unknown keeps its reason with the caveat.
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.sibling_packages = &siblings;
+        evidence.abi_symbols = CheckOutcome::Unknown {
+            reason: "symbol comparison unjudgeable".to_string(),
+        };
+        let outcomes = daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg());
+        let abi = outcomes
+            .iter()
+            .find(|result| result.check == GateCheck::AbiSymbols)
+            .expect("abi-symbols outcome recorded");
+        match &abi.outcome {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("symbol comparison unjudgeable"), "{reason}");
+                assert!(reason.contains("bar.openSUSE_Leap_15.6_Update"), "{reason}");
+            }
+            other => panic!("Unknown must stand, got {other:?}"),
         }
     }
 
@@ -6536,6 +6676,26 @@ mod tests {
     }
 
     #[test]
+    fn abi_symbols_warning_never_dead_legs_the_run() {
+        // The warning leg's Note (removed symbols) and its
+        // Unknown (unjudgeable evidence) are both recorded
+        // without reddening or dead-legging: with every
+        // red-able check passed the run is GREEN either way.
+        for outcome in [
+            CheckOutcome::Note {
+                detail: "exported symbol(s) removed".to_string(),
+            },
+            CheckOutcome::Unknown {
+                reason: "symbol comparison unjudgeable".to_string(),
+            },
+        ] {
+            let mut results = all_pass();
+            with_outcome(&mut results, GateCheck::AbiSymbols, outcome);
+            assert_eq!(evaluate_gate(results).verdict, GateVerdict::Green);
+        }
+    }
+
+    #[test]
     fn skip_on_a_red_able_check_is_not_proven() {
         // A skip on a red-able check proves nothing: build-summary
         // without a build log leaves the run NOT-PROVEN, never
@@ -6842,9 +7002,9 @@ mod tests {
     fn check_list_inventory_recounts_mechanically() {
         let all = GateCheck::all();
         // The total derives from the inventory: the red-able
-        // checks plus the two non-red ones, no hand-kept
+        // checks plus the three non-red ones, no hand-kept
         // literal — a new leg recounts by its list entry.
-        assert_eq!(all.len(), GateCheck::red_able_count() + 2);
+        assert_eq!(all.len(), GateCheck::red_able_count() + 3);
         assert_eq!(
             all.iter().filter(|c| c.is_red_able()).count(),
             GateCheck::red_able_count()
@@ -6859,6 +7019,9 @@ mod tests {
         assert!(GateCheck::Ownership.is_red_able());
         assert!(!GateCheck::ParseSurface.is_red_able());
         assert!(!GateCheck::ChangesRange.is_red_able());
+        // The abi-symbols warning leg is non-red-able: its
+        // Note/Unknown must never read NOT-PROVEN.
+        assert!(!GateCheck::AbiSymbols.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right
         // after skill-scripts, and changes-range runs as a note
         // after changelog-validate — with the two daemon-side
@@ -6892,6 +7055,7 @@ mod tests {
     fn abi(name: &str, sonames: &[&str], obsoletes: &[&str]) -> BinaryAbi {
         BinaryAbi {
             name: name.to_string(),
+            filename: format!("{name}-2.0-1.x86_64.rpm"),
             sonames: sonames.iter().map(|s| s.to_string()).collect(),
             obsoletes: obsoletes.iter().map(|s| s.to_string()).collect(),
             evr: Some("2.0-1".to_string()),
