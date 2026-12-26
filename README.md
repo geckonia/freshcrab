@@ -576,6 +576,9 @@ disabled), delete head branches on merge, auto-merge allowed.
   may be live at once; one dispatch run handles only the slots that
   remain.
 - `daily_sr_cap`: maximum submit requests filed per day.
+- `batch_min_size`: minimum batched coordinated-release size;
+  0 (the default) disables grouping (see
+  `docs/batched-updates.md`).
 - `kill_switch`: when `true`, the pipeline pauses entirely.
 - `report_only` / `dry_run` / `testing`: the mode gates — report-only
   queues and reports but files nothing, dry-run records the

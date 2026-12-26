@@ -3185,6 +3185,7 @@ pub(crate) mod tests {
             status: "escalated".to_string(),
             target: Target::Factory,
             kind: crate::queue::UpdateKind::Routine,
+            batch_id: None,
             lock: None,
             action_intent: None,
             dispatch_intent: None,

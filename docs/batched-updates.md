@@ -6,6 +6,13 @@ branch subproject, one worker run, one submission. This document designs
 that route. Solo submissions stay the default; a batch is an additional
 route a set of updates takes only when the grouping signals below hold.
 
+Status: the grouping pass and the batch record (implementation
+step 1) are implemented. Grouping is disabled by default
+(`batch_min_size: 0`) until batch dispatch (step 2) lands:
+members are held from solo dispatch, so enabling grouping
+before the batch can dispatch would stall the release. A lab
+proving the route sets `batch_min_size` explicitly.
+
 ## Current state
 
 Every stage of the pipeline is per-package today:
@@ -66,12 +73,16 @@ only when every hard signal holds:
   Version equality alone is coincidence — unrelated packages share
   version strings constantly — but a shared from→to pair inside one
   devel project is a coordinated release;
-- at least a configurable minimum size (default 8): below it, solo
-  submissions are cheaper than batch machinery and a shared version
-  pair is not yet evidence;
+- at least a configurable minimum size (`batch_min_size`,
+  recommended 8, 0 disables grouping, 1 is refused): below it,
+  solo submissions are cheaper than batch machinery and a shared
+  version pair is not yet evidence;
 - every member pending, unlocked, not escalated, and not already in a
-  batch. A member with an open SR or a testing hold stays out; the rest
-  may still group if the minimum holds without it.
+  batch. A member with an open SR, a testing hold, or solo work
+  already in flight (spawn, dispatch or action intent, pending
+  filing, handoff, bounded wait) stays out; the rest may still
+  group if the minimum holds without it. A testing-graduated
+  member is not held and may batch.
 
 The batch's release key is `(devel project, factory version, upstream
 version)`. Where a collector can supply an upstream release identity
@@ -86,6 +97,20 @@ Grouping is reversible until dispatch: a member refreshed to a newer
 upstream version, escalated, or filed solo leaves the batch, and a batch
 that falls below the minimum dissolves back to solo entries. Nothing
 about grouping changes a member's own state.
+
+Devel resolution at grouping time is a tri-state — resolved, known-none
+(Factory records no devel project), or unknown (the lookup failed).
+Unknown is never read as known-none: a member whose lookup fails keeps
+its standing batch whole, so a flaky read cannot dissolve a coordinated
+release into solo dispatch or release one member ahead of it, while new
+grouping still proceeds for fully-resolved sets. A noted auth rejection
+skips the grouping pass entirely, with no mutation. Reads are spent
+once: a standing member whose release key is unchanged resolves from
+its batch record, the run's earlier devel resolutions are reused, and
+only a candidate version pair already at the minimum spends a fresh
+read. On load, batch records repair against the entry stamps — a stamp
+naming no record clears and an inconsistent record drops — so a corrupt
+store cannot hold entries from dispatch forever.
 
 ## 2. Queue model
 
@@ -280,6 +305,8 @@ its first run.
 
 1. Grouping pass and batch record, with members marked and skipped by
    the dispatcher; solo behaviour unchanged when no batch forms.
+   Implemented; grouping stays disabled by default until step 2
+   flips the default to the recommended minimum.
 2. Batch dispatch as one exclusive unit, scaled observer reservation,
    one SR-cap slot.
 3. Batch branch subproject resolution and occupancy, generalising the
@@ -293,15 +320,24 @@ its first run.
 7. Testing-mode proof with a small real batch, then a full-size
    release in testing mode.
 
-## Open questions
+## Decisions
 
-- Minimum batch size: is 8 the right default, or should grouping also
-  require a minimum share of the devel project's outdated set?
-- Exclusive dispatch: should a small batch (under some size) count as a
-  fixed number of concurrency slots instead of taking the whole run?
-- Partial filing: is hold-all with human-decided partial the right
-  default for every devel project, or should a project be able to opt
-  into automatic partial filing for members nothing depends on?
-- Release identity: is there a collector that can corroborate the
-  release key with an upstream release name for the KDE sets, or does
-  the from→to pair stand alone?
+- Minimum batch size: 8, with no minimum-share requirement. A
+  share threshold needs the devel project's whole outdated set,
+  which grouping does not read; the version pair inside one
+  devel project at size 8 is evidence enough. The minimum is
+  configurable (`batch_min_size`) so a lab proof lowers it and
+  an operator can raise it.
+- Exclusive dispatch: a batch takes the whole remaining
+  dispatch set at any size. A slot-count rule for small batches
+  adds a second concurrency model for a case the minimum size
+  already bounds; security entries still outrank the batch.
+- Partial filing: hold-all for every devel project, with no
+  per-project automatic-partial opt-in. The safe split (no
+  member depends on the broken one) is the only automatic
+  exception; anything else is a human decision through the
+  decide surface.
+- Release identity: the from→to pair plus devel project stands
+  alone. A collector-supplied release identity is stored as
+  corroboration when one exists, but grouping never depends on
+  it and no collector work blocks the route.

@@ -77,6 +77,7 @@ const KNOWN_KEYS: &[&str] = &[
     "targets",
     "concurrency",
     "daily_sr_cap",
+    "batch_min_size",
     "max_review_actions_per_run",
     "max_review_actions_per_day",
     "max_comment_actions_per_run",
@@ -675,6 +676,16 @@ pub struct Config {
     /// Maximum submit requests filed per day. Default: 10;
     /// 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub daily_sr_cap: Option<u32>,
+    /// Minimum size of a batched coordinated release (see
+    /// `docs/batched-updates.md`): pending routine entries
+    /// sharing a devel project and a factory-to-upstream version
+    /// pair group into one batch at this size, and members are
+    /// held from solo dispatch. 0 disables grouping and is the
+    /// default until batch dispatch lands; 8 is the recommended
+    /// size when enabling it, and a lab proving the route
+    /// lowers it. 1 is refused: a batch of one is a solo
+    /// submission.
+    pub batch_min_size: u32,
     /// The most review actions one run may post, across both
     /// stages: the total bound the per-kind caps sit
     /// inside. Default: 25; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
@@ -984,6 +995,7 @@ impl Default for Config {
             targets: vec![Target::Factory],
             concurrency: DEFAULT_CONCURRENCY,
             daily_sr_cap: Some(10),
+            batch_min_size: 0,
             max_review_actions_per_run: Some(DEFAULT_MAX_REVIEW_ACTIONS_PER_RUN),
             max_review_actions_per_day: Some(DEFAULT_MAX_REVIEW_ACTIONS_PER_DAY),
             max_comment_actions_per_run: Some(DEFAULT_MAX_COMMENT_ACTIONS_PER_RUN),
@@ -2489,6 +2501,7 @@ fn require_int(
 ) -> Result<i64, ConfigError> {
     let default = match name {
         "concurrency" => DEFAULT_CONCURRENCY as i64,
+        "batch_min_size" => 0,
         "review_canary_size" => DEFAULT_REVIEW_CANARY_SIZE as i64,
         "handoff_max_respawns" => 1,
         "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
@@ -2573,6 +2586,12 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     validate_jira_built_jql_len(&jira_search, &jira_projects, &jira_assignees)?;
     let observer = require_observer(map)?;
     let agent = require_agent(map, &observer)?;
+    let batch_min_size = require_int(map, "batch_min_size", 0, u32::MAX as i64)? as u32;
+    if batch_min_size == 1 {
+        return Err(ConfigError(
+            "batch_min_size: must be 0 (disabled) or at least 2".to_string(),
+        ));
+    }
     let packages = validate_packages(require_list(map, "packages")?)?;
     let exclusions = validate_exclusions(require_list(map, "exclusions")?)?;
     let package_overrides = validate_package_overrides(map, &packages, &exclusions)?;
@@ -2587,6 +2606,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         targets: require_targets(map)?,
         concurrency: require_int(map, "concurrency", 1, u32::MAX as i64)? as u32,
         daily_sr_cap: require_capped_u32(map, "daily_sr_cap", 10)?,
+        batch_min_size,
         max_review_actions_per_run: require_capped_u32(
             map,
             "max_review_actions_per_run",
@@ -6231,6 +6251,26 @@ mod tests {
             load_config_text("daily_sr_cap: 20\n").unwrap().daily_sr_cap,
             Some(20)
         );
+    }
+
+    #[test]
+    fn batch_min_size_defaults_disabled_and_validates() {
+        assert_eq!(load_config_text("").unwrap().batch_min_size, 0);
+        assert_eq!(
+            load_config_text("batch_min_size: 8\n")
+                .unwrap()
+                .batch_min_size,
+            8
+        );
+        assert_eq!(
+            load_config_text("batch_min_size: 0\n")
+                .unwrap()
+                .batch_min_size,
+            0
+        );
+        assert!(load_config_text("batch_min_size: 1\n").is_err());
+        assert!(load_config_text("batch_min_size: -1\n").is_err());
+        assert!(load_config_text("batch_min_size: many\n").is_err());
     }
 
     #[test]

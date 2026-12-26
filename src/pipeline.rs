@@ -5660,6 +5660,18 @@ pub fn run_pipeline_once_with_state(
     // under its own instance view's login — the submitter takes
     // no login argument, so no login can leak across instances.
     let submitter_filing_instance = filing_alias.clone();
+    // The grouping pass below reuses this run's devel
+    // resolutions instead of re-reading them; clone the map for
+    // it before the gate source takes the original, and only
+    // when grouping can run at all.
+    let batch_devel_resolutions = if config.batch_min_size > 0
+        || !queue.batches().is_empty()
+        || queue.entries().iter().any(|e| e.batch_id.is_some())
+    {
+        devel_resolutions.clone()
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let gate_source = PipelineGateSource::new(
         filing_obs,
         identities,
@@ -5669,6 +5681,124 @@ pub fn run_pipeline_once_with_state(
     )
     .with_listed_unknowns(listed_before)
     .with_devel_resolutions(devel_resolutions);
+    // Batched coordinated-release grouping
+    // (docs/batched-updates.md section 1): re-run each cycle
+    // after discovery and before dispatch, so a release
+    // discovered across several sweeps still groups and a
+    // member that left eligibility leaves its batch. Members
+    // are held from solo dispatch by the queue's dispatch view.
+    // A gate that may not dispatch (kill switch, report-only)
+    // groups nothing, and a noted auth rejection skips the pass
+    // entirely — no mutation, no save, no credential presented.
+    // The pass also runs with grouping disabled while any batch
+    // record or member stamp stands, so disabling dissolves
+    // regroupable batches and clears a dangling stamp instead
+    // of holding its entry forever.
+    //
+    // Devel resolution is a tri-state and reads are spent once:
+    // a standing member whose release key is unchanged resolves
+    // from its batch record with no OBS read; the run's
+    // `devel_resolutions` answer next (a recorded absence is
+    // known-none, a missing key is a failed or unattempted
+    // read); only a candidate version pair already at the
+    // minimum spends a fresh read, cached per package for the
+    // pass. A failed read is unknown, never known-none, so it
+    // cannot dissolve a standing batch or release its members.
+    if crate::live_gate::LiveGate::resolve(
+        config,
+        dry_run,
+        testing.enabled() || flipped_testing(cycle_config),
+    )
+    .may_dispatch()
+        && (config.batch_min_size > 0
+            || !queue.batches().is_empty()
+            || queue.entries().iter().any(|e| e.batch_id.is_some()))
+    {
+        if crate::error::auth_rejection_noted() {
+            eprintln!("batched updates: auth rejection noted; grouping skipped this cycle");
+        } else {
+            let candidates =
+                crate::batch::candidate_packages(queue.entries(), config.batch_min_size as usize);
+            // Standing members resolve from their batch record:
+            // the release key is already proven for the set, so
+            // a steady batch costs no devel reads at all.
+            let standing: std::collections::HashMap<String, String> = queue
+                .batches()
+                .iter()
+                .filter(|batch| batch.regroupable())
+                .flat_map(|batch| {
+                    queue
+                        .entries()
+                        .iter()
+                        .filter(move |entry| {
+                            entry.batch_id.as_deref() == Some(batch.id.as_str())
+                                && entry.factory_version == batch.factory_version
+                                && entry.upstream_version == batch.upstream_version
+                        })
+                        .map(move |entry| (entry.package.clone(), batch.devel_project.clone()))
+                })
+                .collect();
+            let cache: std::cell::RefCell<
+                std::collections::HashMap<String, crate::batch::DevelResolution>,
+            > = std::cell::RefCell::new(std::collections::HashMap::new());
+            let report = queue.regroup_batches(config.batch_min_size, dry_run, |entry| {
+                use crate::batch::DevelResolution;
+                if let Some(devel_project) = standing.get(&entry.package) {
+                    return DevelResolution::Resolved(devel_project.clone());
+                }
+                if let Some(resolved) = batch_devel_resolutions.get(&entry.package) {
+                    return match resolved {
+                        Some((project, _)) => DevelResolution::Resolved(project.clone()),
+                        None => DevelResolution::KnownNone,
+                    };
+                }
+                if !candidates.contains(&entry.package) {
+                    return DevelResolution::KnownNone;
+                }
+                if let Some(cached) = cache.borrow().get(&entry.package) {
+                    return cached.clone();
+                }
+                if crate::error::auth_rejection_noted() {
+                    return DevelResolution::Unknown;
+                }
+                let resolution =
+                    match crate::obs_gateway::ObsGateway::devel_project(
+                        &gateway,
+                        FACTORY_PROJECT,
+                        &entry.package,
+                    ) {
+                        Ok(Some((project, _))) => DevelResolution::Resolved(project),
+                        Ok(None) => DevelResolution::KnownNone,
+                        Err(e) => {
+                            eprintln!(
+                                "batched updates: devel lookup failed for {}: {e}; resolution unknown this cycle",
+                                entry.package
+                            );
+                            DevelResolution::Unknown
+                        }
+                    };
+                cache
+                    .borrow_mut()
+                    .insert(entry.package.clone(), resolution.clone());
+                resolution
+            });
+            if report.changed {
+                eprintln!(
+                    "batched updates: {} batch(es) formed, {} dissolved, {} frozen on unknown devel, {} member(s) held",
+                    report.formed, report.dissolved, report.frozen, report.members
+                );
+                if let Err(e) = queue.save(dry_run) {
+                    eprintln!("batched updates: cannot save queue: {e}");
+                    save_failed = true;
+                }
+            } else if report.frozen > 0 {
+                eprintln!(
+                    "batched updates: {} batch(es) frozen on unknown devel, {} member(s) held",
+                    report.frozen, report.members
+                );
+            }
+        }
+    }
     let dispatcher = Dispatcher::new(
         &worker,
         config,
