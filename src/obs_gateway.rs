@@ -7157,6 +7157,10 @@ mod tests {
                     "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>",
                 )
                 .with(
+                    "https://api.opensuse.org/source/devel:languages:python/_meta",
+                    "<project name=\"devel:languages:python\"><title>python</title></project>",
+                )
+                .with(
                     "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/x86_64/_builddepinfo?view=revpkgnames&package=foo",
                     "<builddepinfo/>",
                 )
