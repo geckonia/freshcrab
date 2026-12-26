@@ -6809,7 +6809,14 @@ pub struct Instance {
 pub struct InstanceScan {
     pub instances: Vec<Instance>,
     /// (alias, reason) for each instance with no usable credentials
-    /// on either backend, or a misconfigured credential set.
+    /// on either backend, or a misconfigured credential set. The
+    /// synthesized OBS and Gitea defaults share the alias
+    /// `default`, so their reasons are qualified by forge and URL
+    /// (`OBS default (<url>): ...` / `Gitea default (<url>): ...`):
+    /// a warning or status line naming the reason says which
+    /// forge is unscannable. The alias itself stays `default` —
+    /// records and lookups key on it. A configured alias is
+    /// already unambiguous and its reason stays unqualified.
     pub unscannable: Vec<(String, String)>,
 }
 
@@ -6869,6 +6876,25 @@ fn is_credential_misconfiguration(err: &GeectlError) -> bool {
 pub type PairedResolver<'a> =
     &'a dyn Fn(&str) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError>;
 
+/// Qualify an unscannable reason for a synthesized default
+/// instance: `OBS default (<url>): <reason>` or `Gitea default
+/// (<url>): <reason>`. The two synthesized defaults share the
+/// alias `default`, so the reason is the part of a warning or
+/// status line that can say which forge is unscannable; the
+/// alias stays `default` because records and lookups key on it.
+/// A configured instance (`synthesized_forge` is `None`) keeps
+/// its reason unqualified: its alias already names it.
+fn qualify_unscannable_reason(
+    synthesized_forge: Option<&str>,
+    url: &str,
+    reason: String,
+) -> String {
+    match synthesized_forge {
+        Some(forge) => format!("{forge} default ({url}): {reason}"),
+        None => reason,
+    }
+}
+
 /// Enumerate instances with injectable credential resolvers, so
 /// tests control the environment without touching process env vars.
 /// `resolve_obs` / `resolve_gitea` resolve a credential and its
@@ -6891,28 +6917,41 @@ pub fn enumerate_instances_with(
     // dedup when its URL is also a default. The flag is whether
     // the alias is literally configured in `[instances]`: a
     // configured `default` reads its `..._DEFAULT` variables in
-    // geectl, while the synthesized defaults never do.
-    let mut candidates: Vec<(String, String, bool)> = file_config
+    // geectl, while the synthesized defaults never do. The forge
+    // names which default a synthesized candidate is (`OBS` or
+    // `Gitea`), so an unscannable reason can be qualified by it;
+    // a configured candidate carries none.
+    let mut candidates: Vec<(String, String, bool, Option<&str>)> = file_config
         .instances
         .iter()
-        .map(|(alias, url)| (alias.clone(), url.clone(), true))
+        .map(|(alias, url)| (alias.clone(), url.clone(), true, None))
         .collect();
-    candidates.push(("default".to_string(), obs_default.to_string(), false));
-    candidates.push(("default".to_string(), gitea_default.to_string(), false));
+    candidates.push((
+        "default".to_string(),
+        obs_default.to_string(),
+        false,
+        Some("OBS"),
+    ));
+    candidates.push((
+        "default".to_string(),
+        gitea_default.to_string(),
+        false,
+        Some("Gitea"),
+    ));
     // Dedup by URL: one URL is one instance, whatever alias names
     // it. A URL that cannot be compared is kept as its own entry;
     // the client construction fails closed on it later.
-    let mut unique: Vec<(String, String, bool)> = Vec::new();
-    for (alias, url, alias_configured) in candidates {
+    let mut unique: Vec<(String, String, bool, Option<&str>)> = Vec::new();
+    for (alias, url, alias_configured, synthesized_forge) in candidates {
         let duplicate = unique
             .iter()
-            .any(|(_, kept, _)| same_api_url(&url, kept).unwrap_or(false));
+            .any(|(_, kept, _, _)| same_api_url(&url, kept).unwrap_or(false));
         if !duplicate {
-            unique.push((alias, url, alias_configured));
+            unique.push((alias, url, alias_configured, synthesized_forge));
         }
     }
     let mut scan = InstanceScan::default();
-    for (alias, url, alias_configured) in unique {
+    for (alias, url, alias_configured, synthesized_forge) in unique {
         // An alias containing "::" is unusable: the submission
         // baseline keys join instance and reference with "::", so
         // such an alias would misparse in `baseline_instance` /
@@ -6922,8 +6961,12 @@ pub fn enumerate_instances_with(
         if alias.contains("::") {
             scan.unscannable.push((
                 alias,
-                "instance alias contains '::', which the submission-baseline key separator reserves"
-                    .to_string(),
+                qualify_unscannable_reason(
+                    synthesized_forge,
+                    &url,
+                    "instance alias contains '::', which the submission-baseline key separator reserves"
+                        .to_string(),
+                ),
             ));
             continue;
         }
@@ -7008,7 +7051,10 @@ pub fn enumerate_instances_with(
                         .to_string(),
                 );
             }
-            scan.unscannable.push((alias, reasons.join("; ")));
+            scan.unscannable.push((
+                alias,
+                qualify_unscannable_reason(synthesized_forge, &url, reasons.join("; ")),
+            ));
         } else {
             scan.instances.push(Instance {
                 alias,
@@ -7049,12 +7095,25 @@ pub fn enumerate_instances_with(
         for instance in scan.instances.drain(..) {
             match ambiguous.get(&instance.alias) {
                 Some(urls) if instance.obs_credentials.is_some() => {
+                    let synthesized_forge = if instance.alias_configured {
+                        None
+                    } else if same_api_url(&instance.url, obs_default).unwrap_or(false) {
+                        Some("OBS")
+                    } else if same_api_url(&instance.url, gitea_default).unwrap_or(false) {
+                        Some("Gitea")
+                    } else {
+                        None
+                    };
                     scan.unscannable.push((
                         instance.alias.clone(),
-                        format!(
-                            "instance alias {:?} names two different OBS URLs ({}): resolve the alias to one URL",
-                            instance.alias,
-                            urls.join(", ")
+                        qualify_unscannable_reason(
+                            synthesized_forge,
+                            &instance.url,
+                            format!(
+                                "instance alias {:?} names two different OBS URLs ({}): resolve the alias to one URL",
+                                instance.alias,
+                                urls.join(", ")
+                            ),
                         ),
                     ));
                 }
@@ -29502,6 +29561,116 @@ mod tests {
     }
 
     #[test]
+    fn enumerate_qualifies_synthesized_default_unscannable_reasons_by_forge() {
+        // The synthesized OBS and Gitea defaults share the alias
+        // `default`, so an unqualified unscannable reason does not
+        // say which forge is unscannable. The alias stays
+        // `default` (records and lookups key on it); the reason
+        // carries the forge and URL, in this exact spelling, so
+        // every warning and status line naming the reason is
+        // unambiguous. A configured alias is already unambiguous
+        // and its reason stays unqualified — including a
+        // configured `default`.
+        let file_config = geectl_config::Config {
+            instances: vec![
+                (
+                    "staging".to_string(),
+                    "https://api.staging.example.org".to_string(),
+                ),
+                (
+                    "default".to_string(),
+                    "https://api.other.example.org".to_string(),
+                ),
+            ],
+            ..geectl_config::Config::default()
+        };
+        let scan = enumerate_instances_with(
+            &file_config,
+            "https://api.opensuse.org",
+            "https://src.opensuse.org",
+            &|_| Ok(None),
+            &|_| Ok(None),
+        );
+        assert!(scan.instances.is_empty());
+        let reasons: Vec<&str> = scan
+            .unscannable
+            .iter()
+            .map(|(_, reason)| reason.as_str())
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                "no OBS credentials and no Gitea token configured for this instance",
+                "no OBS credentials and no Gitea token configured for this instance",
+                "OBS default (https://api.opensuse.org): no OBS credentials and no Gitea token configured for this instance",
+                "Gitea default (https://src.opensuse.org): no OBS credentials and no Gitea token configured for this instance",
+            ]
+        );
+        // The identity alias is unchanged for both synthesized
+        // defaults and the configured `default`.
+        let aliases: Vec<&str> = scan
+            .unscannable
+            .iter()
+            .map(|(alias, _)| alias.as_str())
+            .collect();
+        assert_eq!(aliases, vec!["staging", "default", "default", "default"]);
+    }
+
+    #[test]
+    fn enumerate_qualifies_a_misconfigured_synthesized_default_by_forge() {
+        // A misconfigured arm on a synthesized default is
+        // qualified the same way: the forge prefix names the
+        // default instance, the rest names the failing arm.
+        let file_config = geectl_config::Config::default();
+        let scan = enumerate_instances_with(
+            &file_config,
+            "https://api.opensuse.org",
+            "https://src.opensuse.org",
+            &|url| {
+                if url == "https://api.opensuse.org" {
+                    Err(err(ErrorKind::ConfigError, "half-configured OBS pair"))
+                } else {
+                    Ok(None)
+                }
+            },
+            &|url| {
+                if url == "https://src.opensuse.org" {
+                    Err(err(ErrorKind::ConfigError, "unreadable Gitea token file"))
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        assert!(scan.instances.is_empty());
+        let reasons: Vec<&str> = scan
+            .unscannable
+            .iter()
+            .map(|(_, reason)| reason.as_str())
+            .collect();
+        assert_eq!(reasons.len(), 2);
+        assert!(
+            reasons[0].starts_with("OBS default (https://api.opensuse.org): "),
+            "{}",
+            reasons[0]
+        );
+        assert!(
+            reasons[0].contains("half-configured OBS pair"),
+            "{}",
+            reasons[0]
+        );
+        assert!(
+            reasons[1].starts_with("Gitea default (https://src.opensuse.org): "),
+            "{}",
+            reasons[1]
+        );
+        assert!(
+            reasons[1].contains("unreadable Gitea token file"),
+            "{}",
+            reasons[1]
+        );
+    }
+
+    #[test]
     fn enumerate_marks_separator_alias_unscannable() {
         // An alias containing "::" would misparse the
         // submission-baseline keys (`instance::reference`), so
@@ -29599,6 +29768,21 @@ mod tests {
             assert!(reason.contains("https://api.other.example.org"), "{reason}");
             assert!(reason.contains("https://api.opensuse.org"), "{reason}");
         }
+        // The configured `default` stays unqualified; the
+        // synthesized OBS default is qualified by forge, so the
+        // two entries do not read identically.
+        assert!(
+            collisions[0].1.starts_with("instance alias"),
+            "{}",
+            collisions[0].1
+        );
+        assert!(
+            collisions[1]
+                .1
+                .starts_with("OBS default (https://api.opensuse.org): instance alias"),
+            "{}",
+            collisions[1].1
+        );
     }
 
     #[test]
@@ -29770,9 +29954,13 @@ mod tests {
         );
         assert_eq!(scan.instances.len(), 1);
         assert_eq!(scan.unscannable.len(), 1);
-        let (_, reason) = &scan.unscannable[0];
+        let (alias, reason) = &scan.unscannable[0];
+        assert_eq!(alias, "default");
         assert!(!reason.contains("never forwarded"));
-        assert!(reason.contains("no OBS credentials and no Gitea token configured"));
+        assert_eq!(
+            reason,
+            "Gitea default (https://src.opensuse.org): no OBS credentials and no Gitea token configured for this instance"
+        );
     }
 
     #[test]
