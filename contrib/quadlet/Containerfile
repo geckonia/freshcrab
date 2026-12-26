@@ -29,9 +29,10 @@
 # `ssh-keyscan` do not ship: the daemon never shells out to
 # them. The CI workflow and the update service smoke offline
 # signing, the ssh-add agent probe, ssh config resolution,
-# the https transport helper, and a local git
-# clone/commit/push in the final image, so a closure change
-# fails the smoke instead of OBS login or a follow-up write.
+# both ssh helpers, the https transport helper, and a local
+# git clone/commit/push in the final image, so a closure
+# change fails the smoke instead of OBS login or a follow-up
+# write.
 #
 # The Quadlet units build this file locally. The build stage
 # uses the rolling openSUSE Tumbleweed base, like the root
