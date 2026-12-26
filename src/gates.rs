@@ -7687,6 +7687,272 @@ mod tests {
     }
 
     #[test]
+    fn validate_changelog_snapshots_refuses_an_unmentioned_patch_removal() {
+        // Changes-guard delta: a patch the target carries and the
+        // submission drops must be named in a new entry, exactly
+        // like an added patch.
+        let old = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.",
+        );
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        let (mut local, mut target) = history_pair(format!("{new}\n{old}"), old.clone());
+        target.files.insert(
+            "foo-crash.patch".to_string(),
+            "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-foo\n+bar\n".to_string(),
+        );
+        if let Some(spec) = target.files.get_mut("foo.spec") {
+            *spec = spec.replace(
+                "Source0:        foo-1.0.tar.gz\n",
+                "Source0:        foo-1.0.tar.gz\nPatch0:         foo-crash.patch\n",
+            );
+        }
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.1",
+            "foo.spec",
+            &ExpectedRefs::default(),
+        ) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("patches-mentioned-in-changelog"),
+                    "fail names the patch-mention rule: {reason}"
+                );
+                assert!(
+                    reason.contains("foo-crash.patch"),
+                    "fail names the dropped patch: {reason}"
+                );
+            }
+            other => panic!("expected Fail on unmentioned patch removal, got {other:?}"),
+        }
+        // Mentioning the dropped patch in the new entry passes.
+        let mentioned = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Drop foo-crash.patch, fixed upstream.",
+        );
+        local
+            .files
+            .insert("foo.changes".to_string(), format!("{mentioned}\n{old}"));
+        assert_eq!(
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &options,
+                "1.1",
+                "foo.spec",
+                &ExpectedRefs::default(),
+            ),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_refuses_a_deleted_issue_tag() {
+        // Changes-guard delta: deleting a boo# tag from an entry
+        // the target already carries is a history rewrite and
+        // refuses, even under a clean new entry.
+        let old = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.\n  * Fix the crash (boo#1234567).",
+        );
+        let stripped = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.\n  * Fix the crash.",
+        );
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        match insertion_only_outcome(format!("{new}\n{stripped}"), old) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("never alter a previous entry"),
+                    "fail names the insertion-only rule: {reason}"
+                );
+            }
+            other => panic!("expected Fail on deleted issue tag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_refuses_a_missing_expected_issue_tag() {
+        // Changes-guard delta: a tag the submission claims
+        // (expected refs) must appear in a new entry; a mention
+        // in older history does not satisfy it.
+        let old = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.\n  * Fix the crash (boo#1234567).",
+        );
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        let (local, target) = history_pair(format!("{new}\n{old}"), old);
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        let bugs: std::collections::BTreeSet<String> =
+            ["boo#1234567".to_string()].into_iter().collect();
+        let expected = ExpectedRefs {
+            cves: None,
+            bugs: Some(&bugs),
+        };
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.1",
+            "foo.spec",
+            &expected,
+        ) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("1234567"),
+                    "fail names the missing tag: {reason}"
+                );
+            }
+            other => panic!("expected Fail on missing expected tag, got {other:?}"),
+        }
+        // Mentioning the claimed tag in the new entry passes.
+        let mentioned = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash (boo#1234567).",
+        );
+        let (local, target) = history_pair(
+            format!(
+                "{mentioned}\n{}",
+                history_entry(
+                    "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+                    "- Update to 1.0.\n  * Fix the crash (boo#1234567).",
+                )
+            ),
+            history_entry(
+                "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+                "- Update to 1.0.\n  * Fix the crash (boo#1234567).",
+            ),
+        );
+        assert_eq!(
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &options,
+                "1.1",
+                "foo.spec",
+                &expected,
+            ),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_without_target_is_not_proven() {
+        // Targetless (Gitea arm): the patch/history delta cannot
+        // be judged, so a clean-looking tree reads Note, never
+        // Pass.
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        let (local, _target) = history_pair(new.clone(), new);
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        match validate_changelog_snapshots(
+            &local,
+            None,
+            &options,
+            "1.1",
+            "foo.spec",
+            &ExpectedRefs::default(),
+        ) {
+            CheckOutcome::Note { detail } => {
+                assert!(
+                    detail.contains("patches-mentioned-in-changelog"),
+                    "note names the unjudged patch delta: {detail}"
+                );
+            }
+            other => panic!("expected Note without target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_refuses_an_unmentioned_patch_addition() {
+        // Daemon-path patch-add leg, mirroring removal: scoped
+        // snapshot report, both arms.
+        let old = history_entry(
+            "Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.0.",
+        );
+        let new = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.",
+        );
+        let (mut local, target) = history_pair(format!("{new}\n{old}"), old.clone());
+        local.files.insert(
+            "foo-crash.patch".to_string(),
+            "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-foo\n+bar\n".to_string(),
+        );
+        if let Some(spec) = local.files.get_mut("foo.spec") {
+            *spec = spec.replace(
+                "Source0:        foo-1.1.tar.gz\n",
+                "Source0:        foo-1.1.tar.gz\nPatch0:         foo-crash.patch\n",
+            );
+        }
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.1",
+            "foo.spec",
+            &ExpectedRefs::default(),
+        ) {
+            CheckOutcome::Fail { reason } => assert!(
+                reason.contains("patches-mentioned-in-changelog")
+                    && reason.contains("foo-crash.patch"),
+                "fail names rule and patch: {reason}"
+            ),
+            other => panic!("expected Fail on unmentioned patch addition, got {other:?}"),
+        }
+        let mentioned = history_entry(
+            "Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Update to 1.1.\n  * Fix the crash (foo-crash.patch).",
+        );
+        local
+            .files
+            .insert("foo.changes".to_string(), format!("{mentioned}\n{old}"));
+        assert_eq!(
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &options,
+                "1.1",
+                "foo.spec",
+                &ExpectedRefs::default(),
+            ),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
     fn validate_changelog_snapshots_passes_frozen_history_entry_sequence() {
         // tmux: the branch adds one entry over a tail whose two
         // 2009 entries share a timestamp. Unscoped, the

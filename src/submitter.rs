@@ -7754,6 +7754,27 @@ pub fn cves_in_changes_entry(entry: &str) -> Vec<CveId> {
     cves
 }
 
+/// The bug references (`boo#`/`bsc#`) named in a `.changes`
+/// entry, canonical lowercase, deduplicated.
+pub fn bug_refs_in_changes_entry(entry: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    for token in entry.split(|c: char| !c.is_ascii_alphanumeric() && c != '#') {
+        let Some((prefix, number)) = token.split_once('#') else {
+            continue;
+        };
+        if (prefix.eq_ignore_ascii_case("boo") || prefix.eq_ignore_ascii_case("bsc"))
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+        {
+            let canonical = format!("{}#{}", prefix.to_ascii_lowercase(), number);
+            if !refs.contains(&canonical) {
+                refs.push(canonical);
+            }
+        }
+    }
+    refs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -20752,6 +20773,16 @@ mod tests {
         assert!(entry.contains("Update to 2.0"), "{entry}");
         assert!(!entry.contains("Update to 1.9"), "{entry}");
         assert!(latest_changes_entry("no entries here").is_none());
+    }
+
+    #[test]
+    fn bug_refs_in_changes_entry_canonicalizes_and_deduplicates() {
+        let entry = "- Fix (boo#123, BSC#456, boo#123, bnc#789, boo#).";
+        assert_eq!(
+            bug_refs_in_changes_entry(entry),
+            vec!["boo#123".to_string(), "bsc#456".to_string()]
+        );
+        assert!(bug_refs_in_changes_entry("- No tags here.").is_empty());
     }
 
     #[test]
