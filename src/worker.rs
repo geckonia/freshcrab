@@ -18691,6 +18691,9 @@ mod tests {
             other => panic!("expected NotMaintained, got {other:?}"),
         }
         assert!(gateway.maintained_instances_calls().is_empty());
+        // The refusal precedes the SLE/SLFO membership read too:
+        // an EOL target never escalates on a membership failure.
+        assert!(gateway.sle_membership_calls().is_empty());
     }
 
     #[test]
