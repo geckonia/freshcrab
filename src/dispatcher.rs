@@ -10555,6 +10555,10 @@ pub(crate) mod tests {
             UpdateKind::Security,
         );
         e.cves = vec!["CVE-2026-12345".to_string()];
+        // A Leap entry holds for testing review whatever run
+        // files it; the fixture is graduated, so the filing
+        // machinery under test files live.
+        e.testing_graduated = true;
         e
     }
 

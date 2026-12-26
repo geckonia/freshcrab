@@ -8708,6 +8708,10 @@ mod tests {
         entry.target = Target::Leap {
             version: "15.6".to_string(),
         };
+        // A Leap entry holds for testing review whatever run
+        // files it; the fixture is graduated, so the filing
+        // machinery under test files live.
+        entry.testing_graduated = true;
         assert!(
             entry.record_gate_identity(&crate::queue::StampIdentity::obs(
                 "foo.openSUSE_Leap_15.6_Update",
@@ -8727,6 +8731,10 @@ mod tests {
         entry.target = Target::Leap {
             version: "16.0".to_string(),
         };
+        // A Leap entry holds for testing review whatever run
+        // files it; the fixture is graduated, so the filing
+        // machinery under test files live.
+        entry.testing_graduated = true;
         assert!(
             entry.record_gate_identity(&crate::queue::StampIdentity::gitea(
                 crate::test_support::TEST_GITEA_HEAD_SHA,
@@ -9345,6 +9353,10 @@ mod tests {
             crate::queue::UpdateKind::Security,
         );
         entry.cves = vec!["CVE-2026-12345".to_string()];
+        // A Leap entry holds for testing review whatever run
+        // files it; the fixture is graduated, so the filing
+        // machinery under test files live.
+        entry.testing_graduated = true;
         queue
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
@@ -9609,6 +9621,10 @@ mod tests {
         entry.target = Target::Leap {
             version: "15.6".to_string(),
         };
+        // A Leap entry holds for testing review whatever run
+        // files it; the fixture is graduated, so the filing
+        // machinery under test files live.
+        entry.testing_graduated = true;
         assert!(
             entry.record_gate_identity(&crate::queue::StampIdentity {
                 source_revs: [
@@ -20546,6 +20562,10 @@ mod tests {
         bar.target = Target::Leap {
             version: "15.6".to_string(),
         };
+        // A Leap entry holds for testing review whatever run
+        // files it; the fixture is graduated, so the filing
+        // machinery under test files live.
+        bar.testing_graduated = true;
         assert!(bar.record_gate_identity(&crate::queue::StampIdentity::obs(
             "foo.openSUSE_Leap_15.6_Update",
             crate::test_support::TEST_SOURCE_SRCMD5,

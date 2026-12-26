@@ -5949,6 +5949,7 @@ mod tests {
         queue
             .request_check(instance, "other".into(), 1, &DryRun::new(false))
             .unwrap();
+        let mut graduation_revoked = false;
         for (dry, report, kill, requested) in [
             (true, false, false, false),
             (false, true, false, false),
@@ -6019,13 +6020,16 @@ mod tests {
                 dry || report || kill || requested
             );
             assert_eq!(disk.find("other").unwrap().status, "pending");
-            // Drain modes mark the in-flight entry testing-held;
-            // nothing else about it moves.
+            // Drain modes mark the in-flight entry testing-held
+            // and revoke its graduation; nothing else about it
+            // moves. The revocation stands for later iterations.
             let mut expected = completed.clone();
             if (kill || report) && !dry {
                 assert!(disk.find("foo").unwrap().testing);
+                graduation_revoked = true;
             }
             expected.testing = disk.find("foo").unwrap().testing;
+            expected.testing_graduated = completed.testing_graduated && !graduation_revoked;
             expected.updated_at = disk.find("foo").unwrap().updated_at.clone();
             assert_eq!(disk.find("foo").unwrap(), &expected);
             assert!(fake.gets().is_empty());

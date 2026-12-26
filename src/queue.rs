@@ -4269,16 +4269,21 @@ impl QueueEntry {
 
     /// Whether this entry's filing will be held for human review
     /// in a testing run: the run is testing, or the entry
-    /// was marked testing in an earlier run, and no exact approval
-    /// releases it, and graduation does not exempt it (a graduated
-    /// package files live, unless its current tree was declined).
+    /// was marked testing in an earlier run, or the entry targets
+    /// Leap (Leap filings hold whatever run files them, mark or
+    /// no mark — the filing-drop and escalation paths clear the
+    /// mark with the filing, and a cleared mark must not turn a
+    /// Leap entry left in the queue into a live filing), and no
+    /// exact approval releases it, and graduation does not exempt
+    /// it (a graduated package files live, unless its current
+    /// tree was declined).
     /// The one spelling of "will this filing be held", read by
     /// the submitter's hold, the dispatcher's cap pre-check, and
     /// the dispatcher's handoff reserve, so the definition of
     /// "held" changes once, in one place.
     pub fn testing_hold_applies(&self, testing: bool) -> bool {
         testing_hold_withholds(
-            testing || self.testing,
+            testing || self.testing || self.target.is_leap(),
             self.testing_review_approved(),
             graduation_releases(self.testing_graduated, self.testing_review_declined()),
         )
@@ -28197,6 +28202,32 @@ mod tests {
         entry.testing_graduated = true;
         assert!(!entry.testing_hold_applies(true));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_hold_applies_to_unmarked_leap_entry() {
+        // A Leap entry holds whatever run files it, mark or no
+        // mark: the filing-drop and escalation paths clear the
+        // testing mark with the filing, and a Leap entry left in
+        // the queue across a restart onto a non-testing run must
+        // not file live on the cleared mark. Graduation earned
+        // on the Leap target still releases it, as for any held
+        // filing.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "16.0".to_string(),
+            },
+            UpdateKind::Security,
+        );
+        assert!(!entry.testing);
+        assert!(entry.testing_hold_applies(false));
+        assert!(entry.testing_hold_applies(true));
+        entry.testing_graduated = true;
+        assert!(!entry.testing_hold_applies(false));
     }
 
     #[test]
