@@ -6,9 +6,9 @@
 # webpki-roots), never read from a system store, so the runtime
 # image ships no CA certificates. The daemon builds nothing
 # locally — packages build in OBS — so no build root, no compiler,
-# and no sandbox tooling ships here. The external tools the
-# daemon shells out to are `ssh-keygen` and `ssh-add`: geectl's
-# Signature auth signs with the first and lists agent keys with
+# and no sandbox tooling ships here. The external tools OBS
+# Signature auth shells out to are `ssh-keygen` and `ssh-add`:
+# geectl signs with the first and lists agent keys with
 # the second (`ssh-add -L`) when the key is selected by
 # fingerprint, and the Quadlet deployment is SSH-only, so the
 # runtime copies both (and libcrypto, the one library in their
