@@ -4141,6 +4141,107 @@ fn daemon_startup_budget_check(
     observer.require_finite_for_live(live)
 }
 
+/// The outcome of one Repology dump prefetch attempt and
+/// how long the thread sleeps before the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefetchAttempt {
+    Paused,
+    Succeeded,
+    Failed,
+}
+
+/// One bounded prefetch attempt under the shared mode
+/// boundary: the gate is read from the boundary itself
+/// before the attempt — including the first attempt after
+/// spawn, seeded from the startup config — so a dry gate
+/// over the live namespace, a live gate over the shadow
+/// namespace, or an engaged kill switch pauses
+/// prefetching, including a flip an API reload ratcheted
+/// between daemon cycles. Dry over shadow downloads into
+/// the shadow. A download already running when the gate
+/// flips finishes into the startup namespace; the next
+/// attempt rechecks the boundary. Success and pause
+/// recheck after the recheck interval; failure and panic
+/// back off longer.
+fn repology_prefetch_attempt(
+    handle: &crate::collectors::repology_dump::DumpPrefetch,
+    http: &dyn crate::http::HttpClient,
+    boundary: &SharedModeBoundary,
+    namespace_shadow: bool,
+) -> (PrefetchAttempt, std::time::Duration) {
+    use crate::collectors::repology_dump::{PREFETCH_FAILURE_BACKOFF, PREFETCH_RECHECK_INTERVAL};
+    if !boundary.allows_namespace_writes(namespace_shadow) {
+        return (PrefetchAttempt::Paused, PREFETCH_RECHECK_INTERVAL);
+    }
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.run(http)));
+    match attempt {
+        Ok(Ok(())) => (PrefetchAttempt::Succeeded, PREFETCH_RECHECK_INTERVAL),
+        Ok(Err(e)) => {
+            eprintln!("repology dump prefetch failed: {e}; retrying after backoff");
+            (PrefetchAttempt::Failed, PREFETCH_FAILURE_BACKOFF)
+        }
+        Err(_) => {
+            eprintln!("repology dump prefetch panicked; retrying after backoff");
+            (PrefetchAttempt::Failed, PREFETCH_FAILURE_BACKOFF)
+        }
+    }
+}
+
+/// Spawn the one background Repology dump prefetch thread:
+/// it downloads and scans the daily dump outside the poll
+/// cycle, sharing the warmed map with cycle lookups, which
+/// defer (fail closed) instead of downloading. Bounded:
+/// one thread, one serialized download, and the shared
+/// mode boundary checked before every attempt (see
+/// `repology_prefetch_attempt`). Detached like the API
+/// thread: process exit ends it and a partial download
+/// resumes on the next start. A spawn failure is logged
+/// and the daemon runs with Repology deferred until a
+/// restart, never downloading in-cycle.
+fn spawn_repology_dump_prefetch(
+    handle: crate::collectors::repology_dump::DumpPrefetch,
+    boundary: SharedModeBoundary,
+    namespace_shadow: bool,
+) -> bool {
+    spawn_repology_dump_prefetch_with(handle, boundary, namespace_shadow, |run| {
+        std::thread::Builder::new()
+            .name("repology-dump-prefetch".to_string())
+            .spawn(run)
+    })
+}
+
+/// `spawn_repology_dump_prefetch` with the thread spawner
+/// explicit, so the spawn-failure branch is testable
+/// without exhausting real threads. Returns whether the
+/// thread spawned.
+fn spawn_repology_dump_prefetch_with<F>(
+    handle: crate::collectors::repology_dump::DumpPrefetch,
+    boundary: SharedModeBoundary,
+    namespace_shadow: bool,
+    spawn: F,
+) -> bool
+where
+    F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+{
+    let spawned = spawn(Box::new(move || {
+        let http = crate::http::UreqClient::new();
+        loop {
+            let (_attempt, sleep) =
+                repology_prefetch_attempt(&handle, &http, &boundary, namespace_shadow);
+            std::thread::sleep(sleep);
+        }
+    }));
+    match spawned {
+        Ok(_handle) => true,
+        Err(e) => {
+            eprintln!(
+                "cannot spawn the repology dump prefetch thread ({e}): Repology dump lookups stay deferred"
+            );
+            false
+        }
+    }
+}
+
 /// Run the daemon: reclaim stale locks, check the budget is
 /// finite for a live run, then loop forever (until the monthly
 /// budget is spent). The config is reloaded each cycle, clamped
@@ -4298,6 +4399,35 @@ pub fn run_daemon(
             return ExitCode::from(1);
         }
     }
+    // The mode boundary shared by the daemon loop, the API
+    // thread, and the Repology prefetch thread, seeded from
+    // the startup config before any of them spawn: a flip
+    // either side ratchets binds the others at once.
+    let mode_boundary = SharedModeBoundary::new(&config, dry_run_override, testing_override);
+    // The Repology dump handle shared across cycles and with
+    // the background prefetch thread: cycle lookups defer to
+    // the warmed map and never download in-cycle. The
+    // namespace is the startup fork; the prefetch thread
+    // checks the shared boundary before every attempt, so
+    // a dry gate over the live namespace or an engaged kill
+    // switch pauses downloads into the startup namespace
+    // as soon as the flip is observed, not next cycle.
+    let repology_namespace_shadow = queue.is_shadow();
+    let repology_dump = crate::watcher::repology_state_dir(queue_path).map(|dir| {
+        let dump = crate::collectors::repology::dump_for_state_dir(
+            http,
+            dir.clone(),
+            repology_namespace_shadow,
+        );
+        (dir, dump)
+    });
+    if let Some((_, dump)) = &repology_dump {
+        spawn_repology_dump_prefetch(
+            dump.prefetch_handle(),
+            mode_boundary.clone(),
+            repology_namespace_shadow,
+        );
+    }
     let mut current = config;
     // The queue is shared with the API server thread:
     // the thread serves snapshots of the in-memory queue, never
@@ -4323,7 +4453,7 @@ pub fn run_daemon(
         queue_path: queue_path.to_string(),
         dry_run_override,
         testing_override,
-        mode_boundary: SharedModeBoundary::new(&current, dry_run_override, testing_override),
+        mode_boundary,
         broker_state: Arc::new(crate::worker_broker::BrokerState::new(
             crate::live_gate::LiveGate::resolve(&current, dry_run, testing.enabled()),
         )),
@@ -4432,6 +4562,10 @@ pub fn run_daemon(
         }
         let dry_flipped =
             !dry_flip_held && apply_dry_run_reload(dry_run, effective, queue.is_shadow());
+        // No gate publish for the prefetch thread: it reads
+        // the shared mode boundary before every attempt, so
+        // this cycle's clamp (and any API clamp between
+        // cycles) already binds its next attempt.
         // The testing mode follows the clamped config the same way:
         // a reload may turn testing on from this cycle, never
         // off. A flip is logged loudly, like the startup mode.
@@ -4525,8 +4659,9 @@ pub fn run_daemon(
                 .set_ui_base_url(current.ui_base_url.clone());
             let factory = FactoryClient::new(&obs);
             let mut watcher = Watcher::new(http, FactoryClient::new(&obs), None, dry_run);
-            if let Some(dir) = crate::watcher::repology_state_dir(queue_path) {
-                watcher = watcher.with_repology_state_dir(dir, queue.is_shadow());
+            if let Some((dir, dump)) = &repology_dump {
+                watcher =
+                    watcher.with_repology_shared_dump(dir.clone(), repology_namespace_shadow, dump);
             }
             watcher = watcher.with_forge_tokens_from_env();
             let fingerprint = credential_fingerprint(&current, auth_breaker.salt());
@@ -10383,6 +10518,174 @@ mod tests {
         ));
         assert!(current.dry_run);
         assert_eq!(state.gate(), crate::live_gate::LiveGate::DryRun);
+    }
+
+    #[test]
+    fn repology_prefetch_attempt_gate_success_failure_panic() {
+        // The prefetch gate is the shared mode boundary,
+        // checked before every attempt including the first:
+        // dry over live and kill pause with no download, dry
+        // over shadow downloads into the shadow, a flip an
+        // API reload ratchets binds the next attempt without
+        // a daemon cycle publishing it, and failure/panic
+        // back off longer than the success recheck.
+        use crate::collectors::repology::dump_for_state_dir;
+        use crate::collectors::repology_dump::{
+            DUMP_BASE_URL, DUMP_LATEST_FILE, PREFETCH_FAILURE_BACKOFF, PREFETCH_RECHECK_INTERVAL,
+        };
+        let sql = "COPY repology.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        let body = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
+        let dump_url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let boundary = |dry_run: bool, kill_switch: bool| {
+            SharedModeBoundary::new(
+                &Config {
+                    dry_run,
+                    kill_switch,
+                    report_only: false,
+                    testing: false,
+                    ..Config::default()
+                },
+                None,
+                None,
+            )
+        };
+        // Dry over live pauses the first attempt: no
+        // download into the live namespace.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new().with_bytes(&dump_url, 200, body.clone());
+        let dump = dump_for_state_dir(&http, dir.path().to_path_buf(), false);
+        let (attempt, sleep) = repology_prefetch_attempt(
+            &dump.prefetch_handle(),
+            &http,
+            &boundary(true, false),
+            false,
+        );
+        assert_eq!(attempt, PrefetchAttempt::Paused);
+        assert_eq!(sleep, PREFETCH_RECHECK_INTERVAL);
+        assert_eq!(http.gets().len(), 0);
+        assert!(!dir.path().join("repology-dump.sql.zst").exists());
+        // Live over live succeeds and rechecks; the second
+        // attempt reads the warmed map with no new download.
+        let live_boundary = boundary(false, false);
+        let (attempt, sleep) =
+            repology_prefetch_attempt(&dump.prefetch_handle(), &http, &live_boundary, false);
+        assert_eq!(attempt, PrefetchAttempt::Succeeded);
+        assert_eq!(sleep, PREFETCH_RECHECK_INTERVAL);
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        let (attempt, _) =
+            repology_prefetch_attempt(&dump.prefetch_handle(), &http, &live_boundary, false);
+        assert_eq!(attempt, PrefetchAttempt::Succeeded);
+        assert_eq!(http.gets().len(), 1);
+        // An API-side reload ratcheting dry binds the next
+        // attempt at once, with no cycle gate publish.
+        let api_boundary = live_boundary.clone();
+        let mut reloaded = Config {
+            dry_run: true,
+            report_only: false,
+            kill_switch: false,
+            testing: false,
+            ..Config::default()
+        };
+        api_boundary.clamp_reload(&mut reloaded);
+        let (attempt, _) =
+            repology_prefetch_attempt(&dump.prefetch_handle(), &http, &live_boundary, false);
+        assert_eq!(attempt, PrefetchAttempt::Paused);
+        assert_eq!(http.gets().len(), 1);
+        // Dry over shadow downloads into the shadow only;
+        // the kill switch pauses even there.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new().with_bytes(&dump_url, 200, body.clone());
+        let dump = dump_for_state_dir(&http, dir.path().to_path_buf(), true);
+        let (attempt, _) =
+            repology_prefetch_attempt(&dump.prefetch_handle(), &http, &boundary(true, true), true);
+        assert_eq!(attempt, PrefetchAttempt::Paused);
+        assert_eq!(http.gets().len(), 0);
+        let (attempt, _) =
+            repology_prefetch_attempt(&dump.prefetch_handle(), &http, &boundary(true, false), true);
+        assert_eq!(attempt, PrefetchAttempt::Succeeded);
+        assert!(
+            dir.path()
+                .join("repology.dry-run")
+                .join("repology-dump.sql.zst")
+                .exists()
+        );
+        assert!(!dir.path().join("repology-dump.sql.zst").exists());
+        // A failed attempt backs off longer than a recheck.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new();
+        let dump = dump_for_state_dir(&http, dir.path().to_path_buf(), false);
+        let (attempt, sleep) = repology_prefetch_attempt(
+            &dump.prefetch_handle(),
+            &http,
+            &boundary(false, false),
+            false,
+        );
+        assert_eq!(attempt, PrefetchAttempt::Failed);
+        assert_eq!(sleep, PREFETCH_FAILURE_BACKOFF);
+        // A panicking attempt is caught and backs off the
+        // same way; the thread loop survives it.
+        struct PanicHttp;
+        impl crate::http::HttpClient for PanicHttp {
+            fn get(&self, _url: &str) -> Result<String, crate::http::HttpError> {
+                panic!("boom")
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, crate::http::HttpError> {
+                panic!("boom")
+            }
+            fn get_stream(
+                &self,
+                _url: &str,
+                _range_from: Option<u64>,
+            ) -> Result<crate::http::StreamedGet, crate::http::HttpError> {
+                panic!("boom")
+            }
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new();
+        let dump = dump_for_state_dir(&http, dir.path().to_path_buf(), false);
+        let (attempt, sleep) = repology_prefetch_attempt(
+            &dump.prefetch_handle(),
+            &PanicHttp,
+            &boundary(false, false),
+            false,
+        );
+        assert_eq!(attempt, PrefetchAttempt::Failed);
+        assert_eq!(sleep, PREFETCH_FAILURE_BACKOFF);
+    }
+
+    #[test]
+    fn repology_prefetch_spawn_failure_leaves_lookups_deferred() {
+        // A spawn failure is reported, not fatal: the daemon
+        // runs with Repology deferred and never downloads
+        // in-cycle.
+        use crate::collectors::repology::dump_for_state_dir;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new();
+        let dump = dump_for_state_dir(&http, dir.path().to_path_buf(), false);
+        let boundary = SharedModeBoundary::new(
+            &Config {
+                dry_run: false,
+                kill_switch: false,
+                report_only: false,
+                testing: false,
+                ..Config::default()
+            },
+            None,
+            None,
+        );
+        let spawned =
+            spawn_repology_dump_prefetch_with(dump.prefetch_handle(), boundary, false, |_run| {
+                Err(std::io::Error::other("no threads"))
+            });
+        assert!(!spawned);
+        let err = dump.lookup("tmux").unwrap_err();
+        assert!(err.to_string().contains("deferred"), "{err}");
+        assert_eq!(http.gets().len(), 0);
     }
 
     #[test]

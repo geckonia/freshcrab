@@ -24,7 +24,13 @@
 //! pace around it. When the API is unavailable, capped, or
 //! blocked, the daily database dump answers instead
 //! (`RepologyDump`): the dump is streamed and parsed, never
-//! restored to PostgreSQL. Every request identifies itself with a
+//! restored to PostgreSQL. A lookup never starts that
+//! multi-GB download or scan by default — it answers only
+//! from the prefetched dump map and otherwise fails closed
+//! as deferred, and the daemon's background prefetch
+//! downloads and scans outside the poll cycle; only an
+//! operator-invoked one-shot check opts in to downloading
+//! inline. Every request identifies itself with a
 //! User-Agent linking to the project repository (see `crate::http`).
 //!
 //! Repology refuses that agent: any `User-Agent`
@@ -41,6 +47,7 @@
 //! block.
 
 use crate::collectors::repology_dump::RepologyDump;
+
 use crate::collectors::repology_limiter::{DAILY_CAP, MIN_INTERVAL, RepologyLimiter};
 use crate::collectors::{
     Candidate, Collector, VersionOutcome, encode_path, is_prerelease_shaped_version,
@@ -50,6 +57,25 @@ use crate::version::{compare_versions, strip_version_prefix, versions_equal};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// The dump handle for a state dir under a startup
+/// namespace: shadow downloads land in `repology.dry-run/`
+/// with the live dump read through, live downloads land
+/// beside the queue file. Deferred by default; the daemon
+/// shares one handle across cycles and its background
+/// prefetch thread.
+pub fn dump_for_state_dir<'a>(
+    http: &'a dyn HttpClient,
+    dir: PathBuf,
+    namespace_shadow: bool,
+) -> RepologyDump<'a> {
+    if namespace_shadow {
+        let shadow = crate::dry_run::shadow_dir_path(&dir, "repology", true);
+        RepologyDump::shadow(http, dir, shadow)
+    } else {
+        RepologyDump::new(http, Some(dir))
+    }
+}
 
 pub const REPOLOGY_API: &str = "https://repology.org/api/v1";
 
@@ -365,6 +391,61 @@ impl<'a> RepologyCollector<'a> {
         self.client =
             RepologyClient::with_limiter(http, RepologyLimiter::production_read_only(dir.clone()));
         self.dump = RepologyDump::read_only(http, dir);
+    }
+
+    /// Opt in to downloading the dump inside a lookup: the
+    /// operator-invoked one-shot check only. The daemon
+    /// never opts in — its poll-cycle lookups defer to the
+    /// background prefetch.
+    pub fn allow_inline_download(&mut self) {
+        self.dump = self.dump.clone().allow_inline_download();
+    }
+
+    /// The dump download policy this collector's lookups
+    /// run under: deferred for daemon cycles, inline only
+    /// for the operator-invoked one-shot check.
+    pub fn dump_download_policy(&self) -> crate::collectors::repology_dump::DumpDownloadPolicy {
+        self.dump.policy()
+    }
+
+    /// A collector over a shared dump handle (the daemon's,
+    /// warmed by its background prefetch) with the limiter
+    /// for the current gate/namespace pairing: a mismatch
+    /// reads the live counter and dump read-only, sharing
+    /// the warmed map; a match uses the namespace limiter
+    /// and the shared dump with its policy forced deferred,
+    /// so a shared handle opted inline elsewhere can never
+    /// download inside a poll cycle.
+    pub fn with_state_dir_and_shared_dump(
+        http: &'a dyn HttpClient,
+        dir: PathBuf,
+        namespace_shadow: bool,
+        gate_matches_namespace: bool,
+        shared: &RepologyDump<'a>,
+    ) -> Self {
+        if !gate_matches_namespace {
+            RepologyCollector {
+                client: RepologyClient::with_limiter(
+                    http,
+                    RepologyLimiter::production_read_only(dir.clone()),
+                ),
+                dump: shared.read_only_sharing_cache(dir),
+            }
+        } else if namespace_shadow {
+            let shadow = crate::dry_run::shadow_dir_path(&dir, "repology", true);
+            RepologyCollector {
+                client: RepologyClient::with_limiter(
+                    http,
+                    RepologyLimiter::production_shadow(dir, shadow),
+                ),
+                dump: shared.deferred_clone(),
+            }
+        } else {
+            RepologyCollector {
+                client: RepologyClient::with_limiter(http, RepologyLimiter::production(Some(dir))),
+                dump: shared.deferred_clone(),
+            }
+        }
     }
 }
 
@@ -847,6 +928,10 @@ mod tests {
         );
         let mut collector = RepologyCollector::with_interval(&http, Duration::ZERO);
         collector.with_state_dir(dir.path().to_path_buf());
+        // The one-shot shape: inline opt-in scans the seeded
+        // dump inside the lookup. A daemon cycle would defer
+        // until its prefetch warmed the map instead.
+        collector.allow_inline_download();
         let candidate = collector
             .latest_version("tmux")
             .unwrap()
@@ -887,6 +972,10 @@ mod tests {
         );
         let mut collector = RepologyCollector::with_interval(&http, Duration::ZERO);
         collector.with_state_dir(dir.path().to_path_buf());
+        // The one-shot shape: inline opt-in scans the seeded
+        // dump inside the lookup. A daemon cycle would defer
+        // until its prefetch warmed the map instead.
+        collector.allow_inline_download();
         let candidate = collector
             .latest_version("tmux")
             .unwrap()
@@ -940,6 +1029,161 @@ mod tests {
         assert!(
             err.to_string().contains("has no state directory"),
             "underlying dump failure must be named: {err}"
+        );
+    }
+
+    /// The dump body the branch tests serve: tmux 3.8a in
+    /// two repos, as a compressed packages COPY block.
+    fn dump_body() -> Vec<u8> {
+        let sql = "COPY repology.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        zstd::stream::encode_all(sql.as_bytes(), 3).unwrap()
+    }
+
+    #[test]
+    fn dump_for_state_dir_live_and_shadow_namespaces() {
+        use crate::collectors::repology_dump::{DUMP_BASE_URL, DUMP_LATEST_FILE};
+        use crate::http::FakeHttpClient;
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        // Live namespace: deferred lookup defers, prefetch
+        // downloads beside the queue file, lookup answers.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new().with_bytes(&url, 200, dump_body());
+        let dump = dump_for_state_dir(&http, dir.path().to_path_buf(), false);
+        assert!(dump.lookup("tmux").is_err());
+        assert_eq!(http.gets().len(), 0);
+        dump.prefetch().unwrap();
+        assert!(dir.path().join("repology-dump.sql.zst").exists());
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        // Shadow namespace: the download lands in
+        // repology.dry-run/, never beside the live queue.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new().with_bytes(&url, 200, dump_body());
+        let dump = dump_for_state_dir(&http, dir.path().to_path_buf(), true);
+        dump.prefetch().unwrap();
+        assert!(
+            dir.path()
+                .join("repology.dry-run")
+                .join("repology-dump.sql.zst")
+                .exists()
+        );
+        assert!(!dir.path().join("repology-dump.sql.zst").exists());
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+    }
+
+    #[test]
+    fn shared_dump_collector_branches_force_deferred() {
+        use crate::collectors::repology_dump::{
+            DUMP_BASE_URL, DUMP_LATEST_FILE, DumpDownloadPolicy,
+        };
+        use crate::http::FakeHttpClient;
+        let dump_url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let api_url = "https://repology.org/api/v1/project/tmux";
+        // Live match over a shared handle opted inline: the
+        // collector clone is forced deferred, so an API
+        // failure defers instead of downloading in-cycle.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new()
+            .with_status(api_url, 403, "forbidden")
+            .with_bytes(&dump_url, 200, dump_body());
+        let shared =
+            RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
+        let collector = RepologyCollector::with_state_dir_and_shared_dump(
+            &http,
+            dir.path().to_path_buf(),
+            false,
+            true,
+            &shared,
+        );
+        assert_eq!(
+            collector.dump_download_policy(),
+            DumpDownloadPolicy::Deferred
+        );
+        let err = collector.latest_version("tmux").unwrap_err();
+        assert!(err.to_string().contains("deferred"), "{err}");
+        assert_eq!(http.gets().len(), 1, "only the API GET: {:?}", http.gets());
+        assert!(!dir.path().join("repology-dump.sql.zst").exists());
+        // Warmed by the prefetch, the same branch answers
+        // from the shared map.
+        shared.prefetch().unwrap();
+        let collector = RepologyCollector::with_state_dir_and_shared_dump(
+            &http,
+            dir.path().to_path_buf(),
+            false,
+            true,
+            &shared,
+        );
+        assert_eq!(
+            collector
+                .latest_version("tmux")
+                .unwrap()
+                .candidate()
+                .unwrap()
+                .version,
+            "3.8a"
+        );
+        // Shadow match: namespace limiter seeds the shadow
+        // dir, the warmed shadow map answers, policy stays
+        // deferred.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new()
+            .with_status(api_url, 403, "forbidden")
+            .with_bytes(&dump_url, 200, dump_body());
+        let shared = dump_for_state_dir(&http, dir.path().to_path_buf(), true);
+        shared.prefetch().unwrap();
+        let collector = RepologyCollector::with_state_dir_and_shared_dump(
+            &http,
+            dir.path().to_path_buf(),
+            true,
+            true,
+            &shared,
+        );
+        assert_eq!(
+            collector.dump_download_policy(),
+            DumpDownloadPolicy::Deferred
+        );
+        assert!(dir.path().join("repology.dry-run").is_dir());
+        assert_eq!(
+            collector
+                .latest_version("tmux")
+                .unwrap()
+                .candidate()
+                .unwrap()
+                .version,
+            "3.8a"
+        );
+        assert!(!dir.path().join("repology-dump.sql.zst").exists());
+        // Mismatch: read-only sharing view answers from the
+        // warmed current-generation map and seeds no shadow
+        // state.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let http = FakeHttpClient::new()
+            .with_status(api_url, 403, "forbidden")
+            .with_bytes(&dump_url, 200, dump_body());
+        let shared = dump_for_state_dir(&http, dir.path().to_path_buf(), false);
+        shared.prefetch().unwrap();
+        let collector = RepologyCollector::with_state_dir_and_shared_dump(
+            &http,
+            dir.path().to_path_buf(),
+            false,
+            false,
+            &shared,
+        );
+        assert_eq!(
+            collector.dump_download_policy(),
+            DumpDownloadPolicy::Deferred
+        );
+        assert_eq!(
+            collector
+                .latest_version("tmux")
+                .unwrap()
+                .candidate()
+                .unwrap()
+                .version,
+            "3.8a"
+        );
+        assert!(
+            !dir.path().join("repology.dry-run").exists(),
+            "mismatch must not seed shadow state"
         );
     }
 

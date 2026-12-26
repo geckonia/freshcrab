@@ -21,22 +21,38 @@
 //!   `libversion`/`trgm` extensions, and >10 GB of disk for a
 //!   lookup the daemon makes a few times a day; the stream answers
 //!   the same question with one sequential pass.
-//! * The scan is lazy and shared: the first fallback lookup in a
-//!   process triggers one download (resumable, at most once a day)
-//!   and a scan; later lookups read the in-memory map. While CDN
-//!   publication lags the 04:00 UTC rollover, each lookup first
-//!   re-checks the served identity (the body is dropped unread)
-//!   and answers from the scanned map until the identity
-//!   changes. Concurrent
-//!   cold lookups share the one download (serialized — see
-//!   `ensure_dump`) and each scan the shared file. A scan
+//! * A lookup never downloads or scans by default: with no
+//!   prefetched map available it fails closed as deferred,
+//!   so a poll cycle never pays the multi-GB download or
+//!   scan (or waits on the download lock).
+//!   The download runs outside the cycle — the daemon's
+//!   background prefetch thread, bounded to one attempt per
+//!   recheck interval with a longer backoff after a failure —
+//!   or inline only where a caller explicitly opts in (the
+//!   operator-invoked one-shot check). Prefetch downloads
+//!   (resumable, at most once a day per generation) and scans,
+//!   warming the shared map; a deferred lookup answers only
+//!   from that warmed map (or a remembered recheck failure)
+//!   and otherwise defers — it never downloads, scans, or
+//!   invalidates in-cycle, even when a fresh file is cached
+//!   but the map is cold. While CDN publication lags the
+//!   04:00 UTC rollover, each prefetch re-checks the served
+//!   identity (the body is dropped unread) and validates the
+//!   scanned previous-generation map for the current
+//!   generation, so deferred lookups answer from it until a
+//!   recheck finds the identity changed or fails — a failed
+//!   recheck clears the validation and deferred lookups read
+//!   the failure instead of the stale map. Concurrent
+//!   prefetch/inline downloads share the one download
+//!   (serialized — see `ensure_dump`) and each scan the
+//!   shared file. A scan
 //!   that fails leaves the original API error standing — the dump
 //!   never converts a failed read into a wrong answer — and a
 //!   read/zstd failure drops the corrupt file (its meta stays:
 //!   the recorded identity is what keeps a re-download during
 //!   publication lag stamped as the previous generation) when
 //!   it still belongs to the generation scanned, so the next
-//!   lookup re-downloads instead of re-scanning the same broken
+//!   download attempt re-downloads instead of re-scanning the same broken
 //!   file for the rest of the day. A structural failure — a dump
 //!   the parser cannot use — is remembered for the generation
 //!   scanned, so later lookups in the sweep answer it without
@@ -66,7 +82,7 @@ const DUMP_META_FILE: &str = "repology-dump.json";
 
 /// The operator line for a dump download starting: the dump is
 /// ~2.6 GB, so a silent download reads as a hung cycle. Named
-/// once per download (the flock serializes cold lookups), with
+/// once per download (the flock serializes cold downloads), with
 /// the served size and resume offset when known. On a resume
 /// the remaining segment is named against the total, so the
 /// line never claims the whole dump is still to arrive.
@@ -137,13 +153,14 @@ fn scan_log_line(size: Option<u64>, projects: usize, secs: u64) -> String {
     }
 }
 
-/// The operator line for a contended dump lock: another
-/// lookup holds it, possibly for a whole ~2.6 GB download,
-/// so the wait is named before blocking instead of reading
-/// as a hung cycle. Emitted only when the lock is actually
-/// contended (`lock_dump` try-locks first).
-const DUMP_LOCK_WAIT_LOG_LINE: &str =
-    "repology dump fallback: waiting for the dump lock held by another lookup";
+/// The operator line for a contended dump lock: the
+/// background prefetch (or an inline one-shot download)
+/// holds it, possibly for a whole ~2.6 GB download, so the
+/// wait is named before blocking instead of reading as a
+/// hung cycle. Emitted only when the lock is actually
+/// contended (`lock_dump` try-locks first). A deferred
+/// cycle lookup never takes this lock.
+const DUMP_LOCK_WAIT_LOG_LINE: &str = "repology dump fallback: waiting for the dump lock held by the background prefetch or an inline download";
 
 /// Lock file beside the dump: an exclusive flock on it serializes
 /// the shared download across threads and processes.
@@ -1108,12 +1125,14 @@ fn is_corrupt_dump_error(error: &HttpError) -> bool {
 /// scan failure remembered for the generation that produced it.
 /// One download per dump date per process: the download is
 /// serialized by an exclusive flock on a lock file beside the
-/// dump (see `ensure_dump`), so concurrent cold lookups share one
-/// file; each still scans it (a read-only pass — the scan never
-/// writes), and the publication under this mutex dedups the map.
-/// Later lookups read the map; while CDN publication lags the
-/// rollover, each lookup first re-checks the served identity
-/// and answers from the map keyed by the previous generation. A structural scan failure (no COPY
+/// dump (see `ensure_dump`), so concurrent prefetch/inline
+/// attempts share one file; each still scans it (a read-only
+/// pass — the scan never writes), and the publication under
+/// this mutex dedups the map. Deferred lookups read only the
+/// map (or the remembered recheck failure); while CDN
+/// publication lags the rollover, each prefetch first
+/// re-checks the served identity and validates the map keyed
+/// by the previous generation for the current one. A structural scan failure (no COPY
 /// block, a header without a required column, a row with the
 /// wrong field count, or a bound error — line, decompressed
 /// stream, project count, or tail past its bound) is
@@ -1126,10 +1145,30 @@ fn is_corrupt_dump_error(error: &HttpError) -> bool {
 #[derive(Default)]
 struct ScanCache {
     map: Option<(String, Arc<DumpMap>)>,
+    /// The clock generation the cached map was last
+    /// validated for: a delayed publication serves the
+    /// previous generation's map, and a deferred lookup may
+    /// answer from it only while a prefetch (or inline
+    /// attempt) has validated it for the current generation.
+    /// Without this a deferred lookup would fail closed for
+    /// the whole publication lag, or serve a stale map
+    /// nobody rechecked after the rollover. A failed
+    /// recheck (identity changed, download or scan failed)
+    /// clears it: the validation was a claim about the
+    /// served identity at recheck time, and the failed
+    /// recheck is newer evidence than the claim.
+    validated_for: Option<String>,
     failure: Option<(String, DumpIdentity, HttpError)>,
+    /// The last failed recheck, keyed by the clock
+    /// generation it rechecked for: a deferred lookup in
+    /// that generation reads this failure (Repology lost,
+    /// failure named) instead of the stale map or a bare
+    /// deferral. A successful recheck clears it; a new
+    /// generation does not inherit it.
+    recheck_failure: Option<(String, HttpError)>,
     /// A corrupt read-through (live) dump identity rejected in
     /// dry-run: never deleted, never served again this process;
-    /// the next lookup downloads into the shadow instead.
+    /// the next prefetch downloads into the shadow instead.
     rejected_read: Option<DumpIdentity>,
 }
 
@@ -1148,6 +1187,59 @@ fn lock_cache(cache: &DumpCache) -> MutexGuard<'_, ScanCache> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether a lookup may start the dump download itself.
+/// Deferred is the default everywhere: a lookup answers
+/// only from the warmed map (or the remembered recheck
+/// failure) and otherwise fails closed — the download and
+/// the scan belong to the background prefetch, so no poll
+/// cycle pays the multi-GB transfer, the scan, or a wait
+/// behind the download lock. Inline is an explicit opt-in
+/// for an operator-invoked one-shot check, where the
+/// operator is present for the cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpDownloadPolicy {
+    Deferred,
+    Inline,
+}
+
+/// Why `ensure_dump` could not return a dump file:
+/// `Refused` is a configuration shape that cannot download
+/// (no state directory, a refused shadow dir, the deferred
+/// policy itself) — deferred lookups keep naming the
+/// deferral for it. `Failed` is a recheck that ran and
+/// failed (lock or download) — it clears any validated
+/// map and is remembered for deferred lookups to name.
+#[derive(Debug)]
+enum EnsureDumpError {
+    Refused(HttpError),
+    Failed(HttpError),
+}
+
+/// How often the background prefetch rechecks for a fresh
+/// dump after a successful attempt: the generation rolls
+/// daily, and a delayed publication is re-probed at this
+/// bound instead of per lookup.
+pub(crate) const PREFETCH_RECHECK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+
+/// How long the background prefetch waits after a failed
+/// attempt before retrying: a failing download (each attempt
+/// may copy gigabytes before it fails) retries at most
+/// hourly, never per poll cycle or per package.
+pub(crate) const PREFETCH_FAILURE_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(60 * 60);
+
+/// The deferred-lookup error: named as a deferral, never as
+/// a miss, so coverage reads Repology lost for the cycle
+/// instead of answering from a stale dump or silently
+/// starting the download.
+fn deferred_error() -> HttpError {
+    HttpError::Other(
+        "repology dump fallback deferred: no prefetched dump map is available and the download and scan run outside the poll cycle (background prefetch)"
+            .to_string(),
+    )
+}
+
 /// The dump fallback: downloads `repology-database-dump-latest.sql.zst`
 /// into the state dir and answers project lookups from a streamed
 /// scan of it. Cloning shares the download and the scan cache.
@@ -1155,12 +1247,58 @@ fn lock_cache(cache: &DumpCache) -> MutexGuard<'_, ScanCache> {
 pub struct RepologyDump<'a> {
     http: &'a dyn HttpClient,
     state_dir: Option<PathBuf>,
-    /// Dry-run read-through dir (live cache): a fresh dump there
-    /// is served read-only, avoiding a duplicate multi-GB shadow
+    /// Dry-run read-through dir (live cache): a fresh dump
+    /// there is scanned read-only by prefetch/inline
+    /// attempts, avoiding a duplicate multi-GB shadow
     /// download; downloads/invalidation only ever touch
     /// `state_dir` (the shadow).
     read_dir: Option<PathBuf>,
     cache: DumpCache,
+    policy: DumpDownloadPolicy,
+    /// Why the shadow dir was refused at construction, when
+    /// it was: retained so a prefetch/inline attempt names
+    /// the refusal instead of a bare no-state-directory,
+    /// while a deferred lookup still names the deferral.
+    shadow_refusal: Option<String>,
+    /// Whether a deferred lookup may answer from a
+    /// previous-generation map validated for the current
+    /// generation. The gate/namespace mismatch view clears
+    /// it: the gate that authorized the validating prefetch
+    /// no longer matches the namespace and prefetching is
+    /// paused, so the validation no longer bounds the
+    /// map's staleness — only a current-generation warmed
+    /// map answers there.
+    serve_validated_map: bool,
+}
+
+/// A prefetch handle detached from any HTTP client: the
+/// daemon's background thread owns its client and binds it
+/// per attempt, sharing the scan cache with the poll-cycle
+/// lookups so a prefetched dump answers without a rescan.
+pub struct DumpPrefetch {
+    state_dir: Option<PathBuf>,
+    read_dir: Option<PathBuf>,
+    cache: DumpCache,
+    shadow_refusal: Option<String>,
+}
+
+impl DumpPrefetch {
+    /// One bounded prefetch attempt: download the current
+    /// generation when the cache is missing or stale, then
+    /// scan it into the shared map. A fresh cached dump is
+    /// scanned only when the map does not already hold it.
+    pub fn run(&self, http: &dyn HttpClient) -> Result<(), HttpError> {
+        RepologyDump {
+            http,
+            state_dir: self.state_dir.clone(),
+            read_dir: self.read_dir.clone(),
+            cache: self.cache.clone(),
+            policy: DumpDownloadPolicy::Deferred,
+            shadow_refusal: self.shadow_refusal.clone(),
+            serve_validated_map: true,
+        }
+        .prefetch()
+    }
 }
 
 impl<'a> RepologyDump<'a> {
@@ -1170,7 +1308,74 @@ impl<'a> RepologyDump<'a> {
             state_dir,
             read_dir: None,
             cache: Arc::new(Mutex::new(ScanCache::default())),
+            policy: DumpDownloadPolicy::Deferred,
+            shadow_refusal: None,
+            serve_validated_map: true,
         }
+    }
+
+    /// Opt in to downloading inside `lookup`: only for an
+    /// operator-invoked one-shot check. A poll cycle never
+    /// opts in; its download is the background prefetch.
+    pub fn allow_inline_download(mut self) -> Self {
+        self.policy = DumpDownloadPolicy::Inline;
+        self
+    }
+
+    /// The download policy lookups on this handle run
+    /// under (see [`DumpDownloadPolicy`]).
+    pub fn policy(&self) -> DumpDownloadPolicy {
+        self.policy
+    }
+
+    /// A clone sharing dirs and scan cache with the policy
+    /// forced back to deferred: the daemon-cycle shape, so
+    /// a shared handle that was opted inline elsewhere can
+    /// never download inside a poll cycle.
+    pub fn deferred_clone(&self) -> Self {
+        let mut clone = self.clone();
+        clone.policy = DumpDownloadPolicy::Deferred;
+        clone
+    }
+
+    /// The detached prefetch handle sharing this dump's
+    /// dirs and scan cache (see [`DumpPrefetch`]).
+    pub fn prefetch_handle(&self) -> DumpPrefetch {
+        DumpPrefetch {
+            state_dir: self.state_dir.clone(),
+            read_dir: self.read_dir.clone(),
+            cache: self.cache.clone(),
+            shadow_refusal: self.shadow_refusal.clone(),
+        }
+    }
+
+    /// A read-only view of this dump over `live_dir`,
+    /// sharing the scan cache: the gate/namespace mismatch
+    /// shape, where downloads write neither namespace but a
+    /// current-generation map the prefetch already warmed
+    /// still answers. A validated previous-generation map
+    /// does not: prefetching is paused under the mismatch,
+    /// so nothing bounds that validation's staleness.
+    pub fn read_only_sharing_cache(&self, live_dir: PathBuf) -> Self {
+        RepologyDump {
+            http: self.http,
+            state_dir: None,
+            read_dir: Some(live_dir),
+            cache: self.cache.clone(),
+            policy: DumpDownloadPolicy::Deferred,
+            shadow_refusal: None,
+            serve_validated_map: false,
+        }
+    }
+
+    /// Download and scan the current generation now,
+    /// outside any lookup: the background prefetch attempt.
+    /// The same bounds as an inline download apply (one
+    /// serialized download, the size caps, resume); a fresh
+    /// cached dump already in the map costs no network.
+    pub fn prefetch(&self) -> Result<(), HttpError> {
+        self.candidates_with_policy(DumpDownloadPolicy::Inline, &mut || {})
+            .map(|_| ())
     }
 
     /// Dry-run dump: write/download only in `shadow_dir`, serve a
@@ -1182,11 +1387,16 @@ impl<'a> RepologyDump<'a> {
         // invalidation then fail closed, and only a fresh live
         // dump reads through. Keeping the aliased path would
         // write and delete live files as if they were shadow.
-        let state_dir = match crate::dry_run::ensure_shadow_dir(&shadow_dir) {
-            Ok(()) => Some(shadow_dir),
+        let (state_dir, shadow_refusal) = match crate::dry_run::ensure_shadow_dir(&shadow_dir) {
+            Ok(()) => (Some(shadow_dir), None),
             Err(e) => {
                 eprintln!("cannot use repology dry-run shadow dump dir: {e}");
-                None
+                (
+                    None,
+                    Some(format!(
+                        "repology dump fallback cannot use the dry-run shadow dump dir: {e}"
+                    )),
+                )
             }
         };
         RepologyDump {
@@ -1194,6 +1404,9 @@ impl<'a> RepologyDump<'a> {
             state_dir,
             read_dir: Some(live_dir),
             cache: Arc::new(Mutex::new(ScanCache::default())),
+            policy: DumpDownloadPolicy::Deferred,
+            shadow_refusal,
+            serve_validated_map: true,
         }
     }
 
@@ -1206,14 +1419,23 @@ impl<'a> RepologyDump<'a> {
             state_dir: None,
             read_dir: Some(live_dir),
             cache: Arc::new(Mutex::new(ScanCache::default())),
+            policy: DumpDownloadPolicy::Deferred,
+            shadow_refusal: None,
+            serve_validated_map: true,
         }
     }
 
-    /// Look a project up in the dump, downloading and scanning on
-    /// first use for the dump's date. `None` when the dump has no
-    /// usable entry for the project; `Err` when the dump cannot be
-    /// used at all (no state dir, download failed, scan failed)
-    /// or when the project's own rows carry an unknown shape.
+    /// Look a project up in the dump. Under the default
+    /// deferred policy this never downloads, scans, or
+    /// invalidates: it answers from the warmed shared map
+    /// (or the remembered recheck failure) and otherwise
+    /// fails closed as deferred, even when a fresh file is
+    /// cached but the map is cold.
+    /// `None` when the dump has no usable entry for the
+    /// project; `Err` when the dump cannot be used at all
+    /// (deferred, no state dir, download failed under the
+    /// inline opt-in, scan failed) or when the project's own
+    /// rows carry an unknown shape.
     pub fn lookup(&self, project: &str) -> Result<Option<Candidate>, HttpError> {
         let map = self.candidates()?;
         match map.get(project) {
@@ -1224,36 +1446,116 @@ impl<'a> RepologyDump<'a> {
     }
 
     fn candidates(&self) -> Result<Arc<DumpMap>, HttpError> {
-        self.candidates_with_invalidate_hook(&mut || {})
+        self.candidates_with_policy(self.policy, &mut || {})
     }
 
-    /// `candidates`, forwarding `on_invalidate` to the corruption
-    /// cleanup (see `invalidate_dump_with_hook`): production passes
-    /// a no-op through `candidates`.
-    fn candidates_with_invalidate_hook(
+    /// The error a deferred lookup reads when no warmed
+    /// map answers: the deferral, named as such, for every
+    /// shape that has a state or read-through dir (the
+    /// read-only mismatch view and a construction-refused
+    /// shadow included); the disabled shape with neither
+    /// dir keeps the no-state-directory error.
+    fn deferred_lookup_error(&self) -> HttpError {
+        if self.state_dir.is_none() && self.read_dir.is_none() {
+            HttpError::Other("repology dump fallback has no state directory".to_string())
+        } else {
+            deferred_error()
+        }
+    }
+
+    /// Record a failed recheck for `generation`: the
+    /// validated-map claim is cleared (the failed recheck
+    /// is newer evidence about the served identity) and
+    /// the failure is remembered so deferred lookups in
+    /// this generation read it instead of the stale map.
+    fn record_recheck_failure(&self, generation: &str, error: &HttpError) {
+        let mut cache = lock_cache(&self.cache);
+        cache.validated_for = None;
+        cache.recheck_failure = Some((generation.to_string(), error.clone()));
+    }
+
+    /// `candidates` under an explicit download policy,
+    /// forwarding `on_invalidate` to the corruption cleanup
+    /// (see `invalidate_dump_with_hook`): lookups pass the
+    /// dump's own policy, `prefetch` passes inline. A
+    /// deferred lookup answers only from the warmed map or
+    /// the remembered recheck failure and otherwise
+    /// defers: it never downloads, scans, or invalidates,
+    /// so a poll cycle's Repology cost is bounded by the
+    /// map lookup. Scanning and invalidating belong to
+    /// prefetch/inline attempts, whose failures clear any
+    /// validated map (see `record_recheck_failure`).
+    fn candidates_with_policy(
         &self,
+        policy: DumpDownloadPolicy,
         on_invalidate: &mut dyn FnMut(),
     ) -> Result<Arc<DumpMap>, HttpError> {
         let generation = dump_generation_date_now();
-        {
+        if policy == DumpDownloadPolicy::Deferred {
             let cache = lock_cache(&self.cache);
+            if let Some((date, map)) = cache.map.as_ref()
+                && (*date == generation
+                    || (self.serve_validated_map
+                        && cache.validated_for.as_deref() == Some(generation.as_str())))
+            {
+                // The warmed current-generation map, or a
+                // previous-generation map a prefetch
+                // validated for this generation (delayed
+                // publication), answers without probing the
+                // server or touching the file.
+                return Ok(map.clone());
+            }
+            if let Some((failed_generation, error)) = cache.recheck_failure.as_ref()
+                && *failed_generation == generation
+            {
+                return Err(error.clone());
+            }
+            return Err(self.deferred_lookup_error());
+        }
+        {
+            let mut cache = lock_cache(&self.cache);
             if let Some((date, map)) = cache.map.as_ref()
                 && *date == generation
             {
-                return Ok(map.clone());
+                // The current generation is already warmed:
+                // no recheck, no network. An inline attempt
+                // with only a previous-generation map always
+                // revalidates, so the prefetch recheck
+                // discovers a publication that has caught up.
+                let map = map.clone();
+                cache.recheck_failure = None;
+                return Ok(map);
             }
         }
-        let (path, date) = self.ensure_dump(&generation)?;
+        let (path, date) = match self.ensure_dump(&generation, policy) {
+            Ok(found) => found,
+            Err(EnsureDumpError::Refused(error)) => {
+                // A shape that cannot recheck (refused
+                // shadow, no state dir) must not keep
+                // serving a map validated under an earlier
+                // shape; deferred lookups name the deferral.
+                lock_cache(&self.cache).validated_for = None;
+                return Err(error);
+            }
+            Err(EnsureDumpError::Failed(error)) => {
+                self.record_recheck_failure(&generation, &error);
+                return Err(error);
+            }
+        };
         // A delayed CDN publication returns the previous
         // generation's date: its already-scanned map is the
-        // answer, without rescanning the same dump per lookup
+        // answer, without rescanning the same dump per attempt
         // while publication catches up.
         {
-            let cache = lock_cache(&self.cache);
+            let mut cache = lock_cache(&self.cache);
             if let Some((cached_date, map)) = cache.map.as_ref()
                 && *cached_date == date
             {
-                return Ok(map.clone());
+                let map = map.clone();
+                cache.validated_for = Some(generation.clone());
+                cache.failure = None;
+                cache.recheck_failure = None;
+                return Ok(map);
             }
         }
         // The identity of the file about to be scanned. The scan
@@ -1273,7 +1575,10 @@ impl<'a> RepologyDump<'a> {
                 && *failed_date == date
                 && *failed_identity == scanned
             {
-                return Err(error.clone());
+                let error = error.clone();
+                drop(cache);
+                self.record_recheck_failure(&generation, &error);
+                return Err(error);
             }
         }
         // Every path that actually scans names it here —
@@ -1289,11 +1594,16 @@ impl<'a> RepologyDump<'a> {
         let map = match scan_file(&path) {
             Ok(map) => Arc::new(map),
             Err(error) => {
+                // The failed recheck clears the validated
+                // map before any invalidation wait, so a
+                // deferred lookup during the cleanup reads
+                // the failure, not the stale map.
+                self.record_recheck_failure(&generation, &error);
                 if is_corrupt_dump_error(&error) {
                     // A read/zstd failure means the file on disk is
                     // corrupt — a truncated download, disk corruption,
                     // or a rollover splice — so drop it (the meta and its identity record stay):
-                    // the next lookup re-downloads instead of
+                    // the next download attempt re-downloads instead of
                     // re-scanning the same broken file for the rest
                     // of the day. A structural failure (no COPY
                     // block, a bad header or row, or a bound error)
@@ -1323,12 +1633,13 @@ impl<'a> RepologyDump<'a> {
                         }
                     }
                 } else if let Some(scanned) = scanned {
-                    // A structural failure is deterministic for this
-                    // generation: remember it, so the next lookup in
-                    // this sweep answers without rescanning the file.
-                    // Without an identity there is no generation to
-                    // key on, so nothing is remembered and the next
-                    // lookup scans again.
+                    // A structural failure is deterministic for
+                    // this generation: remember it, so deferred
+                    // lookups and the next prefetch answer
+                    // without rescanning the file. Without an
+                    // identity there is no generation to key on,
+                    // so nothing is remembered and the next
+                    // prefetch scans again.
                     let mut cache = lock_cache(&self.cache);
                     cache.failure = Some((date.clone(), scanned, error.clone()));
                 }
@@ -1343,52 +1654,77 @@ impl<'a> RepologyDump<'a> {
         if let Some((cached_date, cached_map)) = cache.map.as_ref()
             && *cached_date == date
         {
-            return Ok(cached_map.clone());
+            let cached_map = cached_map.clone();
+            cache.validated_for = Some(generation);
+            cache.failure = None;
+            cache.recheck_failure = None;
+            return Ok(cached_map);
         }
         cache.map = Some((date, map.clone()));
+        cache.validated_for = Some(generation);
         // The generation that failed structurally is gone — replaced
         // or superseded — so its remembered failure goes with it.
         cache.failure = None;
+        cache.recheck_failure = None;
         Ok(map)
     }
 
-    /// Return the dump file for the generation, downloading
-    /// it when the cached copy is missing, stale, or the
-    /// wrong size. A fresh
-    /// cached dump is served without taking the lock; anything
-    /// else takes an exclusive flock on a lock file beside the
-    /// dump and rechecks freshness under it, so concurrent cold
-    /// lookups share one download instead of both creating and
-    /// truncating the same part file and renaming it. The lock
-    /// is released before the scan — scanning is read-only — and
-    /// the cache publication rechecks under its own mutex. A scan
-    /// failure invalidates under the lock again (see
-    /// `invalidate_dump_with_hook`), so a stale reader can never delete a
-    /// replacement published after its scan.
-    fn ensure_dump(&self, generation: &str) -> Result<(PathBuf, String), HttpError> {
+    /// Return the dump file for the generation for a
+    /// prefetch/inline attempt, downloading it when the
+    /// cached copy is missing, stale, or the wrong size.
+    /// The deferred policy never reaches the file: it is
+    /// refused here as the deferral, before any lock, so a
+    /// cycle lookup neither downloads, scans, nor waits
+    /// behind the background download (deferred lookups
+    /// answer from the warmed map in
+    /// `candidates_with_policy` and do not call this).
+    /// A fresh cached dump is returned without taking the
+    /// lock; anything else takes an exclusive flock on a
+    /// lock file beside the dump and rechecks freshness
+    /// under it, so concurrent prefetch/inline attempts
+    /// share one download instead of both creating and
+    /// truncating the same part file and renaming it. The
+    /// lock is released before the scan — scanning is
+    /// read-only — and the cache publication rechecks
+    /// under its own mutex. A scan failure invalidates
+    /// under the lock again (see
+    /// `invalidate_dump_with_hook`), so a stale reader can
+    /// never delete a replacement published after its scan.
+    fn ensure_dump(
+        &self,
+        generation: &str,
+        policy: DumpDownloadPolicy,
+    ) -> Result<(PathBuf, String), EnsureDumpError> {
+        if policy == DumpDownloadPolicy::Deferred {
+            return Err(EnsureDumpError::Refused(self.deferred_lookup_error()));
+        }
         let Some(dir) = &self.state_dir else {
-            // No usable shadow dir (refused at construction):
-            // a fresh live dump still reads through, downloads
-            // fail closed.
+            // No usable shadow dir (refused at construction)
+            // or the read-only mismatch shape: a fresh live
+            // dump still reads through for the prefetch to
+            // scan, downloads fail closed naming the refusal
+            // when there is one.
             if let Some(read_dir) = &self.read_dir
                 && let Some(fresh) = fresh_dump(read_dir, generation)
                 && lock_cache(&self.cache).rejected_read != dump_identity(&fresh.0)
             {
                 return Ok(fresh);
             }
-            return Err(HttpError::Other(
-                "repology dump fallback has no state directory".to_string(),
-            ));
+            return Err(EnsureDumpError::Refused(HttpError::Other(
+                self.shadow_refusal
+                    .clone()
+                    .unwrap_or_else(|| "repology dump fallback has no state directory".to_string()),
+            )));
         };
         // A shadow dir swapped for a symlink since construction
         // is not served as shadow and never downloaded into:
         // only the live read-through may still answer.
         let shadow_ok = self.read_dir.is_none() || crate::dry_run::validate_shadow_dir(dir).is_ok();
-        // A fresh cached dump needs no lock: serve it even when
-        // the state dir is read-only and no lock file can be
-        // created there. Anything else takes the lock and rechecks
-        // under it, so two concurrent cold lookups still share one
-        // download.
+        // A fresh cached dump needs no lock: return it even
+        // when the state dir is read-only and no lock file
+        // can be created there. Anything else takes the lock
+        // and rechecks under it, so two concurrent
+        // prefetch/inline attempts still share one download.
         if shadow_ok && let Some(fresh) = fresh_dump(dir, generation) {
             return Ok(fresh);
         }
@@ -1399,12 +1735,12 @@ impl<'a> RepologyDump<'a> {
             return Ok(fresh);
         }
         if !shadow_ok {
-            return Err(HttpError::Other(format!(
+            return Err(EnsureDumpError::Refused(HttpError::Other(format!(
                 "repology dry-run shadow dump dir {} is not a directory; refusing to use it",
                 dir.display()
-            )));
+            ))));
         }
-        let _lock = lock_dump(dir)?;
+        let _lock = lock_dump(dir).map_err(EnsureDumpError::Failed)?;
         if let Some(fresh) = fresh_dump(dir, generation) {
             return Ok(fresh);
         }
@@ -1417,6 +1753,7 @@ impl<'a> RepologyDump<'a> {
         let meta_path = dir.join(DUMP_META_FILE);
         let file_path = dir.join(DUMP_FILE);
         self.download(&file_path, &meta_path, generation)
+            .map_err(EnsureDumpError::Failed)
     }
 
     /// Download the dump, resuming a partial `.part` file when the
@@ -1437,7 +1774,7 @@ impl<'a> RepologyDump<'a> {
     /// offer is still that generation — a complete cached
     /// copy is kept without re-downloading its body, and a
     /// body that must copy stamps the previous generation,
-    /// so the next lookup re-checks instead of serving
+    /// so the next prefetch re-checks instead of serving
     /// yesterday's dump as today's for the rest of the day.
     fn download(
         &self,
@@ -1536,7 +1873,7 @@ impl<'a> RepologyDump<'a> {
         // be served from the same URI — so it never holds the
         // previous generation. A complete cached copy of that
         // dump needs no body copy — keep it under its own
-        // generation stamp and let the next lookup re-check.
+        // generation stamp and let the next prefetch re-check.
         // The unread body is dropped with the reader.
         let unchanged_identity = match (&previous, &identity) {
             (Some(previous), Some(identity)) => {
@@ -1739,7 +2076,7 @@ mod tests {
         );
         assert_eq!(
             DUMP_LOCK_WAIT_LOG_LINE,
-            "repology dump fallback: waiting for the dump lock held by another lookup"
+            "repology dump fallback: waiting for the dump lock held by the background prefetch or an inline download"
         );
     }
 
@@ -2193,7 +2530,9 @@ mod tests {
             .with_bytes(&url, 200, vec![b'x'; body.len()])
             .with_stream_identity(&url, "dump-a");
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-19");
         assert_eq!(std::fs::read(&path).unwrap(), body);
         assert!(!dir.path().join(DUMP_PART_FILE).exists());
@@ -2204,7 +2543,9 @@ mod tests {
             .with_bytes(&url, 200, new_body.clone())
             .with_stream_identity(&url, "dump-b");
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (_path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (_path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-20");
         let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
         assert_eq!(meta.date, "2026-12-20");
@@ -2239,7 +2580,9 @@ mod tests {
             .with_bytes(&url, 200, body.clone())
             .with_stream_uri_identity(&url, uri);
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-20");
         assert_eq!(std::fs::read(&path).unwrap(), body);
         let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
@@ -2263,7 +2606,9 @@ mod tests {
             .with_bytes(&url, 200, body.clone())
             .with_stream_uri_identity(&url, uri);
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-20");
         assert_eq!(std::fs::read(&path).unwrap(), body);
     }
@@ -2273,7 +2618,7 @@ mod tests {
         // The cached file is incomplete, so the body must copy —
         // but it is still yesterday's dump under yesterday's
         // identity, so the stamp stays yesterday's generation
-        // and the next lookup re-checks instead of trusting the
+        // and the next prefetch re-checks instead of trusting the
         // clock.
         let dir = crate::test_support::test_tempdir().unwrap();
         std::fs::write(dir.path().join(DUMP_FILE), b"short").unwrap();
@@ -2293,7 +2638,9 @@ mod tests {
             .with_bytes(&url, 200, body.clone())
             .with_stream_identity(&url, "dump-a");
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (_path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (_path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-19");
         let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
         assert_eq!(meta.date, "2026-12-19");
@@ -2327,8 +2674,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn delayed_publication_lookup_reuses_scanned_map() {
-        // While publication lags, each lookup re-checks the
+    fn delayed_publication_prefetch_reuses_scanned_map() {
+        // While publication lags, each prefetch re-checks the
         // served identity but answers from the already-scanned
         // map: the dump file is made unreadable after the first
         // lookup, so a rescan would fail the second.
@@ -2354,12 +2701,14 @@ mod tests {
             .with_bytes(&url, 200, compress(&fixture_sql()))
             .with_stream_identity(&url, "dump-a");
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        dump.prefetch().unwrap();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         std::fs::set_permissions(
             dir.path().join(DUMP_FILE),
             std::fs::Permissions::from_mode(0o000),
         )
         .unwrap();
+        dump.prefetch().unwrap();
         let second = dump.lookup("other");
         std::fs::set_permissions(
             dir.path().join(DUMP_FILE),
@@ -2367,7 +2716,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second.unwrap().unwrap().version, "1.0");
-        // One identity re-check per lookup, no body download.
+        // One identity re-check per prefetch, no body download;
+        // the lookups between them touch no network.
         assert_eq!(http.gets().len(), 2);
     }
 
@@ -2400,8 +2750,9 @@ mod tests {
             .with_bytes(&url, 200, body)
             .with_stream_identity(&url, "dump-a");
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        assert!(dump.lookup("tmux").is_err());
+        assert!(dump.prefetch().is_err());
         assert!(!dir.path().join(DUMP_FILE).exists());
+        dump.prefetch().unwrap();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
         assert_eq!(meta.date, previous);
@@ -2424,7 +2775,9 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (_path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (_path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-20");
         let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
         assert_eq!(meta.date, "2026-12-20");
@@ -2460,7 +2813,9 @@ mod tests {
             .with_bytes(&url, 200, body.clone())
             .with_stream_identity(&url, "dump-a");
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-19");
         assert_eq!(std::fs::read(&path).unwrap(), body);
     }
@@ -2495,7 +2850,9 @@ mod tests {
             .with_bytes(&url, 200, vec![b'x'; body.len()])
             .with_stream_identity(&url, "dump-a");
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-19");
         assert_eq!(std::fs::read(&path).unwrap(), body);
     }
@@ -2595,7 +2952,9 @@ mod tests {
             .with_bytes(&url, 200, vec![b'x'; body.len()])
             .with_stream_identity(&url, "dump-a");
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        let (path, date) = dump
+            .ensure_dump("2026-12-20", DumpDownloadPolicy::Inline)
+            .unwrap();
         assert_eq!(date, "2026-12-19");
         assert_eq!(std::fs::read(&path).unwrap(), body);
         assert!(!dir.path().join(DUMP_PART_FILE).exists());
@@ -2707,7 +3066,7 @@ mod tests {
     fn scan_failure_missing_terminator_drops_dump_for_redownload() {
         // The control for the corrupt-drop: a truncated dump — the
         // COPY block without its terminator — is a corrupt file, so
-        // it goes and the next lookup re-downloads instead of
+        // it goes and the next prefetch re-downloads instead of
         // re-scanning the same partial table.
         let dir = crate::test_support::test_tempdir().unwrap();
         let truncated = [HEADER, ROW_TMUX_DEBIAN, ROW_TMUX_FEDORA].join("\n");
@@ -2725,12 +3084,13 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        assert!(dump.lookup("tmux").is_err());
+        assert!(dump.prefetch().is_err());
         assert!(!dir.path().join(DUMP_FILE).exists());
         // The meta stays: its identity record keeps a
         // re-download during publication lag stamped as the
         // previous generation.
         assert!(dir.path().join(DUMP_META_FILE).exists());
+        dump.prefetch().unwrap();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(http.gets().len(), 1);
     }
@@ -2783,17 +3143,299 @@ mod tests {
         );
     }
 
+    /// Seed a previous-generation dump and validate it for
+    /// the current generation through a delayed-publication
+    /// prefetch (identity still `dump-a`): the warmed map
+    /// answers deferred lookups. Returns the dump handle;
+    /// the caller drives the next prefetch under a new
+    /// identity through `prefetch_handle`.
+    fn validated_previous_generation<'a>(
+        dir: &std::path::Path,
+        http: &'a FakeHttpClient,
+    ) -> RepologyDump<'a> {
+        let body = compress(&fixture_sql());
+        std::fs::write(dir.join(DUMP_FILE), &body).unwrap();
+        let previous = dump_generation_date(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60),
+        );
+        let meta = serde_json::json!({
+            "date": previous,
+            "size": body.len(),
+            "identity": "dump-a",
+        });
+        std::fs::write(
+            dir.join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let dump = RepologyDump::new(http, Some(dir.to_path_buf()));
+        dump.prefetch().unwrap();
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        dump
+    }
+
     #[test]
-    fn lookup_downloads_once_then_serves_from_cache() {
+    fn validated_map_stops_serving_after_structural_revalidation_failure() {
+        // Delayed publication validates the previous map,
+        // publication catches up, and the new dump fails
+        // structurally: deferred lookups must read the
+        // remembered failure, not keep answering from the
+        // stale previous-generation map.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http_a = FakeHttpClient::new()
+            .with_bytes(&url, 200, compress(&fixture_sql()))
+            .with_stream_identity(&url, "dump-a");
+        let dump = validated_previous_generation(dir.path(), &http_a);
+        let http_b = FakeHttpClient::new()
+            .with_bytes(&url, 200, compress("nothing here\n"))
+            .with_stream_identity(&url, "dump-b");
+        let err = dump.prefetch_handle().run(&http_b).unwrap_err();
+        assert!(err.to_string().contains("no packages COPY block"), "{err}");
+        let err = dump.lookup("tmux").unwrap_err();
+        assert!(
+            err.to_string().contains("no packages COPY block"),
+            "deferred lookup must name the remembered failure, not serve the stale map: {err}"
+        );
+        // A second prefetch hits the remembered failure
+        // without rescanning, and deferred lookups keep
+        // naming it.
+        let err = dump.prefetch_handle().run(&http_b).unwrap_err();
+        assert!(err.to_string().contains("no packages COPY block"), "{err}");
+        assert!(dump.lookup("other").is_err());
+    }
+
+    #[test]
+    fn validated_map_stops_serving_after_download_revalidation_failure() {
+        // The identity changed but the download itself
+        // fails: the previous map is no longer validated
+        // for this generation, so deferred lookups fail
+        // closed instead of serving it for the rest of the
+        // generation.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http_a = FakeHttpClient::new()
+            .with_bytes(&url, 200, compress(&fixture_sql()))
+            .with_stream_identity(&url, "dump-a");
+        let dump = validated_previous_generation(dir.path(), &http_a);
+        let http_b = FakeHttpClient::new();
+        assert!(dump.prefetch_handle().run(&http_b).is_err());
+        let err = dump.lookup("tmux").unwrap_err();
+        assert!(
+            err.to_string().contains("no canned response"),
+            "deferred lookup must read the failed recheck, not the stale map: {err}"
+        );
+    }
+
+    #[test]
+    fn validated_map_stops_serving_after_corrupt_revalidation_failure() {
+        // Publication catches up and the new dump is
+        // corrupt: the scan failure invalidates the new
+        // file and stops the stale validated map serving.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http_a = FakeHttpClient::new()
+            .with_bytes(&url, 200, compress(&fixture_sql()))
+            .with_stream_identity(&url, "dump-a");
+        let dump = validated_previous_generation(dir.path(), &http_a);
+        let http_b = FakeHttpClient::new()
+            .with_bytes(&url, 200, vec![0x7fu8; 64])
+            .with_stream_identity(&url, "dump-b");
+        assert!(dump.prefetch_handle().run(&http_b).is_err());
+        assert!(!dir.path().join(DUMP_FILE).exists(), "corrupt dump dropped");
+        let err = dump.lookup("tmux").unwrap_err();
+        assert!(
+            err.to_string().contains("read failed"),
+            "deferred lookup must read the corrupt recheck, not the stale map: {err}"
+        );
+    }
+
+    #[test]
+    fn deferred_lookup_defers_on_fresh_file_with_cold_map() {
+        // A fresh cached file with a cold map (cold start
+        // with a seeded cache, or the rollover window
+        // where prefetch published file+meta but not yet
+        // the map): a deferred cycle lookup must not scan
+        // the dump in-cycle. It defers; the prefetch scan
+        // warms the map and only then lookups answer.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        seed_dump(dir.path(), &compress(&fixture_sql()));
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let err = dump.lookup("tmux").unwrap_err();
+        assert!(
+            err.to_string().contains("deferred"),
+            "deferred lookup must not scan a fresh file in-cycle: {err}"
+        );
+        assert_eq!(http.gets().len(), 0);
+        dump.prefetch().unwrap();
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(http.gets().len(), 0, "prefetch scans the seeded file");
+    }
+
+    #[test]
+    fn deferred_lookup_defers_on_corrupt_fresh_file_without_lock_wait() {
+        // A corrupt fresh file must not make a deferred
+        // lookup scan and then block invalidating it on
+        // the download flock: scanning and invalidating
+        // belong to prefetch/inline. The lookup defers at
+        // once and leaves the file for the prefetch.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let garbage = vec![0x7fu8; 64];
+        seed_dump(dir.path(), &garbage);
+        let lock_file = crate::atomic::open_lock_file(&dir.path().join(DUMP_LOCK_FILE)).unwrap();
+        lock_file.lock_exclusive().unwrap();
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new()));
+        let path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let dump = RepologyDump::new(http, Some(path));
+            let _ = tx.send(dump.lookup("tmux").map(|_| ()).map_err(|e| e.to_string()));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        // Release the lock either way so a regressed lookup
+        // parked in invalidation can finish and join.
+        drop(lock_file);
+        worker.join().unwrap();
+        let err = result
+            .expect("deferred lookup blocked on the download lock")
+            .unwrap_err();
+        assert!(err.contains("deferred"), "{err}");
+        assert_eq!(
+            std::fs::read(dir.path().join(DUMP_FILE)).unwrap(),
+            garbage,
+            "deferred lookup must not invalidate the corrupt file"
+        );
+    }
+
+    #[test]
+    fn lookup_without_fresh_dump_defers_without_downloading() {
+        // A poll-cycle lookup must never start the multi-GB
+        // download: with no prefetched map it fails closed
+        // as deferred and touches no network. The background
+        // prefetch (or an explicit inline opt-in) downloads.
         let dir = crate::test_support::test_tempdir().unwrap();
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let err = dump.lookup("tmux").unwrap_err();
+        assert!(
+            err.to_string().contains("deferred"),
+            "deferred lookup must name the deferral: {err}"
+        );
+        assert_eq!(http.gets().len(), 0, "lookup downloaded: {:?}", http.gets());
+        assert!(!dir.path().join(DUMP_FILE).exists());
+        // The prefetch is the download trigger; after it the
+        // same lookup answers from the warmed map.
+        dump.prefetch().unwrap();
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn inline_opt_in_lookup_downloads() {
+        // The one-shot shape: an explicit opt-in keeps the
+        // download inside the lookup, operator present.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn deferred_lookup_does_not_wait_for_the_download_lock() {
+        // A background download holds the flock for the whole
+        // transfer: a deferred lookup with no warmed map must
+        // fail closed at once, never queue behind it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let lock_file = crate::atomic::open_lock_file(&dir.path().join(DUMP_LOCK_FILE)).unwrap();
+        lock_file.lock_exclusive().unwrap();
+        let http = FakeHttpClient::new();
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let started = std::time::Instant::now();
+        let err = dump.lookup("tmux").unwrap_err();
+        assert!(err.to_string().contains("deferred"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "deferred lookup waited on the download lock"
+        );
+        assert_eq!(http.gets().len(), 0);
+    }
+
+    #[test]
+    fn prefetch_handle_warms_the_shared_map_for_lookups() {
+        // The daemon shape: the background thread binds its
+        // own client through the detached handle, and cycle
+        // lookups answer from the warmed map with no network
+        // and no rescan. A read-only view sharing the cache
+        // (gate/namespace mismatch) answers from it too.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        dump.prefetch_handle().run(&http).unwrap();
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        let read_only = dump.read_only_sharing_cache(dir.path().to_path_buf());
+        assert_eq!(read_only.lookup("other").unwrap().unwrap().version, "1.0");
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn mismatch_view_does_not_serve_validated_previous_map() {
+        // Gate flips to mismatch after the prefetch validated
+        // the previous-generation map: prefetching pauses, so
+        // nothing bounds that validation's staleness. The
+        // read-only sharing view defers instead of serving
+        // the validated map; the shared handle itself still
+        // answers from it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, compress(&fixture_sql()))
+            .with_stream_identity(&url, "dump-a");
+        let dump = validated_previous_generation(dir.path(), &http);
+        let mismatch = dump.read_only_sharing_cache(dir.path().to_path_buf());
+        let err = mismatch.lookup("tmux").unwrap_err();
+        assert!(err.to_string().contains("deferred"), "{err}");
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+    }
+
+    #[test]
+    fn deferred_clone_forces_deferred_policy() {
+        // A shared handle opted inline elsewhere must never
+        // download inside a poll cycle: the daemon-cycle
+        // clone forces the deferred policy while sharing
+        // the warmed map.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let inline =
+            RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
+        let deferred = inline.deferred_clone();
+        let err = deferred.lookup("tmux").unwrap_err();
+        assert!(err.to_string().contains("deferred"), "{err}");
+        assert_eq!(http.gets().len(), 0, "deferred clone downloaded");
+        inline.prefetch().unwrap();
+        assert_eq!(deferred.lookup("tmux").unwrap().unwrap().version, "3.8a");
+    }
+
+    #[test]
+    fn prefetch_downloads_once_then_lookup_serves_from_cache() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        dump.prefetch().unwrap();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(dump.lookup("other").unwrap().unwrap().version, "1.0");
         assert!(dump.lookup("absent").unwrap().is_none());
-        // One GET for the download; the second and third lookups
-        // read the in-memory map, not the network.
+        // One GET for the prefetch download; the lookups and a
+        // second prefetch read the in-memory map, not the network.
+        dump.prefetch().unwrap();
         assert_eq!(http.gets().len(), 1);
         assert!(dir.path().join(DUMP_FILE).exists());
     }
@@ -2805,7 +3447,7 @@ mod tests {
         // by ensure_dump and failed every fallback lookup for the
         // rest of the day, with no re-download ever attempted. A
         // read/zstd scan failure drops the file (the meta and
-        // its identity record stay), so the next lookup
+        // its identity record stay), so the next prefetch
         // re-downloads.
         let dir = crate::test_support::test_tempdir().unwrap();
         let garbage = vec![0x7fu8; 64];
@@ -2822,14 +3464,15 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        assert!(dump.lookup("tmux").is_err());
-        // The corrupt file is gone: the next lookup
+        assert!(dump.prefetch().is_err());
+        // The corrupt file is gone: the next prefetch
         // re-downloads instead of re-scanning the same broken file.
         assert!(!dir.path().join(DUMP_FILE).exists());
         // The meta stays: its identity record keeps a
         // re-download during publication lag stamped as the
         // previous generation.
         assert!(dir.path().join(DUMP_META_FILE).exists());
+        dump.prefetch().unwrap();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(http.gets().len(), 1);
     }
@@ -2858,6 +3501,10 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::shadow(&http, live.clone(), shadow.clone());
+        // A deferred lookup defers until the prefetch scans
+        // the fresh live dump read-through into the map.
+        assert!(dump.lookup("tmux").is_err());
+        dump.prefetch().unwrap();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(http.gets().len(), 0, "fresh live dump needs no download");
         assert!(!shadow.join(DUMP_FILE).exists(), "no shadow copy written");
@@ -2874,10 +3521,11 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::shadow(&http, live.clone(), shadow.clone());
-        assert!(dump.lookup("tmux").is_err());
+        assert!(dump.prefetch().is_err());
         // Corrupt live dump is never deleted by dry-run.
         assert_eq!(std::fs::read(live.join(DUMP_FILE)).unwrap(), garbage);
-        // Next lookup downloads into the shadow only.
+        // Next prefetch downloads into the shadow only.
+        dump.prefetch().unwrap();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(http.gets().len(), 1);
         assert!(shadow.join(DUMP_FILE).exists());
@@ -2899,15 +3547,25 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::shadow(&http, live.clone(), shadow);
+        // A deferred lookup names the deferral, not the
+        // construction refusal or a missing state dir.
         let first = dump.lookup("tmux").unwrap_err();
-        // The corrupt identity is remembered even though the
-        // shadow dir was refused (no writable state dir): the
-        // second fallback answers without rescanning the same
-        // broken live dump.
+        assert!(first.to_string().contains("deferred"), "{first}");
+        // The prefetch scans the fresh live dump read-through
+        // and rejects its corrupt identity even though the
+        // shadow dir was refused (no writable state dir).
+        assert!(dump.prefetch().is_err());
         let second = dump.lookup("tmux").unwrap_err();
         assert!(
-            second.to_string().contains("no state directory"),
-            "second lookup must not rescan the rejected dump: first={first} second={second}"
+            second.to_string().contains("read failed"),
+            "lookup must read the remembered corrupt failure: {second}"
+        );
+        // The next prefetch does not rescan the rejected
+        // dump: it names the shadow refusal instead.
+        let refusal = dump.prefetch().unwrap_err();
+        assert!(
+            refusal.to_string().contains("refusing to use it"),
+            "prefetch must name the shadow refusal: {refusal}"
         );
         assert_eq!(http.gets().len(), 0);
         assert_eq!(std::fs::read(live.join(DUMP_FILE)).unwrap(), garbage);
@@ -2925,11 +3583,19 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::read_only(&http, live.clone());
-        assert!(dump.lookup("tmux").is_err());
+        // Deferred with no warmed map names the deferral,
+        // not a missing state directory.
+        let deferred = dump.lookup("tmux").unwrap_err();
+        assert!(deferred.to_string().contains("deferred"), "{deferred}");
+        let first = dump.prefetch().unwrap_err();
         let second = dump.lookup("tmux").unwrap_err();
+        assert_eq!(second.to_string(), first.to_string());
+        // A second prefetch does not rescan the rejected
+        // identity: with no writable state dir it refuses.
+        let refusal = dump.prefetch().unwrap_err();
         assert!(
-            second.to_string().contains("no state directory"),
-            "{second}"
+            refusal.to_string().contains("no state directory"),
+            "{refusal}"
         );
         assert_eq!(http.gets().len(), 0);
         assert_eq!(std::fs::read(live.join(DUMP_FILE)).unwrap(), garbage);
@@ -2956,7 +3622,7 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        assert!(dump.lookup("tmux").is_err());
+        assert!(dump.prefetch().is_err());
         assert!(dump.lookup("tmux").is_err());
         assert_eq!(http.gets().len(), 0);
         assert!(dir.path().join(DUMP_FILE).exists());
@@ -2985,8 +3651,9 @@ mod tests {
             "repology dump read failed: boom".to_string()
         )));
         // Behaviourally: a dump whose line is past the bound
-        // stays on disk, both lookups answer the bound error,
-        // and no re-download is attempted.
+        // stays on disk, the prefetch and the deferred
+        // lookup answer the bound error, and no re-download
+        // is attempted.
         let dir = crate::test_support::test_tempdir().unwrap();
         let sql = format!("{HEADER}\n{}\n\\.\n", "x".repeat(2 * 1024 * 1024));
         let body = compress(&sql);
@@ -3003,7 +3670,7 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let first = dump.lookup("tmux").unwrap_err();
+        let first = dump.prefetch().unwrap_err();
         assert!(first.to_string().contains("exceeds"), "{first}");
         let second = dump.lookup("other").unwrap_err();
         assert_eq!(second.to_string(), first.to_string());
@@ -3017,10 +3684,11 @@ mod tests {
         // A structurally incompatible dump (here a
         // packages header without a required column) stayed on disk
         // and was rescanned for every fallback package. The failure
-        // is deterministic for this generation, so the second
-        // lookup answers from the remembered failure without
-        // touching the file at all: with the file unreadable, a
-        // rescan would fail on open, not with the structural error.
+        // is deterministic for this generation, so the
+        // deferred lookup and a second prefetch answer from
+        // the remembered failure without touching the file
+        // at all: with the file unreadable, a rescan would
+        // fail on open, not with the structural error.
         let dir = crate::test_support::test_tempdir().unwrap();
         let sql = "COPY repology.packages (repo, effname, version) FROM stdin;\n\\.\n";
         let body = compress(sql);
@@ -3037,14 +3705,16 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        let first = dump.lookup("tmux").unwrap_err();
+        let first = dump.prefetch().unwrap_err();
         assert!(first.to_string().contains("lacks a required column"));
         use std::os::unix::fs::PermissionsExt;
         let path = dir.path().join(DUMP_FILE);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let second = dump.lookup("other").unwrap_err();
+        let third = dump.prefetch().unwrap_err();
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
         assert_eq!(second.to_string(), first.to_string());
+        assert_eq!(third.to_string(), first.to_string());
         assert_eq!(http.gets().len(), 0);
         assert!(dir.path().join(DUMP_FILE).exists());
     }
@@ -3052,10 +3722,13 @@ mod tests {
     #[test]
     fn structural_scan_failure_retries_on_replacement() {
         // The control: the remembered failure belongs to the
-        // generation scanned, so a replacement dump (new inode) is
-        // scanned again instead of answering the old failure — and
-        // the success clears the record, so later lookups serve
-        // the new map.
+        // generation scanned, so a replacement dump (new
+        // inode) is scanned again by the next prefetch
+        // instead of answering the old failure — and the
+        // success clears the record, so later lookups serve
+        // the new map. A deferred lookup before that
+        // prefetch still reads the remembered failure: it
+        // never scans the replacement in-cycle.
         let dir = crate::test_support::test_tempdir().unwrap();
         let sql = "COPY repology.packages (repo, effname, version) FROM stdin;\n\\.\n";
         let body = compress(sql);
@@ -3072,7 +3745,7 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
-        assert!(dump.lookup("tmux").is_err());
+        assert!(dump.prefetch().is_err());
         // Publish a valid replacement exactly as a retry's download
         // would: write beside the dump and rename over it, so the
         // path gains a new inode, then write the meta for the new
@@ -3090,6 +3763,8 @@ mod tests {
             serde_json::to_string(&meta).unwrap(),
         )
         .unwrap();
+        assert!(dump.lookup("tmux").is_err());
+        dump.prefetch().unwrap();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(dump.lookup("other").unwrap().unwrap().version, "1.0");
         assert_eq!(http.gets().len(), 0);
@@ -3119,7 +3794,7 @@ mod tests {
         let http = FakeHttpClient::new()
             .with_bytes(&url, 200, dump_b.clone())
             .with_stream_identity(&url, "dump-b");
-        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.9a");
         // The file is dump B whole, not a splice of A and B.
         assert_eq!(std::fs::read(dir.path().join(DUMP_FILE)).unwrap(), dump_b);
@@ -3148,7 +3823,7 @@ mod tests {
         let http = FakeHttpClient::new()
             .with_bytes(&url, 200, compressed.clone())
             .with_stream_identity(&url, "dump-a");
-        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(
             std::fs::metadata(dir.path().join(DUMP_FILE)).unwrap().len(),
@@ -3182,7 +3857,7 @@ mod tests {
         )
         .unwrap();
         let http = FakeHttpClient::new().with_bytes(&url, 200, compressed);
-        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
         assert!(dump.lookup("tmux").is_err());
         assert!(!dir.path().join(DUMP_PART_FILE).exists());
         assert!(!dir.path().join(DUMP_PART_META_FILE).exists());
@@ -3200,7 +3875,7 @@ mod tests {
         .unwrap();
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compressed.clone());
-        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(
             std::fs::metadata(dir.path().join(DUMP_FILE)).unwrap().len(),
@@ -3290,7 +3965,7 @@ mod tests {
             body: compressed.clone(),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
-        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
         assert!(dump.lookup("tmux").is_err());
         let part = dir.path().join(DUMP_PART_FILE);
         assert_eq!(
@@ -3362,7 +4037,7 @@ mod tests {
             total: compressed.len() as u64,
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
-        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
         assert!(dump.lookup("tmux").is_err());
         assert_eq!(
             std::fs::metadata(dir.path().join(DUMP_PART_FILE))
@@ -3405,7 +4080,7 @@ mod tests {
             }
         }
         let http = OversizedClient;
-        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
         assert!(dump.lookup("tmux").is_err());
         assert!(!dir.path().join(DUMP_PART_FILE).exists());
         assert!(!dir.path().join(DUMP_PART_META_FILE).exists());
@@ -3413,16 +4088,29 @@ mod tests {
 
     #[test]
     fn lookup_fails_when_no_state_dir() {
+        // The disabled shape (no state dir, no read-through
+        // dir) keeps the no-state-directory error under
+        // both policies; shapes with a read-through dir
+        // name the deferral instead.
         let http = FakeHttpClient::new();
         let dump = RepologyDump::new(&http, None);
-        assert!(dump.lookup("tmux").is_err());
+        let err = dump.lookup("tmux").unwrap_err();
+        assert!(err.to_string().contains("no state directory"), "{err}");
+        let err = dump
+            .clone()
+            .allow_inline_download()
+            .lookup("tmux")
+            .unwrap_err();
+        assert!(err.to_string().contains("no state directory"), "{err}");
     }
 
     #[test]
     fn fresh_dump_served_from_read_only_state_dir() {
         // The fast path needs no lock: a fresh cached dump is
-        // served even when the state dir is read-only and no lock
-        // file can be created there — no download is attempted.
+        // scanned by the prefetch even when the state dir is
+        // read-only and no lock file can be created there —
+        // no download is attempted, and the deferred lookup
+        // then answers from the warmed map.
         let dir = crate::test_support::test_tempdir().unwrap();
         let compressed = compress(&fixture_sql());
         std::fs::write(dir.path().join(DUMP_FILE), &compressed).unwrap();
@@ -3442,8 +4130,10 @@ mod tests {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let http = FakeHttpClient::new().with_bytes(&url, 200, compressed);
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let prefetched = dump.prefetch();
         let found = dump.lookup("tmux");
         std::fs::set_permissions(dir.path(), original).unwrap();
+        prefetched.unwrap();
         assert_eq!(found.unwrap().unwrap().version, "3.8a");
         assert_eq!(http.gets().len(), 0);
         assert!(!dir.path().join(DUMP_LOCK_FILE).exists());
@@ -3498,7 +4188,7 @@ mod tests {
         let http = IgnoresRangeClient {
             body: compressed.clone(),
         };
-        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf())).allow_inline_download();
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(
             std::fs::metadata(dir.path().join(DUMP_FILE)).unwrap().len(),
@@ -3506,9 +4196,9 @@ mod tests {
         );
     }
 
-    /// A client whose first `get_stream` waits for the test to
-    /// release it, and counts GETs: the stalled first download
-    /// the second cold lookup must wait behind.
+    /// A client whose first `get_stream` waits for the test
+    /// to release it, and counts GETs: the stalled first
+    /// download the second inline download must wait behind.
     struct GatedStreamClient {
         started: std::sync::atomic::AtomicUsize,
         gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -3572,20 +4262,26 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_cold_lookups_share_one_download() {
-        // Two concurrent cold lookups both created and
-        // truncated the same part file and renamed it. With the
-        // download serialized under the dump lock, the second
-        // caller waits out the first caller's stalled stream,
-        // rechecks freshness under the lock, and reuses the first
-        // caller's file — one download serves both lookups.
+    fn concurrent_inline_downloads_share_one_download() {
+        // Two concurrent inline downloads both created and
+        // truncated the same part file and renamed it. With
+        // the download serialized under the dump lock, the
+        // second caller waits out the first caller's stalled
+        // stream, rechecks freshness under the lock, and
+        // reuses the first caller's file — one download
+        // serves both. Deferred cycle lookups never enter
+        // this path.
         use std::sync::mpsc;
         let dir = crate::test_support::test_tempdir().unwrap();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let http = GatedStreamClient::new(release_rx, compress(&fixture_sql()));
         let path = dir.path().to_path_buf();
         std::thread::scope(|s| {
-            let first = s.spawn(|| RepologyDump::new(&http, Some(path.clone())).lookup("tmux"));
+            let first = s.spawn(|| {
+                RepologyDump::new(&http, Some(path.clone()))
+                    .allow_inline_download()
+                    .lookup("tmux")
+            });
             // Wait until the first download started: a test that
             // passes over a download that never stalled proves nothing.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3596,10 +4292,14 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let second = s.spawn(|| RepologyDump::new(&http, Some(path.clone())).lookup("tmux"));
+            let second = s.spawn(|| {
+                RepologyDump::new(&http, Some(path.clone()))
+                    .allow_inline_download()
+                    .lookup("tmux")
+            });
             std::thread::sleep(std::time::Duration::from_millis(300));
-            // The second lookup never reached the client while the
-            // first download was stalled: one download, not two.
+            // The second download never reached the client
+            // while the first was stalled: one download, not two.
             assert_eq!(http.started(), 1);
             assert!(!second.is_finished());
             drop(release_tx);
@@ -3648,10 +4348,12 @@ mod tests {
             let stale_path = &path;
             let stale_http = &http;
             let stale = s.spawn(move || {
-                RepologyDump::new(stale_http, Some(stale_path.clone()))
-                    .candidates_with_invalidate_hook(&mut || {
+                RepologyDump::new(stale_http, Some(stale_path.clone())).candidates_with_policy(
+                    DumpDownloadPolicy::Inline,
+                    &mut || {
                         let _ = scanned_tx.send(());
-                    })
+                    },
+                )
             });
             scanned_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
@@ -3679,8 +4381,10 @@ mod tests {
             // generation and must leave the replacement alone.
             drop(lock_file);
             assert!(stale.join().unwrap().is_err());
-            // The replacement and its meta survive, and the next
-            // lookup serves them without another download.
+            // The replacement and its meta survive, and the
+            // next prefetch scans them without another
+            // download; the deferred lookup then serves the
+            // warmed map.
             assert_eq!(std::fs::read(path.join(DUMP_FILE)).unwrap(), replacement);
             let meta: DumpMeta =
                 serde_json::from_str(&std::fs::read_to_string(path.join(DUMP_META_FILE)).unwrap())
@@ -3688,6 +4392,7 @@ mod tests {
             assert_eq!(meta.date, dump_generation_date_now());
             assert_eq!(meta.size, replacement.len() as u64);
             let dump = RepologyDump::new(&http, Some(path.clone()));
+            dump.prefetch().unwrap();
             assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
             assert_eq!(http.gets().len(), 0);
         });

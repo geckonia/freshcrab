@@ -404,10 +404,13 @@ the queue file, which in this deployment is
 `/var/lib/freshcrab/queue/queue.json`, so the cache belongs at
 the root of the `freshcrab-queue` volume — not in
 `freshcrab-state`, and not beside a `queue.json` at the state
-root as in the Quadlet layout. Without the seed the first
-Repology fallback lookup re-downloads the daily dump
-(~2.6 GB, resumable, at most once a day): correct, but a slow
-first sweep. Copy the dump and its meta together, plus the
+root as in the Quadlet layout. Without the seed the
+background prefetch re-downloads the daily dump outside
+the poll cycle (~2.6 GB, resumable, at most once a day),
+and Repology reads lost until that download and scan
+land — the first sweep is not slowed, it just has no
+Repology fallback yet. Copy the dump and its meta
+together, plus the
 limiter count beside them:
 
 ```sh
@@ -422,10 +425,11 @@ podman run --rm -v "$OLD_STATE_VOLUME:/old:ro,z" \
     cp /old/repology-limiter.json /queue/ 2>/dev/null || true'
 ```
 
-The meta records the dump date and size, and the daemon
-reuses the seed only when the date is today (UTC) and the
-size matches; a stale or partial seed is ignored and the
-dump re-downloads, so seed on the day of the move. The queue
+The meta records the dump date and size, and the prefetch
+scans the seed without downloading only when the date is
+the current dump generation and the size matches; a stale
+or partial seed is ignored and the dump re-downloads in
+the background, so seed on the day of the move. The queue
 store and the rest of the state beside it seed into the same
 `freshcrab-queue` volume root the same way.
 

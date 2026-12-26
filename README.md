@@ -220,6 +220,11 @@ The live watcher queries eligible collectors concurrently for one
 package at a time (up to four requests). Results retain the priority
 above. Repology requests start at least one second apart per watcher,
 so fast responses can still leave a sweep waiting on that limit.
+When the Repology API is unavailable or blocked, the daily dump
+fallback is prefetched by a bounded background thread outside the
+poll cycle; a cycle lookup with no prefetched dump map reads
+Repology as lost for that cycle instead of starting the multi-GB
+download or scan (see `docs/runbook.md`).
 
 Freshmeat is excluded as a source. A
 candidate version is confirmed before queueing when it comes from
