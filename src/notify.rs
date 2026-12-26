@@ -186,7 +186,7 @@ impl NotifyItem {
 }
 
 /// The item-page path for one kind (`/item?kind=<kind>&<key>=<value>`),
-/// the §2.2 URL the UI link line points at. The
+/// the URL the UI link line points at. The
 /// instance is omitted when empty, so a legacy record with no
 /// instance still resolves by the key alone. Values are encoded
 /// with the dashboard's encoder (`crate::api::encode_query_value`).
@@ -503,7 +503,7 @@ pub enum NotifyEvent {
     /// entries with a handoff, `None` for updater entries without
     /// one, where the reason discriminates instead. `ask` is the
     /// question the human answers and `options` the choices
-    /// offered (#632): both ride on the message, both are
+    /// offered: both ride on the message, both are
     /// `None`/empty for escalations that carry no question.
     BlockedEscalated {
         item: NotifyItem,
@@ -524,7 +524,7 @@ pub enum NotifyEvent {
     },
 }
 
-/// The durable one-per-decision marker (#632): the escalation
+/// The durable one-per-decision marker: the escalation
 /// reason, the fingerprint of the snapshot the escalation
 /// was raised on, and the choices offered, as separate fields.
 /// The choices are part of the decision: the same question
@@ -616,7 +616,7 @@ impl NotifyEvent {
         }
     }
 
-    /// The blocked/escalated event for an updater entry (#632):
+    /// The blocked/escalated event for an updater entry:
     /// the escalation reason, the ask and options from the
     /// entry's handoff when it has one, and the handoff
     /// fingerprint — a re-escalation of the same unknown keys
@@ -643,7 +643,7 @@ impl NotifyEvent {
         }
     }
 
-    /// The durable one-per-decision marker (#632): the reason,
+    /// The durable one-per-decision marker: the reason,
     /// fingerprint and options of a blocked/escalated event, as
     /// separate fields, `None` for every other kind. The queue
     /// stores it on the entry (`escalation_notified`) so a
@@ -1002,8 +1002,8 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     if item.instance != "default" {
         head.push_str(&format!(" ({})", esc(&item.instance)));
     }
-    // The ask and its options ride on the escalation message
-    // (#632): the question the human answers, with the choices,
+    // The ask and its options ride on the escalation message:
+    // the question the human answers, with the choices,
     // on their own lines after the head. They count against the
     // head cap like the link lines, so a long ask truncates the
     // head before the ask or the links.
@@ -3688,7 +3688,7 @@ pub(crate) mod tests {
         assert_eq!(scrub_webhook_url("", &msg), msg);
     }
 
-    /// An updater entry with a handoff (#632): the ask, options,
+    /// An updater entry with a handoff: the ask, options,
     /// and fingerprint ride on the escalation event, and the
     /// durable marker keys on the reason, fingerprint and options.
     fn handoff_entry() -> QueueEntry {

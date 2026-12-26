@@ -144,7 +144,7 @@
 //! attested checks stamps `attested`, never `proven`.
 //!
 //! The exact-tree gate is the named replacement gate for the Leap
-//! `pool/` pull requests the reviewer queue currently leaves
+//! `pool/` pull requests the reviewer queue leaves
 //! human-reviewed: a pool PR opens only with a GREEN build + PASS
 //! review for HEAD's exact tree and base, and the route opens or
 //! updates a PR and never merges.
@@ -8161,8 +8161,7 @@ mod tests {
 
     #[test]
     fn validate_changelog_snapshots_fails_when_the_rewritten_entry_drops_a_claimed_cve() {
-        // plusky CR on #753 (and the OCR NO-GO on 781e638): the
-        // snapshot checks received no claimed CVEs, so a rewritten
+        // The snapshot checks received no claimed CVEs, so a rewritten
         // branch entry missing one claimed id passed even when the
         // older history still contained it. The expected-refs
         // completeness half judges the submission's newest entry

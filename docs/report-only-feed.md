@@ -244,6 +244,5 @@ appear within a version; consumers must ignore unknown fields.
 A breaking change bumps `schema_version`, and consumers must
 check it and refuse a version they do not understand.
 
-Version 1 replaces the bare entries array the report-only run
-used to print. Consumers that parsed the bare array must read
-`entries` out of the envelope instead.
+Consumers read `entries` out of the envelope; there is no bare
+entries array.

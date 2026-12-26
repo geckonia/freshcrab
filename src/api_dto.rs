@@ -686,7 +686,7 @@ pub struct InstancesDto {
     pub stale: bool,
     /// Why `present` is absent, as the fixed page text
     /// ("instance scan unavailable"); the raw scan error stays
-    /// in the daemon's stderr log, as today. `None` whenever a
+    /// in the daemon's stderr log. `None` whenever a
     /// scan has succeeded, including last-good after a failed
     /// rescan.
     pub warning: Option<String>,
@@ -738,7 +738,7 @@ pub struct RpmcrabMetricsDto {
 /// One worker-activity report, owned: the in-process event
 /// carries `&'static str` fields, which cannot deserialize, so
 /// the wire form owns its strings. Same field names and values
-/// as the `/api/item/log` page serves today.
+/// as the `/api/item/log` page serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerLogEventDto {
     pub seq: u64,
@@ -749,20 +749,20 @@ pub struct WorkerLogEventDto {
 }
 
 /// One page of worker activity for an item: the shape
-/// `/api/item/log` serves today. The item page's initial
+/// `/api/item/log` serves. The item page's initial
 /// render fetches the daemon's
 /// `GET /api/worker-log?package=<package>&instance=<instance>&created_at=<created_at>`,
 /// which answers 200 with an `Option<WorkerLogPageDto>` JSON
 /// body (`null` when there is no page), always the initial
 /// page (`after=0`, limit 200, as the in-process render uses);
 /// browser polling then continues on `/api/item/log` with the
-/// page's `run_id`/`next`, proxied as today. Finished-run
+/// page's `run_id`/`next`, proxied unchanged. Finished-run
 /// discovery (matching package/instance/created-at against the
 /// daemon's samples) happens daemon-side, since the UI cannot
 /// know a finished run's id to poll with. `None` covers every
-/// no-page case today: reviewer item, invalid run id, a lock
+/// no-page case: reviewer item, invalid run id, a lock
 /// with no spawn, or no finished sample for the entry. The UI
-/// then renders exactly as today — the lock heartbeat line
+/// then renders the fallback — the lock heartbeat line
 /// when the entry (or record) carries a lock, nothing
 /// otherwise. The lookup names an updater entry only: the UI
 /// does not fetch for a reviewer item. `created_at` is the
@@ -772,8 +772,8 @@ pub struct WorkerLogEventDto {
 /// `(package, instance, created_at)`, so a snapshot that
 /// advanced between the state fetch and this fetch yields the
 /// no-page fallback instead of a different run's page under
-/// the older rendered entry. The UI renders that fallback
-/// exactly as today.
+/// the older rendered entry. The UI renders the same
+/// fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerLogPageDto {
     pub run_id: String,
@@ -885,7 +885,7 @@ where
 
 /// `POST /api/priority` request: store a priority override for
 /// one handle. The priority word is validated by the handler
-/// (`Priority::parse`), exactly as today — an unknown word is a
+/// (`Priority::parse`) — an unknown word is a
 /// 400, never a guess, so the wire type stays the string the
 /// browser sends. Unknown and duplicate fields refuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

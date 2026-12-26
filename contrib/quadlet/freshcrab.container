@@ -1,12 +1,9 @@
-# freshcrab daemon: rootless podman user unit, ported from the
-# packaging skill's contrib/container skeleton (issue #44).
+# freshcrab daemon: rootless podman user unit.
 #
-# What changed from the skill shape:
-# - the opencode serve process, the socat relay service and the host
-#   workdir mount are gone: the unit runs the daemon binary with the
-#   queue store in the state volume and the config and review
-#   ruleset in the read-only config volume (the image ENTRYPOINT
-#   supplies argv[0]; the Exec below is args-only);
+# - the unit runs the daemon binary with the queue store in
+#   the state volume and the config and review ruleset in the
+#   read-only config volume (the image ENTRYPOINT supplies
+#   argv[0]; the Exec below is args-only);
 # - the volumes are the daemon's: state (queue store), memory,
 #   toolstate, scratch — plus a tmpfs for cache and a read-only
 #   config volume;
@@ -14,10 +11,8 @@
 #   worker containers receive only the provider key and a
 #   per-run broker token (OBS operations go through the
 #   daemon broker; forge tokens stay daemon-only).
-#   The skill's human-run `secrets` provisioning flow does not
-#   transfer: the operator creates the podman secrets.
-#   Podman keeps secrets unencrypted under the home directory
-#   (mode 0600), the same caveat as the skill's units.
+#   The operator creates the podman secrets. Podman keeps
+#   secrets unencrypted under the home directory (mode 0600).
 [Unit]
 Description=freshcrab daemon — central queue planner
 # A start that cannot work, a missing secret for one, is not tried for ever.

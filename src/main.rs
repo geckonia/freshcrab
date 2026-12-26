@@ -335,7 +335,7 @@ fn check_event_text(text: &str, field: &str) -> Result<(), ExitCode> {
 }
 
 /// Validate one `event` / `claim` text field that must carry a
-/// value (#648): blank (empty or whitespace-only) is a usage
+/// value: blank (empty or whitespace-only) is a usage
 /// error (exit 2), like a control character or an over-long
 /// field. The backend re-validates (it is not CLI-only); this is
 /// the exit-code mapping.

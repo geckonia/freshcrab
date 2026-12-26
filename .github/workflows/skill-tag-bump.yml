@@ -1,8 +1,8 @@
 # Bump the opensuse-packaging-skill tag in the Dockerfile.
 #
 # Dependabot's docker ecosystem only tracks FROM image tags, not a
-# git-clone branch (verified against dependabot-core's docker file
-# parser, which only matches ^FROM lines), so it cannot bump the skill
+# git-clone branch (dependabot-core's docker file parser only
+# matches ^FROM lines), so it cannot bump the skill
 # tag. The shared pin-bump action does the equivalent job: weekly, it
 # checks the latest tagged release of
 # openSUSE/openSUSE-packaging-skill and, when a new tag exists, opens

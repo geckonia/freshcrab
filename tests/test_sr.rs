@@ -256,7 +256,7 @@ fn with_downgrade_validator_views(http: FakeHttpClient) -> FakeHttpClient {
 
 #[test]
 fn error_finding_refuses_filing() {
-    // #563(1): an error-severity finding refuses the filing
+    // An error-severity finding refuses the filing
     // inside geectl — the version-downgrade guard fires on a
     // source spec older than the target, and the refusal arrives
     // as InvalidInput naming the rule. No POST is attempted.

@@ -363,8 +363,8 @@ impl CompletedSteps {
 /// before daemon grading or stamping, a GO claim proves
 /// nothing — and [`WorkerOutcome::ReadyToFile`] carries the
 /// daemon grader's verdict (deferred grading: the GO claim
-/// capped attested, held only). The construction invariant
-/// (Tom, option A): a GO verdict carries zero lows — nits allowed
+/// capped attested, held only). The construction invariant:
+/// a GO verdict carries zero lows — nits allowed
 /// (see [`OcrVerdict::go_with_nits`]) — and a NO-GO verdict
 /// carries at least one low (see [`OcrVerdict::no_go`]). The
 /// fields are private so a verdict is only ever built through the
@@ -624,7 +624,7 @@ impl OcrVerdict {
         Ok(verdict)
     }
 
-    /// The construction invariant (Tom, option A): a GO carries
+    /// The construction invariant: a GO carries
     /// zero Lows (nits allowed); a NO-GO carries at least one Low
     /// (nits may ride along). A verdict with no grader is refused
     /// at the same point: the grader identity is what the
@@ -1161,8 +1161,8 @@ fn cap_skill_finding_evidence(item: &str) -> String {
     }
 }
 
-/// The completion file a Muse worker writes (`completion.json`,
-/// Muse design §3): the same contract as the opencode
+/// The completion file a Muse worker writes
+/// (`completion.json`): the same contract as the opencode
 /// completion — [`CompletionFile`] is the one completion shape,
 /// shared by both backends, so the field names, the
 /// `deny_unknown_fields` strictness, the bounded read, and
@@ -3884,7 +3884,7 @@ impl<'a> Worker<'a> {
         // two can never route the same release to different forges).
         // A release with a known update project files an OBS
         // incident; a git-maintained release (16.0/16.1, no
-        // `:Update` project — verified live) files a Gitea pull
+        // `:Update` project) files a Gitea pull
         // request; anything else is not maintained — refuse before
         // any listing lookup, so a 15.5/15.4/unknown target can
         // never fall through to the Gitea arm. The OBS arm needs
@@ -16169,7 +16169,7 @@ mod tests {
 
     #[test]
     fn maintenance_incident_payload_16_0_omits_release_project() {
-        // 16.0 has no `:Update` project (verified live): the incident
+        // 16.0 has no `:Update` project: the incident
         // omits the release project. This pins the payload layer
         // only — discovery never yields a 16.0 instance (see
         // `run_maintenance_16_0_has_no_known_update_project`), so
@@ -20448,7 +20448,7 @@ mod tests {
 
     #[test]
     fn pending_filing_mismatch_catches_forged_streak_fields() {
-        // The streak travels with the retry (round-1 design), so a
+        // The streak travels with the retry, so a
         // forged rule/count must fail the same check that catches
         // a forged retry_after.
         let entry = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n";

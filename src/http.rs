@@ -2736,7 +2736,7 @@ mod tests {
 
     #[test]
     fn user_agent_carries_version_and_repository() {
-        // #750: the watcher was refused 403 by DistroWatch with a stale
+        // The watcher was refused 403 by DistroWatch with a stale
         // version and the old repository URL — and the same stale
         // agent went to Repology, whose terms require a descriptive
         // agent naming the client. The agent is built from the
@@ -3390,7 +3390,7 @@ mod tests {
 
     #[test]
     fn get_stream_slow_progressing_body_survives_agent_global_timeout() {
-        // The CR: the dump's multi-GB body shared the agent's 30 s
+        // The dump's multi-GB body shared the agent's 30 s
         // global deadline, so a healthy slower transfer timed out
         // inside io::copy. The stream path carries its own total
         // budget: a body that keeps progressing — each chunk inside
@@ -3637,7 +3637,7 @@ mod tests {
 
     #[test]
     fn pypi_cache_hit_rate_after_watch_list_churn() {
-        // #696: the cache holds 128 entries and never evicts, so once
+        // The cache holds 128 entries and never evicts, so once
         // it is full a churned watch list refetches every new URL
         // while the retained entries keep hitting. First visits are
         // cold regardless of policy, so the measurement revisits the
@@ -3753,7 +3753,7 @@ mod tests {
 
     #[test]
     fn pypi_cache_concurrent_same_url_requests_are_not_coalesced() {
-        // #696: concurrent same-URL requests each fetch
+        // Concurrent same-URL requests each fetch
         // unconditionally — there is no in-flight dedup, so a burst of
         // parallel checks for one package costs one transfer per
         // thread. The follow-up sequential check revalidates the
@@ -3788,7 +3788,7 @@ mod tests {
 
     #[test]
     fn pypi_unconditional_retry_has_no_combined_deadline() {
-        // #696: one `get_pypi` call can issue two requests — a
+        // One `get_pypi` call can issue two requests — a
         // conditional one, then an unconditional retry after a 412 —
         // and each leg carries its own global timeout. There is no
         // combined deadline: the retry leg gets a fresh timeout after
@@ -3847,7 +3847,7 @@ mod tests {
 
     #[test]
     fn incompatible_vary_304_retries() {
-        // #696: a 304 whose `Vary` lists a field this client never
+        // A 304 whose `Vary` lists a field this client never
         // varies on does not match the cached entry, so the
         // conditional leg retries unconditionally instead of reusing
         // the body — the `retries` counter includes this case.
@@ -3873,7 +3873,7 @@ mod tests {
 
     #[test]
     fn http_error_on_conditional_leg_is_not_stale() {
-        // #696: an HTTP error on the conditional leg never counts as
+        // An HTTP error on the conditional leg never counts as
         // `stale` — ureq surfaces 4xx/5xx as errors, so the call
         // fails with the mapped variant. The entry the lookup
         // removed is not restored on the error path, so the cache
@@ -3902,7 +3902,7 @@ mod tests {
 
     #[test]
     fn conditional_200_with_no_store_is_stale() {
-        // #713: a conditional 200 counts as `stale` once its body
+        // A conditional 200 counts as `stale` once its body
         // has been read — even with `Cache-Control: no-store`, where
         // the body is served but never admitted, so the next call
         // misses again instead of revalidating. The positive count
@@ -3939,7 +3939,7 @@ mod tests {
 
     #[test]
     fn truncated_conditional_200_body_is_not_stale() {
-        // #713: a conditional 200 whose body never arrives counts
+        // A conditional 200 whose body never arrives counts
         // nothing — the increment moved past the body read, so a
         // truncated body (fewer bytes than `Content-Length`, then
         // close) leaves `stale` at zero instead of counting a

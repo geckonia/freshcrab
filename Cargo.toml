@@ -159,8 +159,8 @@ semver = "1"
 # build the library with the test doubles; dev-dependencies
 # never reach a shipped binary. Packaging strips this
 # path-only dev-dependency from the published manifest
-# (verified with cargo package: the packaged Cargo.toml
-# carries an empty [dev-dependencies]), so packaged tests
+# (the packaged Cargo.toml carries an empty
+# [dev-dependencies]), so packaged tests
 # must not rely on it: suites using the doubles gate
 # themselves on the feature and run packaged only under
 # cargo test --features test-support.

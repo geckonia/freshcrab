@@ -143,9 +143,10 @@ pub(crate) struct PendingReceipt {
     pub alias: String,
 }
 
-/// The board phases of the skill's batch board (`batch-status.py`,
-/// #632): the phase vocabulary an external orchestrator records
-/// through `freshcrab event`. The freshcrab projection of each
+/// The board phases of the skill's batch board
+/// (`batch-status.py`): the phase vocabulary an external
+/// orchestrator records through `freshcrab event`. The
+/// freshcrab projection of each
 /// phase lives in `board_phase` / `record_external_event` — the
 /// journal records the board phase, the entry status carries the
 /// freshcrab state.
@@ -163,7 +164,7 @@ pub const BOARD_PHASES: &[&str] = &[
     "waiting-user",
 ];
 
-/// The board phases an external event may write (#648): every
+/// The board phases an external event may write: every
 /// board phase except `filed` / `landed` / `forwarded`, which
 /// the submitter and forward paths record, never an external
 /// event. The help text and the usage errors name these, so an
@@ -1010,7 +1011,7 @@ pub struct SubmissionBaseline {
     /// declined. The delta watch retains the handle and retries
     /// the read next cycle instead of resolving it away, and the
     /// dispatcher and submitter defer the matching filing until
-    /// it resolves (#766). Queue files without this field load
+    /// it resolves. Queue files without this field load
     /// with an empty set: no outcome was being tracked.
     #[serde(default)]
     pub unresolved_obs: BTreeSet<String>,
@@ -1025,7 +1026,7 @@ impl SubmissionBaseline {
 
     /// Whether a filing's outcome is still unknown: its handle
     /// is in the unresolved set, so the filing must not be
-    /// re-filed until the delta watch resolves it (#766).
+    /// re-filed until the delta watch resolves it.
     pub fn filing_unresolved(&self, instance: &str, sr_id: &str) -> bool {
         self.unresolved_obs
             .contains(&Self::obs_handle(instance, sr_id))
@@ -1072,7 +1073,7 @@ pub struct ReclaimReport {
     /// revoke against each path before clearing its spawn — a
     /// claimed file carries `revoked`, so the watcher closes the
     /// worker on sight, and a file still `requested` was removed,
-    /// no worker having ever been spawned for it (issue #496). A
+    /// no worker having ever been spawned for it. A
     /// permanently unreadable file reaches this list too, with
     /// the escalation reason: its spawn is cleared for triage
     /// even though the revoke errored. A path reaches this list
@@ -1295,7 +1296,7 @@ pub struct HandoffRecord {
     #[serde(default)]
     pub tried: Vec<String>,
     pub unknown: String,
-    /// The decision options the ask offers, if any (#632): the
+    /// The decision options the ask offers, if any: the
     /// choices the human picks between when answering the unknown
     /// (e.g. `["drop it", "ship a degraded package"]`). Empty
     /// when the escalation carries no options. Recorded by
@@ -1376,7 +1377,7 @@ impl HandoffRecord {
             && self.micros_remaining != Some(0)
     }
 
-    /// Attach the decision options an ask offers (#632): the
+    /// Attach the decision options an ask offers: the
     /// choices the human picks between. Capped at
     /// `EVENT_OPTIONS_CAP`; the text cap applies per option, like
     /// every other handoff text field.
@@ -2511,7 +2512,7 @@ pub(crate) fn container_identity_targets(
 
 /// One board event on a queue entry: the append-only per-entry
 /// journal `freshcrab event` records and `status --json` / the web
-/// UI read (#632). The fields are the board's (`batch-status.py`):
+/// UI read. The fields are the board's (`batch-status.py`):
 /// `time, item, from, to, event, agent, blocker, ask, next` — plus
 /// `options`, the decision options an `--ask` carries, and
 /// `instance`, because the entry identity is (package, instance).
@@ -2569,8 +2570,8 @@ impl QueueEvent {
     }
 }
 
-/// One external board event, as `freshcrab event` records it
-/// (#632): the CLI's parsed arguments for
+/// One external board event, as `freshcrab event` records it:
+/// the CLI's parsed arguments for
 /// `Queue::record_external_event`. `to` is a board phase
 /// (`BOARD_PHASES`); `agent` is the worker recording the event
 /// ("external" when the CLI gets no --agent); `event` is the
@@ -2589,14 +2590,14 @@ pub struct ExternalEvent {
     pub upstream_version: Option<String>,
 }
 
-/// A declined devel filing recorded on the entry (#731): the
+/// A declined devel filing recorded on the entry: the
 /// request that was declined, who declined it, what they said,
 /// and the upstream version it was filed for. The comment is
 /// untrusted input (a human reviewer's text): it is stored
 /// verbatim and sanitized only at display. The version pins the
 /// decline to the filed update: a newer upstream version
 /// refreshes normally and clears this record.
-/// The filing evidence retained through refresh (#766): the
+/// The filing evidence retained through refresh: the
 /// (OBS instance, request id, work item, filed version) the
 /// delta watch matches a later decline against. Set by
 /// `mark_filed_for` from the filing itself; the refresh that
@@ -2753,7 +2754,7 @@ pub struct QueueEntry {
     /// this field.
     #[serde(default)]
     pub filed_at: Option<String>,
-    /// The filing evidence for the last filing (#766): the
+    /// The filing evidence for the last filing: the
     /// (instance, request id, work item, filed version) the
     /// delta watch matches a later decline against. Set by
     /// `mark_filed_for` alongside `sr_id`; the refresh that
@@ -2762,7 +2763,7 @@ pub struct QueueEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filed_filing: Option<FiledFiling>,
     /// The declined devel filing for this entry, if its last
-    /// filing was declined (#731): the request, decliner,
+    /// filing was declined: the request, decliner,
     /// comment, and the version it was filed for. Set by
     /// `Queue::record_declined_filing` when the delta watch
     /// observes the decline; a refresh for the same version
@@ -2907,14 +2908,14 @@ pub struct QueueEntry {
     pub run_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation: Option<Cancellation>,
-    /// The append-only per-entry event journal (#632): board
+    /// The append-only per-entry event journal: board
     /// transitions recorded through `freshcrab event`, escalations,
     /// decisions, and claims, oldest first, capped at
-    /// `QUEUE_EVENT_JOURNAL_CAP`. Empty on entries that predate
-    /// the journal; omitted from the serialized store while empty.
+    /// `QUEUE_EVENT_JOURNAL_CAP`. Empty when no event is
+    /// recorded; omitted from the serialized store while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<QueueEvent>,
-    /// The durable "one notification per decision" marker (#632):
+    /// The durable "one notification per decision" marker:
     /// the escalation the notifier confirmed delivered, as the
     /// reason, fingerprint and options in separate fields. The
     /// in-memory dedup covers one run; this marker covers daemon
@@ -3011,7 +3012,7 @@ pub struct PendingFiling {
     #[serde(default)]
     pub retry_after: Option<String>,
     /// The validator rule refusing this filing, and how many cycles
-    /// in a row it has refused it (#563 item 4): a validator
+    /// in a row it has refused it: a validator
     /// refusal is deterministic — the same filing refuses
     /// identically every hour until the package content changes —
     /// so after the third consecutive refusal the submitter
@@ -10045,9 +10046,8 @@ impl Queue {
         // The scan covers every entry for the work item, not just
         // the first: `matches_work_item` wildcards on an empty
         // instance, so a non-escalated entry in front must not
-        // shadow an escalated one behind it (#766, plusky CR
-        // 6386493844) — otherwise a wildcard refresh refreshes the
-        // front entry and re-files the same version the sibling
+        // shadow an escalated one behind it — otherwise a
+        // wildcard refresh refreshes the front entry and re-files the same version the sibling
         // was escalated for.
         // Same update by rpmvercmp, not by spelling: "1.01" vs
         // "1.1" stays parked instead of re-escalating.
@@ -10070,7 +10070,7 @@ impl Queue {
         // A declined sibling recorded after the escalation still
         // needs the gate below: returning here would leave it done
         // with a decline record and no escalation, notification,
-        // or journal event (#766, OCR on d2be2d2). The park holds
+        // or journal event. The park holds
         // for the version — the gate escalates the sibling and
         // returns — but the check must not shadow it. The filter
         // mirrors the gate's: same version, not the Hotfix
@@ -10211,7 +10211,7 @@ impl Queue {
             UpdateKind::Hotfix => " (hotfix)",
             UpdateKind::Routine => "",
         };
-        // A declined filing parks the same version (#731): the
+        // A declined filing parks the same version: the
         // entry's last filing was declined, so refreshing it to
         // pending would re-file the same update blind. Escalate
         // instead — the human owns the decline now — and skip the
@@ -10228,7 +10228,7 @@ impl Queue {
         // entry. It notifies and journals like `escalate_for`
         // (same event, dedup marker, and journal entry) — a
         // decline observed while the entry is still done must
-        // not escalate silently (#766). The gate scans every
+        // not escalate silently. The gate scans every
         // entry for the work item, not just the first:
         // `matches_work_item` wildcards on an empty instance,
         // so a non-declined entry in front must not shadow a
@@ -10239,8 +10239,8 @@ impl Queue {
         // would park the fix work forever; the refresh below
         // replaces the dead fix work, and the filing clears the
         // record.
-        // Every declined match escalates, not just the first
-        // (#766, OCR on f181cbe): with two done siblings carrying
+        // Every declined match escalates, not just the first:
+        // with two done siblings carrying
         // same-version declines, escalating only the first leaves
         // the second done with a decline record and no
         // notification or journal event — and the next refresh
@@ -10260,9 +10260,8 @@ impl Queue {
             // Already parked: this entry's same-version decline
             // already escalated it, so a repeated refresh skips it
             // without mutation — no reset escalated_at, no second
-            // journal event, no re-notification (#766, plusky CR
-            // 6386493844). The gate recognises its own earlier
-            // escalation itself: the park check above compares the
+            // journal event, no re-notification. The gate
+            // recognises its own earlier escalation itself: the park check above compares the
             // entry's current version, while this gate compares
             // the declined filing's, so the two can disagree
             // when the entry's version moved after the filing.
@@ -10336,7 +10335,7 @@ impl Queue {
                     // The journal names the sibling actually
                     // escalated: the incoming refresh entry's
                     // instance is the wildcard that matched it,
-                    // not the sibling's own instance (#766).
+                    // not the sibling's own instance.
                     let mut journal = QueueEvent::now(
                         &existing.package,
                         &existing.instance,
@@ -10767,7 +10766,7 @@ impl Queue {
             existing.revoked_at = None;
             // A refresh is a new update: the decline was for the
             // old version's filing, so it clears with the
-            // escalation — a newer version files normally (#731).
+            // escalation — a newer version files normally.
             existing.declined_filing = None;
             // A refresh is a new update: the handoff record and the
             // decision answering it belong to the old version's
@@ -11674,7 +11673,7 @@ impl Queue {
     /// package) — the delta watch matches a later decline against
     /// that evidence, never against the entry's current state.
     /// The filing's handle is also recorded in the submission
-    /// baseline's incoming map (#766): the delta watch takes the
+    /// baseline's incoming map: the delta watch takes the
     /// baseline before the submitter files in the cycle, so
     /// without this a fast decline — declined before the next
     /// poll — never appears open and is never observed. Only a
@@ -11699,7 +11698,7 @@ impl Queue {
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.sr_id = Some(sr_id.to_string());
         entry.filed_at = Some(now_iso());
-        // The filing evidence (#766): the (instance, request
+        // The filing evidence: the (instance, request
         // id, work item, filed version) the delta watch matches
         // a later decline against. It survives the refresh that
         // clears `sr_id`, so a decline observed after a refresh
@@ -11725,11 +11724,11 @@ impl Queue {
         entry.testing = false;
         // The SR landed, so the old decline no longer applies:
         // without the clear the next poll parks the freshly-filed
-        // entry citing the old decline (#731).
+        // entry citing the old decline.
         entry.declined_filing = None;
         entry.updated_at = now_iso();
-        // Track the filing in the submission baseline (#766,
-        // plusky CR2): the delta watch takes the baseline before
+        // Track the filing in the submission baseline:
+        // The delta watch takes the baseline before
         // the submitter files in the cycle, so a filing lands
         // after the baseline was taken — and if the SR is
         // declined before the next poll it never appears in any
@@ -11753,8 +11752,8 @@ impl Queue {
         // minimal baseline holding just this handle instead of
         // leaving the filing untracked: the next poll diffs
         // against it, so a fast decline is observed through
-        // the final-state read instead of re-filing once blind
-        // (#766, OCR nit on 061a9ee). The first real poll logs
+        // the final-state read instead of re-filing once blind.
+        // The first real poll logs
         // NEW for the open requests it already holds — the
         // price of a baseline the watch did not establish.
         if !obs_instance.is_empty() && sr_id.parse::<u64>().is_ok() {
@@ -11825,7 +11824,7 @@ impl Queue {
         Ok(())
     }
 
-    /// Record a declined devel filing on the entry (#731, #766): the
+    /// Record a declined devel filing on the entry: the
     /// request that was declined, who declined it, and what they
     /// said. `package` is the SR source package — the name the
     /// filing went out under (the devel name when renamed, else
@@ -11873,7 +11872,7 @@ impl Queue {
     /// (its decline is moot — the human owns the entry, and an
     /// unpark deliberately overrides the decline), so retaining its
     /// handle would re-read a decline that can never record, one
-    /// wasted OBS read per poll forever (#766, OCR on d2be2d2).
+    /// wasted OBS read per poll forever.
     pub fn has_filed_filing_in_progress(&self, instance: &str, sr_id: &str, package: &str) -> bool {
         self.entries.iter().any(|e| {
             (e.status == "in_progress" || e.needs_cancel_collection())
@@ -11898,7 +11897,7 @@ impl Queue {
         // the entry's current SR id nor its current package
         // names the filing. No fallback match: guessing the
         // entry from the package alone is what parked v2 on a v1
-        // decline (#766), and an SR-id match would let equal
+        // decline, and an SR-id match would let equal
         // numeric ids on another instance cross-match.
         let at = self.entries.iter().position(|e| {
             matches!(
@@ -14521,7 +14520,7 @@ impl Queue {
             // The human decision overrides the decline too: the
             // decline record clears with the escalation, or the
             // next poll refresh gate re-escalates the entry and
-            // undoes the decision before any work happens (#731).
+            // undoes the decision before any work happens.
             entry.declined_filing = None;
             let to = Self::board_phase(&self.entries[at]);
             let mut journal =
@@ -14885,7 +14884,7 @@ impl Queue {
         Ok(())
     }
 
-    /// The board phase an entry projects to (#632): the phase
+    /// The board phase an entry projects to: the phase
     /// `status --json` and the web UI show for the entry, derived
     /// from the freshcrab state — the journal carries the board
     /// phase as recorded, this is the current projection. A done
@@ -14921,7 +14920,7 @@ impl Queue {
         }
     }
 
-    /// Whether the entry is STALE in the board's sense (#632):
+    /// Whether the entry is STALE in the board's sense:
     /// computed from lock progress, not elapsed time alone. An
     /// entry is stale when its lock reports no progress for the
     /// worker limit or its content is silent (the build wait is
@@ -14972,7 +14971,7 @@ impl Queue {
     }
 
     /// Validate one `freshcrab event` text field that must carry
-    /// a value (#648): the worker recording the event, the
+    /// a value: the worker recording the event, the
     /// question it asks, the choices it offers. Blank (empty or
     /// whitespace-only) is refused like a control character or an
     /// over-long field — a blank worker names nobody, a blank
@@ -14986,7 +14985,7 @@ impl Queue {
     }
 
     /// Record one board event for an entry, from an external
-    /// orchestrator (#632): the `freshcrab event` backend. The
+    /// orchestrator: the `freshcrab event` backend. The
     /// board's validation rules apply: the phase must be a
     /// writable board phase (`BOARD_WRITABLE_PHASES` — the
     /// submitter/forward phases are refused as input errors);
@@ -15253,8 +15252,8 @@ impl Queue {
                 // The scan covers every entry for the work item,
                 // not just the first: `matches_work_item` wildcards
                 // on an empty instance, so a non-escalated entry in
-                // front must not shadow an escalated one behind it
-                // (#766, OCR on f181cbe) — otherwise the dry run
+                // front must not shadow an escalated one behind it.
+                // Otherwise the dry run
                 // reports a would-create while the live path
                 // refuses through `add`.
                 let upstream = event.upstream_version.as_deref().unwrap_or_default();
@@ -15497,7 +15496,7 @@ impl Queue {
     }
 
     /// Take the assignment lock on an entry for an external
-    /// worker (#632): the `freshcrab claim` backend, the missing
+    /// worker: the `freshcrab claim` backend, the missing
     /// wire for the STALL half of the skill's heartbeat check.
     /// The entry must exist and be pending or in_progress; a lock
     /// held by a live holder is refused; a stale lock is taken
@@ -22593,7 +22592,7 @@ mod tests {
 
     #[test]
     fn gated_mutators_refuse_dry_on_live_and_live_on_shadow() {
-        // The persisted mutators gated in #1069: a dry call on
+        // The persisted mutators are gated: a dry call on
         // the live store mutates nothing (no in-memory adoption
         // for a later live save), a live call on the shadow
         // fork mutates nothing, and matching modes proceed.
@@ -23383,7 +23382,7 @@ mod tests {
 
     #[test]
     fn record_pending_filing_for_gates_streak_on_fresh_filing() {
-        // #563 item 4 (plusky round-1 review): a live streak
+        // A live streak
         // survives a fresh worker filing (no backoff) but a
         // submitter-recorded retry — which carries the new
         // backoff — keeps its own streak decision, so a reset
@@ -27944,7 +27943,7 @@ mod tests {
 
     #[test]
     fn graduation_decision_does_not_inflate_streak() {
-        // HIGH 1 (plusky round 1): a graduation "not yet" must not
+        // A graduation "not yet" must not
         // disturb the replay guard — the approve it overwrote made
         // the same clean-GO run count twice. The graduation answer
         // lives in its own slot now, so approve, "not yet", approve
@@ -30831,7 +30830,7 @@ mod tests {
 
     #[test]
     fn declined_filing_matches_filed_source_package_after_rename() {
-        // #766 (OCR F1): the SR went out under the renamed devel
+        // The SR went out under the renamed devel
         // name, so the decline arrives under that name — the
         // evidence carries the filed source package, not the
         // entry's Factory name. A decline under the Factory name
@@ -30905,7 +30904,7 @@ mod tests {
 
     #[test]
     fn declined_filing_colliding_ids_across_instances_match_only_their_instance() {
-        // #766: the same numeric SR id on two OBS instances is
+        // The same numeric SR id on two OBS instances is
         // two filings — a decline on one must not touch the
         // other's entry.
         let path = tmp_path();
@@ -30964,7 +30963,7 @@ mod tests {
 
     #[test]
     fn declined_filing_ignores_pre_evidence_entry_without_filed_evidence() {
-        // #766 (OCR F2): there is no fallback match. An entry
+        // There is no fallback match. An entry
         // filed before the evidence existed carries no evidence,
         // so its decline is not matched — the dispatcher re-files
         // once, the new filing carries evidence, and a renewed
@@ -31071,7 +31070,7 @@ mod tests {
 
     #[test]
     fn mark_filed_for_tracks_filed_sr_in_submission_baseline() {
-        // #766 (plusky CR2): a filing lands after the delta watch
+        // A filing lands after the delta watch
         // took the baseline, so the filing itself must track the
         // handle — otherwise a decline before the next poll is
         // never observed and the same version files again.
@@ -31148,7 +31147,7 @@ mod tests {
             .unwrap();
         assert_eq!(q.submission_baseline().unwrap().incoming.len(), 1);
         // No baseline yet: the filing establishes a minimal one
-        // holding just its handle (#766, OCR nit on 061a9ee) —
+        // holding just its handle —
         // a fast decline is observed instead of re-filing once
         // blind. The evidence is recorded alongside it.
         let path = tmp_path();
@@ -31190,7 +31189,7 @@ mod tests {
 
     #[test]
     fn declined_filing_late_v1_decline_after_v2_arrives_does_not_park_v2() {
-        // #766: the decline of v1 observed after v2 refreshed the
+        // The decline of v1 observed after v2 refreshed the
         // entry must not park v2 — the decline is recorded for
         // the filed version, and the pending v2 entry stays
         // pending and files normally.
@@ -31250,7 +31249,7 @@ mod tests {
 
     #[test]
     fn add_refresh_parks_declined_done_entry_notifies_and_journals() {
-        // #766 (OCR F2): the done-entry park in the refresh gate
+        // The done-entry park in the refresh gate
         // notifies and journals like `escalate_for` — a decline
         // observed while the entry is still done must not
         // escalate silently.
@@ -31329,7 +31328,7 @@ mod tests {
 
     #[test]
     fn declined_filing_records_on_blocked_entry_without_escalating() {
-        // #766 (OCR F3): a filed entry can reach "blocked" (a
+        // A filed entry can reach "blocked" (a
         // board event moves it there); its decline is recorded,
         // not dropped — the entry stays blocked until a refresh
         // for the same version escalates it.
@@ -31712,7 +31711,7 @@ mod tests {
 
     #[test]
     fn add_refresh_parks_declined_entry_shadowed_by_another_instance() {
-        // #766 (OCR F3): the refresh gate scans every entry for
+        // The refresh gate scans every entry for
         // the work item — a non-declined entry in front must not
         // shadow a declined one behind it, since
         // `matches_work_item` wildcards on an empty instance.
@@ -31784,7 +31783,7 @@ mod tests {
         assert_eq!(second.status, "escalated");
         assert_eq!(second.declined_filing.as_ref().unwrap().sr_id, "1400001");
         // The escalated sibling's journal carries its own
-        // instance, not the incoming wildcard's (#766): the
+        // instance, not the incoming wildcard's: the
         // refresh entry has no instance stamp, so an event built
         // from it would journal the escalation under "".
         assert!(
@@ -31799,7 +31798,7 @@ mod tests {
         // park check sees it behind the front entry, and the
         // declined gate returns without mutation for an already
         // parked match — no reset escalated_at, no second journal
-        // event (#766, plusky CR 6386493844). The journal length
+        // event. The journal length
         // is the discriminating check: escalated_at has second
         // precision, so a same-second re-escalation would read
         // equal anyway.
@@ -31832,7 +31831,7 @@ mod tests {
 
     #[test]
     fn add_refresh_parks_shadowed_escalated_sibling() {
-        // #766 (plusky CR 6386493844): the escalated park scans
+        // The escalated park scans
         // every entry for the work item, not just the first — a
         // non-declined entry in front must not shadow an escalated
         // one behind it, since `matches_work_item` wildcards on an
@@ -31895,7 +31894,7 @@ mod tests {
 
     #[test]
     fn add_refresh_escalates_every_declined_sibling() {
-        // #766 (OCR on f181cbe): the declined gate escalated only
+        // The declined gate escalated only
         // the first declined match, then returned — with two done
         // siblings carrying same-version declines, the second was
         // never escalated: the next refresh parks on the first
@@ -31979,7 +31978,7 @@ mod tests {
             1
         );
         // Each sibling's journal carries its own instance, not
-        // the incoming wildcard's (#766): the refresh entry has
+        // the incoming wildcard's: the refresh entry has
         // no instance stamp, so an event built from it would
         // journal both escalations under "".
         assert!(
@@ -32037,7 +32036,7 @@ mod tests {
 
     #[test]
     fn add_refresh_escalates_declined_sibling_after_other_sibling_escalated() {
-        // #766 (OCR on d2be2d2): staggered timing — sibling A
+        // Staggered timing — sibling A
         // escalates first, and sibling B's decline is recorded
         // after that. The escalated park check must not shadow the
         // declined gate: a wildcard refresh still escalates B,
@@ -32359,7 +32358,7 @@ third"
         // original deadline. `record_spawn_for` alone clears
         // `revoked_at` (a fresh spawn supersedes any earlier
         // revoke), so a restore through it would restart the
-        // window (plusky CR 6389914586).
+        // window.
         let tmp = crate::test_support::test_tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
         let path = dir.join("queue.json");
@@ -34226,7 +34225,7 @@ third"
 
     #[test]
     fn reclaim_stale_parks_a_revoked_run_with_an_unattested_completion_sidecar() {
-        // The ordering plusky's CR6 pins: a stale Muse run the
+        // A stale Muse run the
         // daemon revoked while its completion sidecar was still
         // unattested keeps its collect path — the reclaim parks
         // the entry with its spawn record instead of requeuing
@@ -34411,7 +34410,7 @@ third"
     #[test]
     fn reclaim_stale_escalates_a_revoked_run_whose_completion_sidecar_was_refreshed_past_the_revoked_deadline()
      {
-        // The CR8 hole: the attestation window was measured from
+        // The attestation window was measured from
         // the sidecar's mtime alone, so a sidecar whose mtime is
         // refreshed (or dated in the future) kept a revoked spawn
         // parked past the deadline forever. The wait is capped by
@@ -37687,7 +37686,7 @@ third"
 
     #[test]
     fn merge_disk_changes_adopts_a_cli_claim_after_an_instance_restamp() {
-        // OCR low 2: the daemon's Hotfix refresh stamps the
+        // The daemon's Hotfix refresh stamps the
         // in-memory instance ("" -> "default") after the load, so a
         // snapshot lookup by the memory instance misses and the CLI
         // claim is lost. The snapshot is looked up by the disk
@@ -40037,7 +40036,7 @@ third"
 
     #[test]
     fn daemon_save_adopts_a_cli_takeover_of_a_stale_lock() {
-        // CR3 finding 1: the daemon starts with a stale lock held
+        // The daemon starts with a stale lock held
         // by A (snapshot and memory both hold A) and the CLI claim
         // replaces it with B. The daemon's next unrelated save
         // must adopt B, not write A back.
@@ -40076,7 +40075,7 @@ third"
 
     #[test]
     fn daemon_save_adopts_a_cli_cleared_lock() {
-        // CR3 finding 1, second half: a lock the CLI cleared on
+        // A lock the CLI cleared on
         // disk must stay cleared — the daemon's save must not
         // resurrect it.
         let path = tmp_path();
@@ -43315,7 +43314,7 @@ third"
         assert!(entry.record_gate_green(changed));
         assert!(entry.gate_stamp.as_ref().unwrap().identity.is_empty());
     }
-    /// One board event for the #632 tests: a transition by
+    /// One board event for the tests: a transition by
     /// worker-1 unless the test overrides a field.
     fn board_event(to: &str) -> ExternalEvent {
         ExternalEvent {
@@ -43650,7 +43649,7 @@ third"
 
     #[test]
     fn external_event_blocked_refuses_a_live_holder_and_keeps_lock_and_spawn() {
-        // CR3 finding 2: a "blocked" event from another agent must
+        // A "blocked" event from another agent must
         // not strip a live holder's lock or spawn. (Recording a
         // filing releases the lock by design, so the filing case
         // is covered by the pending-filing test below.)
@@ -43685,7 +43684,7 @@ third"
 
     #[test]
     fn external_event_blocked_refuses_a_pending_filing() {
-        // CR3 finding 2: "blocked" clears a pending filing, so a
+        // "blocked" clears a pending filing, so a
         // filing in flight refuses the event even with no lock held.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -43819,7 +43818,7 @@ third"
 
     #[test]
     fn external_event_waiting_user_refuses_a_live_holder_and_keeps_state() {
-        // CR4 finding 1: a "waiting-user" event from another agent
+        // A "waiting-user" event from another agent
         // must not strip a live holder's lock, spawn or action
         // intent — the escalation would clear them all without
         // checking ownership.
@@ -43857,7 +43856,7 @@ third"
 
     #[test]
     fn external_event_waiting_user_refuses_a_pending_filing() {
-        // CR4 finding 1: escalation clears a pending filing, so a
+        // Escalation clears a pending filing, so a
         // filing in flight refuses the event even from the holder.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -43876,7 +43875,7 @@ third"
 
     #[test]
     fn external_event_waiting_user_refuses_an_unreconciled_intent() {
-        // CR4 finding 1: a stale lock carrying an action intent is
+        // A stale lock carrying an action intent is
         // unreconciled work — the event refuses instead of
         // discarding the intent, and the entry is untouched.
         let path = tmp_path();
@@ -45697,7 +45696,7 @@ third"
 
     #[test]
     fn daemon_save_keeps_a_superseding_escalation_marker() {
-        // OCR nit: a CLI superseding escalation (new ask) landing
+        // A CLI superseding escalation (new ask) landing
         // on disk between the daemon's flush and its promotion
         // save must survive that save — the new marker stays
         // pending and the old one stays notified.

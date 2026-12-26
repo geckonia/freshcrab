@@ -88,8 +88,8 @@ pub const AUTH_BREAKER_PROBE_SECONDS: u64 = 3600;
 pub enum PollError {
     /// A forge rejected the credentials (401): stop collect for
     /// this credential set until it changes or the probe interval
-    /// elapses. Re-polling rejected credentials every cycle is
-    /// what tripped the SUSEID account lockout (2026-12-18).
+    /// elapses. Re-polling rejected credentials every cycle
+    /// trips provider account lockouts.
     AuthRejected(String),
     /// Any other poll failure: logged, retried next cycle.
     Other(String),
@@ -3644,7 +3644,7 @@ fn cycle_with_state(
     // credentials, so no forge-touching stage runs until the
     // credentials change or the probe interval elapses.
     // Re-polling rejected credentials every cycle trips provider
-    // lockouts (SUSEID, 2026-12-18); the stopped state is logged
+    // lockouts; the stopped state is logged
     // every cycle so the dashboard log names it, not silence.
     if let Some(reason) = breaker.blocks(now, fingerprint) {
         eprintln!(

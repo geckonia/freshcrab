@@ -694,7 +694,7 @@ mod tests {
         );
     }
 
-    /// The CR case at the verdict level: the scmsync URL names a
+    /// The scmsync URL names a
     /// foreign host, so the git leg abstains and the gate reads
     /// UNREADABLE — never ELIGIBLE from the wrong server's
     /// maintainers, never NOT_YOURS on nothing read.

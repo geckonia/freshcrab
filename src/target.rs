@@ -75,11 +75,11 @@ impl Target {
     }
 
     /// The maintenance update project this Leap release publishes
-    /// into, when it is known. Only `15.6` is verified
-    /// (`openSUSE:Leap:15.6:Update` exists); 16.0 and 16.1 have no
-    /// `:Update` project at all (verified live 2026-11-21 — Leap
-    /// 16.x is Git-tracked via scmsync, so the OBS incident model
-    /// here covers the 15.x line). An incident for a release with no
+    /// into, when it is known. Only `15.6` has one
+    /// (`openSUSE:Leap:15.6:Update`); 16.0 and 16.1 have no
+    /// `:Update` project at all — Leap 16.x is Git-tracked via
+    /// scmsync, so the OBS incident model here covers the 15.x
+    /// line. An incident for a release with no
     /// known update project omits the release project; geectl
     /// documents the server stores a filing-time-resolved value when
     /// none is filed (see `docs/leap-and-cve.md`). Unreachable via
@@ -97,8 +97,8 @@ impl Target {
     }
 
     /// Whether this release is maintained on git (Gitea), not OBS:
-    /// 16.0 and 16.1 have no `:Update` project (verified live) and
-    /// are maintained on the pool repos. The allowlist is explicit:
+    /// 16.0 and 16.1 have no `:Update` project and are
+    /// maintained on the pool repos. The allowlist is explicit:
     /// a future git-maintained release is added here, never inferred
     /// from the absence of an update project.
     fn is_git_maintained(&self) -> bool {

@@ -1999,7 +1999,7 @@ mod tests {
 
     #[test]
     fn lookalike_hosts_do_not_parse_as_registries() {
-        // The CR's case: a lookalike host must not grant registry
+        // A lookalike host must not grant registry
         // precedence.
         assert_eq!(
             source_registry("https://notpypi.org/packages/source/f/foo/foo.tar.gz"),
@@ -2164,7 +2164,7 @@ mod tests {
 
     #[test]
     fn service_scm_url_revision_only_obs_scm_does_not_borrow_later_url() {
-        // Plusky's case: an obs_scm with only a revision param,
+        // An obs_scm with only a revision param,
         // followed by a download_url service with a URL — the url
         // lookup must stay on the revision param's own tag, so the
         // download service's URL is never selected as the upstream.
