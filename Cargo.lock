@@ -556,22 +556,27 @@ version = "0.2.2"
 dependencies = [
  "arc-swap",
  "base64",
+ "bzip2",
  "calcifer-macos-acl",
  "clap",
  "clap_complete",
  "clap_mangen",
+ "flate2",
  "freshcrab",
  "fs2",
  "geectl",
  "html5ever",
  "libc",
+ "liblzma",
  "md5",
  "noyalib",
+ "object",
  "opensuse-source-validator",
  "pep440_rs",
  "percent-encoding",
  "regex",
  "roxmltree",
+ "rpm",
  "rustix",
  "sandogasa-rpmvercmp",
  "semver",
@@ -1222,6 +1227,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "object"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

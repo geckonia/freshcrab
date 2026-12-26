@@ -9,6 +9,10 @@
 //! (URLs, bodies) — geectl's behaviour is tested in geectl, and
 //! freshcrab tests only its own logic.
 
+use crate::abi_symbols::{
+    MAX_SYMBOL_BINARIES, MAX_TOTAL_ENTRIES, SymbolSurface, canonical_sonames_bounded,
+    symbols_from_rpm,
+};
 use crate::config::DowngradeOverride;
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::dry_run::DryRun;
@@ -16,7 +20,7 @@ use crate::duplicated_binaries::{CandidateBinaries, PublishedBinaryRow, parse_rp
 use crate::forward::ReviewerRole;
 use crate::gates::{
     BinaryAbi, CheckOutcome, GroupLookup, OwnershipHolder, OwnershipRead, PersonLookup,
-    judged_soname, ownership_outcome,
+    is_non_abi_binary, judged_soname, ownership_outcome,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{
@@ -805,6 +809,32 @@ pub trait ObsGateway {
         repository: &str,
         arches: Option<&BTreeSet<String>>,
     ) -> Result<Option<Vec<BinaryAbi>>, GeectlError>;
+    /// The exported-symbol surface of one package's built
+    /// binaries in one project and repository, for the
+    /// abi-symbols warning leg: the RPMs of exactly the
+    /// binaries in `binaries` (the surface `binary_abi`
+    /// read for the same cell) that provide judged sonames
+    /// are downloaded (geectl `download_binary`, bounded),
+    /// their payloads extracted and their libraries' ELF
+    /// dynamic symbols parsed (`crate::abi_symbols`).
+    /// Binaries providing no judged soname, and the
+    /// `-devel`/`-debuginfo`/`-debugsource` siblings, are
+    /// never downloaded. The caller passes the leg's
+    /// remaining download/extracted byte budgets; once spent, further
+    /// binaries are unjudgeable rather than downloaded. A
+    /// failed download or an unjudgeable RPM is an
+    /// unjudgeable reason on the surface, never an empty
+    /// symbol set; only an auth failure is an error, which
+    /// the caller stops on.
+    fn binary_symbols(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        binaries: &[BinaryAbi],
+        download_budget_bytes: usize,
+        extracted_budget_bytes: u64,
+    ) -> Result<SymbolSurface, GeectlError>;
     /// The binaries the candidate build produced in its judged
     /// cells — the same cell discipline as the build leg: the
     /// devel subset for a devel update, the specified
@@ -3215,6 +3245,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                     };
                     surface.push(BinaryAbi {
                         name,
+                        filename: binary.name.clone(),
                         sonames: info
                             .provides
                             .iter()
@@ -3236,6 +3267,141 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 surface,
             ))
         })
+    }
+
+    fn binary_symbols(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        binaries: &[BinaryAbi],
+        download_budget_bytes: usize,
+        extracted_budget_bytes: u64,
+    ) -> Result<SymbolSurface, GeectlError> {
+        let mut surface = SymbolSurface {
+            binaries: binaries.len(),
+            ..SymbolSurface::default()
+        };
+        for binary in binaries {
+            if surface.arches.len() >= MAX_TOTAL_ENTRIES && !surface.arches.contains(&binary.arch) {
+                surface.bound_exceeded = true;
+                break;
+            }
+            surface.arches.insert(binary.arch.clone());
+        }
+        // Only binaries providing judged sonames are
+        // downloaded, and never the non-ABI siblings: their
+        // soname provides are not runtime surface. Judged
+        // keys and canonical sets are retained bounded
+        // before expansion, however much metadata is
+        // claimed.
+        let judged: Vec<&BinaryAbi> = binaries
+            .iter()
+            .filter(|binary| !binary.sonames.is_empty() && !is_non_abi_binary(&binary.name))
+            .collect();
+        let canonical_of =
+            |binary: &BinaryAbi| canonical_sonames_bounded(&binary.sonames, MAX_TOTAL_ENTRIES);
+        for binary in &judged {
+            let (canonical, overflow) = canonical_of(binary);
+            surface.add_judged_keys(&binary.arch, &canonical, overflow);
+            if surface.bound_exceeded {
+                break;
+            }
+        }
+        if judged.len() > MAX_SYMBOL_BINARIES {
+            // Nothing downloads; every judged binary is
+            // unjudged, scoped per soname so the shared
+            // previous surface pollutes no spelling
+            // retaining none of them. Reasons are bounded
+            // before expansion: past the retained bound the
+            // scoped summary carries the rest.
+            let reason = format!(
+                "{} soname-providing binaries in {project}/{repository}, over the {MAX_SYMBOL_BINARIES}-binary symbol bound",
+                judged.len()
+            );
+            for binary in &judged {
+                let (canonical, overflow) = canonical_of(binary);
+                surface.add_scoped_unjudgeable(&binary.arch, &canonical, overflow, &reason);
+                if surface.bound_exceeded {
+                    break;
+                }
+            }
+            surface.bound_metadata();
+            return Ok(surface);
+        }
+        for (index, binary) in judged.iter().enumerate() {
+            let binary = *binary;
+            if surface.bound_exceeded {
+                // The aggregate symbol bound already
+                // unjudges the comparison; further downloads
+                // cannot change the outcome.
+                break;
+            }
+            if surface.downloaded_bytes >= download_budget_bytes
+                || surface.extracted_bytes >= extracted_budget_bytes
+            {
+                // Every remaining binary is unjudged, scoped
+                // per judged soname, bounded before
+                // expansion like the worker byte bound.
+                for remaining in &judged[index..] {
+                    let (canonical, overflow) = canonical_of(remaining);
+                    surface.add_scoped_unjudgeable(
+                        &remaining.arch,
+                        &canonical,
+                        overflow,
+                        &format!(
+                            "abi-symbols leg download/extracted byte bound spent before {} ({}) in {project}/{repository}",
+                            remaining.name, remaining.arch
+                        ),
+                    );
+                    if surface.bound_exceeded {
+                        break;
+                    }
+                }
+                break;
+            }
+            // Each download presents the credential through
+            // the guarded wrapper, like every gateway read:
+            // an auth failure propagates and stops the run,
+            // any other failure unjudges this binary alone.
+            let bytes = match self.obs.download_binary(
+                project,
+                package,
+                repository,
+                &binary.arch,
+                &binary.filename,
+            ) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                Err(e) => {
+                    // Scope the failure per canonical soname
+                    // the binary provides, so a comparison
+                    // retaining only some of them (another
+                    // credited spelling's retained set in the
+                    // shared previous surface) reads it for
+                    // its retained sonames alone.
+                    let (canonical, overflow) = canonical_of(binary);
+                    surface.add_scoped_unjudgeable(
+                        &binary.arch,
+                        &canonical,
+                        overflow,
+                        &format!("{} ({}) RPM download failed: {e}", binary.name, binary.arch),
+                    );
+                    continue;
+                }
+            };
+            surface.downloaded_bytes += bytes.len();
+            let (entries, reasons, extracted) =
+                symbols_from_rpm(&bytes, &binary.sonames, &binary.arch, &binary.name);
+            surface.absorb(SymbolSurface {
+                entries,
+                unjudgeable: reasons,
+                extracted_bytes: extracted,
+                ..SymbolSurface::default()
+            });
+        }
+        surface.bound_metadata();
+        Ok(surface)
     }
 
     fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
@@ -4067,6 +4233,7 @@ mod tests {
     fn binary_abi_surface_mixed_listing_judges_present_arches() {
         let surface = vec![crate::gates::BinaryAbi {
             name: "libfoo1".to_string(),
+            filename: "libfoo1-1.0-1.x86_64.rpm".to_string(),
             sonames: vec!["libfoo.so.1()(64bit)".to_string()],
             obsoletes: Vec::new(),
             evr: Some("1.0-1".to_string()),
@@ -4128,6 +4295,7 @@ mod tests {
     fn binary_abi_surface_zero_installed_requested_cell_keeps_readable_rows() {
         let surface = vec![crate::gates::BinaryAbi {
             name: "libfoo1".to_string(),
+            filename: "libfoo1-1.0-1.x86_64.rpm".to_string(),
             sonames: vec!["libfoo.so.1()(64bit)".to_string()],
             obsoletes: Vec::new(),
             evr: Some("1.0-1".to_string()),

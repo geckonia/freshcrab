@@ -14,6 +14,7 @@
 //! to the devel project (dry-run by default: the plan and the exact SR
 //! payload are logged, nothing is filed).
 
+pub mod abi_symbols;
 pub mod api;
 pub mod api_dto;
 pub(crate) mod atomic;

@@ -1231,13 +1231,14 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   adversarial-audit, build-summary,
   spec-notices, spec-header, spec-comments, patch-tags,
   build-cycle, rdeps, source-binaries, ownership, soname-abi,
-  duplicated-binaries, installcheck.
+  duplicated-binaries, installcheck, plus the non-red
+  warning leg abi-symbols.
   The list is the skill's `gate.sh` at the merged
   skill state plus the daemon-side legs
   (`branch-attestation`, `adversarial-audit`, `build-cycle`,
   `rdeps`, `ownership`,
-  `duplicated-binaries`, `installcheck` and
-  `soname-abi`: candidate binaries from every credited
+  `duplicated-binaries`, `installcheck`,
+  `soname-abi` and the `abi-symbols` warning leg: candidate binaries from every credited
   repository — the specified repository for maintenance,
   every Factory-arm repository in the candidate matrix
   otherwise, a branch project's own `standard` earning no
@@ -1253,7 +1254,25 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   package's `soname_removal_allow:` override names that
   exact soname, qualifiers as judged — the entry exempts
   that proven removal only, never unread evidence, and a
-  dead entry fails config load): `changes-patches` is gone —
+  dead entry fails config load; `abi-symbols` rides the
+  same credited repositories and previous projects,
+  downloading only the candidate and previous RPMs
+  providing a soname retained on a common arch (each
+  spelling/project downloads its own RPMs, leg-wide download
+  count/byte bounds; a new package and a bumped soname
+  download nothing) and
+  comparing exported defined dynamic symbols per retained
+  soname and arch by name, symbol versions staying the
+  soname leg's surface: removed symbols record a Note
+  naming soname, arch and symbols in the daemon log and
+  the gate run, unjudgeable evidence (download, extract
+  or parse failure, bounds exceeded, no common arch)
+  reads Unknown, and neither reddens nor dead-legs the
+  run, because a Note or Unknown on a red-able leg would
+  read NOT-PROVEN and block filing — the leg is
+  non-red-able like `parse-surface` and `changes-range`,
+  so the red-able count and the stamp shape are
+  unchanged): `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
   — and `source-binaries` is daemon-computed over the exact
   branch listing: a committed or service-generated prebuilt

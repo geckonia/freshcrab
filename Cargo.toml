@@ -133,6 +133,32 @@ arc-swap = "1"
 # check, and SR filing all come from geectl, including the changelog
 # validator inputs API (ChangelogInputs through ValidationCtx).
 geectl = "0.5.1"
+# RPM payload extraction for the abi-symbols gate leg
+# (src/abi_symbols.rs): the candidate and previous RPMs the
+# gateway downloads are parsed with the rpm crate, never by
+# hand. 0.30.2 is already in the lock via geectl with these
+# exact features, so the direct dependency adds no new
+# transitive crate.
+rpm = { version = "0.30.2", default-features = false, features = [
+    "payload",
+    "gzip-compression",
+    "xz-compression",
+    "zstd-compression",
+    "bzip2-compression",
+] }
+# Payload-claim guard for the same leg: legacy cpio
+# entry claims are scanned through the decompressor
+# before the streaming reader allocates from a claimed
+# entry name size. Same crates/features the rpm crate
+# already pulls, no new transitive crate.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+liblzma = "0.4"
+# ELF dynamic-symbol parsing for the same leg: the object
+# crate's unified read API over the extracted libraries,
+# ELF only. Its one transitive dependency (memchr) is
+# already in the lock.
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 # The validator traits freshcrab implements (CommittedFiles,
 # UrlDownloader) name this crate error type in their signatures.
 opensuse-source-validator = "0.5.1"

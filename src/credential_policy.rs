@@ -438,6 +438,19 @@ impl<'a> SshObsClient<'a> {
     ) -> Result<Option<geectl::obs::JobStatus>, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.job_status(project, package, repository, arch))
     }
+    pub fn download_binary(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+        filename: &str,
+    ) -> Result<Vec<u8>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .download_binary(project, package, repository, arch, filename)
+        })
+    }
     pub fn download_binary_to_file(
         &self,
         project: &str,

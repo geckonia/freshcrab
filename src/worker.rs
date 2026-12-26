@@ -55,6 +55,12 @@
 //! never files inline. The submitter files it, after re-checking
 //! the gate stamp for the filing's exact tree.
 
+use crate::abi_symbols::{
+    MAX_JUDGED_SONAMES_PER_BINARY, MAX_LEG_DOWNLOAD_BYTES, MAX_LEG_EXTRACTED_BYTES,
+    MAX_LEG_SYMBOL_BINARIES, MAX_TOTAL_ENTRIES, MAX_TOTAL_SYMBOL_BYTES, MAX_TOTAL_SYMBOLS,
+    PreviousSymbols, SymbolSurface, abi_symbols_outcome, bounded_join, canonical_soname,
+    canonical_sonames_bounded, symbol_name_bytes,
+};
 use crate::build_cycle::build_cycle_outcome;
 use crate::config::PackageOverride;
 use crate::cve::changelog_names_cve;
@@ -66,8 +72,8 @@ use crate::duplicated_binaries::{
 use crate::gates::{
     CheckOutcome, DaemonGateEvidence, GateCheck, GateRecord, GateVerdict, LegEvidence, PreviousAbi,
     SpecCleanerRunner, build_gate_outcome, daemon_adversarial_outcome, daemon_gate_outcomes,
-    evaluate_gate, is_changes_file, is_text_file, soname_abi_outcome, spec_cleaner_outcome,
-    spec_notices_evidence, validate_changelog_snapshots,
+    evaluate_gate, is_changes_file, is_non_abi_binary, is_text_file, soname_abi_outcome,
+    spec_cleaner_outcome, spec_notices_evidence, validate_changelog_snapshots,
 };
 use crate::grader::{DaemonGrader, GraderRequest};
 pub use crate::live_executor::CompletionFile;
@@ -2129,7 +2135,8 @@ fn soname_previous_projects(target: &Target, maintenance: bool) -> Vec<String> {
     }
 }
 
-/// The soname-abi gate leg, daemon-computed: candidate
+/// The soname-abi and abi-symbols gate legs, daemon-computed
+/// in one traversal of the same evidence: candidate
 /// binaries from every credited repository of the branch
 /// project, each judged against the shipped previous
 /// build. Credited repositories are derived, never spelled
@@ -2194,9 +2201,28 @@ fn soname_previous_projects(target: &Target, maintenance: bool) -> Vec<String> {
 /// propagates, a later project's included: it
 /// aborts the run, it does not escalate one package. A
 /// proven Fail in any credited repository dominates
-/// Unknown in another.
+/// Unknown in another. The abi-symbols warning leg rides
+/// the same credited repositories and previous projects:
+/// only when a candidate surface is judgeable and the
+/// previous package is present are RPMs downloaded for
+/// their exported symbols, and only the binaries providing
+/// a soname retained on a common architecture (metadata
+/// prefilter: a bumped/dropped soname, a soname-free
+/// candidate and unjudged arches download nothing; a new
+/// package passes without a download, an unread previous
+/// reads Unknown). Each credited spelling and shipped
+/// project downloads its own RPMs (identical filenames
+/// across physical repositories/projects can carry
+/// different bytes; only a re-read of the same
+/// project/repository dedupes), the leg's total unique
+/// downloads and downloaded bytes
+/// are bounded (excess is Unknown, never a truncated
+/// comparison), a proven symbol removal in any credited
+/// repository records its Note beside any Unknown, and an
+/// auth failure on a download propagates like every other
+/// read. Returns `(soname-abi, abi-symbols)`.
 #[allow(clippy::too_many_arguments)]
-fn soname_abi_leg(
+fn soname_and_symbol_legs(
     gateway: &dyn ObsGateway,
     candidate_matrix: Option<&BuildMatrix>,
     build_package: &str,
@@ -2205,15 +2231,21 @@ fn soname_abi_leg(
     specified_repo: Option<&str>,
     previous_projects: &[String],
     removal_allow: &[String],
-) -> Result<CheckOutcome, GeectlError> {
+) -> Result<(CheckOutcome, CheckOutcome), GeectlError> {
     let unknown = |reason: String| CheckOutcome::Unknown { reason };
+    // Both legs share the early evidence failures: no
+    // judged surface, no symbol comparison either.
+    let both_unknown = |reason: String| {
+        let outcome = unknown(reason);
+        (outcome.clone(), outcome)
+    };
     if build_package.contains(':') {
-        return Ok(unknown(format!(
+        return Ok(both_unknown(format!(
             "flavor package {build_package} carries no judged soname surface"
         )));
     }
     let Some(matrix) = candidate_matrix else {
-        return Ok(unknown(format!(
+        return Ok(both_unknown(format!(
             "no candidate build matrix names soname evidence for {package}"
         )));
     };
@@ -2242,7 +2274,7 @@ fn soname_abi_leg(
             .collect()
     };
     if credited.is_empty() {
-        return Ok(unknown(format!(
+        return Ok(both_unknown(format!(
             "no credited repository in {candidate_project} carries soname evidence for {package}"
         )));
     }
@@ -2266,7 +2298,16 @@ fn soname_abi_leg(
     // previous side is read only when at least one surface
     // can actually be judged.
     let mut outcomes: Vec<CheckOutcome> = Vec::new();
-    let mut judgeable: Vec<Vec<crate::gates::BinaryAbi>> = Vec::new();
+    let mut symbol_outcomes: Vec<CheckOutcome> = Vec::new();
+    // A per-repository evidence failure unjudges both legs
+    // for that repository; the present surfaces still judge.
+    let push_both = |outcomes: &mut Vec<CheckOutcome>,
+                     symbol_outcomes: &mut Vec<CheckOutcome>,
+                     outcome: CheckOutcome| {
+        symbol_outcomes.push(outcome.clone());
+        outcomes.push(outcome);
+    };
+    let mut judgeable: Vec<(String, Vec<crate::gates::BinaryAbi>)> = Vec::new();
     for repository in &credited {
         let identity = repository_identity(candidate_project, repository);
         // The arches this exact physical repository carries
@@ -2300,9 +2341,13 @@ fn soname_abi_leg(
             .iter()
             .any(|cell| cell.disposition == JudgedCellDisposition::Unsettled)
         {
-            outcomes.push(unknown(format!(
-                "credited repository {repository} in {candidate_project} carries unsettled judged cells for {build_package}"
-            )));
+            push_both(
+                &mut outcomes,
+                &mut symbol_outcomes,
+                unknown(format!(
+                    "credited repository {repository} in {candidate_project} carries unsettled judged cells for {build_package}"
+                )),
+            );
             continue;
         }
         let settled_arches: BTreeSet<String> = cells
@@ -2333,9 +2378,13 @@ fn soname_abi_leg(
                     .filter(|binary| settled_arches.contains(&binary.arch))
                     .collect();
                 if surface.is_empty() {
-                    outcomes.push(unknown(format!(
-                        "candidate binaries in {candidate_project}/{repository} carry no settled surface to judge"
-                    )));
+                    push_both(
+                        &mut outcomes,
+                        &mut symbol_outcomes,
+                        unknown(format!(
+                            "candidate binaries in {candidate_project}/{repository} carry no settled surface to judge"
+                        )),
+                    );
                 } else {
                     // Every settled arch must carry installed
                     // binaries in the surface: a settled arch
@@ -2351,34 +2400,48 @@ fn soname_abi_leg(
                         .filter(|arch| !surface_arches.contains(arch))
                         .collect();
                     if !missing.is_empty() {
-                        outcomes.push(unknown(format!(
-                            "candidate binaries in {candidate_project}/{repository} carry no installed binaries for settled arch(es) {}: partial surface",
-                            missing.join(", ")
-                        )));
+                        push_both(
+                            &mut outcomes,
+                            &mut symbol_outcomes,
+                            unknown(format!(
+                                "candidate binaries in {candidate_project}/{repository} carry no installed binaries for settled arch(es) {}: partial surface",
+                                missing.join(", ")
+                            )),
+                        );
                     }
-                    judgeable.push(surface);
+                    judgeable.push((repository.clone(), surface));
                 }
             }
-            Ok(None) => outcomes.push(unknown(format!(
-                "candidate binaries in {candidate_project}/{repository} carry no surface to judge"
-            ))),
+            Ok(None) => push_both(
+                &mut outcomes,
+                &mut symbol_outcomes,
+                unknown(format!(
+                    "candidate binaries in {candidate_project}/{repository} carry no surface to judge"
+                )),
+            ),
             Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
-            Err(e) => outcomes.push(unknown(format!(
-                "candidate binary metadata read failed for {candidate_project}/{repository}: {e}"
-            ))),
+            Err(e) => push_both(
+                &mut outcomes,
+                &mut symbol_outcomes,
+                unknown(format!(
+                    "candidate binary metadata read failed for {candidate_project}/{repository}: {e}"
+                )),
+            ),
         }
     }
     if judgeable.is_empty() {
-        return Ok(outcomes.into_iter().next().unwrap_or_else(|| {
+        let outcome = outcomes.into_iter().next().unwrap_or_else(|| {
             unknown(format!(
                 "no credited repository in {candidate_project} carries settled soname evidence for {package}"
             ))
-        }));
+        });
+        return Ok((outcome.clone(), outcome));
     }
     // The previous surface: union over the shipped
     // projects, absent from all of them a new package, any
     // unread one Unread (fail-closed: the readable side
     // alone never proves the comparison).
+    let mut previous_surfaces: Vec<(String, Vec<crate::gates::BinaryAbi>)> = Vec::new();
     let previous = if previous_projects.is_empty() {
         PreviousAbi::Unread
     } else {
@@ -2389,11 +2452,12 @@ fn soname_abi_leg(
             match gateway.binary_abi(project, package, "standard", None) {
                 Ok(Some(surface)) => {
                     present = true;
-                    for binary in surface {
-                        if !union.contains(&binary) {
-                            union.push(binary);
+                    for binary in &surface {
+                        if !union.contains(binary) {
+                            union.push(binary.clone());
                         }
                     }
+                    previous_surfaces.push((project.clone(), surface));
                 }
                 Ok(None) => {}
                 Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
@@ -2414,22 +2478,652 @@ fn soname_abi_leg(
             PreviousAbi::NewPackage
         }
     };
-    for surface in &judgeable {
-        outcomes.push(soname_abi_outcome(&previous, Some(surface), removal_allow));
+    // The retained-soname overlap from metadata alone:
+    // canonical soname/arch keys a runtime binary provides
+    // on both sides. Only binaries providing an overlap
+    // key download, on either side — a bumped or dropped
+    // soname, a soname-free candidate, and arches only one
+    // side carries (the previous project's full arch set
+    // beside a devel candidate's settled subset) download
+    // nothing and cannot pollute the verdict.
+    // Retained metadata is bounded before expansion: a
+    // surface claiming more soname/arch keys than one
+    // surface may judge reads Unknown and downloads
+    // nothing, rather than retaining the claimed keys
+    // whole to compute the overlap.
+    let mut metadata_bound_exceeded = false;
+    let mut previous_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    for (_, surface) in &previous_surfaces {
+        let (keys, overflow) = retained_soname_keys(surface);
+        metadata_bound_exceeded |= overflow;
+        for key in keys {
+            if previous_keys.len() >= MAX_TOTAL_ENTRIES && !previous_keys.contains(&key) {
+                metadata_bound_exceeded = true;
+                break;
+            }
+            previous_keys.insert(key);
+        }
     }
-    if let Some(fail) = outcomes
+    let overlaps: Vec<BTreeSet<(String, String)>> = judgeable
+        .iter()
+        .map(|(_, surface)| {
+            let (keys, overflow) = retained_soname_keys(surface);
+            metadata_bound_exceeded |= overflow;
+            keys.intersection(&previous_keys).cloned().collect()
+        })
+        .collect();
+    let overlap_union: BTreeSet<(String, String)> = overlaps
+        .iter()
+        .flat_map(|overlap| overlap.iter().cloned())
+        .collect();
+    // The leg-wide download plan: unique RPMs per side,
+    // project and repository — a candidate rebuild may
+    // reuse the previous filename with different bytes,
+    // and the same filename in another credited spelling
+    // or shipped project is another physical build — after
+    // prefilter and dedupe. Past the aggregate bound
+    // nothing downloads and the comparison reads Unknown.
+    let mut planned: BTreeSet<SymbolDownloadKey> = BTreeSet::new();
+    // The plan is bounded before expansion: counting
+    // stops one past the leg bound, so claimed metadata
+    // past it is never retained whole as download keys.
+    'plan: {
+        for (project, surface) in &previous_surfaces {
+            for binary in filtered_symbol_binaries(surface, &overlap_union) {
+                planned.insert(symbol_download_key(true, project, "standard", &binary));
+                if planned.len() > MAX_LEG_SYMBOL_BINARIES {
+                    break 'plan;
+                }
+            }
+        }
+        for ((repository, surface), overlap) in judgeable.iter().zip(&overlaps) {
+            for binary in filtered_symbol_binaries(surface, overlap) {
+                planned.insert(symbol_download_key(
+                    false,
+                    candidate_project,
+                    repository,
+                    &binary,
+                ));
+                if planned.len() > MAX_LEG_SYMBOL_BINARIES {
+                    break 'plan;
+                }
+            }
+        }
+    }
+    let plan_bound_exceeded = metadata_bound_exceeded || planned.len() > MAX_LEG_SYMBOL_BINARIES;
+    let mut downloads = SymbolDownloads::default();
+    // The previous symbol surface, read only when the
+    // previous package is present and some credited
+    // repository retains a soname: a new package passes
+    // the warning leg with no download, an unread previous
+    // reads Unknown. A failed symbol read unjudges the
+    // warning leg alone; the soname leg still judges.
+    let previous_symbols = match &previous {
+        PreviousAbi::NewPackage => PreviousSymbols::NewPackage,
+        PreviousAbi::Unread => PreviousSymbols::Unread,
+        PreviousAbi::Surface(_) if plan_bound_exceeded || overlap_union.is_empty() => {
+            // Nothing downloads: the bound outcome is
+            // recorded per repository below, and a
+            // no-overlap surface still carries the previous
+            // binary/arch truth the outcome judges by.
+            PreviousSymbols::Surface(SymbolSurface {
+                binaries: previous_surfaces
+                    .iter()
+                    .map(|(_, surface)| surface.len())
+                    .sum(),
+                arches: previous_surfaces
+                    .iter()
+                    .flat_map(|(_, surface)| surface.iter().map(|binary| binary.arch.clone()))
+                    .collect(),
+                ..SymbolSurface::default()
+            })
+        }
+        PreviousAbi::Surface(_) => {
+            let mut union = SymbolSurface::default();
+            let mut unread = false;
+            for (project, surface) in &previous_surfaces {
+                let filtered = filtered_symbol_binaries(surface, &overlap_union);
+                if filtered.is_empty() {
+                    continue;
+                }
+                match downloads.surface(gateway, true, project, package, "standard", &filtered) {
+                    Ok(symbols) => union.absorb(symbols),
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    Err(_) => unread = true,
+                }
+            }
+            if unread {
+                PreviousSymbols::Unread
+            } else {
+                union.binaries = previous_surfaces
+                    .iter()
+                    .map(|(_, surface)| surface.len())
+                    .sum();
+                union.arches =
+                    bounded_arches(previous_surfaces.iter().flat_map(|(_, surface)| {
+                        surface.iter().map(|binary| binary.arch.as_str())
+                    }));
+                if union.arches.len() >= MAX_TOTAL_ENTRIES {
+                    union.bound_exceeded = true;
+                }
+                PreviousSymbols::Surface(union)
+            }
+        }
+    };
+    for ((repository, surface), overlap) in judgeable.iter().zip(&overlaps) {
+        outcomes.push(soname_abi_outcome(&previous, Some(surface), removal_allow));
+        let symbol_outcome = if plan_bound_exceeded
+            && matches!(previous_symbols, PreviousSymbols::Surface(_))
+        {
+            unknown(format!(
+                "abi symbol comparison unjudgeable: retained symbol metadata or unique RPM downloads planned over the leg bounds ({MAX_TOTAL_ENTRIES} soname/arch keys, {MAX_LEG_SYMBOL_BINARIES} downloads)"
+            ))
+        } else {
+            match &previous_symbols {
+                PreviousSymbols::NewPackage => CheckOutcome::Pass,
+                PreviousSymbols::Unread => unknown(
+                    "previous symbol evidence was not read, so the symbol comparison did not run"
+                        .to_string(),
+                ),
+                PreviousSymbols::Surface(previous_surface) if overlap.is_empty() => {
+                    // No retained soname on a common arch:
+                    // Pass when a common arch exists (the
+                    // soname leg owns the bump/drop), Unknown
+                    // when the evidence itself is missing.
+                    let candidate_arches: BTreeSet<&str> =
+                        surface.iter().map(|binary| binary.arch.as_str()).collect();
+                    if previous_surface.binaries == 0 {
+                        unknown(
+                            "previous package exists but carries no binaries to judge symbols against"
+                                .to_string(),
+                        )
+                    } else if candidate_arches
+                        .iter()
+                        .all(|arch| !previous_surface.arches.contains(*arch))
+                    {
+                        unknown(
+                            "candidate and previous builds share no architecture to judge the symbol comparison on"
+                                .to_string(),
+                        )
+                    } else {
+                        CheckOutcome::Pass
+                    }
+                }
+                PreviousSymbols::Surface(_) => {
+                    let filtered = filtered_symbol_binaries(surface, overlap);
+                    match downloads.surface(
+                        gateway,
+                        false,
+                        candidate_project,
+                        build_package,
+                        repository,
+                        &filtered,
+                    ) {
+                        Ok(mut symbols) => {
+                            symbols.binaries = surface.len();
+                            symbols.arches =
+                                bounded_arches(surface.iter().map(|binary| binary.arch.as_str()));
+                            if symbols.arches.len() >= MAX_TOTAL_ENTRIES {
+                                symbols.bound_exceeded = true;
+                            }
+                            abi_symbols_outcome(&previous_symbols, Some(&symbols))
+                        }
+                        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                        Err(e) => unknown(format!(
+                            "candidate symbol read failed for {candidate_project}/{repository}: {e}"
+                        )),
+                    }
+                }
+            }
+        };
+        symbol_outcomes.push(symbol_outcome);
+    }
+    let soname_outcome = if let Some(fail) = outcomes
         .iter()
         .find(|outcome| matches!(outcome, CheckOutcome::Fail { .. }))
     {
-        return Ok(fail.clone());
-    }
-    if let Some(unknown_outcome) = outcomes
+        fail.clone()
+    } else if let Some(unknown_outcome) = outcomes
         .into_iter()
         .find(|outcome| matches!(outcome, CheckOutcome::Unknown { .. }))
     {
-        return Ok(unknown_outcome);
+        unknown_outcome
+    } else {
+        CheckOutcome::Pass
+    };
+    // A proven removal dominates Unknown, like a proven
+    // Fail on the soname leg; every repository's Note is
+    // kept (deduped across identical spellings), and the
+    // Unknown reasons stand beside it, bounded — neither
+    // is dropped behind the other.
+    // Retained aggregation detail is bounded across
+    // repositories too: dedupe through a set, retain at
+    // most the reason bound of each kind, and count the
+    // rest as omitted rather than retaining every
+    // repository detail whole.
+    let mut notes: BTreeSet<String> = BTreeSet::new();
+    let mut unknowns: BTreeSet<String> = BTreeSet::new();
+    let mut omitted_notes = 0usize;
+    let mut omitted_unknowns = 0usize;
+    for outcome in &symbol_outcomes {
+        match outcome {
+            CheckOutcome::Note { detail } if !notes.contains(detail) => {
+                if notes.len() >= crate::abi_symbols::MAX_RETAINED_REASONS {
+                    omitted_notes += 1;
+                } else {
+                    notes.insert(detail.clone());
+                }
+            }
+            CheckOutcome::Unknown { reason } if !unknowns.contains(reason) => {
+                if unknowns.len() >= crate::abi_symbols::MAX_RETAINED_REASONS {
+                    omitted_unknowns += 1;
+                } else {
+                    unknowns.insert(reason.clone());
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(CheckOutcome::Pass)
+    let notes: Vec<String> = notes.into_iter().collect();
+    let unknowns: Vec<String> = unknowns.into_iter().collect();
+    let symbol_outcome = if !notes.is_empty() {
+        let mut detail = bounded_join(&notes, 10, usize::MAX, 16_384);
+        if omitted_notes > 0 {
+            detail.push_str(&format!("; +{omitted_notes} more note(s) omitted"));
+        }
+        if !unknowns.is_empty() {
+            detail.push_str(&format!(
+                "; unjudgeable beside the proven removal: {}",
+                bounded_join(&unknowns, 10, 512, 4_096)
+            ));
+            if omitted_unknowns > 0 {
+                detail.push_str(&format!("; +{omitted_unknowns} more omitted"));
+            }
+        }
+        CheckOutcome::Note { detail }
+    } else if !unknowns.is_empty() {
+        let mut reason = bounded_join(&unknowns, 10, 512, 4_096);
+        if omitted_unknowns > 0 {
+            reason.push_str(&format!("; +{omitted_unknowns} more omitted"));
+        }
+        unknown(reason)
+    } else {
+        CheckOutcome::Pass
+    };
+    Ok((soname_outcome, symbol_outcome))
+}
+
+/// Distinct arch strings retained bounded: claimed
+/// arch metadata past the aggregate entry bound or the
+/// name-length bound is never retained whole.
+fn bounded_arches<'a>(arches: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut retained = BTreeSet::new();
+    for arch in arches {
+        if arch.len() > crate::abi_symbols::MAX_SYMBOL_NAME_BYTES {
+            continue;
+        }
+        if retained.len() >= MAX_TOTAL_ENTRIES && !retained.contains(arch) {
+            break;
+        }
+        retained.insert(arch.to_string());
+    }
+    retained
+}
+
+/// Canonical soname/arch keys the runtime binaries of one
+/// surface provide: the metadata surface the abi-symbols
+/// prefilter judges overlap by, retained bounded at the
+/// aggregate entry bound with overflow reported rather
+/// than retained whole. Non-ABI siblings
+/// (`-devel`/`-debuginfo`/`-debugsource`) provide no
+/// runtime surface.
+fn retained_soname_keys(
+    binaries: &[crate::gates::BinaryAbi],
+) -> (BTreeSet<(String, String)>, bool) {
+    let mut keys = BTreeSet::new();
+    for binary in binaries
+        .iter()
+        .filter(|binary| !is_non_abi_binary(&binary.name))
+    {
+        for soname in &binary.sonames {
+            let canonical = canonical_soname(soname);
+            if canonical.len() > crate::abi_symbols::MAX_SYMBOL_NAME_BYTES
+                || binary.arch.len() > crate::abi_symbols::MAX_SYMBOL_NAME_BYTES
+            {
+                return (keys, true);
+            }
+            let key = (canonical, binary.arch.clone());
+            if keys.len() >= MAX_TOTAL_ENTRIES && !keys.contains(&key) {
+                return (keys, true);
+            }
+            keys.insert(key);
+        }
+    }
+    (keys, false)
+}
+
+/// The binaries of one surface providing an overlap key,
+/// cloned with their sonames filtered to the overlap: only
+/// these download, and only their retained sonames judge.
+/// Duplicates dedupe before any download is planned and
+/// the list stops one past the leg download bound, so
+/// claimed metadata past it is never retained whole.
+fn filtered_symbol_binaries(
+    binaries: &[crate::gates::BinaryAbi],
+    overlap: &BTreeSet<(String, String)>,
+) -> Vec<crate::gates::BinaryAbi> {
+    let mut seen: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new();
+    let mut filtered = Vec::new();
+    for binary in binaries
+        .iter()
+        .filter(|binary| !is_non_abi_binary(&binary.name))
+    {
+        // One spelling per canonical soname, bounded one
+        // past the judged bound so an over-bound binary
+        // still reads unjudgeable: duplicate and
+        // symbol-version variants of one retained soname
+        // cannot expand retained leg metadata.
+        let mut kept: BTreeSet<String> = BTreeSet::new();
+        let mut sonames: Vec<String> = Vec::new();
+        for soname in &binary.sonames {
+            let canonical = canonical_soname(soname);
+            if !overlap.contains(&(canonical.clone(), binary.arch.clone()))
+                || !kept.insert(canonical)
+            {
+                continue;
+            }
+            sonames.push(soname.clone());
+            if sonames.len() > crate::abi_symbols::MAX_JUDGED_SONAMES_PER_BINARY {
+                break;
+            }
+        }
+        if sonames.is_empty() {
+            continue;
+        }
+        if !seen.insert((
+            binary.arch.clone(),
+            binary.filename.clone(),
+            sonames.clone(),
+        )) {
+            continue;
+        }
+        let mut binary = binary.clone();
+        binary.sonames = sonames;
+        filtered.push(binary);
+        if filtered.len() > MAX_LEG_SYMBOL_BINARIES {
+            break;
+        }
+    }
+    filtered
+}
+
+/// One planned download's identity: (side, project,
+/// repository, arch, exact RPM filename, canonical judged
+/// sonames).
+type SymbolDownloadKey = (bool, String, String, String, String, Vec<String>);
+
+/// One planned download's identity. The project and
+/// repository are part of it: credited spellings are two
+/// physical repositories and shipped projects are distinct
+/// builds, so the same filename across them can carry
+/// different bytes and symbol sets and must download (and
+/// judge) separately; only a re-read of the same
+/// project/repository shares a key and downloads once.
+fn symbol_download_key(
+    previous_side: bool,
+    project: &str,
+    repository: &str,
+    binary: &crate::gates::BinaryAbi,
+) -> SymbolDownloadKey {
+    let canonical: BTreeSet<String> = binary
+        .sonames
+        .iter()
+        .map(|soname| canonical_soname(soname))
+        .collect();
+    (
+        previous_side,
+        project.to_string(),
+        repository.to_string(),
+        binary.arch.clone(),
+        binary.filename.clone(),
+        canonical.into_iter().collect(),
+    )
+}
+
+/// The leg's symbol downloads: per-project/repository
+/// dedupe and the shared downloaded/extracted-byte budgets. Download
+/// keys dedupe before any reading, cached fragments are
+/// shared rather than deep-copied, and retained cache
+/// metadata (keys, entries, symbols, reasons) is bounded
+/// across both caches together: a fragment past the cache
+/// bound is absorbed but not retained, so a re-read
+/// downloads again under the byte budget instead of the
+/// cache holding unbounded symbol copies beside the
+/// union's own bound. Once the byte budget is spent,
+/// further binaries are unjudgeable rather than
+/// downloaded, with reasons and judged keys bounded
+/// before expansion.
+struct SymbolDownloads {
+    previous_cache: BTreeMap<SymbolDownloadKey, std::rc::Rc<SymbolSurface>>,
+    candidate_cache: BTreeMap<SymbolDownloadKey, std::rc::Rc<SymbolSurface>>,
+    spent_bytes: usize,
+    spent_extracted: u64,
+    cached_symbols: usize,
+    cached_symbol_bytes: usize,
+    cached_entries: usize,
+    cached_reasons: usize,
+    cached_key_sonames: usize,
+    cached_key_bytes: usize,
+    /// Retained cached symbols across both caches; a field
+    /// so tests can prove the bound at small scale.
+    cache_symbol_bound: usize,
+}
+
+impl Default for SymbolDownloads {
+    fn default() -> Self {
+        Self {
+            previous_cache: BTreeMap::new(),
+            candidate_cache: BTreeMap::new(),
+            spent_bytes: 0,
+            spent_extracted: 0,
+            cached_symbols: 0,
+            cached_symbol_bytes: 0,
+            cached_entries: 0,
+            cached_reasons: 0,
+            cached_key_sonames: 0,
+            cached_key_bytes: 0,
+            cache_symbol_bound: MAX_TOTAL_SYMBOLS,
+        }
+    }
+}
+
+impl SymbolDownloads {
+    /// Retain one downloaded fragment in its side's cache
+    /// when the retained metadata across both caches stays
+    /// within bounds; past them the fragment is not
+    /// retained and a re-read downloads again.
+    fn cache_fragment(
+        &mut self,
+        previous_side: bool,
+        key: SymbolDownloadKey,
+        fragment: &std::rc::Rc<SymbolSurface>,
+    ) {
+        let symbols: usize = fragment
+            .entries
+            .iter()
+            .map(|entry| entry.symbols.len())
+            .sum();
+        let symbol_bytes: usize = fragment
+            .entries
+            .iter()
+            .map(|entry| symbol_name_bytes(&entry.symbols))
+            .sum();
+        // Key soname strings are retained cache metadata
+        // too, counted like entries and reasons.
+        let key_sonames = key.5.len();
+        let key_bytes: usize = key.5.iter().map(|soname| soname.len()).sum();
+        let reasons = fragment.unjudgeable.len()
+            + fragment
+                .unjudgeable
+                .iter()
+                .map(|reason| reason.omitted_scopes.len())
+                .sum::<usize>();
+        if self.previous_cache.len() + self.candidate_cache.len() >= MAX_LEG_SYMBOL_BINARIES
+            || self.cached_symbols + symbols > self.cache_symbol_bound
+            || self.cached_symbol_bytes + symbol_bytes > MAX_TOTAL_SYMBOL_BYTES
+            || self.cached_entries + fragment.entries.len() > MAX_TOTAL_ENTRIES
+            || self.cached_reasons + reasons > MAX_TOTAL_ENTRIES
+            || self.cached_key_sonames + key_sonames > MAX_TOTAL_ENTRIES
+            || self.cached_key_bytes + key_bytes > MAX_TOTAL_SYMBOL_BYTES
+        {
+            return;
+        }
+        self.cached_symbols += symbols;
+        self.cached_symbol_bytes += symbol_bytes;
+        self.cached_entries += fragment.entries.len();
+        self.cached_reasons += reasons;
+        self.cached_key_sonames += key_sonames;
+        self.cached_key_bytes += key_bytes;
+        if previous_side {
+            self.previous_cache.insert(key, fragment.clone());
+        } else {
+            self.candidate_cache.insert(key, fragment.clone());
+        }
+    }
+
+    /// One filtered surface's exported symbols, downloading
+    /// each not-yet-downloaded binary through the gateway.
+    fn surface(
+        &mut self,
+        gateway: &dyn ObsGateway,
+        previous_side: bool,
+        project: &str,
+        package: &str,
+        repository: &str,
+        binaries: &[crate::gates::BinaryAbi],
+    ) -> Result<SymbolSurface, GeectlError> {
+        // Download keys dedupe before any reading: a
+        // binary listed twice downloads and absorbs once.
+        // A binary claiming more judged sonames than one
+        // binary may judge is never deduped or cached by a
+        // truncated key; it reads alone and the gateway
+        // bound unjudges it.
+        let mut seen: BTreeSet<SymbolDownloadKey> = BTreeSet::new();
+        let mut planned: Vec<(
+            &crate::gates::BinaryAbi,
+            Option<SymbolDownloadKey>,
+            BTreeSet<String>,
+            bool,
+        )> = Vec::new();
+        for binary in binaries {
+            let (canonical, overflow) =
+                canonical_sonames_bounded(&binary.sonames, MAX_TOTAL_ENTRIES);
+            let cacheable = !overflow && canonical.len() <= MAX_JUDGED_SONAMES_PER_BINARY;
+            let key = cacheable.then(|| {
+                (
+                    previous_side,
+                    project.to_string(),
+                    repository.to_string(),
+                    binary.arch.clone(),
+                    binary.filename.clone(),
+                    canonical.iter().cloned().collect::<Vec<String>>(),
+                )
+            });
+            if let Some(key) = &key
+                && !seen.insert(key.clone())
+            {
+                continue;
+            }
+            planned.push((binary, key, canonical, overflow));
+            if planned.len() > MAX_LEG_SYMBOL_BINARIES {
+                break;
+            }
+        }
+        let mut union = SymbolSurface::default();
+        if planned.len() > MAX_LEG_SYMBOL_BINARIES {
+            // Past the leg download bound nothing downloads;
+            // judged keys record bounded and the comparison
+            // reads bound-exceeded.
+            union.bound_exceeded = true;
+            for (binary, _, canonical, overflow) in &planned {
+                union.add_judged_keys(&binary.arch, canonical, *overflow);
+            }
+            union.bound_metadata();
+            return Ok(union);
+        }
+        for (index, (binary, key, canonical, overflow)) in planned.iter().enumerate() {
+            // The judged keys are metadata truth, recorded
+            // bounded whether the fragment downloads, hits
+            // the cache or fails: they scope unjudgeable
+            // reasons.
+            union.add_judged_keys(&binary.arch, canonical, *overflow);
+            if union.bound_exceeded && index > 0 {
+                // Bound-exceeded judges nothing; further
+                // downloads cannot change the outcome.
+                break;
+            }
+            if let Some(key) = key {
+                let cache = if previous_side {
+                    &self.previous_cache
+                } else {
+                    &self.candidate_cache
+                };
+                if let Some(fragment) = cache.get(key) {
+                    let fragment = fragment.clone();
+                    union.absorb_ref(&fragment);
+                    union.downloaded_bytes -= fragment.downloaded_bytes;
+                    union.extracted_bytes -= fragment.extracted_bytes;
+                    continue;
+                }
+            }
+            if self.spent_bytes >= MAX_LEG_DOWNLOAD_BYTES
+                || self.spent_extracted >= MAX_LEG_EXTRACTED_BYTES
+            {
+                // Every remaining binary is unjudged, scoped
+                // per judged soname (judged keys recorded
+                // for all of them) so a spelling retaining
+                // only some of them reads Unknown for its
+                // own sonames and is not polluted by the
+                // rest. Reasons and keys are bounded before
+                // expansion: past the bounds the summary
+                // carries the scopes and the surface reads
+                // bound-exceeded, never one retained reason
+                // per remaining binary and soname.
+                for (remaining, _, canonical, overflow) in &planned[index..] {
+                    union.add_judged_keys(&remaining.arch, canonical, *overflow);
+                    union.add_scoped_unjudgeable(
+                        &remaining.arch,
+                        canonical,
+                        *overflow,
+                        &format!(
+                            "abi-symbols leg download/extracted byte bound spent before {} ({})",
+                            remaining.name, remaining.arch
+                        ),
+                    );
+                    if union.bound_exceeded {
+                        break;
+                    }
+                }
+                break;
+            }
+            let fragment = std::rc::Rc::new(gateway.binary_symbols(
+                project,
+                package,
+                repository,
+                std::slice::from_ref(binary),
+                MAX_LEG_DOWNLOAD_BYTES - self.spent_bytes,
+                MAX_LEG_EXTRACTED_BYTES - self.spent_extracted,
+            )?);
+            self.spent_bytes += fragment.downloaded_bytes;
+            self.spent_extracted += fragment.extracted_bytes;
+            if let Some(key) = key {
+                self.cache_fragment(previous_side, key.clone(), &fragment);
+            }
+            union.absorb_ref(&fragment);
+        }
+        union.bound_metadata();
+        Ok(union)
+    }
 }
 
 /// The filing target project the daemon gate's
@@ -5375,18 +6069,20 @@ impl<'a> Worker<'a> {
         // earns no credit), each judged against the shipped
         // previous build (Factory for a devel filing, the
         // Leap update and release projects for maintenance,
-        // never the devel baseline). See `soname_abi_leg`
-        // for the evidence discipline; an auth failure
-        // propagates like the build read.
+        // never the devel baseline), with the abi-symbols
+        // warning leg riding the same evidence. See
+        // `soname_and_symbol_legs` for the evidence
+        // discipline; an auth failure propagates like the
+        // build read.
         let soname_removal_allow: &[String] = self
             .package_overrides
             .iter()
             .find(|entry| entry.package == plan.package)
             .map(|entry| entry.soname_removal_allow.as_slice())
             .unwrap_or(&[]);
-        let soname_abi = {
+        let (soname_abi, abi_symbols) = {
             let maintenance = maintenance_target.is_some();
-            soname_abi_leg(
+            soname_and_symbol_legs(
                 gateway,
                 candidate_matrix.as_ref(),
                 build_package,
@@ -5397,6 +6093,19 @@ impl<'a> Worker<'a> {
                 soname_removal_allow,
             )?
         };
+        // The warning leg's Note is its whole point, and a
+        // GREEN run records no per-check detail in the
+        // stamp: surface the removal in the daemon log like
+        // the filing warnings, or the warning warns nobody.
+        // The detail is one bounded line by construction
+        // (symbol names carry no control characters).
+        if let CheckOutcome::Note { detail } = &abi_symbols {
+            eprintln!(
+                "gate: {}: abi-symbols: {}",
+                plan.package,
+                crate::notify::strip_newlines(detail)
+            );
+        }
         // The duplicated-binaries leg: the candidate's binaries
         // from the branch build judged against the target
         // repository's published listing. An auth failure
@@ -5521,6 +6230,7 @@ impl<'a> Worker<'a> {
                 sibling_packages: &sibling_packages,
                 source_binaries_allow,
                 soname_abi: soname_abi.clone(),
+                abi_symbols: abi_symbols.clone(),
                 downgrade_overrides: self.downgrade_overrides,
                 duplicated_binaries: duplicated_binaries.clone(),
                 installcheck: installcheck.clone(),
@@ -9932,6 +10642,7 @@ mod tests {
     fn abi_binary(name: &str, sonames: &[&str], arch: &str) -> crate::gates::BinaryAbi {
         crate::gates::BinaryAbi {
             name: name.to_string(),
+            filename: format!("{name}-1.9-1.{arch}.rpm"),
             sonames: sonames.iter().map(|s| s.to_string()).collect(),
             obsoletes: Vec::new(),
             evr: Some("1.9-1".to_string()),
@@ -10194,7 +10905,7 @@ mod tests {
     ) -> Result<CheckOutcome, GeectlError> {
         let previous: Vec<String> = previous_projects.iter().map(|p| p.to_string()).collect();
         let matrix = BuildMatrix::new(LEG_BRANCH, matrix.clone());
-        soname_abi_leg(
+        soname_and_symbol_legs(
             gateway,
             Some(&matrix),
             "foo",
@@ -10204,6 +10915,7 @@ mod tests {
             &previous,
             &[],
         )
+        .map(|(soname, _symbols)| soname)
     }
 
     fn settled_matrix(repositories: &[(&str, &str)]) -> geectl::obs::BuildResults {
@@ -10212,6 +10924,780 @@ mod tests {
             .map(|(repository, arch)| (*repository, *arch, &[("foo", "succeeded")][..]))
             .collect();
         matrix_cells(LEG_BRANCH, &cells)
+    }
+
+    fn symbol_surface_fixture(symbols: &[&str]) -> crate::abi_symbols::SymbolSurface {
+        crate::abi_symbols::SymbolSurface {
+            binaries: 1,
+            arches: ["x86_64".to_string()].into_iter().collect(),
+            entries: vec![crate::abi_symbols::SonameSymbols {
+                soname: "libfoo.so.1(64bit)".to_string(),
+                arch: "x86_64".to_string(),
+                symbols: symbols.iter().map(|symbol| symbol.to_string()).collect(),
+            }],
+            ..crate::abi_symbols::SymbolSurface::default()
+        }
+    }
+
+    #[test]
+    fn symbol_leg_notes_removal_beside_soname_pass_and_skips_new_package_downloads() {
+        // The soname is retained (soname-abi Pass) but an
+        // exported symbol is gone: abi-symbols records the
+        // Note naming it, never a Fail. A new package
+        // passes both legs and downloads nothing.
+        let matrix = settled_matrix(&[("openSUSE_Factory", "x86_64")]);
+        let build_matrix = BuildMatrix::new(LEG_BRANCH, matrix);
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let run = |gateway: &FakeObsGateway| {
+            soname_and_symbol_legs(
+                gateway,
+                Some(&build_matrix),
+                "foo",
+                "foo",
+                false,
+                None,
+                &previous,
+                &[],
+            )
+            .unwrap()
+        };
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                LEG_BRANCH.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_baz"])),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar", "foo_baz"])),
+        );
+        let (soname, symbols) = run(&gateway);
+        assert_eq!(soname, CheckOutcome::Pass);
+        match symbols {
+            CheckOutcome::Note { detail } => {
+                assert!(detail.contains("libfoo.so.1(64bit)"), "{detail}");
+                assert!(detail.contains("foo_bar"), "{detail}");
+            }
+            other => panic!("expected abi-symbols Note, got {other:?}"),
+        }
+        assert_eq!(gateway.binary_symbols_calls.borrow().len(), 2);
+
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(&mut gateway, "openSUSE:Factory", "standard", None);
+        let (soname, symbols) = run(&gateway);
+        assert_eq!(soname, CheckOutcome::Pass);
+        assert_eq!(symbols, CheckOutcome::Pass);
+        assert!(
+            gateway.binary_symbols_calls.borrow().is_empty(),
+            "new package downloads nothing: {:?}",
+            gateway.binary_symbols_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn symbol_leg_no_retained_soname_overlap_downloads_nothing() {
+        // A bumped soname retains nothing to compare: the
+        // warning leg Passes (the soname leg owns the bump)
+        // and downloads neither side.
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[("openSUSE_Factory", "x86_64")]),
+        );
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo2",
+                &["libfoo.so.2()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        let (_soname, symbols) = soname_and_symbol_legs(
+            &gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(symbols, CheckOutcome::Pass);
+        assert!(
+            gateway.binary_symbols_calls.borrow().is_empty(),
+            "no overlap downloads nothing: {:?}",
+            gateway.binary_symbols_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn symbol_leg_downloads_only_common_arch_retained_binaries() {
+        // Candidate settled x86_64+aarch64, previous carries
+        // x86_64+ppc64le: only the common-arch retained
+        // binaries download, on either side.
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[
+                ("openSUSE_Factory", "x86_64"),
+                ("openSUSE_Factory", "aarch64"),
+            ]),
+        );
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
+            ]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "ppc64le"),
+            ]),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                LEG_BRANCH.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar"])),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar"])),
+        );
+        let (_soname, symbols) = soname_and_symbol_legs(
+            &gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(symbols, CheckOutcome::Pass);
+        let calls = gateway.binary_symbols_calls.borrow();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        for call in calls.iter() {
+            assert_eq!(
+                call.3,
+                vec![("x86_64".to_string(), "libfoo1-1.9-1.x86_64.rpm".to_string())],
+                "only the common arch downloads: {call:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_leg_duplicate_spellings_download_each_note_once() {
+        // Two credited spellings are two physical
+        // repositories whose surfaces can differ, and two
+        // shipped projects likewise: the identical filename
+        // downloads once per repository/project, never
+        // reused across them, and the removal Note still
+        // records once.
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[
+                ("openSUSE_Factory", "x86_64"),
+                ("openSUSE_Tumbleweed", "x86_64"),
+            ]),
+        );
+        // Two shipped projects carrying the identical
+        // previous filename download each project's own.
+        let previous = vec![
+            "openSUSE:Factory".to_string(),
+            "openSUSE:Factory:Update".to_string(),
+        ];
+        let mut gateway = FakeObsGateway::new();
+        for repository in ["openSUSE_Factory", "openSUSE_Tumbleweed"] {
+            pin_abi(
+                &mut gateway,
+                LEG_BRANCH,
+                repository,
+                Some(vec![abi_binary(
+                    "libfoo1",
+                    &["libfoo.so.1()(64bit)"],
+                    "x86_64",
+                )]),
+            );
+            gateway.binary_symbols_by_key.insert(
+                (
+                    LEG_BRANCH.to_string(),
+                    "foo".to_string(),
+                    repository.to_string(),
+                ),
+                Ok(symbol_surface_fixture(&["foo_baz"])),
+            );
+        }
+        for project in ["openSUSE:Factory", "openSUSE:Factory:Update"] {
+            pin_abi(
+                &mut gateway,
+                project,
+                "standard",
+                Some(vec![abi_binary(
+                    "libfoo1",
+                    &["libfoo.so.1()(64bit)"],
+                    "x86_64",
+                )]),
+            );
+            gateway.binary_symbols_by_key.insert(
+                (
+                    project.to_string(),
+                    "foo".to_string(),
+                    "standard".to_string(),
+                ),
+                Ok(symbol_surface_fixture(&["foo_bar", "foo_baz"])),
+            );
+        }
+        let (_soname, symbols) = soname_and_symbol_legs(
+            &gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        match symbols {
+            CheckOutcome::Note { detail } => {
+                assert_eq!(
+                    detail.matches("exported symbol(s) removed").count(),
+                    1,
+                    "{detail}"
+                );
+            }
+            other => panic!("expected Note, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.binary_symbols_calls.borrow().len(),
+            4,
+            "each previous project and each credited spelling downloads its own: {:?}",
+            gateway.binary_symbols_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn symbol_leg_same_filename_spellings_judge_their_own_symbols() {
+        // The same RPM filename in two credited spellings
+        // (two physical repositories) can carry different
+        // bytes: the spelling whose build dropped the
+        // symbol notes the removal even though the other
+        // spelling retained it, and each spelling
+        // downloads its own RPM.
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[
+                ("openSUSE_Factory", "x86_64"),
+                ("openSUSE_Tumbleweed", "x86_64"),
+            ]),
+        );
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let mut gateway = FakeObsGateway::new();
+        for (repository, symbols) in [
+            ("openSUSE_Factory", &["foo_bar", "foo_baz"][..]),
+            ("openSUSE_Tumbleweed", &["foo_baz"][..]),
+        ] {
+            pin_abi(
+                &mut gateway,
+                LEG_BRANCH,
+                repository,
+                Some(vec![abi_binary(
+                    "libfoo1",
+                    &["libfoo.so.1()(64bit)"],
+                    "x86_64",
+                )]),
+            );
+            gateway.binary_symbols_by_key.insert(
+                (
+                    LEG_BRANCH.to_string(),
+                    "foo".to_string(),
+                    repository.to_string(),
+                ),
+                Ok(symbol_surface_fixture(symbols)),
+            );
+        }
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar", "foo_baz"])),
+        );
+        let (_soname, symbols) = soname_and_symbol_legs(
+            &gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        match symbols {
+            CheckOutcome::Note { detail } => {
+                assert!(detail.contains("foo_bar"), "{detail}");
+            }
+            other => panic!("expected Note from the dropping spelling, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.binary_symbols_calls.borrow().len(),
+            3,
+            "previous once, each spelling its own download: {:?}",
+            gateway.binary_symbols_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn symbol_leg_same_filename_previous_projects_judge_their_own_symbols() {
+        // The same previous filename in two shipped
+        // projects (release beside update) can carry
+        // different symbol sets: both download, and the
+        // differing sets read ambiguous/Unknown rather
+        // than the first project's set judging for both.
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[("openSUSE_Factory", "x86_64")]),
+        );
+        let previous = vec![
+            "openSUSE:Factory".to_string(),
+            "openSUSE:Factory:Update".to_string(),
+        ];
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                LEG_BRANCH.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar", "foo_baz"])),
+        );
+        for (project, symbols) in [
+            ("openSUSE:Factory", &["foo_bar"][..]),
+            ("openSUSE:Factory:Update", &["foo_baz"][..]),
+        ] {
+            pin_abi(
+                &mut gateway,
+                project,
+                "standard",
+                Some(vec![abi_binary(
+                    "libfoo1",
+                    &["libfoo.so.1()(64bit)"],
+                    "x86_64",
+                )]),
+            );
+            gateway.binary_symbols_by_key.insert(
+                (
+                    project.to_string(),
+                    "foo".to_string(),
+                    "standard".to_string(),
+                ),
+                Ok(symbol_surface_fixture(symbols)),
+            );
+        }
+        let (_soname, symbols) = soname_and_symbol_legs(
+            &gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            matches!(symbols, CheckOutcome::Unknown { .. }),
+            "differing previous sets read Unknown: {symbols:?}"
+        );
+        assert_eq!(
+            gateway.binary_symbols_calls.borrow().len(),
+            3,
+            "each previous project its own download, candidate once: {:?}",
+            gateway.binary_symbols_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn symbol_leg_note_keeps_unknown_beside_it() {
+        // A partial candidate surface (settled aarch64
+        // missing) is Unknown beside the proven removal on
+        // x86_64: the Note keeps both.
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[
+                ("openSUSE_Factory", "x86_64"),
+                ("openSUSE_Factory", "aarch64"),
+            ]),
+        );
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                LEG_BRANCH.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_baz"])),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar", "foo_baz"])),
+        );
+        let (_soname, symbols) = soname_and_symbol_legs(
+            &gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        match symbols {
+            CheckOutcome::Note { detail } => {
+                assert!(detail.contains("foo_bar"), "{detail}");
+                assert!(detail.contains("partial surface"), "{detail}");
+            }
+            other => panic!("expected Note, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn symbol_leg_aggregate_download_bound_is_unjudgeable() {
+        // Past the leg-wide unique-download bound the leg
+        // downloads nothing and reads Unknown, never an
+        // unbounded download loop or a truncated Pass.
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[("openSUSE_Factory", "x86_64")]),
+        );
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let binaries: Vec<crate::gates::BinaryAbi> = (0..1_025)
+            .map(|index| {
+                abi_binary(
+                    &format!("libfoo{index}"),
+                    &[&format!("libfoo{index}.so.1()(64bit)")],
+                    "x86_64",
+                )
+            })
+            .collect();
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(binaries.clone()),
+        );
+        pin_abi(&mut gateway, "openSUSE:Factory", "standard", Some(binaries));
+        let (_soname, symbols) = soname_and_symbol_legs(
+            &gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            matches!(symbols, CheckOutcome::Unknown { .. }),
+            "bound excess reads Unknown: {symbols:?}"
+        );
+        assert!(
+            gateway.binary_symbols_calls.borrow().is_empty(),
+            "bound excess downloads nothing: {:?}",
+            gateway.binary_symbols_calls.borrow().len()
+        );
+    }
+
+    #[test]
+    fn symbol_leg_download_byte_bound_stops_further_downloads() {
+        // Once the leg byte budget is spent on the previous
+        // side, the candidate RPM is not downloaded and the
+        // comparison reads Unknown naming the bound.
+        let matrix = BuildMatrix::new(
+            LEG_BRANCH,
+            settled_matrix(&[("openSUSE_Factory", "x86_64")]),
+        );
+        let previous = vec!["openSUSE:Factory".to_string()];
+        let mut gateway = FakeObsGateway::new();
+        pin_abi(
+            &mut gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        pin_abi(
+            &mut gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+        let mut previous_surface = symbol_surface_fixture(&["foo_bar"]);
+        previous_surface.downloaded_bytes = crate::abi_symbols::MAX_LEG_DOWNLOAD_BYTES;
+        gateway.binary_symbols_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(previous_surface),
+        );
+        gateway.binary_symbols_by_key.insert(
+            (
+                LEG_BRANCH.to_string(),
+                "foo".to_string(),
+                "openSUSE_Factory".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar"])),
+        );
+        let (_soname, symbols) = soname_and_symbol_legs(
+            &gateway,
+            Some(&matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap();
+        match symbols {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("download/extracted byte bound"), "{reason}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.binary_symbols_calls.borrow().len(),
+            1,
+            "candidate not downloaded past the byte bound: {:?}",
+            gateway.binary_symbols_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn symbol_downloads_bound_reasons_keys_and_cache_across_the_leg() {
+        // Byte-budget exhaustion with more than 64
+        // remaining binary/soname reasons: retained
+        // reasons and judged keys stay within their bounds
+        // and the omitted scopes ride the summary, never
+        // one retained reason per remaining pair.
+        let gateway = FakeObsGateway::new();
+        let binaries: Vec<crate::gates::BinaryAbi> = (0..200)
+            .map(|index| {
+                abi_binary(
+                    &format!("libfoo{index}"),
+                    &[&format!("libfoo{index}.so.1()(64bit)")],
+                    "x86_64",
+                )
+            })
+            .collect();
+        let mut downloads = SymbolDownloads {
+            spent_bytes: MAX_LEG_DOWNLOAD_BYTES,
+            ..SymbolDownloads::default()
+        };
+        let union = downloads
+            .surface(&gateway, false, "proj", "foo", "standard", &binaries)
+            .unwrap();
+        assert!(
+            union.unjudgeable.len() <= crate::abi_symbols::MAX_RETAINED_REASONS,
+            "retained reasons {} past the bound",
+            union.unjudgeable.len()
+        );
+        assert!(union.judged_keys.len() <= MAX_TOTAL_ENTRIES);
+        assert!(
+            union
+                .unjudgeable
+                .iter()
+                .any(|reason| !reason.omitted_scopes.is_empty()),
+            "omitted scopes ride the summary: {:?}",
+            union.unjudgeable.len()
+        );
+        assert!(gateway.binary_symbols_calls.borrow().is_empty());
+
+        // Download keys dedupe before reading: the same
+        // binary listed twice downloads once, and a
+        // re-read of the same key hits the shared cache
+        // with no second download or deep copy retained.
+        let mut gateway = FakeObsGateway::new();
+        gateway.binary_symbols_by_key.insert(
+            (
+                "proj".to_string(),
+                "foo".to_string(),
+                "standard".to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar"])),
+        );
+        let binary = abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64");
+        let mut downloads = SymbolDownloads::default();
+        for _ in 0..2 {
+            let union = downloads
+                .surface(
+                    &gateway,
+                    false,
+                    "proj",
+                    "foo",
+                    "standard",
+                    &[binary.clone(), binary.clone()],
+                )
+                .unwrap();
+            assert_eq!(union.entries.len(), 1);
+        }
+        assert_eq!(
+            gateway.binary_symbols_calls.borrow().len(),
+            1,
+            "duplicate keys download once across re-reads"
+        );
+        assert_eq!(downloads.candidate_cache.len(), 1);
+        assert_eq!(downloads.cached_symbols, 1);
+
+        // Retained cache metadata is bounded across both
+        // caches: a fragment past the symbol bound is
+        // absorbed but not retained, so the cache never
+        // holds symbol copies past the union's own bound.
+        let mut downloads = SymbolDownloads {
+            cache_symbol_bound: 1,
+            ..SymbolDownloads::default()
+        };
+        let fragment = std::rc::Rc::new(symbol_surface_fixture(&["foo_bar", "foo_baz"]));
+        downloads.cache_fragment(
+            false,
+            (
+                false,
+                "proj".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                "libfoo1-1.9-1.x86_64.rpm".to_string(),
+                vec!["libfoo.so.1(64bit)".to_string()],
+            ),
+            &fragment,
+        );
+        assert!(downloads.candidate_cache.is_empty());
+        assert_eq!(downloads.cached_symbols, 0);
     }
 
     #[test]
@@ -11304,7 +12790,7 @@ mod tests {
             settled_matrix(&[("openSUSE_Factory", "x86_64")]),
         );
         let previous = vec!["openSUSE:Factory".to_string()];
-        let outcome = soname_abi_leg(
+        let (outcome, symbols) = soname_and_symbol_legs(
             &gateway,
             Some(&matrix),
             "foo:flavor",
@@ -11315,6 +12801,13 @@ mod tests {
             &[],
         )
         .unwrap();
+        // The warning leg shares the evidence failure and
+        // downloads nothing.
+        assert!(
+            matches!(symbols, CheckOutcome::Unknown { .. }),
+            "{symbols:?}"
+        );
+        assert!(gateway.binary_symbols_calls.borrow().is_empty());
         match outcome {
             CheckOutcome::Unknown { reason } => {
                 assert!(reason.contains("flavor package foo:flavor"), "{reason}");
