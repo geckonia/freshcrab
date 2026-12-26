@@ -7702,7 +7702,8 @@ impl<'a> PullRequestSource for SshPullRequestClient<'a> {
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewComment>, GeectlError> {
         crate::error::guarded_geectl(|| {
-            PullRequestClient::comment(self.inner(), reference, body, None, dry_run)
+            // Plain comment: no parent thread, no diff anchor.
+            PullRequestClient::comment(self.inner(), reference, body, None, None, dry_run)
         })
     }
 

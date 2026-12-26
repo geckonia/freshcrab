@@ -2673,6 +2673,46 @@ impl geectl::http::HttpClient for FakeHttpClient {
         Ok(body.len() as u64)
     }
 
+    fn get_to_file_capped(
+        &self,
+        url: &str,
+        credentials: &geectl::auth::Credentials,
+        path: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<u64, geectl::error::GeectlError> {
+        // The capped streamed download, net effect: a canned
+        // body over the cap refuses with `ContentTooLarge`
+        // before the file is created, like a declared length
+        // over the cap in the real transport; at or under the
+        // cap it lands exactly as `get_to_file` lands it.
+        let body =
+            <Self as geectl::http::HttpClient>::get_with(self, url, credentials)?.into_bytes();
+        if body.len() as u64 > max_bytes {
+            return Err(geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::ContentTooLarge,
+                format!("response body exceeds the {max_bytes}-byte cap"),
+            ));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| {
+                geectl::error::GeectlError::new(
+                    geectl::error::ErrorKind::InternalError,
+                    format!("cannot create {}: {e}", path.display()),
+                )
+            })?;
+        use std::io::Write;
+        file.write_all(&body).map_err(|e| {
+            geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::InternalError,
+                format!("cannot write {}: {e}", path.display()),
+            )
+        })?;
+        Ok(body.len() as u64)
+    }
+
     fn put_file(
         &self,
         url: &str,
