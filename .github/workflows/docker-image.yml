@@ -285,6 +285,21 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+      # Concurrency serializes same-tag publishes but does not
+      # order them: a recreated tag's run can publish first and
+      # this older run would overwrite it. Recheck the remote
+      # tag still points at this run's commit; fail closed.
+      - name: Recheck tag target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_TAG: ${{ needs.validate.outputs.tag }}
+          EXPECTED_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test -n "$IMAGE_TAG" || { echo "no validated version; refusing to publish" >&2; exit 1; }
+          remote_sha=$(gh api "repos/$REPO/commits/$IMAGE_TAG" --jq .sha)
+          test "$remote_sha" = "$EXPECTED_SHA" || { echo "tag $IMAGE_TAG now points at $remote_sha, not $EXPECTED_SHA; refusing stale publish" >&2; exit 1; }
       - name: Push image
         id: push
         env:
