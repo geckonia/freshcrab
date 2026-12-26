@@ -104,15 +104,21 @@ pub fn factory_plan() -> crate::worker::UpdatePlan {
     factory_plan_with_instance("default")
 }
 
-/// A GO OCR verdict binding `tree`, run `ocr-run-1`.
-pub fn go_verdict(tree: &str) -> crate::worker::OcrVerdict {
+/// A GO OCR verdict binding `tree`, run `ocr-run-1`,
+/// naming `model` as the grader model.
+pub fn go_verdict_with_model(tree: &str, model: Option<&str>) -> crate::worker::OcrVerdict {
     crate::worker::OcrVerdict::go(
         tree.to_string(),
         "ocr-run-1".to_string(),
-        None,
+        model.map(str::to_string),
         "2026-12-09T17:30:00Z".to_string(),
     )
     .expect("grader names the OCR run")
+}
+
+/// A GO OCR verdict binding `tree`, run `ocr-run-1`.
+pub fn go_verdict(tree: &str) -> crate::worker::OcrVerdict {
+    go_verdict_with_model(tree, None)
 }
 
 /// A gate token naming `gate`, for tests: the production

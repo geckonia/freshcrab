@@ -4063,7 +4063,9 @@ pub(crate) mod tests {
     };
     use crate::sources::registry::{ForgePoll, PollOutcome};
     use crate::target::Target;
-    use crate::test_support::{gateway_for_foo, gateway_for_leap_foo};
+    use crate::test_support::{
+        factory_plan_with_instance, gateway_for_foo, gateway_for_leap_foo, go_verdict_with_model,
+    };
     use crate::worker::{
         CompletedSteps, DryRunExecutor, Execution, OcrFinding, OcrGrade, OcrVerdict,
         OcrVerdictKind, UpdateExecutor, UpdatePlan,
@@ -15397,24 +15399,11 @@ pub(crate) mod tests {
     }
 
     fn collect_plan() -> UpdatePlan {
-        UpdatePlan {
-            package: "foo".to_string(),
-            instance: String::new(),
-            factory_version: "1.9".to_string(),
-            upstream_version: "2.0".to_string(),
-            source: "repology".to_string(),
-            devel_project: Some("devel:languages:python".to_string()),
-            devel_package: Some("foo".to_string()),
-            branch_project: Some("home:scarabeus_iv".to_string()),
-            kind: UpdateKind::Routine,
-            target: Target::Factory,
-            changes_entry: "- Update to version 2.0.".to_string(),
-            description: "- Update foo to version 2.0.".to_string(),
-            cves: Vec::new(),
-            cve_regression_test: None,
-            dispatch_run_id: None,
-            mode: None,
-        }
+        // The shared Factory plan, with the description the
+        // collect filing carries.
+        let mut plan = factory_plan_with_instance("");
+        plan.description = "- Update foo to version 2.0.".to_string();
+        plan
     }
 
     fn collect_filing(tree: &str) -> PendingFiling {
@@ -15441,13 +15430,7 @@ pub(crate) mod tests {
     }
 
     fn collect_verdict(tree: &str) -> OcrVerdict {
-        OcrVerdict::go(
-            tree.to_string(),
-            "ocr-run-1".to_string(),
-            Some("ocr-model".to_string()),
-            "2026-12-09T17:30:00Z".to_string(),
-        )
-        .unwrap()
+        go_verdict_with_model(tree, Some("ocr-model"))
     }
 
     #[test]

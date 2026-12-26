@@ -14052,23 +14052,8 @@ mod tests {
                 )]),
             );
         }
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "bar".to_string(),
-                "bar.spec".to_string(),
-            ),
-            "Name: bar\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "bar".to_string(),
-                "bar.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_devel_spec(&mut gateway, "bar");
+        forward_devel_changes(&mut gateway, "bar");
         (queue, gateway)
     }
 
@@ -14091,14 +14076,7 @@ mod tests {
         gateway.devel_project = Ok(None);
         gateway.show_request =
             Ok(parse_request(accepted_branch_to_devel_bar_request_xml()).expect("parse request"));
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "bar".to_string(),
-                "bar.spec".to_string(),
-            ),
-            "Name: bar\nVersion: 1.9\n".to_string(),
-        );
+        forward_factory_spec(&mut gateway, "bar");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -14137,14 +14115,7 @@ mod tests {
         )));
         gateway.show_request =
             Ok(parse_request(accepted_branch_to_devel_bar_request_xml()).expect("parse request"));
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "bar".to_string(),
-                "bar.spec".to_string(),
-            ),
-            "Name: bar\nVersion: 1.9\n".to_string(),
-        );
+        forward_factory_spec(&mut gateway, "bar");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -14296,10 +14267,7 @@ mod tests {
             crate::forward::decide_forward(&stale.forward),
             ForwardVerdict::NewInFactory
         );
-        gateway.source_file_by_key.insert(
-            (FACTORY_PROJECT.into(), "foo".into(), "foo.spec".into()),
-            "Name: foo\nVersion: 2.0\n".into(),
-        );
+        forward_factory_spec_at(&mut gateway, "foo", "2.0");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -14367,10 +14335,7 @@ mod tests {
             crate::forward::decide_forward(&stale.forward),
             ForwardVerdict::NewInFactory
         );
-        gateway.source_file_by_key.insert(
-            (FACTORY_PROJECT.into(), "foo".into(), "foo.spec".into()),
-            "Name: foo\nVersion: 2.0\n".into(),
-        );
+        forward_factory_spec_at(&mut gateway, "foo", "2.0");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -14484,31 +14449,9 @@ mod tests {
             }],
             groups: Vec::new(),
         }]);
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "bar".to_string(),
-                "bar.spec".to_string(),
-            ),
-            "Name: bar\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "bar".to_string(),
-                "bar.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_factory_spec(&mut gateway, "foo");
+        forward_devel_spec(&mut gateway, "bar");
+        forward_devel_changes(&mut gateway, "bar");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -17458,14 +17401,7 @@ mod tests {
             "foo".into(),
             "foo.spec".into(),
         ));
-        gateway.source_file_by_key.insert(
-            (
-                FACTORY_PROJECT.into(),
-                "factory-name".into(),
-                "factory-name.spec".into(),
-            ),
-            "Name: factory-name\nVersion: 1.9\n".into(),
-        );
+        forward_factory_spec(&mut gateway, "factory-name");
         for (project, package, filed) in [
             ("other", "foo", 0),
             ("devel:languages:python", "other", 0),
@@ -17517,14 +17453,7 @@ mod tests {
             "factory-alias".into(),
             ("devel:languages:python".into(), "foo".into()),
         );
-        client.source_file_by_key.insert(
-            (
-                FACTORY_PROJECT.into(),
-                "factory-alias".into(),
-                "factory-alias.spec".into(),
-            ),
-            "Name: factory-alias\nVersion: 1.9\n".into(),
-        );
+        forward_factory_spec(&mut client, "factory-alias");
         let mut gateway = FakeObsGateway::new();
         gateway.by_instance.insert("production".into(), client);
         let mut cfg = config(Some(10));
@@ -17633,14 +17562,7 @@ mod tests {
                     alias.into(),
                     ("devel:languages:python".into(), "foo".into()),
                 );
-                gateway.source_file_by_key.insert(
-                    (
-                        FACTORY_PROJECT.into(),
-                        alias.into(),
-                        format!("{alias}.spec"),
-                    ),
-                    format!("Name: {alias}\nVersion: 1.9\n"),
-                );
+                forward_factory_spec(gateway, alias);
             };
             select(&mut gateway, "alias-a");
             let report =
@@ -17767,14 +17689,7 @@ mod tests {
                 alias.into(),
                 ("devel:languages:python".into(), "foo".into()),
             );
-            gateway.source_file_by_key.insert(
-                (
-                    FACTORY_PROJECT.into(),
-                    alias.into(),
-                    format!("{alias}.spec"),
-                ),
-                format!("Name: {alias}\nVersion: 1.9\n"),
-            );
+            forward_factory_spec(&mut gateway, alias);
             let report = run_submitter(
                 &mut queue,
                 &gateway,
@@ -17979,14 +17894,7 @@ mod tests {
                 "factory-name".into(),
                 ("devel:languages:python".into(), "foo".into()),
             );
-            gateway.source_file_by_key.insert(
-                (
-                    FACTORY_PROJECT.into(),
-                    "factory-name".into(),
-                    "factory-name.spec".into(),
-                ),
-                "Name: factory-name\nVersion: 1.9\n".into(),
-            );
+            forward_factory_spec(&mut gateway, "factory-name");
             run_submitter_in_scope(
                 &mut queue,
                 &gateway,
@@ -18197,10 +18105,7 @@ mod tests {
                 "alias".into(),
                 ("devel:languages:python".into(), "foo".into()),
             );
-            gateway.source_file_by_key.insert(
-                (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
-                "Name: alias\nVersion: 1.9\n".into(),
-            );
+            forward_factory_spec(&mut gateway, "alias");
             gateway.factory_packages_for_devel = match failure {
                 "missing client" => {
                     gateway
@@ -18521,10 +18426,7 @@ mod tests {
             "alias".into(),
             ("devel:languages:python".into(), "foo".into()),
         );
-        gateway.source_file_by_key.insert(
-            (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
-            "Name: alias\nVersion: 1.9\n".into(),
-        );
+        forward_factory_spec(&mut gateway, "alias");
         let mut cfg = config(Some(10));
         cfg.packages = vec!["alias".into()];
         let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
@@ -18622,14 +18524,7 @@ mod tests {
                 destination.into(),
                 ("devel:languages:python".into(), "foo".into()),
             );
-            gateway.source_file_by_key.insert(
-                (
-                    FACTORY_PROJECT.into(),
-                    destination.into(),
-                    format!("{destination}.spec"),
-                ),
-                format!("Name: {destination}\nVersion: 1.9\n"),
-            );
+            forward_factory_spec(&mut gateway, destination);
             gateway.source_files_by_key.insert(
                 (FACTORY_PROJECT.into(), destination.into()),
                 BTreeMap::from([(
@@ -20383,14 +20278,7 @@ mod tests {
         let dry = live();
         let mut queue = intent_queue();
         let mut gateway = forward_filing_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
+        forward_factory_spec_at(&mut gateway, "foo", "2.0");
         gateway.search_requests = Ok(vec![exact_forward_request("1005", "declined")]);
         let outcome = evaluate_forward_for_record(
             &mut queue,
@@ -20715,22 +20603,8 @@ mod tests {
         gateway.acting_login = Some("mallory".to_string());
         // Factory holds 1.9, devel holds 2.0: the forward would be
         // DUE on the gate alone, so the NOT_YOURS gate is what asks.
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
+        forward_factory_spec(&mut gateway, "foo");
+        forward_devel_spec(&mut gateway, "foo");
         let report = run_submitter(
             &mut queue,
             &gateway,
@@ -20835,31 +20709,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         (queue, gateway)
     }
 
@@ -21102,31 +20952,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway.search_requests = Ok(vec![
             parse_request(&foreign_request_xml("accepted")).expect("parse foreign accepted"),
@@ -21250,31 +21076,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.source_files_at_rev_err_by_key.insert(
             (
                 "devel:languages:python".to_string(),
@@ -21658,6 +21460,92 @@ mod tests {
         assert!(reason.contains("GEECTL_OBS_SSH_KEY"), "{reason}");
     }
 
+    /// The Factory leg of a forward case: Factory holds
+    /// `package` at 1.9. A case whose Factory spec contents
+    /// are the variable under test inserts its own instead.
+    fn forward_factory_spec(gateway: &mut FakeObsGateway, package: &str) {
+        forward_factory_spec_at(gateway, package, "1.9");
+    }
+
+    /// The Factory leg at a named version: a case whose
+    /// Factory version is the variable under test names it
+    /// here instead of inserting the spec inline.
+    fn forward_factory_spec_at(gateway: &mut FakeObsGateway, package: &str, version: &str) {
+        gateway.source_file_by_key.insert(
+            (
+                FACTORY_PROJECT.to_string(),
+                package.to_string(),
+                format!("{package}.spec"),
+            ),
+            format!("Name: {package}\nVersion: {version}\n"),
+        );
+    }
+
+    /// The devel leg of a forward case: devel holds
+    /// `package` at 2.0. A case whose devel spec contents
+    /// are the variable under test inserts its own instead.
+    fn forward_devel_spec(gateway: &mut FakeObsGateway, package: &str) {
+        forward_devel_spec_at(gateway, package, "2.0");
+    }
+
+    /// The devel leg at a named version: a case whose devel
+    /// version is the variable under test names it here
+    /// instead of inserting the spec inline.
+    fn forward_devel_spec_at(gateway: &mut FakeObsGateway, package: &str, version: &str) {
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                package.to_string(),
+                format!("{package}.spec"),
+            ),
+            format!("Name: {package}\nVersion: {version}\n"),
+        );
+    }
+
+    /// The devel changes entry a forward filing carries.
+    fn forward_devel_changes(gateway: &mut FakeObsGateway, package: &str) {
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                package.to_string(),
+                format!("{package}.changes"),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+    }
+
+    /// The source files a forward case reads: Factory at
+    /// 1.9, devel at 2.0, and the devel changes entry.
+    fn forward_source_files(gateway: &mut FakeObsGateway, package: &str) {
+        forward_factory_spec(gateway, package);
+        forward_devel_spec(gateway, package);
+        forward_devel_changes(gateway, package);
+    }
+
+    /// The epoch-drop spec pair: Factory holds `foo` at
+    /// epoch 1, version 1.9; devel holds 2.0 with no epoch.
+    /// The refusal case and the recorded-override case read
+    /// the same EVR pair.
+    fn forward_epoch_drop_specs(gateway: &mut FakeObsGateway) {
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nEpoch: 1\nVersion: 1.9\nRelease: 0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\nRelease: 0\n".to_string(),
+        );
+    }
+
     fn forward_gateway() -> FakeObsGateway {
         let mut gateway = FakeObsGateway::new();
         // The forward tests' acting user: the view carries the
@@ -21698,31 +21586,7 @@ mod tests {
     /// evaluation needs, plus a successful file.
     fn forward_filing_gateway() -> FakeObsGateway {
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway
     }
@@ -21733,31 +21597,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -21934,31 +21774,7 @@ mod tests {
             }],
             groups: Vec::new(),
         }]);
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -22297,14 +22113,7 @@ mod tests {
         record.forward_verdict = Some("DUE".to_string());
         queue.reviews_mut().push(record);
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
+        forward_factory_spec(&mut gateway, "foo");
         gateway.source_file_by_key.insert(
             (
                 "devel:languages:python".to_string(),
@@ -22348,14 +22157,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
+        forward_factory_spec(&mut gateway, "foo");
         gateway.source_file_by_key.insert(
             (
                 "devel:languages:python".to_string(),
@@ -22364,15 +22166,7 @@ mod tests {
             ),
             "Name: foo\nVersion: 2.0 # hotfix\n".to_string(),
         );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_devel_changes(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -22401,22 +22195,8 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.10\n".to_string(),
-        );
+        forward_factory_spec(&mut gateway, "foo");
+        forward_devel_spec_at(&mut gateway, "foo", "1.10");
         gateway.source_file_by_key.insert(
             (
                 "devel:languages:python".to_string(),
@@ -22453,31 +22233,8 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nEpoch: 1\nVersion: 1.9\nRelease: 0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\nRelease: 0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_epoch_drop_specs(&mut gateway);
+        forward_devel_changes(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -22501,31 +22258,8 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nEpoch: 1\nVersion: 1.9\nRelease: 0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\nRelease: 0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_epoch_drop_specs(&mut gateway);
+        forward_devel_changes(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let mut cfg = config(Some(10));
         cfg.downgrade_overrides = vec![DowngradeOverride {
@@ -22552,31 +22286,7 @@ mod tests {
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
         gateway.show_request = Ok(parse_request(superseded_request_xml()).expect("parse request"));
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -22608,31 +22318,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         // The pinned tree at the reviewed revision (rev 1) differs
         // from the current tree: one file's md5 moved.
         let mut pinned = gate_files();
@@ -22686,31 +22372,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_submit = Err(GeectlError::new(
             ErrorKind::NetworkError,
             "file_submit must not be called for a forward",
@@ -22818,31 +22480,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Err(GeectlError::new(
             ErrorKind::AlreadyExists,
             "cannot file a forward from home:alice:branches:devel:languages:python/foo to devel:languages:python/foo: open forward 1002 by bob already exists for the same hop; file against it or wait for it to resolve instead of filing a duplicate",
@@ -22899,31 +22537,7 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Err(GeectlError::new(
             ErrorKind::FiledForeignDuplicate,
             "filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry",
@@ -23355,31 +22969,7 @@ Update foo to 2.0</description>
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Err(GeectlError::new(
             ErrorKind::FiledForeignDuplicate,
             "filed submit request 1006: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry",
@@ -23460,31 +23050,7 @@ Update foo to 2.0</description>
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Err(GeectlError::new(ErrorKind::AlreadyExists, "already exists"));
         let report = run_submitter(
             &mut queue,
@@ -23528,10 +23094,7 @@ Update foo to 2.0</description>
             "alias".into(),
             ("devel:languages:python".into(), "foo".into()),
         );
-        client.source_file_by_key.insert(
-            (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
-            "Name: alias\nVersion: 1.9\n".into(),
-        );
+        forward_factory_spec(&mut client, "alias");
         let mut gateway = FakeObsGateway::new();
         gateway.by_instance.insert("production".into(), client);
         let mut cfg = config(Some(0));
@@ -23587,14 +23150,7 @@ Update foo to 2.0</description>
         client
             .devel_project_by_key
             .insert("replacement".into(), mapping);
-        client.source_file_by_key.insert(
-            (
-                FACTORY_PROJECT.into(),
-                "replacement".into(),
-                "replacement.spec".into(),
-            ),
-            "Name: replacement\nVersion: 1.9\n".into(),
-        );
+        forward_factory_spec(&mut client, "replacement");
         gateway.by_instance.insert("production".into(), client);
         let report =
             run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
@@ -23707,10 +23263,7 @@ Update foo to 2.0</description>
             initial.into(),
             ("devel:languages:python".into(), "foo".into()),
         );
-        client.source_file_by_key.insert(
-            (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
-            "Name: alias\nVersion: 1.9\n".into(),
-        );
+        forward_factory_spec(&mut client, "alias");
         let mut gateway = FakeObsGateway::new();
         gateway.by_instance.insert("production".into(), client);
         let mut cfg = config(Some(0));
@@ -23721,14 +23274,7 @@ Update foo to 2.0</description>
             entry.testing_graduated = true;
             queue.add(entry, DedupChecks::none(), &live()).unwrap();
             let client = gateway.by_instance.get_mut("production").unwrap();
-            client.source_file_by_key.insert(
-                (
-                    FACTORY_PROJECT.into(),
-                    "old-alias".into(),
-                    "old-alias.spec".into(),
-                ),
-                "Name: old-alias\nVersion: 1.9\n".into(),
-            );
+            forward_factory_spec(client, "old-alias");
             let report =
                 run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap();
             assert_eq!(report.forwards_cap_stopped, 1);
@@ -23794,10 +23340,7 @@ Update foo to 2.0</description>
             "alias".into(),
             ("devel:languages:python".into(), "foo".into()),
         );
-        gateway.source_file_by_key.insert(
-            (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
-            "Name: alias\nVersion: 1.9\n".into(),
-        );
+        forward_factory_spec(&mut gateway, "alias");
         let mut cfg = config(Some(0));
         cfg.watch_all_packages = true;
         let report =
@@ -23840,10 +23383,7 @@ Update foo to 2.0</description>
             gateway
                 .devel_project_by_key
                 .insert(name.into(), ("devel:languages:python".into(), "foo".into()));
-            gateway.source_file_by_key.insert(
-                (FACTORY_PROJECT.into(), name.into(), format!("{name}.spec")),
-                format!("Name: {name}\nVersion: 1.9\n"),
-            );
+            forward_factory_spec(&mut gateway, name);
             let report =
                 run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
             assert_eq!(report.forwards_filed, 1);
@@ -23866,31 +23406,7 @@ Update foo to 2.0</description>
         second.reference = "obs:1002".to_string();
         queue.reviews_mut().push(second);
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -24300,22 +23816,8 @@ Update foo to 2.0</description>
         record.forward_verdict = Some("DUE".to_string());
         queue.reviews_mut().push(record);
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
+        forward_factory_spec(&mut gateway, "foo");
+        forward_devel_spec(&mut gateway, "foo");
         gateway.open_requests_for_package = Ok((0..51).map(|id| id.to_string()).collect());
         let report = run_submitter(
             &mut queue,
@@ -24396,22 +23898,8 @@ Update foo to 2.0</description>
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
+        forward_factory_spec_at(&mut gateway, "foo", "2.0");
+        forward_devel_spec(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -24454,10 +23942,7 @@ Update foo to 2.0</description>
                     .devel_project_by_key
                     .insert("another".into(), source);
             }
-            gateway.source_file_by_key.insert(
-                (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
-                "Name: alias\nVersion: 1.9\n".into(),
-            );
+            forward_factory_spec(&mut gateway, "alias");
             let mut cfg = config(Some(10));
             if excluded {
                 cfg.exclusions.push("alias".into());
@@ -24484,31 +23969,7 @@ Update foo to 2.0</description>
             .expect("record filing");
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_source_files(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
@@ -24597,31 +24058,9 @@ Update foo to 2.0</description>
             }],
             groups: Vec::new(),
         }]);
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "bar".to_string(),
-                "bar.spec".to_string(),
-            ),
-            "Name: bar\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "bar".to_string(),
-                "bar.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_factory_spec(&mut gateway, "foo");
+        forward_devel_spec(&mut gateway, "bar");
+        forward_devel_changes(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let mut cfg = config(Some(10));
@@ -24719,47 +24158,11 @@ Update foo to 2.0</description>
                 groups: Vec::new(),
             },
         ]);
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "bar".to_string(),
-                "bar.spec".to_string(),
-            ),
-            "Name: bar\nVersion: 1.9\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "bar".to_string(),
-                "bar.spec".to_string(),
-            ),
-            "Name: bar\nVersion: 2.1\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "bar".to_string(),
-                "bar.changes".to_string(),
-            ),
-            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
-                .to_string(),
-        );
+        forward_factory_spec_at(&mut gateway, "foo", "2.0");
+        forward_devel_spec(&mut gateway, "foo");
+        forward_factory_spec(&mut gateway, "bar");
+        forward_devel_spec_at(&mut gateway, "bar", "2.1");
+        forward_devel_changes(&mut gateway, "bar");
         gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let mut cfg = config(Some(10));
@@ -24846,22 +24249,8 @@ Update foo to 2.0</description>
             .expect("record filing");
         queue.reviews_mut().push(forward_record());
         let mut gateway = forward_gateway();
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "devel:languages:python".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            "Name: foo\nVersion: 2.0\n".to_string(),
-        );
+        forward_factory_spec_at(&mut gateway, "foo", "2.0");
+        forward_devel_spec(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
