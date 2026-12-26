@@ -6338,12 +6338,21 @@ impl<'a> Worker<'a> {
     /// canonicalizes both sides of the match — a zero-padded
     /// citation names the same id either way. Empty for routine
     /// bumps: no expectations means the completeness half does
-    /// not run. The plan claims CVEs only — no bug references
-    /// are carried — so the expected refs never name bugs.
+    /// not run. Bug references ride separately from the plan entry
+    /// (see `changelog_expected_bug_refs`).
     fn changelog_expected_cve_ids(plan: &UpdatePlan) -> BTreeSet<String> {
         plan.cves
             .iter()
             .map(|cve| cve.as_str().to_string())
+            .collect()
+    }
+
+    /// The bug references the plan's entry claims: the branch
+    /// entry must retain each boo#/bsc# tag, so a rewrite that
+    /// drops the tag refuses at the gate.
+    fn changelog_expected_bug_refs(plan: &UpdatePlan) -> BTreeSet<String> {
+        crate::submitter::bug_refs_in_changes_entry(&plan.changes_entry)
+            .into_iter()
             .collect()
     }
 
@@ -6463,13 +6472,18 @@ impl<'a> Worker<'a> {
         // refs, so the rewritten branch entry must name each one:
         // a mention in older history never satisfies the check.
         let expected_cves = Self::changelog_expected_cve_ids(plan);
+        let expected_bugs = Self::changelog_expected_bug_refs(plan);
         let expected = ExpectedRefs {
             cves: if expected_cves.is_empty() {
                 None
             } else {
                 Some(&expected_cves)
             },
-            bugs: None,
+            bugs: if expected_bugs.is_empty() {
+                None
+            } else {
+                Some(&expected_bugs)
+            },
         };
         let spec_name = format!("{}.spec", plan.package);
         let release_project = maintenance_release_project(&plan.target);
@@ -6623,13 +6637,18 @@ impl<'a> Worker<'a> {
         // refs, so the rewritten branch entry must name each one:
         // a mention in older history never satisfies the check.
         let expected_cves = Self::changelog_expected_cve_ids(plan);
+        let expected_bugs = Self::changelog_expected_bug_refs(plan);
         let expected = ExpectedRefs {
             cves: if expected_cves.is_empty() {
                 None
             } else {
                 Some(&expected_cves)
             },
-            bugs: None,
+            bugs: if expected_bugs.is_empty() {
+                None
+            } else {
+                Some(&expected_bugs)
+            },
         };
         let spec_name = format!("{file_stem}.spec");
         Ok((
