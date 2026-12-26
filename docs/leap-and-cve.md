@@ -196,8 +196,14 @@ and a Leap entry for one package would collide on one entry —
 the startup gate refuses more than one target, a Leap target
 outside testing mode, and a Leap target without listed CVEs
 and an explicit package list. A discovery entry whose package
-is already queued for another target is skipped with a warning,
-never refreshed into the other target's work.
+is already queued live for another target is skipped with a
+warning, never refreshed into the other target's work; a
+terminal (done/cancelled) entry is finished work and refreshes
+in place into the new target's entry, with testing graduation
+reset — proof earned filing one target never releases the
+other target's testing hold. A Leap entry holds for testing
+review whatever run files it, so one left in the queue across
+a restart onto Factory cannot file live.
 
 ### CVE validation step in the pipeline
 
@@ -339,7 +345,9 @@ change, not in the gates:
 - `src/config.rs` / `config.yaml` — the `targets:` list (default
   `[factory]`) and `leap_cves:`; `Config::validate_targets` is
   the startup gate, and a config reload cannot switch targets
-  (the mode boundary holds the startup list).
+  or change the Leap scope (the mode boundary holds the startup
+  target list, the listed CVEs, and — for a Leap target — the
+  explicit package list; changing them takes a restart).
 
 ## Remaining work
 

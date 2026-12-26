@@ -1205,7 +1205,9 @@ impl<'a> Watcher<'a> {
                 candidate.collector,
             );
             entry.target = self.target.clone();
-            if let Some(leap_policy) = &leap_policy {
+            if self.policy.is_none()
+                && let Some(leap_policy) = &leap_policy
+            {
                 entry.kind = UpdateKind::Security;
                 entry.cves = leap_policy
                     .unfixed()
