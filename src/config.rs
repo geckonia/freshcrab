@@ -2894,13 +2894,6 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     Ok(Some(base.to_string()))
 }
 
-/// Validate the `priority_overrides` value at config load: every
-/// entry is `handle:priority` (see `PriorityOverride`) — the
-/// priority word after the LAST colon, so a review ref carrying
-/// colons (`obs:123`, `gitea:owner/repo#1`) still parses. The
-/// handle must be non-empty with no whitespace; the word must be
-/// `security` | `hotfix` | `routine`. Duplicate handles are
-/// dropped, first-seen wins (like `forges`).
 /// Validate the `leap_cves` value at config load: every entry
 /// is `package:CVE-YYYY-NNNN`, the package a valid OBS name,
 /// the CVE parsed through geectl's `CveId` and stored in its
@@ -2938,6 +2931,13 @@ fn validate_leap_cves(entries: Vec<String>) -> Result<Vec<LeapCve>, ConfigError>
     Ok(out)
 }
 
+/// Validate the `priority_overrides` value at config load: every
+/// entry is `handle:priority` (see `PriorityOverride`) — the
+/// priority word after the LAST colon, so a review ref carrying
+/// colons (`obs:123`, `gitea:owner/repo#1`) still parses. The
+/// handle must be non-empty with no whitespace; the word must be
+/// `security` | `hotfix` | `routine`. Duplicate handles are
+/// dropped, first-seen wins (like `forges`).
 fn validate_priority_overrides(
     overrides: Vec<String>,
 ) -> Result<Vec<PriorityOverride>, ConfigError> {

@@ -9161,19 +9161,28 @@ pub(crate) fn discover_updates(
                 Ok(None)
             }
         };
-        // Queue entries are keyed by package: an existing entry
-        // for another target (a Factory entry left from a
-        // previous run, or the reverse) must never refresh
-        // into this target's work. Skip loudly; the operator
-        // clears the old entry or restarts on its target.
-        if let Some(old) = queue
-            .entries()
-            .iter()
-            .find(|old| old.package == package && old.target != entry.target)
-        {
+        // Queue entries are keyed by package: a live entry for
+        // another target (a Factory entry left from a previous
+        // run, or the reverse) must never refresh into this
+        // target's work. Skip loudly; the operator clears the
+        // old entry or restarts on its target. A terminal
+        // (done/cancelled) entry is finished work and does not
+        // block: `Queue::add` refreshes it in place, replacing
+        // target, kind, and CVEs, under the same parks a
+        // same-target rediscovery gets.
+        let mut blocking_target = None;
+        entry_index.any_for_package(queue, package, |old| {
+            if old.target != entry.target && !matches!(old.status.as_str(), "done" | "cancelled") {
+                blocking_target = Some(old.target.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if let Some(old_target) = blocking_target {
             eprintln!(
-                "warning: discovery: {package} is already queued for {}; skipping the {} entry",
-                old.target, entry.target
+                "warning: discovery: {package} is already queued for {old_target}; skipping the {} entry",
+                entry.target
             );
             if let Some(i) = check {
                 results[i].1 = Outcome::Deferred;
@@ -14714,6 +14723,111 @@ mod discovery_tests {
         assert_eq!(queue.entries().len(), 1);
         assert_eq!(queue.entries()[0].target, Target::Factory);
         assert!(queue.entries()[0].cves.is_empty());
+    }
+
+    #[test]
+    fn leap_discovery_queues_past_terminal_factory_entry() {
+        // A terminal Factory entry is finished work, not a
+        // cross-target block: the Leap entry refreshes it in
+        // place (target, kind, and CVEs replaced) instead of
+        // being skipped forever. The terminal entry carries
+        // the older upstream: a same-version cancelled entry
+        // parks in `Queue::add` by design, cross-target or not.
+        for status in ["done", "cancelled"] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            queue
+                .add(
+                    QueueEntry::new(
+                        "foo",
+                        "1.8",
+                        "1.9",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &DryRun::new(false),
+                )
+                .unwrap();
+            queue
+                .set_status("foo", status, &DryRun::new(false))
+                .unwrap();
+            let fake = FakeHttpClient::new()
+                .with(
+                    "https://repology.org/api/v1/project/foo",
+                    r#"[{"repo":"fedora_41","version":"2.0","status":"newest"},{"repo":"debian_12","version":"2.0","status":"newest"}]"#,
+                )
+                .with(
+                    "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                    r#"{"items": []}"#,
+                )
+                .with(
+                    "https://distrowatch.com/table.php?distribution=opensuse",
+                    "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                    "Name: foo\nVersion: 1.9\n",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.changes",
+                    "- Update to 1.9.\n",
+                );
+            let obs = crate::test_support::test_obs_client(&fake);
+            let factory = FactoryClient::new(&obs);
+            let live = DryRun::new(false);
+            let leap_cves = vec![crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+            }];
+            let watcher = Watcher::new(&fake, factory, None, &live)
+                .with_target(Target::Leap {
+                    version: "16.0".to_string(),
+                })
+                .with_leap_cves(leap_cves.clone());
+            let config = Config {
+                report_only: false,
+                packages: vec!["foo".into()],
+                targets: vec![Target::Leap {
+                    version: "16.0".to_string(),
+                }],
+                leap_cves,
+                testing: true,
+                ..Config::default()
+            };
+            discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                None,
+                &live,
+                Sweep::OneShot,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(queue.entries().len(), 1, "status {status}");
+            let queued = &queue.entries()[0];
+            assert_eq!(
+                queued.target,
+                Target::Leap {
+                    version: "16.0".to_string()
+                },
+                "status {status}"
+            );
+            assert_eq!(queued.kind, UpdateKind::Security, "status {status}");
+            assert_eq!(queued.status, "pending", "status {status}");
+            assert_eq!(
+                queued.cves,
+                vec!["CVE-2026-12345".to_string()],
+                "status {status}"
+            );
+        }
     }
 
     #[test]
