@@ -46,16 +46,18 @@
 //! (`25`) — run beside this judge in geectl's
 //! `ByteContentValidator` over the daemon evidence bytes;
 //! skipped byte rules read Unknown. Not ingested, with
-//! reason: full signature verification (`25`) is not
-//! implemented in geectl; the interactive special-file prompts and the
+//! reason: full signature verification (`25`) is not in
+//! the pinned geectl release and is not claimed here;
+//! the interactive special-file prompts and the
 //! `setBadness` rpmlintrc prompt (`20`) are review prompts,
 //! not filing rules, and `setBadness` is rpmcrab's; the
 //! `%doc` COPYING/LICENSE warning (`60`) is rpmcrab's
 //! licence-marking check. A `tar_scm` checkout directory
 //! (upstream #170) is local state and never a listing
 //! entry, so it cannot false-positive here. Findings and
-//! warnings both surface to the caller — nothing is
-//! dropped locally (upstream #174).
+//! warnings both surface to the caller, deduplicated and
+//! bounded with a truncation summary naming the bound
+//! (upstream #174).
 //!
 //! The gate downloader fetches spec-named URLs in the
 //! daemon itself, so it carries the outbound boundary
@@ -89,33 +91,141 @@ pub struct PolicyFinding {
     pub message: String,
 }
 
+/// The most entries one verdict category carries before
+/// the remainder collapses into a truncation summary: a
+/// submitter-controlled file naming a problem per line
+/// must not mint a finding per line. The summary keeps
+/// the truncation visible, never a silent drop.
+const MAX_POLICY_ENTRIES: usize = 64;
+
 /// One judge run: the findings, plus the rules the inputs
 /// could not judge. A clean verdict carries neither.
+/// Identical entries report once, and each category is
+/// capped at [`MAX_POLICY_ENTRIES`] plus its truncation
+/// summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourcePolicyVerdict {
     /// Problems proven on the exact names and bytes read.
     pub findings: Vec<PolicyFinding>,
     /// Warnings proven on the exact names and bytes read:
     /// reported to the caller, never a refusal — the
-    /// upstream warning severity, surfaced in full instead
-    /// of dropped.
+    /// upstream warning severity, surfaced instead of
+    /// dropped, bounded like the findings.
     pub warnings: Vec<PolicyFinding>,
     /// Rules that could not run over these inputs, named.
     pub unknowns: Vec<String>,
+    findings_truncated: bool,
+    warnings_truncated: bool,
+    unknowns_truncated: bool,
 }
 
 impl SourcePolicyVerdict {
     fn finding(&mut self, rule: &'static str, message: String) {
+        let message = bounded_message(message);
+        if self
+            .findings
+            .iter()
+            .any(|held| held.rule == rule && held.message == message)
+        {
+            return;
+        }
+        if self.findings.len() >= MAX_POLICY_ENTRIES {
+            if !self.findings_truncated {
+                self.findings_truncated = true;
+                self.findings.push(PolicyFinding {
+                    rule: "source-policy-findings-truncated",
+                    message: format!(
+                        "further source-policy findings omitted beyond the first {MAX_POLICY_ENTRIES}"
+                    ),
+                });
+            }
+            return;
+        }
         self.findings.push(PolicyFinding { rule, message });
     }
 
     fn warning(&mut self, rule: &'static str, message: String) {
+        let message = bounded_message(message);
+        if self
+            .warnings
+            .iter()
+            .any(|held| held.rule == rule && held.message == message)
+        {
+            return;
+        }
+        if self.warnings.len() >= MAX_POLICY_ENTRIES {
+            if !self.warnings_truncated {
+                self.warnings_truncated = true;
+                self.warnings.push(PolicyFinding {
+                    rule: "source-policy-warnings-truncated",
+                    message: format!(
+                        "further source-policy warnings omitted beyond the first {MAX_POLICY_ENTRIES}"
+                    ),
+                });
+            }
+            return;
+        }
         self.warnings.push(PolicyFinding { rule, message });
     }
 
     fn unknown(&mut self, reason: String) {
+        let reason = bounded_message(reason);
+        if self.unknowns.contains(&reason) {
+            return;
+        }
+        if self.unknowns.len() >= MAX_POLICY_ENTRIES {
+            if !self.unknowns_truncated {
+                self.unknowns_truncated = true;
+                self.unknowns.push(format!(
+                    "further source-policy unknowns omitted beyond the first {MAX_POLICY_ENTRIES}"
+                ));
+            }
+            return;
+        }
         self.unknowns.push(reason);
     }
+
+    fn findings_truncated(&self) -> bool {
+        self.findings_truncated
+    }
+
+    fn warnings_truncated(&self) -> bool {
+        self.warnings_truncated
+    }
+
+    fn unknowns_truncated(&self) -> bool {
+        self.unknowns_truncated
+    }
+}
+
+/// One verdict message, length-bounded: a single
+/// submitter-controlled token (a baselibs reference, a
+/// %files path) must not mint a message as large as the
+/// file it came from. The truncation is named, never
+/// silent.
+fn bounded_message(message: String) -> String {
+    const MAX_MESSAGE_CHARS: usize = 512;
+    if message.chars().count() <= MAX_MESSAGE_CHARS {
+        return message;
+    }
+    let mut bounded: String = message.chars().take(MAX_MESSAGE_CHARS).collect();
+    bounded.push_str("... (truncated)");
+    bounded
+}
+
+/// A name list for one message, sampled: the first names
+/// plus the count of the remainder, so a listing naming
+/// thousands of files cannot mint a message per name.
+fn sampled_join(names: &[&str]) -> String {
+    const SAMPLE: usize = 8;
+    if names.len() <= SAMPLE {
+        return names.join(", ");
+    }
+    format!(
+        "{}, and {} more",
+        names[..SAMPLE].join(", "),
+        names.len() - SAMPLE
+    )
 }
 
 /// The git-pool spelling equivalence: `+` and `_` name the
@@ -158,16 +268,24 @@ pub fn judge_source_policy(
     let service = judge_service_file(names, contents, &mut verdict);
     let defined = service.defined.as_ref();
     judge_generated_files(kind, names, defined, &mut verdict);
-    judge_name_target(target_package, kind, names, contents, defined, &mut verdict);
     let effective = effective_names(kind, names, defined);
     let duplicate_unknowns =
         judge_duplicate_plain_names(kind, names, defined, contents, &mut verdict);
+    judge_name_target(
+        target_package,
+        kind,
+        names,
+        contents,
+        defined,
+        &duplicate_unknowns,
+        &mut verdict,
+    );
     judge_keyring(names, &effective, defined, &mut verdict);
-    let specs = spec_views(names, contents);
+    let specs = spec_views(kind, names, defined, contents, &duplicate_unknowns);
     judge_stale_changes(names, &effective, defined, &specs, &mut verdict);
     judge_baselibs(
+        kind,
         names,
-        &effective,
         defined,
         contents,
         &specs,
@@ -228,7 +346,10 @@ fn effective_plain_name(
 /// sameness is never assumed from one copy. A duplicate
 /// name carrying no judged bytes here (a tarball) is no
 /// ambiguity for these rules; the byte-content leg
-/// judges its own duplicates over the evidence bytes.
+/// judges its own duplicates over the evidence bytes,
+/// collapsing plain and generated copies to the plain
+/// name in the daemon evidence and in review grading
+/// alike, so differing byte copies read Unknown there.
 /// Returns the plain names read Unknown, so a rule
 /// judging one copy's bytes does not also claim a
 /// finding from it.
@@ -293,10 +414,26 @@ struct SpecViews {
     any_spec: bool,
 }
 
-fn spec_views(names: &BTreeSet<String>, contents: &BTreeMap<String, String>) -> SpecViews {
+fn spec_views(
+    kind: ListingKind,
+    names: &BTreeSet<String>,
+    defined: Option<&BTreeSet<String>>,
+    contents: &BTreeMap<String, String>,
+    duplicate_unknowns: &BTreeSet<String>,
+) -> SpecViews {
     let mut read = Vec::new();
     let mut unread = Vec::new();
     let mut any_spec = false;
+    // Effective spec copies group by plain name: identical
+    // copies are one effective spec, and a duplicate whose
+    // copies differ or went unread is ambiguous — no copy
+    // feeds a rule, and its copies stand unread so the
+    // built-name rules read Unknown beside the
+    // duplicate unknown. A spec-shaped entry that is no
+    // effective file (undefined or unknown defined
+    // services, a git-tree generated file) feeds no rule
+    // either; it stands unread the same way.
+    let mut groups: BTreeMap<String, Vec<&String>> = BTreeMap::new();
     for name in names {
         let judged = match generated_entry(name) {
             Some((_service, file)) => file,
@@ -306,11 +443,27 @@ fn spec_views(names: &BTreeSet<String>, contents: &BTreeMap<String, String>) -> 
             continue;
         }
         any_spec = true;
-        match contents.get(name) {
+        match effective_plain_name(kind, name, defined) {
+            Some(plain) => groups.entry(plain).or_default().push(name),
+            None => unread.push(name.clone()),
+        }
+    }
+    for (plain, copies) in groups {
+        if duplicate_unknowns.contains(&plain) {
+            unread.extend(copies.iter().map(|copy| (*copy).clone()));
+            continue;
+        }
+        // Identical copies collapse to one view, the plain
+        // entry preferred for the file label.
+        let chosen = copies
+            .iter()
+            .find(|copy| copy.as_str() == plain)
+            .unwrap_or(&copies[0]);
+        match contents.get(*chosen) {
             Some(text) => {
                 let parsed = opensuse_source_validator::spec::parse_spec(text);
                 read.push(SpecView {
-                    file: name.clone(),
+                    file: (*chosen).clone(),
                     name: parsed.name,
                     subpackages: parsed.subpackages,
                     sources: parsed.sources,
@@ -319,7 +472,7 @@ fn spec_views(names: &BTreeSet<String>, contents: &BTreeMap<String, String>) -> 
                     text: text.clone(),
                 });
             }
-            None => unread.push(name.clone()),
+            None => unread.push((*chosen).clone()),
         }
     }
     SpecViews {
@@ -441,11 +594,12 @@ fn judge_keyring(
             format!(
                 "expecting one .keyring file, found {}: {}",
                 keyrings.len(),
-                keyrings
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                sampled_join(
+                    &keyrings
+                        .iter()
+                        .map(|name| name.as_str())
+                        .collect::<Vec<_>>()
+                )
             ),
         );
     } else if keyrings.is_empty() && !signatures.is_empty() && !generated_unjudged {
@@ -453,11 +607,12 @@ fn judge_keyring(
             "signature-without-keyring",
             format!(
                 "no .keyring file to validate signature(s): {}",
-                signatures
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                sampled_join(
+                    &signatures
+                        .iter()
+                        .map(|name| name.as_str())
+                        .collect::<Vec<_>>()
+                )
             ),
         );
     }
@@ -496,6 +651,9 @@ fn judge_stale_changes(
         return;
     };
     for name in changes {
+        if verdict.findings_truncated() && verdict.unknowns_truncated() {
+            break;
+        }
         let stem = text_stem(name, ".changes").expect("filtered on the suffix");
         // The git-pool spelling equivalence applies to
         // built names too: libfoo++ builds libfoo__.changes.
@@ -540,8 +698,8 @@ fn judge_stale_changes(
 /// the spec text does not literally name — is unknown,
 /// as in the stale-changes rule.
 fn judge_baselibs(
+    kind: ListingKind,
     names: &BTreeSet<String>,
-    effective: &BTreeSet<String>,
     defined: Option<&BTreeSet<String>>,
     contents: &BTreeMap<String, String>,
     specs: &SpecViews,
@@ -555,7 +713,10 @@ fn judge_baselibs(
     if duplicate_unknowns.contains("baselibs.conf") {
         return;
     }
-    if !effective.contains("baselibs.conf") {
+    if !names
+        .iter()
+        .any(|name| effective_plain_name(kind, name, defined).as_deref() == Some("baselibs.conf"))
+    {
         // Generated baselibs.conf beside unknown defined
         // services is unjudged, never silently absent.
         if defined.is_none()
@@ -570,7 +731,18 @@ fn judge_baselibs(
         }
         return;
     }
-    let Some(text) = contents.get("baselibs.conf") else {
+    // The effective copy's bytes: the plain entry, or
+    // defined generated output when no plain copy stands.
+    // Duplicate copies reaching here carry identical read
+    // bytes (differing or unread copies read Unknown
+    // above), so any read copy judges.
+    let text = names
+        .iter()
+        .filter(|name| {
+            effective_plain_name(kind, name, defined).as_deref() == Some("baselibs.conf")
+        })
+        .find_map(|name| contents.get(name));
+    let Some(text) = text else {
         verdict.unknown(
             "the baselibs.conf bytes were not read, so its references are unjudged".to_string(),
         );
@@ -583,6 +755,7 @@ fn judge_baselibs(
         );
         return;
     };
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for line in text.lines() {
         let reference: String = line
             .chars()
@@ -590,8 +763,14 @@ fn judge_baselibs(
             .collect();
         if reference.is_empty()
             || matches!(reference.as_str(), "arch" | "targetname" | "targettype")
+            || !seen.insert(reference.clone())
         {
             continue;
+        }
+        if (names.contains("_multibuild") && verdict.unknowns_truncated())
+            || (!names.contains("_multibuild") && verdict.findings_truncated())
+        {
+            break;
         }
         if built
             .iter()
@@ -622,12 +801,25 @@ fn judge_filelist(specs: &SpecViews, verdict: &mut SourcePolicyVerdict) {
     if !specs.unread.is_empty() {
         verdict.unknown(format!(
             "the spec bytes were not read for {}, so the forbidden %files paths rule is unjudged for them",
-            specs.unread.join(", ")
+            sampled_join(
+                &specs
+                    .unread
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+            )
         ));
     }
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for spec in &specs.read {
+        if verdict.findings_truncated() {
+            break;
+        }
         let mut in_files = false;
         for line in spec.text.lines() {
+            if verdict.findings_truncated() {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.starts_with('#') {
                 continue;
@@ -659,11 +851,15 @@ fn judge_filelist(specs: &SpecViews, verdict: &mut SourcePolicyVerdict) {
                 if ["/usr/man/", "/usr/info/", "/usr/bin/X11/"]
                     .iter()
                     .any(|forbidden| path.contains(forbidden))
+                    && seen.insert((spec.file.clone(), path.to_string()))
                 {
                     verdict.finding(
                         "forbidden-filelist-path",
                         format!("{} uses forbidden file path {path:?}", spec.file),
                     );
+                    if verdict.findings_truncated() {
+                        break;
+                    }
                 }
             }
         }
@@ -691,7 +887,13 @@ fn judge_rust_audit(
     if !specs.unread.is_empty() {
         verdict.unknown(format!(
             "the spec bytes were not read for {}, so the rust audit rule is unjudged for them",
-            specs.unread.join(", ")
+            sampled_join(
+                &specs
+                    .unread
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+            )
         ));
     }
     const RUST_REQUIREMENTS: &[&str] = &[
@@ -702,6 +904,9 @@ fn judge_rust_audit(
         "rust-packaging",
     ];
     for spec in &specs.read {
+        if verdict.warnings_truncated() {
+            break;
+        }
         if spec
             .name
             .as_deref()
@@ -943,6 +1148,9 @@ fn judge_generated_files(
     }
     if kind == ListingKind::GitTree {
         for name in generated {
+            if verdict.findings_truncated() {
+                break;
+            }
             verdict.finding(
                 "generated-service-file-stray",
                 format!("{name} is a generated _service file committed to the checkout"),
@@ -958,6 +1166,9 @@ fn judge_generated_files(
         return;
     };
     for name in generated {
+        if verdict.findings_truncated() {
+            break;
+        }
         match generated_entry(name) {
             Some((service, _file)) => {
                 if !defined.contains(service) {
@@ -989,6 +1200,7 @@ fn judge_name_target(
     names: &BTreeSet<String>,
     contents: &BTreeMap<String, String>,
     defined: Option<&BTreeSet<String>>,
+    duplicate_unknowns: &BTreeSet<String>,
     verdict: &mut SourcePolicyVerdict,
 ) {
     // The name a listing entry judges under: a plain entry
@@ -1105,8 +1317,19 @@ fn judge_name_target(
     }
     // Every stem spelling judges: case-variant duplicates
     // (`foo.spec` beside `Foo.SPEC`) each carry a Name the
-    // build could read.
+    // build could read. A duplicate plain name whose
+    // copies differ or went unread is ambiguous: no
+    // copy's Name claims a finding, and the duplicate
+    // unknown already stands.
     for stem_spec in stem_specs {
+        if verdict.findings_truncated() && verdict.unknowns_truncated() {
+            break;
+        }
+        if effective(stem_spec, kind, defined)
+            .is_some_and(|plain| duplicate_unknowns.contains(plain))
+        {
+            continue;
+        }
         let Some(spec_text) = contents.get(stem_spec) else {
             verdict.unknown(format!(
                 "the stem spec {stem_spec} was not read, so its Name is unjudged"
@@ -2050,6 +2273,153 @@ mod tests {
                 .unknowns
                 .iter()
                 .any(|u| u.contains("foo.keyring") && u.contains("duplicate")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_differing_spec_feeds_no_findings_from_ambiguous_copy() {
+        // A plain spec and defined generated output under
+        // the same plain name with differing bytes: which
+        // copy is effective is unjudged, so no rule that
+        // reads spec bytes (filelist, rust audit, stale
+        // changes, baselibs, Name/target) claims a finding
+        // or warning from either copy. The duplicate
+        // unknown stands instead.
+        let service = "<services><service name=\"generate\" mode=\"manual\"/><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\">false</param></service></services>";
+        let (mut names, mut contents) = clean_view();
+        names.insert("_service".to_string());
+        names.insert("_service:generate:foo.spec".to_string());
+        names.insert("gone.changes".to_string());
+        names.insert("baselibs.conf".to_string());
+        contents.insert("_service".to_string(), service.to_string());
+        contents.insert(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nBuildRequires: cargo\n%files\n/usr/man/man1/foo.1.gz\n".to_string(),
+        );
+        contents.insert(
+            "_service:generate:foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n".to_string(),
+        );
+        contents.insert("baselibs.conf".to_string(), "libgone1\n".to_string());
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(verdict.findings.is_empty(), "{verdict:?}");
+        assert!(verdict.warnings.is_empty(), "{verdict:?}");
+        assert!(
+            verdict
+                .unknowns
+                .iter()
+                .any(|u| u.contains("foo.spec") && u.contains("duplicate")),
+            "{verdict:?}"
+        );
+        // A Name mismatch on one ambiguous copy is no
+        // proven finding either.
+        contents.insert(
+            "foo.spec".to_string(),
+            "Name: bar\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n".to_string(),
+        );
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(verdict.findings.is_empty(), "{verdict:?}");
+        assert!(
+            verdict
+                .unknowns
+                .iter()
+                .any(|u| u.contains("foo.spec") && u.contains("duplicate")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn generated_only_baselibs_conf_judges_its_bytes() {
+        // Defined generated output is the effective
+        // baselibs.conf when no plain copy stands: its
+        // read bytes judge clean or refuse by reference,
+        // never unknown for want of a plain copy.
+        let service = "<services><service name=\"generate\" mode=\"manual\"/></services>";
+        let (mut names, mut contents) = clean_view();
+        names.insert("_service".to_string());
+        names.insert("_service:generate:baselibs.conf".to_string());
+        contents.insert("_service".to_string(), service.to_string());
+        contents.insert(
+            "_service:generate:baselibs.conf".to_string(),
+            "foo\n".to_string(),
+        );
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict, SourcePolicyVerdict::default(), "{verdict:?}");
+        contents.insert(
+            "_service:generate:baselibs.conf".to_string(),
+            "libgone1\n".to_string(),
+        );
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
+        assert_eq!(verdict.findings[0].rule, "baselibs-reference-not-built");
+        // Unread generated bytes are unknown, never a pass.
+        contents.remove("_service:generate:baselibs.conf");
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(
+            verdict.unknowns.iter().any(|u| u.contains("baselibs")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn baselibs_and_filelist_findings_dedupe_and_cap() {
+        // One finding per distinct reference or path, and
+        // the emitted set is capped with a truncation
+        // summary: a repeated line is one finding, and
+        // hundreds of distinct lines stay bounded.
+        let (mut names, mut contents) = clean_view();
+        names.insert("baselibs.conf".to_string());
+        contents.insert("baselibs.conf".to_string(), "libgone1\n".repeat(5000));
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict.findings.len(), 1);
+        contents.insert(
+            "baselibs.conf".to_string(),
+            format!("{}\n", "x".repeat(5000)),
+        );
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict.findings.len(), 1);
+        assert!(
+            verdict.findings[0].message.len() <= 512 + "... (truncated)".len(),
+            "{}",
+            verdict.findings[0].message.len()
+        );
+        let distinct: String = (0..500).map(|i| format!("libgone{i}\n")).collect();
+        contents.insert("baselibs.conf".to_string(), distinct);
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(verdict.findings.len() <= 65, "{}", verdict.findings.len());
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .any(|f| f.rule == "source-policy-findings-truncated"),
+            "{verdict:?}"
+        );
+
+        let (names, mut contents) = clean_view();
+        contents.insert(
+            "foo.spec".to_string(),
+            format!(
+                "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n%files\n{}",
+                "/usr/man/man1/foo.1.gz\n".repeat(5000)
+            ),
+        );
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict.findings.len(), 1);
+        let distinct: String = (0..500)
+            .map(|i| format!("/usr/man/man1/foo{i}.1.gz\n"))
+            .collect();
+        contents.insert(
+            "foo.spec".to_string(),
+            format!("Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n%files\n{distinct}"),
+        );
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert!(verdict.findings.len() <= 65, "{}", verdict.findings.len());
+        assert!(
+            verdict
+                .findings
+                .iter()
+                .any(|f| f.rule == "source-policy-findings-truncated"),
             "{verdict:?}"
         );
     }

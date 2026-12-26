@@ -2342,7 +2342,10 @@ fn validator_content_name(side: &str, name: &str) -> bool {
 /// validator content reads for one submission share a 16 MiB
 /// total budget across both sides, counted on the text
 /// actually read; over the budget the run fails closed to
-/// unknown. A rev-less expansion level fails closed too:
+/// unknown. Byte-judged copies under one plain name with
+/// differing bytes carry no bytes into the view, so the
+/// byte rule skips and reads unknown. A rev-less
+/// expansion level fails closed too:
 /// its files are never read at latest. `Err` is the unknown reason:
 /// a broken link or an unresolvable expansion records the
 /// reason and no read error; a failed read records both.
@@ -2564,7 +2567,47 @@ fn read_effective_package(
             files.push((entry.name.clone(), text));
         }
     }
+    // Duplicate byte-judged copies under one plain name
+    // collapse to one effective file: differing copies
+    // carry no bytes into the view, so the byte rule
+    // reports skipped and the grading reads unknown,
+    // never clean over two distinct entry names each
+    // judging valid alone. Identical copies keep their
+    // bytes and judge once per entry name.
+    drop_differing_duplicate_byte_files(&mut byte_files);
     Ok(EffectivePackage::new(files).with_file_bytes(byte_files))
+}
+
+/// Remove every byte-judged copy whose plain name carries
+/// differing bytes across its copies (plain beside
+/// generated, or two generated copies): which copy is
+/// effective is ambiguous, so none is evidence. The view
+/// still names every entry, so the byte validator
+/// reports each one skipped.
+fn drop_differing_duplicate_byte_files(byte_files: &mut Vec<(String, Vec<u8>)>) {
+    let plain = |name: &str| {
+        crate::validate::generated_plain_name(name)
+            .unwrap_or(name)
+            .to_string()
+    };
+    let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (index, (name, _bytes)) in byte_files.iter().enumerate() {
+        groups.entry(plain(name)).or_default().push(index);
+    }
+    let differing: std::collections::BTreeSet<String> = groups
+        .into_iter()
+        .filter(|(_plain, copies)| {
+            copies.len() > 1
+                && copies
+                    .iter()
+                    .any(|copy| byte_files[*copy].1 != byte_files[copies[0]].1)
+        })
+        .map(|(plain, _copies)| plain)
+        .collect();
+    if !differing.is_empty() {
+        byte_files.retain(|(name, _bytes)| !differing.contains(&plain(name)));
+    }
 }
 
 /// The panic payload as text, when the payload carries one:
@@ -40928,6 +40971,223 @@ mod tests {
                 .any(|skip| skip.contains("duplicate")),
             "skipped: {:?}",
             snapshot.validator.skipped
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_duplicate_byte_copies_differing_is_unknown() {
+        // A plain byte-judged file and defined generated
+        // output under the same plain name collapse to one
+        // effective file: differing copies that each judge
+        // valid alone are ambiguous, so the byte rule reads
+        // unknown, never clean over two distinct names.
+        // Identical copies judge clean.
+        fn zip_named(entry: u8) -> Vec<u8> {
+            let mut zip = Vec::new();
+            zip.extend_from_slice(b"PK\x01\x02");
+            zip.extend_from_slice(&[0u8; 4]);
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&[0u8; 18]);
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&[0u8; 16]);
+            zip.push(entry);
+            let cd_size = zip.len() as u32;
+            zip.extend_from_slice(b"PK\x05\x06");
+            zip.extend_from_slice(&[0u8; 4]);
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&cd_size.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip
+        }
+        let cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
+            (
+                "fix.patch",
+                b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-foo\n+bar\n".to_vec(),
+                b"--- a/y\n+++ b/y\n@@ -1 +1 @@\n-foo\n+baz\n".to_vec(),
+            ),
+            (
+                "foo.keyring",
+                b"one-keyring".to_vec(),
+                b"two-keyring".to_vec(),
+            ),
+            ("data.zip", zip_named(b'a'), zip_named(b'b')),
+            (
+                "foo-1.2.tar.gz.sig",
+                b"-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
+                b"-----BEGIN PGP SIGNATURE-----\n\ndef\n-----END PGP SIGNATURE-----\n".to_vec(),
+            ),
+        ];
+        for (name, plain_bytes, generated_bytes) in &cases {
+            let generated = format!("_service:generate:{name}");
+            let source = capture_source(
+                Ok(test_listing(
+                    Some(&"a".repeat(32)),
+                    &[
+                        ("config.kiwi", &"e".repeat(32)),
+                        ("_service", &"s".repeat(32)),
+                        (name, &"b".repeat(32)),
+                        (generated.as_str(), &"g".repeat(32)),
+                    ],
+                    None,
+                )),
+                Ok(test_listing(
+                    Some(&"d".repeat(32)),
+                    &[("foo.spec", &"e".repeat(32))],
+                    None,
+                )),
+            )
+            .with_source_file(
+                "home:alice",
+                "foo",
+                "_service",
+                Some(&"a".repeat(32)),
+                Ok("<services><service name=\"generate\" mode=\"manual\"/></services>".to_string()),
+            )
+            .with_source_file_bytes(
+                "home:alice",
+                "foo",
+                name,
+                Some(&"a".repeat(32)),
+                plain_bytes.clone(),
+            )
+            .with_source_file_bytes(
+                "home:alice",
+                "foo",
+                &generated,
+                Some(&"a".repeat(32)),
+                generated_bytes.clone(),
+            );
+            let snapshot = validator_snapshot(&source);
+            assert_eq!(
+                snapshot.validator.status, "unknown",
+                "{name}: validator: {:?}",
+                snapshot.validator
+            );
+            assert!(
+                snapshot
+                    .validator
+                    .skipped
+                    .iter()
+                    .any(|skip| skip.contains("byte-content")),
+                "{name}: skipped: {:?}",
+                snapshot.validator.skipped
+            );
+        }
+        // Identical copies of one valid patch judge clean.
+        let patch = b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-foo\n+bar\n".to_vec();
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("config.kiwi", &"e".repeat(32)),
+                    ("_service", &"s".repeat(32)),
+                    ("fix.patch", &"b".repeat(32)),
+                    ("_service:generate:fix.patch", &"g".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok("<services><service name=\"generate\" mode=\"manual\"/></services>".to_string()),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "fix.patch",
+            Some(&"a".repeat(32)),
+            patch.clone(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "_service:generate:fix.patch",
+            Some(&"a".repeat(32)),
+            patch,
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "clean",
+            "validator: {:?}",
+            snapshot.validator
+        );
+    }
+
+    #[test]
+    fn differing_duplicate_byte_copies_drop_every_copy() {
+        // Two generated copies under one plain name are
+        // the same ambiguity as plain beside generated:
+        // differing copies all drop, identical copies and
+        // distinct names keep their bytes.
+        let mut byte_files = vec![
+            ("_service:one:fix.patch".to_string(), b"one".to_vec()),
+            ("_service:two:fix.patch".to_string(), b"two".to_vec()),
+            ("same.patch".to_string(), b"same".to_vec()),
+            ("_service:one:same.patch".to_string(), b"same".to_vec()),
+            ("other.patch".to_string(), b"other".to_vec()),
+        ];
+        drop_differing_duplicate_byte_files(&mut byte_files);
+        let names: Vec<&str> = byte_files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["same.patch", "_service:one:same.patch", "other.patch"]
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_generated_only_baselibs_is_read() {
+        // Defined generated output is the effective
+        // baselibs.conf when no plain copy stands: review
+        // grading reads its bytes and a clean reference
+        // grades clean, never unknown for want of a plain
+        // copy.
+        let source = validator_both_sides_files(
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("_service", &"s".repeat(32)),
+                ("_service:generate:baselibs.conf", &"g".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+            ],
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok("<services><service name=\"generate\" mode=\"manual\"/></services>".to_string()),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service:generate:baselibs.conf",
+            Some(&"a".repeat(32)),
+            Ok("foo\n".to_string()),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "clean",
+            "validator: {:?}",
+            snapshot.validator
         );
     }
 

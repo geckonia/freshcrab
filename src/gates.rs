@@ -2060,10 +2060,12 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             };
         }
     };
-    // Full findings surface in the daemon log, errors and
+    // Findings surface in the daemon log, errors and
     // warnings alike — the outcome reason samples one
     // message, and upstream #174 is exactly the dropped
-    // remainder. Warnings never refuse: the registry
+    // remainder; the policy set itself is deduplicated
+    // and bounded with a truncation summary. Warnings
+    // never refuse: the registry
     // severity contract is reported-and-proceeds.
     for finding in &policy.findings {
         eprintln!(
@@ -4514,6 +4516,31 @@ mod tests {
         local
             .files
             .insert("baselibs.conf".to_string(), "foo\n".to_string());
+        let evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+        // Generated-only baselibs.conf: the snapshot reads
+        // the generated copy and its references judge the
+        // same way, never unknown for want of a plain copy.
+        listing.remove("baselibs.conf");
+        listing.insert("_service".to_string(), "s".repeat(32));
+        listing.insert(
+            "_service:generate:baselibs.conf".to_string(),
+            "g".repeat(32),
+        );
+        local.files.remove("baselibs.conf");
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"generate\" mode=\"manual\"/></services>".to_string(),
+        );
+        local.files.insert(
+            "_service:generate:baselibs.conf".to_string(),
+            "foo\n".to_string(),
+        );
         let evidence = daemon_evidence(
             &listing,
             Some(&local),

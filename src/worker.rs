@@ -8563,9 +8563,10 @@ fn read_byte_evidence(
         // The remaining aggregate budget bounds this read:
         // nothing left is no evidence without a read, and
         // the OBS cap never exceeds what could still be
-        // held. The Gitea blob read takes no cap in geectl;
-        // its bytes are judged against the same budget
-        // below before anything is retained.
+        // held. The Gitea blob read takes no cap in the
+        // pinned geectl release; its bytes are judged
+        // against the same budget below before anything
+        // is retained.
         let remaining = MAX_BYTE_EVIDENCE_BYTES.saturating_sub(total);
         if remaining == 0 {
             return Ok(None);
@@ -8689,17 +8690,18 @@ fn grader_text_file(name: &str) -> bool {
 /// The plain spec/changes names in a branch listing: every
 /// text file the daemon snapshot must carry for the gate view
 /// to be complete, plus the `_service` definition and
-/// `baselibs.conf`, whose bytes the source-policy judge
-/// reads. Service-generated entries
-/// stay out — a generated spec/changes has no committed bytes
-/// to read, and the gate reads Unknown over it rather than
-/// judging a namesake.
+/// `baselibs.conf` plain and generated, whose bytes the
+/// source-policy judge reads. Other service-generated
+/// entries stay out — a generated spec/changes has no
+/// committed bytes to read, and the gate reads Unknown
+/// over it rather than judging a namesake.
 fn listing_text_files(listing: &BTreeMap<String, String>) -> Vec<String> {
     listing
         .keys()
         .filter(|name| {
             name.as_str() == "_service"
                 || name.as_str() == "baselibs.conf"
+                || crate::validate::generated_plain_name(name) == Some("baselibs.conf")
                 || (!name.starts_with("_service:") && is_text_file(name))
         })
         .cloned()
@@ -8999,13 +9001,15 @@ mod tests {
     fn listing_text_files_carries_baselibs_and_service_bytes() {
         // The snapshot reads every byte the source-policy
         // judge judges: plain spec/changes, the _service
-        // definition, and baselibs.conf. Generated entries
-        // and tarballs carry no committed text to read.
+        // definition, and baselibs.conf plain and
+        // generated. Other generated entries and tarballs
+        // carry no committed text to read.
         let listing: BTreeMap<String, String> = [
             "foo.spec",
             "foo.changes",
             "_service",
             "baselibs.conf",
+            "_service:generate:baselibs.conf",
             "foo-2.0.tar.gz",
             "_service:tar_scm:bar.spec",
         ]
@@ -9016,6 +9020,7 @@ mod tests {
             listing_text_files(&listing),
             vec![
                 "_service".to_string(),
+                "_service:generate:baselibs.conf".to_string(),
                 "baselibs.conf".to_string(),
                 "foo.changes".to_string(),
                 "foo.spec".to_string(),
