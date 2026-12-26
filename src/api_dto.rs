@@ -193,6 +193,14 @@ pub struct StateDto {
     /// for mixed peers at API v4: an older daemon omits it.
     #[serde(default)]
     pub coverage: Option<CoverageHealthDto>,
+    /// The last review classification's health: a ruleset
+    /// that fails to load (or a classify stage that fails)
+    /// banners on every page instead of living only in the
+    /// daemon log while the daemon looks healthy. `None`
+    /// when the daemon has recorded none. Defaulted for
+    /// mixed peers: an older daemon omits it.
+    #[serde(default)]
+    pub review_classification: Option<ReviewClassificationHealthDto>,
 }
 
 /// One discovery sweep's coverage as the operator banner reads
@@ -262,6 +270,49 @@ impl CoverageHealthDto {
             at,
         }
         .bounded()
+    }
+}
+
+/// One review classification's health as the operator
+/// banner reads it: the ruleset path it loaded, the failure
+/// when it could not classify, and when it ran. The daemon
+/// bounds the error before publishing, so a pathological
+/// failure cannot bloat the state DTO.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewClassificationHealthDto {
+    /// The ruleset file the classification loaded.
+    pub ruleset_path: String,
+    /// Why classification failed; `None` when it ran.
+    pub error: Option<String>,
+    /// When the classification ran, unix seconds.
+    pub at: u64,
+}
+
+impl ReviewClassificationHealthDto {
+    /// True when classification needs the operator's eye.
+    pub fn degraded(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// A classification that ran against `ruleset_path`.
+    pub fn ok(ruleset_path: &str, at: u64) -> Self {
+        ReviewClassificationHealthDto {
+            ruleset_path: ruleset_path.to_string(),
+            error: None,
+            at,
+        }
+    }
+
+    /// A classification that failed: the bounded error is
+    /// what banners, so a missing or invalid ruleset cannot
+    /// leave the previous healthy verdict standing as if it
+    /// were current.
+    pub fn failed(ruleset_path: &str, at: u64, error: String) -> Self {
+        ReviewClassificationHealthDto {
+            ruleset_path: ruleset_path.to_string(),
+            error: Some(error.chars().take(300).collect()),
+            at,
+        }
     }
 }
 
@@ -1564,7 +1615,7 @@ pub enum ItemResponseDto {
 
 #[cfg(test)]
 mod coverage_tests {
-    use super::CoverageHealthDto;
+    use super::{CoverageHealthDto, ReviewClassificationHealthDto};
 
     #[test]
     fn coverage_bounds_every_list_and_failed_sweep_is_partial() {
@@ -1592,5 +1643,23 @@ mod coverage_tests {
         assert_eq!(failed.at, 43);
         assert_eq!(failed.warnings.len(), 1);
         assert_eq!(failed.warnings[0].chars().count(), 300);
+    }
+
+    #[test]
+    fn review_classification_health_bounds_the_error() {
+        let ok = ReviewClassificationHealthDto::ok("review_ruleset.json", 42);
+        assert!(!ok.degraded());
+        assert_eq!(ok.error, None);
+        let failed = ReviewClassificationHealthDto::failed(
+            "review_ruleset.json",
+            43,
+            "cannot read ruleset file ".repeat(50),
+        );
+        assert!(failed.degraded());
+        assert_eq!(failed.at, 43);
+        assert_eq!(
+            failed.error.as_deref().map(|e| e.chars().count()),
+            Some(300)
+        );
     }
 }

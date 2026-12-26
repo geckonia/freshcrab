@@ -571,6 +571,16 @@ the handover. See `docs/handover-watcher.md`.
 - Fail-closed: anything the ruleset does not cover goes to the human
   tier. A ruleset that fails to load refuses the run, never falls back
   to a default-allow.
+- Path resolution: `--review-ruleset` names the file; without it,
+  `review_ruleset.json` in the working directory wins, else the file
+  beside the config file, resolved per daemon cycle and per
+  `status` invocation. A classify-stage load or classification
+  failure surfaces in the daemon API state
+  (`review_classification`, bannered in the UI) and degrades the
+  `status` verdict (`review-ruleset` reason); verdict-stage,
+  handover-dispatch, and comment/request-changes/accept/follow-up
+  stage load failures keep their log/defer behaviour, and
+  one-shot stdout JSON does not carry the health.
 - Auto comments never quote raw submission text (see Safety).
 
 ## Ruleset signals

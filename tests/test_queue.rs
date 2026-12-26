@@ -49,11 +49,24 @@ fn perf_queue_status() {
         .unwrap();
 
         let start = Instant::now();
-        let (_, busy) = run_status_in_flight(path, config, true).unwrap();
+        let (_, busy) = run_status_in_flight(
+            path,
+            config,
+            &format!("{}/review_ruleset.json", env!("CARGO_MANIFEST_DIR")),
+            true,
+        )
+        .unwrap();
         let gate = start.elapsed();
         assert!(!busy);
         let start = Instant::now();
-        let text = run_status_json(None, path, config).unwrap().0;
+        let text = run_status_json(
+            None,
+            path,
+            config,
+            &format!("{}/review_ruleset.json", env!("CARGO_MANIFEST_DIR")),
+        )
+        .unwrap()
+        .0;
         let status = start.elapsed();
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         let open = doc["open"].as_array().unwrap();

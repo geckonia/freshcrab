@@ -757,8 +757,9 @@ fn main() -> ExitCode {
     }
     // The status subcommand is detected before the hygiene branch
     // (which moves `cli.command`): status is live and read-only, so
-    // `--live` changes nothing and the ruleset is never read — the
-    // live view searches the forges, never the store. The queue
+    // `--live` changes nothing. The ruleset is loaded for the
+    // verdict only (an unloadable ruleset degrades it: review
+    // classification is dead), never classified against. The queue
     // store is read, but only for the store-read sections (the
     // top-level `--queue` names it): those sections are labelled
     // store-read, beside the live view.
@@ -787,7 +788,6 @@ fn main() -> ExitCode {
                     "dry_run",
                     "status reads the shadow when FRESHCRAB_DRY_RUN or config dry_run selects it; the flag does not select a namespace",
                 ),
-                ("review_ruleset", "the view takes no review ruleset"),
                 ("review_decide", "record decisions with the one-shot path"),
                 ("testing", "the view is read-only"),
                 ("no_testing", "the view is read-only"),
@@ -1393,7 +1393,14 @@ fn main() -> ExitCode {
     let packages_file = cli.packages_file;
     let maintainer = cli.maintainer;
     let queue_path = cli.queue;
-    let review_ruleset_path = cli.review_ruleset;
+    let review_ruleset_explicit =
+        matches.value_source("review_ruleset") == Some(ValueSource::CommandLine);
+    let cli_review_ruleset = cli.review_ruleset.clone();
+    let review_ruleset_path = freshcrab::review_queue::resolve_review_ruleset_path(
+        &cli.review_ruleset,
+        review_ruleset_explicit,
+        &config_path,
+    );
     let cli_dry_run = if cli.dry_run {
         Some(true)
     } else if cli.live {
@@ -1403,6 +1410,11 @@ fn main() -> ExitCode {
     };
 
     if let Some((limit, status_config_path, json, in_flight)) = status_config {
+        let status_ruleset_path = freshcrab::review_queue::resolve_review_ruleset_path(
+            &cli.review_ruleset,
+            review_ruleset_explicit,
+            &status_config_path,
+        );
         // The store-read answers (--json, --in-flight) run before
         // the live view: they read the store, the config, and the
         // ledger once, with no forge scan — and --in-flight exits
@@ -1411,6 +1423,7 @@ fn main() -> ExitCode {
             return match freshcrab::status::run_status_in_flight(
                 &queue_path,
                 &status_config_path,
+                &status_ruleset_path,
                 json,
             ) {
                 Ok((text, busy)) => {
@@ -1432,6 +1445,7 @@ fn main() -> ExitCode {
                 packages.as_deref(),
                 &queue_path,
                 &status_config_path,
+                &status_ruleset_path,
             ) {
                 Ok((text, verdict)) => {
                     println!("{text}");
@@ -1480,6 +1494,7 @@ fn main() -> ExitCode {
             limit,
             &queue_path,
             &status_config_path,
+            &status_ruleset_path,
             &mut writer,
         ) {
             // Degraded legs or stores exit 1 with the full view
@@ -2458,7 +2473,8 @@ fn main() -> ExitCode {
             config,
             &config_path,
             &queue_path,
-            &review_ruleset_path,
+            &cli_review_ruleset,
+            review_ruleset_explicit,
             &dry_run,
             dry_run_override,
             &testing,

@@ -109,7 +109,7 @@ impl SourceHead for NoHeads {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DegradedReason {
     /// The failing surface: `queue`, `config`, `mode`,
-    /// `budget`, `instance`, or `forge`.
+    /// `budget`, `review-ruleset`, `instance`, or `forge`.
     pub source: String,
     /// The file the surface read, when it read one.
     pub path: Option<String>,
@@ -120,7 +120,8 @@ pub struct DegradedReason {
 /// The verdict one status run answers with: `ok` only when
 /// every surface it read actually read — the queue store
 /// present and readable (a missing store is not an empty one),
-/// the config loaded, the budget ledger readable, and every
+/// the config loaded, the budget ledger readable, the review
+/// ruleset loaded, and every
 /// live leg answered. Anything else is `degraded` with the
 /// reasons named, and the caller exits non-zero: a degraded
 /// view must never read as a clean bill of health to a script
@@ -259,6 +260,14 @@ pub(crate) struct StatusData {
     /// so an unreadable config cannot have selected the wrong
     /// one and does not fail the in-flight gate closed.
     pub(crate) env_selected_namespace: bool,
+    /// The review ruleset path this run resolved, named in
+    /// the verdict and the JSON document.
+    pub(crate) review_ruleset_path: String,
+    /// The ruleset load error, unstripped; `None` when the
+    /// ruleset loaded. A ruleset that cannot load means
+    /// review classification is dead, however healthy the
+    /// rest of the view reads.
+    pub(crate) review_ruleset_error: Option<String>,
 }
 
 impl StatusData {
@@ -269,15 +278,31 @@ impl StatusData {
     /// read falls back to the defaults; a ledger that cannot be
     /// read warns on stderr once, and the budget section warns
     /// in the view.
-    pub(crate) fn load(queue_path: &str, config_path: &str) -> Self {
-        Self::load_with_env(
+    pub(crate) fn load(queue_path: &str, config_path: &str, review_ruleset_path: &str) -> Self {
+        Self::load_with_env_and_ruleset(
             queue_path,
             config_path,
+            review_ruleset_path,
             std::env::var("FRESHCRAB_DRY_RUN").ok(),
         )
     }
 
-    pub(crate) fn load_with_env(queue_path: &str, config_path: &str, env: Option<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn load_with_env(
+        queue_path: &str,
+        config_path: &str,
+        review_ruleset_path: &str,
+        env: Option<String>,
+    ) -> Self {
+        Self::load_with_env_and_ruleset(queue_path, config_path, review_ruleset_path, env)
+    }
+
+    fn load_with_env_and_ruleset(
+        queue_path: &str,
+        config_path: &str,
+        review_ruleset_path: &str,
+        env: Option<String>,
+    ) -> Self {
         // Namespace first: `FRESHCRAB_DRY_RUN` over config
         // `dry_run`, the same precedence the daemon resolves, so
         // status reads the preview an env-dry daemon persists.
@@ -336,6 +361,9 @@ impl StatusData {
                     (None, Some(e.to_string()))
                 }
             };
+        let review_ruleset_error = crate::review_queue::Ruleset::load(review_ruleset_path)
+            .err()
+            .map(|e| e.to_string().chars().take(300).collect());
         StatusData {
             queue_path: display_queue_path,
             queue,
@@ -350,13 +378,16 @@ impl StatusData {
             queue_missing,
             shadow,
             env_selected_namespace,
+            review_ruleset_path: review_ruleset_path.to_string(),
+            review_ruleset_error,
         }
     }
 
     /// The store-read degradation reasons: a missing or
     /// unreadable queue store, an unreadable config (the view
-    /// fell back to defaults), and an unreadable budget ledger.
-    /// The live view appends its leg failures to these.
+    /// fell back to defaults), an unreadable budget ledger,
+    /// and an unloadable review ruleset. The live view
+    /// appends its leg failures to these.
     pub(crate) fn degraded_reasons(&self) -> Vec<DegradedReason> {
         let mut reasons = Vec::new();
         if self.queue_missing {
@@ -399,6 +430,13 @@ impl StatusData {
                 detail: format!("budget ledger unreadable: {error}"),
             });
         }
+        if let Some(error) = &self.review_ruleset_error {
+            reasons.push(DegradedReason {
+                source: "review-ruleset".to_string(),
+                path: Some(self.review_ruleset_path.clone()),
+                detail: format!("review classification dead: {error}"),
+            });
+        }
         reasons
     }
 
@@ -416,7 +454,8 @@ impl StatusData {
     /// selected the namespace over the config, so idle is
     /// provable from the fork that was read. A budget-ledger
     /// failure names no namespace and is not one either: it
-    /// must not block a restart.
+    /// must not block a restart. A review-ruleset failure
+    /// names no namespace either and is not one.
     pub(crate) fn namespace_reasons(&self) -> Vec<DegradedReason> {
         self.degraded_reasons()
             .into_iter()
@@ -636,12 +675,18 @@ pub fn run_status(
     config_path: &str,
 ) -> Result<String, String> {
     let mut out = Vec::new();
+    let review_ruleset_path = crate::review_queue::resolve_review_ruleset_path(
+        crate::review_queue::DEFAULT_REVIEW_RULESET_PATH,
+        false,
+        config_path,
+    );
     run_status_to(
         geectl_http,
         packages,
         limit,
         queue_path,
         config_path,
+        &review_ruleset_path,
         &mut out,
     )?;
     String::from_utf8(out).map_err(|e| e.to_string())
@@ -656,6 +701,7 @@ pub fn run_status_to(
     limit: usize,
     queue_path: &str,
     config_path: &str,
+    review_ruleset_path: &str,
     writer: &mut dyn std::io::Write,
 ) -> Result<StatusVerdict, String> {
     let scan = enumerate_instances().map_err(|e| format!("cannot enumerate instances: {e}"))?;
@@ -667,6 +713,7 @@ pub fn run_status_to(
         STATUS_SEARCH_DEADLINE_SECS,
         queue_path,
         config_path,
+        review_ruleset_path,
         writer,
     )
 }
@@ -684,6 +731,7 @@ pub fn run_status_on(
     scan: &InstanceScan,
     queue_path: &str,
     config_path: &str,
+    review_ruleset_path: &str,
 ) -> Result<String, String> {
     let mut out = Vec::new();
     run_status_on_to(
@@ -694,6 +742,7 @@ pub fn run_status_on(
         STATUS_SEARCH_DEADLINE_SECS,
         queue_path,
         config_path,
+        review_ruleset_path,
         &mut out,
     )?;
     String::from_utf8(out).map_err(|e| e.to_string())
@@ -706,6 +755,7 @@ pub fn run_status_on(
 /// [`STATUS_DETAIL_BUDGET_SECS`] regardless of this deadline. A
 /// deadline too large to represent as an `Instant` is an error,
 /// never a panic.
+#[allow(clippy::too_many_arguments)]
 pub fn run_status_on_with_search_deadline(
     geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
     packages: Option<&[String]>,
@@ -714,6 +764,7 @@ pub fn run_status_on_with_search_deadline(
     search_deadline_secs: u64,
     queue_path: &str,
     config_path: &str,
+    review_ruleset_path: &str,
 ) -> Result<String, String> {
     let mut out = Vec::new();
     run_status_on_to(
@@ -724,6 +775,7 @@ pub fn run_status_on_with_search_deadline(
         search_deadline_secs,
         queue_path,
         config_path,
+        review_ruleset_path,
         &mut out,
     )?;
     String::from_utf8(out).map_err(|e| e.to_string())
@@ -829,6 +881,7 @@ fn run_status_on_to(
     search_deadline_secs: u64,
     queue_path: &str,
     config_path: &str,
+    review_ruleset_path: &str,
     writer: &mut dyn std::io::Write,
 ) -> Result<StatusVerdict, String> {
     // An unrepresentable search deadline fails before anything
@@ -843,7 +896,7 @@ fn run_status_on_to(
     // second vec. A store that cannot be read leaves no records:
     // the source rows read unknown, and the orphaned section below
     // carries the store warning.
-    let data = StatusData::load(queue_path, config_path);
+    let data = StatusData::load(queue_path, config_path, review_ruleset_path);
     let mut reasons = data.degraded_reasons();
     let records: &[ReviewRecord] = data.queue.as_ref().map_or(&[], |queue| queue.reviews());
     // Store sections first, flushed before any forge read: the
@@ -1669,9 +1722,10 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
 /// is `null` when the store read — an unreadable store reads as
 /// empty open items, so the failure must be visible in the
 /// document, not silent. `queue_missing` marks a store that does
-/// not exist, distinct from present-empty; `config_error` and
-/// `budget_error` name those load failures the same way; `paths`
-/// names the queue, config, and ledger files read; `verdict` is
+/// not exist, distinct from present-empty; `config_error`,
+/// `budget_error`, and `review_ruleset_error` name those load
+/// failures the same way; `paths` names the queue, config,
+/// ledger, and review-ruleset files read; `verdict` is
 /// the store-read verdict (the caller exits 1 when degraded);
 /// and `shadow` with `queue_path` labels the namespace read —
 /// in dry-run the document previews the `.dry-run` fork, and a
@@ -1680,8 +1734,9 @@ pub fn run_status_json(
     packages: Option<&[String]>,
     queue_path: &str,
     config_path: &str,
+    review_ruleset_path: &str,
 ) -> Result<(String, StatusVerdict), String> {
-    let data = StatusData::load(queue_path, config_path);
+    let data = StatusData::load(queue_path, config_path, review_ruleset_path);
     let now = crate::queue::now_unix();
     // The `--packages` filter prepared once, like every other
     // status section: the open list asks per entry.
@@ -1747,10 +1802,12 @@ pub fn run_status_json(
         "config_error": data.config_error,
         "mode_warning": data.mode_warning,
         "budget_error": data.observer_error,
+        "review_ruleset_error": data.review_ruleset_error,
         "paths": {
             "queue": data.queue_path,
             "config": data.config_path,
             "ledger": data.ledger_path.display().to_string(),
+            "review_ruleset": data.review_ruleset_path,
         },
         "verdict": verdict,
         "shadow": data.shadow,
@@ -1821,9 +1878,10 @@ fn in_flight_json(
 pub fn run_status_in_flight(
     queue_path: &str,
     config_path: &str,
+    review_ruleset_path: &str,
     json: bool,
 ) -> Result<(String, bool), String> {
-    let data = StatusData::load(queue_path, config_path);
+    let data = StatusData::load(queue_path, config_path, review_ruleset_path);
     let queue_failure = if data.queue_missing {
         // The display path: in dry-run that is the shadow fork,
         // so the error and the verdict reason name the same
@@ -3183,6 +3241,10 @@ mod tests {
     use crate::worker::{OcrFinding, OcrGrade, OcrVerdict};
     use std::collections::BTreeMap;
 
+    fn shipped_ruleset_path() -> String {
+        format!("{}/review_ruleset.json", env!("CARGO_MANIFEST_DIR"))
+    }
+
     #[test]
     fn run_status_accepts_a_fake_http_client() {
         // The view takes any HTTP client, so tests can drive it
@@ -3200,6 +3262,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(!view.is_empty());
@@ -3375,6 +3438,7 @@ mod tests {
             },
             &missing_queue_path(),
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("== jira ==\n"), "view was: {view}");
@@ -3456,6 +3520,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("11 row(s)"), "view was: {view}");
@@ -3499,6 +3564,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         // Twenty lines: the live header, its credential-source
@@ -3586,6 +3652,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("2 row(s)"), "view was: {view}");
@@ -3662,6 +3729,7 @@ mod tests {
             &obs_only_scan(None, None),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -3686,6 +3754,7 @@ mod tests {
             &obs_only_scan(None, Some("gitea credentials half-configured")),
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -3719,6 +3788,7 @@ mod tests {
             &obs_only_scan(None, None),
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -3767,6 +3837,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -3817,6 +3888,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("1 row(s)"), "view was: {view}");
@@ -3876,6 +3948,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -3915,6 +3988,7 @@ mod tests {
             ),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -3976,6 +4050,7 @@ mod tests {
             1,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -4075,6 +4150,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert_eq!(view.matches("0 row(s)").count(), 2, "view was: {view}");
@@ -4130,6 +4206,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -4228,6 +4305,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -4415,6 +4493,7 @@ mod tests {
             1,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -4452,6 +4531,7 @@ mod tests {
             u64::MAX,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap_err();
         assert!(error.contains("search deadline"), "error was: {error}");
@@ -4541,6 +4621,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
@@ -4577,6 +4658,7 @@ mod tests {
             1,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -4623,6 +4705,7 @@ mod tests {
             &obs_only_scan(None, None),
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -4865,6 +4948,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -4900,6 +4984,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -4944,6 +5029,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -4971,6 +5057,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5031,6 +5118,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5068,6 +5156,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5227,6 +5316,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5294,6 +5384,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5357,6 +5448,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5385,6 +5477,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5414,6 +5507,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5450,6 +5544,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5482,6 +5577,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5562,6 +5658,7 @@ mod tests {
             &scan_with_default(),
             &path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5641,6 +5738,7 @@ mod tests {
             &scan,
             &path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5675,6 +5773,7 @@ mod tests {
             &empty_scan(),
             &path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5784,6 +5883,7 @@ mod tests {
             &scan_with_default(),
             &path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5812,6 +5912,7 @@ mod tests {
             &scan_with_default(),
             &missing_queue_path(),
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5845,6 +5946,7 @@ mod tests {
             &scan_with_default(),
             &path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5898,6 +6000,7 @@ mod tests {
             &scan_with_default(),
             &path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5952,6 +6055,7 @@ mod tests {
             &scan_with_default(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -5980,6 +6084,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("no scannable instances"), "view was: {view}");
@@ -6052,6 +6157,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6084,6 +6190,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6110,6 +6217,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("no scannable instances"), "view was: {view}");
@@ -6162,6 +6270,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6211,7 +6320,12 @@ mod tests {
         // Broken config: defaults must not select the shadow.
         let broken = dir.path().join("broken.yaml");
         std::fs::write(&broken, "dry_run: [").unwrap();
-        let data = StatusData::load_with_env(queue_str, broken.to_str().unwrap(), None);
+        let data = StatusData::load_with_env(
+            queue_str,
+            broken.to_str().unwrap(),
+            &shipped_ruleset_path(),
+            None,
+        );
         assert!(data.config_error.is_some());
         assert!(!data.shadow, "config error must not select shadow");
         assert_eq!(data.queue_path, queue_str);
@@ -6220,7 +6334,12 @@ mod tests {
         // Dry config: shadow preview, read-only (seed in memory).
         let dry_config = dir.path().join("dry.yaml");
         std::fs::write(&dry_config, "dry_run: true\n").unwrap();
-        let data = StatusData::load_with_env(queue_str, dry_config.to_str().unwrap(), None);
+        let data = StatusData::load_with_env(
+            queue_str,
+            dry_config.to_str().unwrap(),
+            &shipped_ruleset_path(),
+            None,
+        );
         assert!(data.shadow);
         assert!(
             !data.queue_missing,
@@ -6242,18 +6361,21 @@ mod tests {
         let data = StatusData::load_with_env(
             queue_str,
             live_config.to_str().unwrap(),
+            &shipped_ruleset_path(),
             Some("true".to_string()),
         );
         assert!(data.shadow, "env dry selects shadow over live config");
         let data = StatusData::load_with_env(
             queue_str,
             dry_config.to_str().unwrap(),
+            &shipped_ruleset_path(),
             Some("false".to_string()),
         );
         assert!(!data.shadow, "env live selects live over dry config");
         let data = StatusData::load_with_env(
             queue_str,
             live_config.to_str().unwrap(),
+            &shipped_ruleset_path(),
             Some("maybe".to_string()),
         );
         assert!(!data.shadow);
@@ -6287,6 +6409,7 @@ mod tests {
         let data = StatusData::load_with_env(
             queue_str,
             broken.to_str().unwrap(),
+            &shipped_ruleset_path(),
             Some("true".to_string()),
         );
         assert!(data.shadow, "env dry selects shadow over broken config");
@@ -6300,6 +6423,7 @@ mod tests {
         let data = StatusData::load_with_env(
             queue_str,
             broken.to_str().unwrap(),
+            &shipped_ruleset_path(),
             Some("false".to_string()),
         );
         assert!(!data.shadow, "env live selects live over broken config");
@@ -6311,6 +6435,7 @@ mod tests {
         let data = StatusData::load_with_env(
             queue_str,
             broken.to_str().unwrap(),
+            &shipped_ruleset_path(),
             Some("maybe".to_string()),
         );
         assert!(!data.shadow);
@@ -6332,8 +6457,12 @@ mod tests {
         // missing and the verdict must say so, not render an
         // empty preview as an idle system.
         let absent = dir.path().join("absent.json");
-        let data =
-            StatusData::load_with_env(absent.to_str().unwrap(), dry_config.to_str().unwrap(), None);
+        let data = StatusData::load_with_env(
+            absent.to_str().unwrap(),
+            dry_config.to_str().unwrap(),
+            &shipped_ruleset_path(),
+            None,
+        );
         assert!(data.shadow);
         assert!(
             data.queue_missing,
@@ -6394,6 +6523,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6450,6 +6580,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6505,6 +6636,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6550,6 +6682,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6619,6 +6752,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6684,6 +6818,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6732,6 +6867,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6772,6 +6908,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6805,6 +6942,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(renamed.contains("foo submit"), "view was: {renamed}");
@@ -6815,6 +6953,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(!factory.contains("foo submit"), "view was: {factory}");
@@ -6861,6 +7000,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(!view.contains("foo maintenance-obs"), "view was: {view}");
@@ -6905,6 +7045,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6918,6 +7059,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -6949,6 +7091,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         let row_lines: Vec<&str> = view.lines().filter(|line| line.contains("line1")).collect();
@@ -6972,6 +7115,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("no scannable instances"), "view was: {view}");
@@ -7037,6 +7181,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -7081,6 +7226,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -7111,6 +7257,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -7141,6 +7288,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -7285,9 +7433,12 @@ mod tests {
         unknown.as_object_mut().unwrap().remove("overflow");
         rows.push(unknown);
         std::fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
-        let json: serde_json::Value =
-            serde_json::from_str(&run_status_json(None, &queue_path, &config_path).unwrap().0)
-                .unwrap();
+        let json: serde_json::Value = serde_json::from_str(
+            &run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+                .unwrap()
+                .0,
+        )
+        .unwrap();
         let text = run_status_on(
             Arc::new(FakeHttpClient::new()),
             None,
@@ -7295,6 +7446,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         for period in ["attribution_today", "attribution_month"] {
@@ -7408,7 +7560,9 @@ mod tests {
         let month_key = format!("{year:04}-{month:02}");
         let day_key = format!("{month_key}-{day:02}");
         write_attribution_ledger(&queue_path, &month_key, &day_key);
-        let text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let text = run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+            .unwrap()
+            .0;
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         let open = doc["open"].as_array().unwrap();
         assert_eq!(open.len(), 2, "doc was: {text}");
@@ -7479,7 +7633,9 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
-        let text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let text = run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+            .unwrap()
+            .0;
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         let open = doc["open"].as_array().unwrap();
         assert_eq!(open.len(), 1, "doc was: {text}");
@@ -7528,11 +7684,14 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["in_flight"], true);
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                .unwrap();
         assert!(busy, "text was: {text}");
         assert!(text.contains("in flight: alpha"), "text was: {text}");
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
@@ -7563,7 +7722,9 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                .unwrap();
         assert!(!busy, "text was: {text}");
         assert!(text.contains("idle"), "text was: {text}");
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
@@ -7621,7 +7782,8 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["in_flight"], true);
@@ -7658,7 +7820,9 @@ mod tests {
                 queue.save(&live()).unwrap();
             }
             std::fs::write(&config_path, "dry_run: false\n").unwrap();
-            let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+            let (text, busy) =
+                run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true)
+                    .unwrap();
             assert_eq!(busy, busy_expected, "text was: {text}");
             let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(doc["in_flight"], busy_expected, "doc was: {text}");
@@ -7667,7 +7831,9 @@ mod tests {
                 assert_eq!(doc["entries"][0]["instance"], "default");
                 assert_eq!(doc["entries"][0]["locked_by"], "worker-2");
             }
-            let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+            let (text, busy) =
+                run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                    .unwrap();
             assert_eq!(busy, busy_expected, "text was: {text}");
             if busy_expected {
                 assert!(
@@ -7677,7 +7843,10 @@ mod tests {
             } else {
                 assert!(text.contains("idle"), "text was: {text}");
             }
-            let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+            let status_text =
+                run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+                    .unwrap()
+                    .0;
             let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
             assert_eq!(
                 status_doc["in_flight"]["in_flight"], busy_expected,
@@ -7720,7 +7889,9 @@ mod tests {
                 queue.save(&live()).unwrap();
             }
             std::fs::write(&config_path, "").unwrap();
-            let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+            let (text, busy) =
+                run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true)
+                    .unwrap();
             assert_eq!(busy, !finished, "finished={finished} text was: {text}");
             let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
             let _ = std::fs::remove_file(&config_path);
@@ -7738,7 +7909,8 @@ mod tests {
         let (queue_path, config_path) = budget_paths();
         std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
         std::fs::write(&config_path, "dry_run: [not-a-bool\n").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["in_flight"], true, "doc was: {text}");
@@ -7748,11 +7920,15 @@ mod tests {
                 .is_some_and(|error| error.contains("config")),
             "doc was: {text}"
         );
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                .unwrap();
         assert!(busy, "text was: {text}");
         assert!(text.contains("config"), "text was: {text}");
         assert!(!text.contains("idle: no work"), "text was: {text}");
-        let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let status_text = run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+            .unwrap()
+            .0;
         let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
         assert_eq!(
             status_doc["in_flight"]["in_flight"], true,
@@ -7766,12 +7942,15 @@ mod tests {
         std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
         std::fs::write(&config_path, "dry_run: false\n").unwrap();
         std::fs::write(budget_dir(&queue_path).join("budget.json"), "not json").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(!busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["in_flight"], false, "doc was: {text}");
         assert_eq!(doc["verdict"]["state"], "degraded", "doc was: {text}");
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                .unwrap();
         assert!(!busy, "text was: {text}");
         assert!(text.contains("idle"), "text was: {text}");
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
@@ -7787,7 +7966,12 @@ mod tests {
         std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
         std::fs::write(&config_path, "dry_run: false\n").unwrap();
         std::fs::write(budget_dir(&queue_path).join("budget.json"), "not json").unwrap();
-        let data = StatusData::load_with_env(&queue_path, &config_path, Some("maybe".to_string()));
+        let data = StatusData::load_with_env(
+            &queue_path,
+            &config_path,
+            &shipped_ruleset_path(),
+            Some("maybe".to_string()),
+        );
         let sources: Vec<String> = data
             .namespace_reasons()
             .iter()
@@ -7815,7 +7999,12 @@ mod tests {
             ("0", false),
             ("yes", true),
         ] {
-            let data = StatusData::load_with_env(&queue_path, &config_path, Some(env.to_string()));
+            let data = StatusData::load_with_env(
+                &queue_path,
+                &config_path,
+                &shipped_ruleset_path(),
+                Some(env.to_string()),
+            );
             assert!(data.config_error.is_some(), "env {env}");
             assert_eq!(data.shadow, shadow, "env {env}");
             assert!(
@@ -7825,7 +8014,12 @@ mod tests {
             );
         }
         for env in [None, Some("maybe".to_string()), Some(String::new())] {
-            let data = StatusData::load_with_env(&queue_path, &config_path, env.clone());
+            let data = StatusData::load_with_env(
+                &queue_path,
+                &config_path,
+                &shipped_ruleset_path(),
+                env.clone(),
+            );
             assert!(
                 !data.namespace_reasons().is_empty(),
                 "env {env:?} must still block"
@@ -7860,7 +8054,9 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "dry_run: false\n").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                .unwrap();
         assert!(busy, "text was: {text}");
         assert_eq!(text.lines().count(), 1, "text was: {text}");
         assert!(!text.contains("\nforged"), "text was: {text}");
@@ -7899,7 +8095,8 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["entries"][0]["locked_by"], "run-stale-lock", "{text}");
@@ -7934,13 +8131,16 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["in_flight"], true);
         assert_eq!(doc["entries"][0]["package"], "alpha");
         assert_eq!(doc["entries"][0]["locked_by"], "run-orphan");
-        let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let status_text = run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+            .unwrap()
+            .0;
         let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
         let open = status_doc["open"]
             .as_array()
@@ -8025,7 +8225,8 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         let holders: Vec<&str> = doc["entries"]
@@ -8046,6 +8247,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -8068,7 +8270,9 @@ mod tests {
         // Projecting `orphan_intents` here would lose
         // run-alpha (and run-beta) without the count
         // assertions above noticing.
-        let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let status_text = run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+            .unwrap()
+            .0;
         let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
         let intents_of = |package: &str| {
             status_doc["open"]
@@ -8157,15 +8361,21 @@ mod tests {
         let (queue_path, config_path) = budget_paths();
         std::fs::write(&queue_path, "not json").unwrap();
         std::fs::write(&config_path, "").unwrap();
-        assert!(run_status_in_flight(&queue_path, &config_path, false).is_err());
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                .is_err()
+        );
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["in_flight"], true);
         assert!(doc["error"].is_string(), "doc was: {text}");
         // The plain `status --json` view agrees on the same file:
         // its in-flight answer fails closed too.
-        let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let status_text = run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+            .unwrap()
+            .0;
         let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
         assert_eq!(status_doc["in_flight"]["in_flight"], true);
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
@@ -8184,7 +8394,8 @@ mod tests {
         let (queue_path, config_path) = budget_paths();
         let shadow_path = format!("{queue_path}.dry-run");
         std::fs::write(&config_path, "dry_run: true\n").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["shadow"], true, "doc was: {text}");
@@ -8195,7 +8406,8 @@ mod tests {
             ),
             "doc was: {text}"
         );
-        let error = run_status_in_flight(&queue_path, &config_path, false).unwrap_err();
+        let error = run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+            .unwrap_err();
         assert!(
             error.contains("dry-run shadow preview"),
             "error was: {error}"
@@ -8245,13 +8457,16 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "dry_run: true\n").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["shadow"], true, "doc was: {text}");
         assert_eq!(doc["queue_path"], shadow_path, "doc was: {text}");
         assert_eq!(doc["entries"][0]["package"], "alpha", "doc was: {text}");
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                .unwrap();
         assert!(busy, "text was: {text}");
         assert!(text.contains("dry-run shadow preview"), "text was: {text}");
         assert!(text.contains("in flight: alpha"), "text was: {text}");
@@ -8267,7 +8482,9 @@ mod tests {
             let (queue_path, config_path) = budget_paths();
             std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
             std::fs::write(&config_path, config).unwrap();
-            let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+            let (text, busy) =
+                run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true)
+                    .unwrap();
             assert!(!busy, "text was: {text}");
             let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(doc["shadow"], shadow, "doc was: {text}");
@@ -8277,7 +8494,9 @@ mod tests {
                 queue_path.clone()
             };
             assert_eq!(doc["queue_path"], expected_path, "doc was: {text}");
-            let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+            let (text, busy) =
+                run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                    .unwrap();
             assert!(!busy, "text was: {text}");
             assert!(text.contains("idle: no work in flight"), "text was: {text}");
             assert_eq!(
@@ -8294,7 +8513,8 @@ mod tests {
         let shadow_path = format!("{queue_path}.dry-run");
         std::fs::write(&shadow_path, "not json").unwrap();
         std::fs::write(&config_path, "dry_run: true\n").unwrap();
-        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["shadow"], true, "doc was: {text}");
@@ -8305,7 +8525,8 @@ mod tests {
                 .is_some_and(|error| error.contains(&shadow_path)),
             "doc was: {text}"
         );
-        let error = run_status_in_flight(&queue_path, &config_path, false).unwrap_err();
+        let error = run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+            .unwrap_err();
         assert!(
             error.contains("dry-run shadow preview"),
             "error was: {error}"
@@ -8322,7 +8543,9 @@ mod tests {
         let (queue_path, config_path) = budget_paths();
         std::fs::write(&queue_path, "not json").unwrap();
         std::fs::write(&config_path, "").unwrap();
-        let text = run_status_json(None, &queue_path, &config_path).unwrap().0;
+        let text = run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path())
+            .unwrap()
+            .0;
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(doc["queue_error"].is_string(), "doc was: {text}");
         assert_eq!(doc["open"], serde_json::json!([]));
@@ -8330,7 +8553,7 @@ mod tests {
         // busy, never idle, like the `--in-flight` view.
         assert_eq!(doc["in_flight"]["in_flight"], true);
         let (in_flight_text, in_flight_busy) =
-            run_status_in_flight(&queue_path, &config_path, true).unwrap();
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(in_flight_busy, "text was: {in_flight_text}");
         let in_flight_doc: serde_json::Value = serde_json::from_str(&in_flight_text).unwrap();
         assert_eq!(in_flight_doc["in_flight"], true);
@@ -8347,7 +8570,8 @@ mod tests {
         let (queue_path, config_path) = budget_paths();
         let _ = std::fs::remove_file(&queue_path);
         let _ = std::fs::remove_file(&config_path);
-        let (text, verdict) = run_status_json(None, &queue_path, &config_path).unwrap();
+        let (text, verdict) =
+            run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path()).unwrap();
         assert!(verdict.degraded(), "verdict was: {verdict:?}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["verdict"]["state"], "degraded");
@@ -8364,9 +8588,13 @@ mod tests {
             .collect();
         assert_eq!(sources, ["queue", "config", "budget"]);
         assert_eq!(doc["in_flight"]["in_flight"], true);
-        let (in_flight_text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        let (in_flight_text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), true).unwrap();
         assert!(busy, "text was: {in_flight_text}");
-        assert!(run_status_in_flight(&queue_path, &config_path, false).is_err());
+        assert!(
+            run_status_in_flight(&queue_path, &config_path, &shipped_ruleset_path(), false)
+                .is_err()
+        );
     }
 
     #[test]
@@ -8383,12 +8611,56 @@ mod tests {
             &crate::dry_run::DryRun::new(false),
         )
         .unwrap();
-        let (text, verdict) = run_status_json(None, &queue_path, &config_path).unwrap();
+        let (text, verdict) =
+            run_status_json(None, &queue_path, &config_path, &shipped_ruleset_path()).unwrap();
         assert!(!verdict.degraded(), "verdict was: {verdict:?} doc: {text}");
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["verdict"]["state"], "ok");
         assert_eq!(doc["queue_missing"], false);
         assert_eq!(doc["in_flight"]["in_flight"], false);
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&queue_path);
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn status_json_missing_ruleset_is_degraded_but_not_in_flight() {
+        // A missing ruleset kills review classification: the
+        // verdict degrades with the ruleset named, while the
+        // in-flight answer still proves idle (the failure
+        // names no namespace and blocks no restart).
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
+        std::fs::write(&config_path, "").unwrap();
+        crate::observer::Observer::initialize(
+            &crate::config::Config::default().observer,
+            &queue_path,
+            &crate::dry_run::DryRun::new(false),
+        )
+        .unwrap();
+        let missing = budget_dir(&queue_path)
+            .join("review_ruleset.json")
+            .display()
+            .to_string();
+        let _ = std::fs::remove_file(&missing);
+        let (text, verdict) = run_status_json(None, &queue_path, &config_path, &missing).unwrap();
+        assert!(verdict.degraded(), "verdict was: {verdict:?} doc: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["verdict"]["state"], "degraded");
+        assert_eq!(doc["paths"]["review_ruleset"], missing);
+        assert!(
+            doc["review_ruleset_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("cannot read ruleset file")),
+            "doc was: {text}"
+        );
+        let reasons = doc["verdict"]["reasons"].as_array().unwrap();
+        assert_eq!(reasons.len(), 1, "doc was: {text}");
+        assert_eq!(reasons[0]["source"], "review-ruleset");
+        assert_eq!(reasons[0]["path"], missing);
+        let (in_flight_text, busy) =
+            run_status_in_flight(&queue_path, &config_path, &missing, true).unwrap();
+        assert!(!busy, "text was: {in_flight_text}");
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&queue_path);
         let _ = std::fs::remove_file(&config_path);
@@ -8407,6 +8679,7 @@ mod tests {
             &empty_scan(),
             &path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert_eq!(
@@ -8465,6 +8738,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         let ledger_path = format!("{}/budget.json", budget_dir(&queue_path).display());
@@ -8647,6 +8921,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -8678,6 +8953,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("no scannable instances"), "view was: {view}");
@@ -8714,6 +8990,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -8745,6 +9022,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(
@@ -8790,6 +9068,7 @@ mod tests {
             &empty_scan(),
             &queue_path,
             &config_path,
+            &shipped_ruleset_path(),
         )
         .unwrap();
         let ledger_path = format!("{}/budget.json", budget_dir(&queue_path).display());
@@ -8944,6 +9223,7 @@ mod tests {
             &scan,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(

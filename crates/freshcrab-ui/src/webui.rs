@@ -107,6 +107,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
         cycle: state.cycle.clone(),
         poll: state.poll.clone(),
         coverage: state.coverage.clone(),
+        review_classification: state.review_classification.clone(),
         tool_metrics: state.tool_metrics.clone(),
         efficiency_metrics: state.efficiency_metrics.clone(),
     }
@@ -114,7 +115,8 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
 
 /// The one operator-health banner every page carries: kill
 /// switch, config error (with its detail), partial discovery
-/// coverage, latest poll failure/skip, budget degradation,
+/// coverage, failed review classification, latest poll
+/// failure/skip, budget degradation,
 /// instance-scan failure or staleness, and cycle/snapshot age. Each warning
 /// is its own line — none hides behind another — and every
 /// interpolated value is escaped. Empty when healthy. The
@@ -127,6 +129,7 @@ pub fn operator_banner(
     config_error: Option<&str>,
     degraded: Option<&str>,
     coverage: Option<&freshcrab_api::CoverageHealthDto>,
+    review_classification: Option<&freshcrab_api::ReviewClassificationHealthDto>,
     poll: Option<&PollState>,
     cycle: &CycleStatus,
     snapshot_at: u64,
@@ -195,6 +198,21 @@ pub fn operator_banner(
         for warning in &coverage.warnings {
             lines.push(escape_html(warning));
         }
+    }
+    if let Some(health) = review_classification.filter(|health| health.degraded()) {
+        // The failure age rides the line: classification
+        // health is retained across cycles that ran none, so
+        // an old failure must not read as this minute's.
+        let age = if health.at > 0 {
+            format!(", {} old", duration_text(now.saturating_sub(health.at)))
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "Review classification failed{age}: {} (ruleset {})",
+            escape_html(health.error.as_deref().unwrap_or_default()),
+            escape_html(&health.ruleset_path)
+        ));
     }
     if include_cycle_poll && let Some(poll) = poll {
         let reason = poll
@@ -307,6 +325,7 @@ pub fn route_html(
         state.config_view.config_error.as_deref(),
         panel.degraded.as_deref(),
         dashboard.coverage.as_ref(),
+        dashboard.review_classification.as_ref(),
         dashboard.poll.as_ref(),
         &dashboard.cycle,
         snapshot.snapshot_at,

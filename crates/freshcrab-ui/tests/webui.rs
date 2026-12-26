@@ -112,6 +112,7 @@ fn route_decide_published_test(
             cycle: published.cycle,
             poll: published.poll,
             coverage: published.coverage,
+            review_classification: published.review_classification,
             tool_metrics: published.tool_metrics,
             efficiency_metrics: published.efficiency_metrics,
         })
@@ -715,6 +716,7 @@ fn dashboard_for(snapshot: &QueueSnapshot, budget: &BudgetTake) -> DashboardSnap
         cycle: CycleStatus::default(),
         poll: None,
         coverage: None,
+        review_classification: None,
         tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
         efficiency_metrics: freshcrab::api_dto::EfficiencyMetricsDto::default(),
     }
@@ -1650,6 +1652,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         panel.degraded.as_deref(),
         None,
         None,
+        None,
         &CycleStatus::default(),
         snapshot.snapshot_at,
         config.planner.poll_interval_seconds,
@@ -1707,6 +1710,7 @@ fn dashboard_shows_kill_switch_banner() {
         None,
         None,
         None,
+        None,
         &CycleStatus::default(),
         snapshot.snapshot_at,
         config.planner.poll_interval_seconds,
@@ -1748,6 +1752,7 @@ fn operator_banner_distinguishes_stale_scan_from_unavailable() {
     let banner = |warning, stale| {
         freshcrab_ui::webui::operator_banner(
             false,
+            None,
             None,
             None,
             None,
@@ -4046,6 +4051,11 @@ fn operator_banner_shows_every_health_line_on_every_page() {
         warnings: vec!["WARNING: source <repology> lost".to_string()],
         at: now_unix() - 3_600,
     });
+    state.review_classification = Some(freshcrab::api_dto::ReviewClassificationHealthDto::failed(
+        "review_ruleset.json",
+        now_unix() - 3_600,
+        "cannot read ruleset file review_ruleset.json: <missing>".to_string(),
+    ));
     state.cycle.in_progress = true;
     state.instances.warning = Some("instance scan unavailable".to_string());
     for path in ["/", "/budget", "/activity", "/scope"] {
@@ -4061,6 +4071,7 @@ fn operator_banner_shows_every_health_line_on_every_page() {
             "failed: wget",
             "deliberate skips: pinned-pkg",
             "WARNING: source &lt;repology&gt; lost",
+            "Review classification failed, 1h old: cannot read ruleset file review_ruleset.json: &lt;missing&gt; (ruleset review_ruleset.json)",
             "Instance scan unavailable",
             "Cycle in progress",
             "Decisions and controls record during the cycle",
