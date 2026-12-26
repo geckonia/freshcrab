@@ -816,10 +816,14 @@ human decision.
   record resumes its re-check cycle. `freshcrab status` lists no
   orphans.
 - Maintenance pool host: maintenance writes go through one Gitea
-  instance, and no config key picks it — pool-host selection is
-  not implemented. The maintenance client uses the single buildable
+  instance, picked by the `maintenance_gitea_host` config key (the
+  geectl alias of the pool host, matched case-insensitively). With
+  no host named, the maintenance client uses the single buildable
   Gitea instance and refuses with a named log when there is none or
-  more than one, rather than guessing.
+  more than one, rather than guessing. A named host that matches no
+  configured instance, carries no Gitea credentials, or whose client
+  does not build also refuses with the reason named — selection
+  never falls back to another instance.
 - Guards: `kill_switch` pauses the queue entirely; `report_only`
   suppresses all reviewer writes — comments, review-state changes,
   and follow-up writes, as well as filing; `dry_run` is the global
