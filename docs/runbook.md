@@ -482,6 +482,19 @@ list:
 podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo --packages bar
 ```
 
+Anitya can carry several projects with one name: the upstream
+project plus same-named packages bound to a language registry
+or another ecosystem, told apart by the project's backend,
+ecosystem, and homepage. When an upstream-tracked duplicate
+exists and every duplicate is classified, the upstream
+duplicates decide the Anitya candidate and the
+ecosystem-bound duplicates are set aside. A duplicate that
+cannot be classified is never set aside and blocks the
+set-aside: every duplicate must then agree. Disagreeing
+deciding duplicates read as a lost Anitya source for the
+package, so coverage reads Partial rather than guessing
+between them.
+
 The container never executes package code locally: it ships no
 sandbox tooling (`bubblewrap`, `rpm-build`) on purpose, because a
 container refuses the mounts a bwrap sandbox needs (`/proc` and

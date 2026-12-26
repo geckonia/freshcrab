@@ -36,6 +36,19 @@ struct AnityaResponse {
 #[derive(Debug, Deserialize)]
 struct AnityaProject {
     name: String,
+    /// How Anitya retrieves the project's versions (`custom`,
+    /// `GitHub`, `PyPI`, `crates.io`, ...). Absent or null
+    /// leaves the project unclassified; see
+    /// `duplicate_class`.
+    #[serde(default)]
+    backend: Option<String>,
+    /// The project's ecosystem: a registry name (`pypi`,
+    /// `crates.io`, ...) or the project homepage URL.
+    #[serde(default)]
+    ecosystem: Option<String>,
+    /// The project homepage, when Anitya carries one.
+    #[serde(default)]
+    homepage: Option<String>,
     /// Stable versions, newest first. Absent, empty, or an
     /// explicit null means the project has no stable release to
     /// candidate: null is the empty list, not a shape change, so
@@ -93,16 +106,196 @@ impl AnityaProject {
     }
 }
 
+/// How a duplicate Anitya project is tracked, for the
+/// duplicate rule in `parse_anitya_response`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateClass {
+    /// Tracked at the upstream project itself (a forge, the
+    /// project site, a release folder).
+    Upstream,
+    /// Bound to a language registry or another ecosystem
+    /// (PyPI, crates.io, CRAN, a distro archive, ...): the
+    /// same name there is a different package, so it never
+    /// decides the Anitya candidate when an upstream-tracked
+    /// duplicate exists. PyPI, npm, and crates.io releases
+    /// have their own collectors queried by registry name;
+    /// the other registries are simply unread here.
+    EcosystemBound,
+    /// No usable backend, ecosystem, or homepage signal: the
+    /// duplicate cannot be set aside.
+    Unknown,
+}
+
+/// Backends that retrieve versions from a language registry
+/// or ecosystem archive, spelled as Anitya reports them.
+const ECOSYSTEM_BACKENDS: &[&str] = &[
+    "cpan (perl)",
+    "cran (r)",
+    "crates.io",
+    "debian project",
+    "drupal6",
+    "drupal7",
+    "hackage",
+    "maven central",
+    "npmjs",
+    "packagist",
+    "pear",
+    "pecl",
+    "pypi",
+    "rubygems",
+    "stackage",
+];
+
+/// Backends that retrieve versions from the upstream project
+/// itself, spelled as Anitya reports them.
+const UPSTREAM_BACKENDS: &[&str] = &[
+    "bitbucket",
+    "cgit",
+    "custom",
+    "folder",
+    "freshmeat",
+    "gitea",
+    "github",
+    "gitlab",
+    "gnome",
+    "gnu project",
+    "gogs",
+    "launchpad",
+    "pagure",
+    "sourceforge",
+    "sourceforge (git)",
+    "sourcehut",
+];
+
+/// Ecosystem names that bind a project to a language
+/// registry, beyond the backend spellings in
+/// `ECOSYSTEM_BACKENDS`, which bind as ecosystem names
+/// too: the two lists are one classification, never
+/// mirrored by hand.
+const ECOSYSTEM_NAMES: &[&str] = &["cpan", "cran", "debian", "drupal", "maven", "npm"];
+
+/// Homepage and ecosystem hosts that bind a project to a
+/// language registry, whatever backend retrieves its
+/// versions.
+const ECOSYSTEM_HOSTS: &[&str] = &[
+    "central.maven.org",
+    "cpan.org",
+    "cran.r-project.org",
+    "crates.io",
+    "docs.rs",
+    "drupal.org",
+    "ftp.debian.org",
+    "hackage.haskell.org",
+    "maven.org",
+    "metacpan.org",
+    "npmjs.com",
+    "npmjs.org",
+    "packagist.org",
+    "packages.debian.org",
+    "pear.php.net",
+    "pecl.php.net",
+    "pypi.io",
+    "pypi.org",
+    "pypi.python.org",
+    "repo.maven.apache.org",
+    "rubygems.org",
+    "search.cpan.org",
+    "search.maven.org",
+    "stackage.org",
+];
+
+/// The host a homepage or ecosystem URL names, lowercased,
+/// without a leading `www.` or a trailing dot. Parsed with
+/// the `url` crate like the other collectors: a bare
+/// `host/path` and a protocol-relative `//host/path` retry
+/// under `https://`, and a spelled-out non-default port is
+/// a different authority that names no registry host.
+/// Anything else has no host.
+fn url_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    let parsed = match url::Url::parse(url) {
+        Ok(parsed) if parsed.host_str().is_some() => parsed,
+        _ => {
+            let candidate = match url.strip_prefix("//") {
+                Some(rest) => format!("https://{rest}"),
+                None => format!("https://{url}"),
+            };
+            url::Url::parse(&candidate).ok()?
+        }
+    };
+    if parsed.port().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+impl AnityaProject {
+    /// Classify the project for the duplicate rule. A
+    /// registry backend, ecosystem name, or registry
+    /// homepage/ecosystem host binds it to that ecosystem
+    /// even when a forge retrieves its versions; an upstream
+    /// backend with no such signal is upstream-tracked;
+    /// anything else is unknown and cannot be set aside.
+    fn duplicate_class(&self) -> DuplicateClass {
+        let backend = self
+            .backend
+            .as_deref()
+            .map(|backend| backend.trim().to_ascii_lowercase());
+        let ecosystem = self
+            .ecosystem
+            .as_deref()
+            .map(|ecosystem| ecosystem.trim().to_ascii_lowercase());
+        let ecosystem_host = ecosystem.as_deref().and_then(url_host);
+        let homepage_host = self.homepage.as_deref().and_then(url_host);
+        let ecosystem_bound = backend
+            .as_deref()
+            .is_some_and(|backend| ECOSYSTEM_BACKENDS.contains(&backend))
+            || ecosystem.as_deref().is_some_and(|ecosystem| {
+                ECOSYSTEM_NAMES.contains(&ecosystem) || ECOSYSTEM_BACKENDS.contains(&ecosystem)
+            })
+            || [ecosystem_host.as_deref(), homepage_host.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|host| ECOSYSTEM_HOSTS.contains(&host));
+        if ecosystem_bound {
+            return DuplicateClass::EcosystemBound;
+        }
+        if backend
+            .as_deref()
+            .is_some_and(|backend| UPSTREAM_BACKENDS.contains(&backend))
+        {
+            return DuplicateClass::Upstream;
+        }
+        DuplicateClass::Unknown
+    }
+}
+
 /// Parse an Anitya `/api/v2/projects/?name=<name>` response. Returns
 /// the first stable version of the project whose name matches
 /// `package` case-insensitively, or None for a genuine miss (no
-/// items, or no stable version on the matching project). Items
+/// items, or no stable version on the deciding project). Items
 /// naming only other projects are contradictory evidence and read
-/// Lost, as do duplicate matching projects that disagree on the
-/// candidate version and a truncated page (`total_items` beyond
-/// the items returned). A body that fails to parse is an error,
-/// never a miss: a 200-with-garbage must read Lost, not NotFound
-/// (see `collect_outcomes`).
+/// Lost, as does a truncated page (`total_items` beyond the items
+/// returned). A body that fails to parse is an error, never a
+/// miss: a 200-with-garbage must read Lost, not NotFound (see
+/// `collect_outcomes`).
+///
+/// Duplicate matching projects follow one rule. A duplicate
+/// bound to a language registry or another ecosystem (its
+/// backend, ecosystem, or homepage names one) is a different
+/// package that happens to share the name, so when an
+/// upstream-tracked duplicate exists the upstream duplicates
+/// decide and the ecosystem-bound ones are set aside unread.
+/// In every other case — upstream duplicates disagreeing, only
+/// ecosystem-bound duplicates, or a duplicate that cannot be
+/// classified — the deciding duplicates must agree on the
+/// candidate version, or the read is Lost. Agreement is by
+/// `versions_equal`, not string equality: `2.0` and `2.0.0`
+/// name one release, so a spelling difference is agreement,
+/// not a disagreement.
 pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
     let response: AnityaResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Anitya response: {e}")))?;
@@ -114,17 +307,35 @@ pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candida
             response.items.len()
         )));
     }
-    let mut candidate: Option<Option<String>> = None;
-    for project in response
+    let matching: Vec<&AnityaProject> = response
         .items
         .iter()
         .filter(|project| project.name.eq_ignore_ascii_case(package))
-    {
+        .collect();
+    if matching.is_empty() {
+        if response.items.is_empty() {
+            return Ok(None);
+        }
+        return Err(HttpError::Other(format!(
+            "invalid Anitya response: no project named {package}"
+        )));
+    }
+    // The deciding duplicates: the upstream-tracked ones when
+    // every duplicate is classified and at least one is
+    // upstream-tracked; otherwise every duplicate, so an
+    // unclassified or ecosystem-only set must agree whole.
+    let classes: Vec<DuplicateClass> = matching
+        .iter()
+        .map(|project| project.duplicate_class())
+        .collect();
+    let upstream_decides =
+        classes.contains(&DuplicateClass::Upstream) && !classes.contains(&DuplicateClass::Unknown);
+    let mut candidate: Option<Option<String>> = None;
+    for (project, class) in matching.iter().zip(&classes) {
+        if upstream_decides && *class == DuplicateClass::EcosystemBound {
+            continue;
+        }
         let version = project.candidate_version()?;
-        // Duplicate agreement is by `versions_equal`, not
-        // string equality: `2.0` and `2.0.0` name one release,
-        // so a spelling difference is agreement, not a
-        // disagreement.
         let agrees = match (&candidate, &version) {
             (None, _) => false,
             (Some(None), None) => true,
@@ -141,12 +352,12 @@ pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candida
             }
         }
     }
+    // A matching project always decides: the deciding set is
+    // never empty, so a missing candidate is a disagreement
+    // shape, not a miss.
     let Some(version) = candidate else {
-        if response.items.is_empty() {
-            return Ok(None);
-        }
         return Err(HttpError::Other(format!(
-            "invalid Anitya response: no project named {package}"
+            "invalid Anitya response: duplicate projects named {package} disagree"
         )));
     };
     Ok(version.map(|version| Candidate {
@@ -339,6 +550,431 @@ mod tests {
             parse_anitya_response(body, "foo").unwrap().unwrap().version,
             "2.0"
         );
+    }
+
+    #[test]
+    fn registry_duplicates_do_not_outvote_upstream_project() {
+        // Duplicate projects bound to a language registry are
+        // not the upstream release: the upstream-tracked
+        // duplicate decides, in any order.
+        let body = r#"{"items": [
+            {"name": "curl", "backend": "crates.io", "ecosystem": "crates.io",
+             "homepage": "https://crates.io/crates/curl",
+             "stable_versions": ["0.4.51"]},
+            {"name": "curl", "backend": "custom", "ecosystem": "https://curl.se",
+             "homepage": "https://curl.se", "stable_versions": ["8.24.0"]},
+            {"name": "curl", "backend": "CRAN (R)",
+             "ecosystem": "https://github.com/jeroen/curl#readme",
+             "homepage": "https://github.com/jeroen/curl",
+             "stable_versions": ["8.3.0"]}
+        ], "total_items": 3}"#;
+        assert_eq!(
+            parse_anitya_response(body, "curl")
+                .unwrap()
+                .unwrap()
+                .version,
+            "8.24.0"
+        );
+    }
+
+    #[test]
+    fn agreeing_upstream_duplicates_decide_over_registry() {
+        let body = r#"{"items": [
+            {"name": "foo", "backend": "GitHub", "ecosystem": "https://example.org/foo",
+             "homepage": "https://example.org/foo", "stable_versions": ["2.0"]},
+            {"name": "foo", "backend": "PyPI", "ecosystem": "pypi",
+             "homepage": "https://pypi.org/project/foo",
+             "stable_versions": ["9.9"]},
+            {"name": "Foo", "backend": "custom", "ecosystem": "https://example.org/foo",
+             "homepage": "https://example.org/foo", "stable_versions": ["2.0.0"]}
+        ], "total_items": 3}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn disagreeing_upstream_duplicates_are_err() {
+        // A registry duplicate agreeing with one upstream
+        // duplicate does not break the tie.
+        let body = r#"{"items": [
+            {"name": "foo", "backend": "GitHub", "ecosystem": "https://example.org/foo",
+             "homepage": "https://example.org/foo", "stable_versions": ["2.0"]},
+            {"name": "foo", "backend": "GitLab", "ecosystem": "https://example.net/foo",
+             "homepage": "https://example.net/foo", "stable_versions": ["1.9"]},
+            {"name": "foo", "backend": "crates.io", "ecosystem": "crates.io",
+             "homepage": "https://crates.io/crates/foo",
+             "stable_versions": ["2.0"]}
+        ], "total_items": 3}"#;
+        assert!(parse_anitya_response(body, "foo").is_err());
+    }
+
+    #[test]
+    fn registry_only_duplicates_must_agree() {
+        let agreeing = r#"{"items": [
+            {"name": "foo", "backend": "crates.io", "ecosystem": "crates.io",
+             "stable_versions": ["2.0"]},
+            {"name": "foo", "backend": "PyPI", "ecosystem": "pypi",
+             "stable_versions": ["2.0.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(agreeing, "foo")
+                .unwrap()
+                .unwrap()
+                .version,
+            "2.0"
+        );
+        let disagreeing = r#"{"items": [
+            {"name": "foo", "backend": "crates.io", "ecosystem": "crates.io",
+             "stable_versions": ["1.0"]},
+            {"name": "foo", "backend": "PyPI", "ecosystem": "pypi",
+             "stable_versions": ["0.9"]}
+        ], "total_items": 2}"#;
+        assert!(parse_anitya_response(disagreeing, "foo").is_err());
+    }
+
+    #[test]
+    fn unknown_backend_duplicate_must_agree() {
+        // An unclassified duplicate cannot be set aside: every
+        // duplicate must agree, as without classification.
+        for body in [
+            r#"{"items": [
+                {"name": "foo", "backend": "custom", "ecosystem": "https://example.org/foo",
+                 "stable_versions": ["2.0"]},
+                {"name": "foo", "backend": "SomeNewBackend",
+                 "ecosystem": "https://example.net/foo",
+                 "stable_versions": ["1.9"]}
+            ], "total_items": 2}"#,
+            r#"{"items": [
+                {"name": "foo", "backend": "custom", "ecosystem": "https://example.org/foo",
+                 "stable_versions": ["2.0"]},
+                {"name": "foo", "ecosystem": "https://example.net/foo",
+                 "homepage": "https://example.net/foo",
+                 "stable_versions": ["1.9"]}
+            ], "total_items": 2}"#,
+        ] {
+            assert!(parse_anitya_response(body, "foo").is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn registry_homepage_duplicate_is_set_aside() {
+        // A registry homepage or ecosystem URL binds the
+        // duplicate to that registry even when its backend is
+        // a forge.
+        let body = r#"{"items": [
+            {"name": "zlib", "backend": "GitHub",
+             "ecosystem": "https://hackage.haskell.org/package/zlib",
+             "homepage": "https://hackage.haskell.org/package/zlib",
+             "stable_versions": ["0.7.1.1"]},
+            {"name": "zlib", "backend": "GitHub", "ecosystem": "https://www.zlib.net",
+             "homepage": "https://www.zlib.net", "stable_versions": ["1.4"]},
+            {"name": "zlib", "backend": "Rubygems", "ecosystem": "rubygems",
+             "homepage": "https://rubygems.org/gems/zlib",
+             "stable_versions": ["3.3.3"]}
+        ], "total_items": 3}"#;
+        assert_eq!(
+            parse_anitya_response(body, "zlib")
+                .unwrap()
+                .unwrap()
+                .version,
+            "1.4"
+        );
+    }
+
+    #[test]
+    fn ecosystem_name_binds_duplicate_without_backend() {
+        let body = r#"{"items": [
+            {"name": "foo", "ecosystem": "pypi",
+             "homepage": "https://example.org/foo", "stable_versions": ["9.9"]},
+            {"name": "foo", "backend": "GitHub", "ecosystem": "https://example.org/foo",
+             "homepage": "https://example.org/foo", "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn upstream_duplicate_without_stable_decides() {
+        // The upstream-tracked duplicate having no stable
+        // release is the answer; a registry duplicate's
+        // version does not replace it.
+        let body = r#"{"items": [
+            {"name": "foo", "backend": "custom", "ecosystem": "https://example.org/foo",
+             "stable_versions": []},
+            {"name": "foo", "backend": "npmjs", "ecosystem": "npm",
+             "homepage": "https://www.npmjs.com/package/foo",
+             "stable_versions": ["9.9"]}
+        ], "total_items": 2}"#;
+        assert_eq!(parse_anitya_response(body, "foo").unwrap(), None);
+    }
+
+    #[test]
+    fn garbage_in_set_aside_registry_duplicate_is_ignored() {
+        let body = r#"{"items": [
+            {"name": "foo", "backend": "crates.io", "ecosystem": "crates.io",
+             "stable_versions": ["foo"]},
+            {"name": "foo", "backend": "custom", "ecosystem": "https://example.org/foo",
+             "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn classification_spelling_is_case_insensitive() {
+        let body = r#"{"items": [
+            {"name": "foo", "backend": "GITHUB",
+             "ecosystem": "HTTPS://WWW.NPMJS.COM/package/foo",
+             "homepage": "HTTPS://WWW.NPMJS.COM/package/foo",
+             "stable_versions": ["9.9"]},
+            {"name": "foo", "backend": "Custom", "ecosystem": "https://example.org/foo",
+             "homepage": "https://example.org/foo", "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn registry_binding_spellings_are_set_aside() {
+        // Scheme-less, protocol-relative, and trailing-dot
+        // registry homepages, the Debian ecosystem name and
+        // archive host, and backend-spelled ecosystem names
+        // all bind the duplicate to its registry.
+        for bound in [
+            r#"{"name": "foo", "backend": "GitHub",
+                "homepage": "pypi.org/project/foo",
+                "stable_versions": ["9.9"]}"#,
+            r#"{"name": "foo", "backend": "GitHub",
+                "homepage": "//pypi.org/project/foo",
+                "stable_versions": ["9.9"]}"#,
+            r#"{"name": "foo", "backend": "GitHub",
+                "homepage": "https://pypi.org./project/foo",
+                "stable_versions": ["9.9"]}"#,
+            r#"{"name": "foo", "ecosystem": "debian",
+                "homepage": "https://packages.debian.org/foo",
+                "stable_versions": ["9.9"]}"#,
+            r#"{"name": "foo", "ecosystem": "npmjs",
+                "stable_versions": ["9.9"]}"#,
+            r#"{"name": "foo", "backend": "GitHub",
+                "homepage": "https://docs.rs/foo",
+                "stable_versions": ["9.9"]}"#,
+        ] {
+            let body = format!(
+                r#"{{"items": [{bound},
+                    {{"name": "foo", "backend": "custom",
+                     "ecosystem": "https://example.org/foo",
+                     "stable_versions": ["2.0"]}}
+                ], "total_items": 2}}"#
+            );
+            assert_eq!(
+                parse_anitya_response(&body, "foo")
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                "2.0",
+                "{bound}"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_host_on_non_default_port_does_not_bind() {
+        // A registry host on a spelled-out non-default port
+        // is a different authority: the forge duplicate stays
+        // upstream-tracked and the disagreement reads Lost.
+        let body = r#"{"items": [
+            {"name": "foo", "backend": "GitHub",
+             "homepage": "https://pypi.org:8443/project/foo",
+             "stable_versions": ["9.9"]},
+            {"name": "foo", "backend": "custom",
+             "ecosystem": "https://example.org/foo",
+             "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert!(parse_anitya_response(body, "foo").is_err());
+    }
+
+    #[test]
+    fn unclassified_duplicate_blocks_registry_set_aside() {
+        // An unclassified duplicate is never set aside and
+        // blocks the set-aside: agreeing with the upstream
+        // duplicate still reads Lost while a registry
+        // duplicate disagrees, and decides when no registry
+        // duplicate is present.
+        let blocked = r#"{"items": [
+            {"name": "foo", "backend": "custom",
+             "ecosystem": "https://example.org/foo",
+             "stable_versions": ["2.0"]},
+            {"name": "foo", "backend": "SomeNewBackend",
+             "ecosystem": "https://example.net/foo",
+             "stable_versions": ["2.0"]},
+            {"name": "foo", "backend": "PyPI", "ecosystem": "pypi",
+             "stable_versions": ["9.9"]}
+        ], "total_items": 3}"#;
+        assert!(parse_anitya_response(blocked, "foo").is_err());
+        let agreeing = r#"{"items": [
+            {"name": "foo", "backend": "custom",
+             "ecosystem": "https://example.org/foo",
+             "stable_versions": ["2.0"]},
+            {"name": "foo", "backend": "SomeNewBackend",
+             "ecosystem": "https://example.net/foo",
+             "stable_versions": ["2.0.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(agreeing, "foo")
+                .unwrap()
+                .unwrap()
+                .version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn ecosystem_host_alone_binds_duplicate() {
+        // The ecosystem URL naming a registry binds the
+        // duplicate even when its homepage and backend do
+        // not.
+        let body = r#"{"items": [
+            {"name": "foo", "backend": "GitHub",
+             "ecosystem": "https://hackage.haskell.org/package/foo",
+             "homepage": "https://example.org/foo",
+             "stable_versions": ["9.9"]},
+            {"name": "foo", "backend": "custom",
+             "ecosystem": "https://example.org/foo",
+             "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn every_backend_spelling_classifies() {
+        // Each ecosystem backend is set aside for an
+        // upstream duplicate, and each upstream backend
+        // decides over a registry duplicate.
+        for backend in [
+            "CPAN (perl)",
+            "CRAN (R)",
+            "crates.io",
+            "Debian project",
+            "Drupal6",
+            "Drupal7",
+            "Hackage",
+            "Maven Central",
+            "npmjs",
+            "Packagist",
+            "PEAR",
+            "PECL",
+            "PyPI",
+            "Rubygems",
+            "Stackage",
+        ] {
+            let body = format!(
+                r#"{{"items": [
+                    {{"name": "foo", "backend": "{backend}",
+                     "stable_versions": ["9.9"]}},
+                    {{"name": "foo", "backend": "custom",
+                     "ecosystem": "https://example.org/foo",
+                     "stable_versions": ["2.0"]}}
+                ], "total_items": 2}}"#
+            );
+            assert_eq!(
+                parse_anitya_response(&body, "foo")
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                "2.0",
+                "{backend}"
+            );
+        }
+        for backend in [
+            "BitBucket",
+            "Cgit",
+            "custom",
+            "folder",
+            "Freshmeat",
+            "Gitea",
+            "GitHub",
+            "GitLab",
+            "GNOME",
+            "GNU project",
+            "Gogs",
+            "Launchpad",
+            "pagure",
+            "Sourceforge",
+            "Sourceforge (git)",
+            "SourceHut",
+        ] {
+            let body = format!(
+                r#"{{"items": [
+                    {{"name": "foo", "backend": "{backend}",
+                     "ecosystem": "https://example.org/foo",
+                     "stable_versions": ["2.0"]}},
+                    {{"name": "foo", "backend": "PyPI",
+                     "ecosystem": "pypi",
+                     "stable_versions": ["9.9"]}}
+                ], "total_items": 2}}"#
+            );
+            assert_eq!(
+                parse_anitya_response(&body, "foo")
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                "2.0",
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_backend_spelling_binds_as_ecosystem_name() {
+        // An ecosystem name spelled as the backend is bound
+        // by the same classification, with no backend or
+        // homepage signal.
+        for ecosystem in [
+            "CPAN (perl)",
+            "CRAN (R)",
+            "crates.io",
+            "Debian project",
+            "Drupal6",
+            "Drupal7",
+            "Hackage",
+            "Maven Central",
+            "npmjs",
+            "Packagist",
+            "PEAR",
+            "PECL",
+            "PyPI",
+            "Rubygems",
+            "Stackage",
+        ] {
+            let body = format!(
+                r#"{{"items": [
+                    {{"name": "foo", "ecosystem": "{ecosystem}",
+                     "stable_versions": ["9.9"]}},
+                    {{"name": "foo", "backend": "custom",
+                     "ecosystem": "https://example.org/foo",
+                     "stable_versions": ["2.0"]}}
+                ], "total_items": 2}}"#
+            );
+            assert_eq!(
+                parse_anitya_response(&body, "foo")
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                "2.0",
+                "{ecosystem}"
+            );
+        }
     }
 
     #[test]
