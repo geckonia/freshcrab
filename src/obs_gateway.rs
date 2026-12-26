@@ -6937,6 +6937,14 @@ mod tests {
                     "<project name=\"home:scarabeus_iv\"><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><arch>aarch64</arch></repository></project>",
                 )
                 .with(
+                    "https://api.opensuse.org/source/devel:languages:python/_meta",
+                    "<project name=\"devel:languages:python\"><title>Python</title></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/request?match=action%5Bsource%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20source%2F%40package%3D%27foo%27%20and%20target%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20target%2F%40package%3D%27foo%27%5D%20and%20%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
                     "https://api.opensuse.org/build/home:scarabeus_iv/openSUSE_Tumbleweed/x86_64/_builddepinfo?view=revpkgnames&package=foo",
                     "<builddepinfo/>",
                 )

@@ -95,6 +95,7 @@ use crate::rdeps::dropped_names;
 use crate::scope::{
     RepositoryArm, ValidationContext, repository_arm, repository_identity, specified_repository,
 };
+use crate::signing_delta::SigningState;
 use crate::target::{MaintenanceRoute, Target, sle_routing};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, JudgedCellDisposition, judged_main_cells};
@@ -5831,7 +5832,7 @@ impl<'a> Worker<'a> {
         // the branch snapshot (see `changelog_outcome`): the
         // executor generates the real entry from upstream, so no
         // plan-entry match is asked for.
-        let (files, changelog, local_snapshot, target_snapshot, pin, byte_files) =
+        let (files, changelog, local_snapshot, target_snapshot, pin, byte_files, target_signing) =
             match maintenance_target {
                 Some(MaintenanceTarget::Gitea {
                     owner,
@@ -5884,6 +5885,16 @@ impl<'a> Worker<'a> {
                         &files,
                         ByteEvidenceArm::Gitea { owner: login, repo },
                     )?;
+                    // The pool base's signing state: the previous
+                    // side of the signing delta guard.
+                    let target_signing = read_target_signing_state(
+                        gateway,
+                        SigningArm::Gitea {
+                            owner,
+                            repo,
+                            branch: &options.base,
+                        },
+                    )?;
                     (
                         files,
                         changelog,
@@ -5891,6 +5902,7 @@ impl<'a> Worker<'a> {
                         target_snapshot,
                         pin,
                         byte_files,
+                        target_signing,
                     )
                 }
                 _ => {
@@ -5952,6 +5964,18 @@ impl<'a> Worker<'a> {
                             package: branch_package,
                         },
                     )?;
+                    // The changelog target's signing state: the
+                    // previous side of the signing delta guard.
+                    // No target named is no previous state read;
+                    // the source leg reads Unknown over it, as
+                    // it does over the missing base snapshot.
+                    let target_signing = match changelog_target {
+                        Some((project, package)) => read_target_signing_state(
+                            gateway,
+                            SigningArm::Obs { project, package },
+                        )?,
+                        None => None,
+                    };
                     (
                         files,
                         changelog,
@@ -5959,6 +5983,7 @@ impl<'a> Worker<'a> {
                         target_snapshot,
                         pin,
                         byte_files,
+                        target_signing,
                     )
                 }
             };
@@ -6325,6 +6350,7 @@ impl<'a> Worker<'a> {
                 duplicated_binaries: duplicated_binaries.clone(),
                 installcheck: installcheck.clone(),
                 byte_files: byte_files.as_ref(),
+                target_signing: target_signing.as_ref(),
             },
             &LegEvidence::grader_unavailable("daemon grader pending".to_string()),
             &spec_notices,
@@ -7293,6 +7319,9 @@ impl<'a> Worker<'a> {
         ValidateOptions {
             expected_author: Some(CHANGELOG_AUTHOR),
             downgrade_allowed,
+            // The future-entry-date rule judges against the
+            // system clock instead of skipping unjudged.
+            now: Some(opensuse_source_validator::changelog::system_now()),
             ..Default::default()
         }
     }
@@ -8518,10 +8547,15 @@ fn filing_for_maintenance_gitea(
 
 /// Whether a plain file name is byte-judged by geectl's
 /// `ByteContentValidator`: patches, zips, signatures, and
-/// keyrings. The suffix set mirrors geectl's
-/// `is_byte_judged_file` (not exported); drift fails closed —
-/// a byte-judged file this set misses reports skipped in the
-/// validator and the source leg reads Unknown, never Pass.
+/// keyrings. The suffix set mirrors the validator's
+/// byte-content set (its exported `is_byte_judged_file`
+/// additionally names `baselibs.conf` and `_service`, which
+/// freshcrab judges through the source-policy text view, not
+/// the byte view); drift fails closed — a byte-judged file
+/// this set misses reports skipped in the validator and the
+/// source leg reads Unknown, never Pass. Signed payloads
+/// ride beside this set through the validator's own
+/// `signed_payload_names` derivation, never a local copy.
 pub(crate) fn byte_judged_name(name: &str) -> bool {
     [
         ".patch", ".diff", ".dif", ".zip", ".sig", ".sign", ".asc", ".minisig", ".keyring",
@@ -8537,22 +8571,29 @@ enum ByteEvidenceArm<'a> {
 }
 
 /// Read every byte-judged listing entry's raw bytes for the
-/// source leg, verified against the listing hash (OBS md5,
-/// Gitea blob SHA) so the judged bytes are the stamped
-/// tree's. Keyed by plain name (service-generated entries
-/// under their plain names, as the validator view names
-/// them). Duplicate entries under one plain name carrying
-/// differing bytes are no evidence either: which copy the
-/// byte rules would judge is ambiguous, never the first
-/// copy silently. Any failed, oversized, hashless, or
+/// source leg, plus every signed payload a detached
+/// signature in the listing signs (the validator's
+/// `signed_payload_names` over the plain names), verified
+/// against the listing hash (OBS md5, Gitea blob SHA) so
+/// the judged bytes are the stamped tree's: signature
+/// verification judges the signed bytes, and a payload the
+/// view does not carry would report skipped and read the
+/// leg Unknown. Keyed by plain name (service-generated
+/// entries under their plain names, as the validator view
+/// names them). Duplicate entries under one plain name
+/// carrying differing bytes are no evidence either: which
+/// copy the byte rules would judge is ambiguous, never the
+/// first copy silently. Any failed, oversized, hashless, or
 /// mismatched read returns `Ok(None)`: the byte rules
-/// report skipped and
-/// the leg reads Unknown, never a partial Pass. An
-/// authentication rejection is not missing evidence: it
-/// propagates as `Err`, as the other gate reads do, so a
-/// rejected credential aborts instead of recording an
-/// unknown leg. The aggregate evidence is bounded (64 MiB
-/// total, 1024 entries); the OBS read cap is the remaining
+/// report skipped and the leg reads Unknown, never a
+/// partial Pass. An authentication rejection is not missing
+/// evidence: it propagates as `Err`, as the other gate
+/// reads do, so a rejected credential aborts instead of
+/// recording an unknown leg. The aggregate evidence is
+/// bounded (100 MiB total — the retained-bytes budget
+/// geectl's own remote validator views apply, so a signed
+/// payload past it is unjudged here exactly as at filing —
+/// 1024 entries); the OBS read cap is the remaining
 /// aggregate budget, so no file is downloaded past what the
 /// evidence could still hold.
 fn read_byte_evidence(
@@ -8561,11 +8602,29 @@ fn read_byte_evidence(
     arm: ByteEvidenceArm<'_>,
 ) -> Result<Option<BTreeMap<String, Vec<u8>>>, GeectlError> {
     const MAX_BYTE_FILE_BYTES: usize = 100 * 1024 * 1024;
-    const MAX_BYTE_EVIDENCE_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_BYTE_EVIDENCE_BYTES: usize = 100 * 1024 * 1024;
     const MAX_BYTE_EVIDENCE_FILES: usize = 1024;
-    // Pre-count every byte-judged entry, duplicates
-    // included: the read count is bounded before any read,
-    // not by the distinct plain names held afterwards.
+    // The signed payloads among the plain names, derived by
+    // the validator itself so the payload read is the payload
+    // verification judges.
+    let payloads = opensuse_source_validator::validators::signed_payload_names(
+        listing
+            .keys()
+            .filter(|name| {
+                !matches!(
+                    crate::validate::listing_metadata(name),
+                    Some(
+                        crate::validate::ListingMetadata::Link
+                            | crate::validate::ListingMetadata::Aggregate
+                    )
+                )
+            })
+            .map(|name| crate::validate::generated_plain_name(name).unwrap_or(name.as_str())),
+    );
+    let wanted = |plain: &str| byte_judged_name(plain) || payloads.contains(plain);
+    // Pre-count every wanted entry, duplicates included: the
+    // read count is bounded before any read, not by the
+    // distinct plain names held afterwards.
     let byte_entries = listing
         .keys()
         .filter(|name| {
@@ -8575,9 +8634,7 @@ fn read_byte_evidence(
                     crate::validate::ListingMetadata::Link
                         | crate::validate::ListingMetadata::Aggregate
                 )
-            ) && byte_judged_name(
-                crate::validate::generated_plain_name(name).unwrap_or(name.as_str()),
-            )
+            ) && wanted(crate::validate::generated_plain_name(name).unwrap_or(name.as_str()))
         })
         .count();
     if byte_entries > MAX_BYTE_EVIDENCE_FILES {
@@ -8596,7 +8653,7 @@ fn read_byte_evidence(
             continue;
         }
         let plain = crate::validate::generated_plain_name(name).unwrap_or(name.as_str());
-        if !byte_judged_name(plain) {
+        if !wanted(plain) {
             continue;
         }
         if listed == "-" {
@@ -8663,6 +8720,139 @@ fn read_byte_evidence(
         }
     }
     Ok(Some(bytes))
+}
+
+/// The arm a target signing-state read runs on.
+enum SigningArm<'a> {
+    Obs {
+        project: &'a str,
+        package: &'a str,
+    },
+    Gitea {
+        owner: &'a str,
+        repo: &'a str,
+        branch: &'a str,
+    },
+}
+
+/// Read the filing target's signing state for the signing
+/// delta guard: the target listing's keyring and signature
+/// names (plain-resolved, link/aggregate metadata excluded,
+/// as the candidate side reads its listing) and the keyring
+/// bytes, verified against the listing hash so the compared
+/// material is the listed material. A missing target is a
+/// proven-empty state (a first submission: signing added
+/// against it is accepted). Any other failed, hashless, or
+/// mismatched read is `Ok(None)`: the delta comparison did
+/// not run and the source leg reads Unknown, never a proven
+/// Pass over an unread previous state. An authentication
+/// rejection propagates as `Err`, as the other gate reads
+/// do. Keyring bytes are bounded by the same 100 MiB
+/// retained budget as the byte evidence; a keyring past it
+/// is no evidence, never truncated material compared as
+/// whole. Duplicate keyring entries under one plain name
+/// carrying differing bytes are likewise no evidence.
+fn read_target_signing_state(
+    gateway: &dyn ObsGateway,
+    arm: SigningArm<'_>,
+) -> Result<Option<SigningState>, GeectlError> {
+    const MAX_KEYRING_BYTES: usize = 100 * 1024 * 1024;
+    let listing = match &arm {
+        SigningArm::Obs { project, package } => match gateway.source_files(project, package) {
+            Ok(listing) => listing,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Some(SigningState::empty()));
+            }
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(_) => return Ok(None),
+        },
+        SigningArm::Gitea {
+            owner,
+            repo,
+            branch,
+        } => match gateway.gitea_branch_tree(owner, repo, branch) {
+            Ok(tree) => tree.files,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Some(SigningState::empty()));
+            }
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut keyring_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total = 0usize;
+    for (name, listed) in &listing {
+        if matches!(
+            crate::validate::listing_metadata(name),
+            Some(
+                crate::validate::ListingMetadata::Link
+                    | crate::validate::ListingMetadata::Aggregate
+            )
+        ) {
+            continue;
+        }
+        let plain = crate::validate::generated_plain_name(name).unwrap_or(name.as_str());
+        if !crate::validate::has_suffix_ignore_case(plain, ".keyring") {
+            continue;
+        }
+        if listed == "-" {
+            return Ok(None);
+        }
+        let remaining = MAX_KEYRING_BYTES.saturating_sub(total);
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let read = match &arm {
+            SigningArm::Obs { project, package } => {
+                gateway.source_file_bytes(project, package, name, remaining)
+            }
+            SigningArm::Gitea { owner, repo, .. } => gateway.gitea_blob_bytes(owner, repo, listed),
+        };
+        let content = match read {
+            Ok(content) => content,
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let hash = match &arm {
+            SigningArm::Obs { .. } => format!("{:x}", md5::compute(&content)),
+            SigningArm::Gitea { .. } => gitea_blob_sha_bytes(&content),
+        };
+        if hash != *listed {
+            return Ok(None);
+        }
+        let Some(new_total) = total.checked_add(content.len()) else {
+            return Ok(None);
+        };
+        total = new_total;
+        if total > MAX_KEYRING_BYTES {
+            return Ok(None);
+        }
+        match keyring_bytes.entry(plain.to_string()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(content);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                if entry.get() != &content {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(SigningState::from_names(
+        listing
+            .keys()
+            .filter(|name| {
+                !matches!(
+                    crate::validate::listing_metadata(name),
+                    Some(
+                        crate::validate::ListingMetadata::Link
+                            | crate::validate::ListingMetadata::Aggregate
+                    )
+                )
+            })
+            .map(|name| crate::validate::generated_plain_name(name).unwrap_or(name.as_str())),
+        |name| keyring_bytes.get(name).cloned(),
+    )))
 }
 
 /// The git blob SHA of raw file bytes.
@@ -9197,6 +9387,139 @@ mod tests {
     }
 
     #[test]
+    fn read_byte_evidence_carries_signed_payload() {
+        // A detached signature's payload rides the evidence
+        // beside the signature and keyring, so verification
+        // judges the signed bytes; an unsigned tarball beside
+        // it is not read.
+        let payload = b"payload bytes".to_vec();
+        let sig = b"signature".to_vec();
+        let keyring = b"keyring".to_vec();
+        let listing = BTreeMap::from([
+            (
+                "foo-2.0.tar.gz".to_string(),
+                format!("{:x}", md5::compute(&payload)),
+            ),
+            (
+                "foo-2.0.tar.gz.asc".to_string(),
+                format!("{:x}", md5::compute(&sig)),
+            ),
+            (
+                "foo.keyring".to_string(),
+                format!("{:x}", md5::compute(&keyring)),
+            ),
+            ("other.tar.gz".to_string(), "a".repeat(32)),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        for (name, bytes) in [
+            ("foo-2.0.tar.gz", &payload),
+            ("foo-2.0.tar.gz.asc", &sig),
+            ("foo.keyring", &keyring),
+        ] {
+            gateway.source_file_bytes_by_key.insert(
+                ("devel:foo".to_string(), "foo".to_string(), name.to_string()),
+                bytes.clone(),
+            );
+        }
+        let bytes = read_byte_evidence(
+            &gateway,
+            &listing,
+            ByteEvidenceArm::Obs {
+                project: "devel:foo",
+                package: "foo",
+            },
+        )
+        .expect("no auth failure")
+        .expect("signed byte evidence");
+        assert_eq!(bytes.get("foo-2.0.tar.gz"), Some(&payload));
+        assert_eq!(bytes.get("foo-2.0.tar.gz.asc"), Some(&sig));
+        assert_eq!(bytes.get("foo.keyring"), Some(&keyring));
+        assert_eq!(bytes.len(), 3);
+    }
+
+    #[test]
+    fn read_target_signing_state_reads_keyring_and_names() {
+        // The target listing's keyring bytes verify against
+        // the listing md5 and its signature names ride the
+        // state; a missing target is proven-empty; a
+        // mismatched keyring read is no state at all.
+        let keyring = b"keyring material".to_vec();
+        let listing = BTreeMap::from([
+            (
+                "foo.keyring".to_string(),
+                format!("{:x}", md5::compute(&keyring)),
+            ),
+            ("foo-1.0.tar.gz.asc".to_string(), "s".repeat(32)),
+            ("foo.spec".to_string(), "a".repeat(32)),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        gateway
+            .source_files_by_key
+            .insert(("openSUSE:Factory".to_string(), "foo".to_string()), listing);
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.keyring".to_string(),
+            ),
+            keyring.clone(),
+        );
+        let state = read_target_signing_state(
+            &gateway,
+            SigningArm::Obs {
+                project: "openSUSE:Factory",
+                package: "foo",
+            },
+        )
+        .expect("no auth failure")
+        .expect("target signing state");
+        assert_eq!(state.keyring_bytes.get("foo.keyring"), Some(&keyring));
+        assert!(state.signatures.contains("foo-1.0.tar.gz.asc"));
+
+        // Missing target: proven-empty, not unread.
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "absent".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        let state = read_target_signing_state(
+            &gateway,
+            SigningArm::Obs {
+                project: "openSUSE:Factory",
+                package: "absent",
+            },
+        )
+        .expect("no auth failure");
+        assert_eq!(state, Some(SigningState::empty()));
+
+        // Mismatched keyring bytes: no state, delta unknown.
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_files_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            BTreeMap::from([("foo.keyring".to_string(), "k".repeat(32))]),
+        );
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.keyring".to_string(),
+            ),
+            b"other material".to_vec(),
+        );
+        assert!(
+            read_target_signing_state(
+                &gateway,
+                SigningArm::Obs {
+                    project: "openSUSE:Factory",
+                    package: "foo",
+                },
+            )
+            .expect("no auth failure")
+            .is_none()
+        );
+    }
+
+    #[test]
     fn read_byte_evidence_gitea_generated_and_hashless() {
         // Gitea arm verifies the blob SHA; a generated entry
         // keys by plain name; a hashless entry is no evidence.
@@ -9267,7 +9590,7 @@ mod tests {
         // no evidence — which copy the byte rules would
         // judge is ambiguous, so the leg reads Unknown
         // instead of judging the first copy.
-        let big = vec![b'x'; 40 * 1024 * 1024];
+        let big = vec![b'x'; 60 * 1024 * 1024];
         let listing = BTreeMap::from([
             ("a.patch".to_string(), format!("{:x}", md5::compute(&big))),
             ("b.patch".to_string(), format!("{:x}", md5::compute(&big))),
@@ -9290,11 +9613,11 @@ mod tests {
             )
             .expect("no auth failure")
             .is_none(),
-            "aggregate over 64 MiB is no evidence"
+            "aggregate over 100 MiB is no evidence"
         );
 
         // Duplicates of one plain name count toward the
-        // aggregate too: generated + committed at 40 MiB
+        // aggregate too: generated + committed at 60 MiB
         // each is no evidence, exactly as distinct names.
         let dup_listing = BTreeMap::from([
             (
@@ -9321,7 +9644,7 @@ mod tests {
             )
             .expect("no auth failure")
             .is_none(),
-            "duplicate plain-name reads over 64 MiB aggregate are no evidence"
+            "duplicate plain-name reads over 100 MiB aggregate are no evidence"
         );
 
         // Duplicates of one plain name, every read canned
@@ -9506,7 +9829,7 @@ mod tests {
         assert_eq!(bytes.len(), 2);
         assert_eq!(
             *gateway.source_file_bytes_caps.borrow(),
-            vec![64 * 1024 * 1024, 24 * 1024 * 1024],
+            vec![100 * 1024 * 1024, 60 * 1024 * 1024],
             "each OBS read is capped at the remaining evidence budget"
         );
     }

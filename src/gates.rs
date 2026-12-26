@@ -173,6 +173,7 @@ use crate::notify::strip_newlines;
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{GateBuild, GateCheckProvenance, Queue, QueueEntry, StampIdentity};
 use crate::scope::ValidationContext;
+use crate::signing_delta::{SigningState, judge_signing_delta};
 use crate::source_policy::{ListingCommitted, ListingKind, judge_source_policy_guarded};
 #[cfg(test)]
 use crate::validate::{ARTIFACT_WRAPPER_SUFFIXES, PREBUILT_BINARY_SUFFIXES};
@@ -1681,14 +1682,27 @@ pub struct DaemonGateEvidence<'a> {
     /// them.
     pub target: Option<&'a PackageSnapshot>,
     /// The byte-judged files' raw bytes by plain name
-    /// (patches, zips, signatures, keyrings), read from the
+    /// (patches, zips, signatures, keyrings) plus the signed
+    /// payloads a detached signature signs, read from the
     /// branch and verified against the listing hash, for
-    /// geectl's `ByteContentValidator`. `None` when the byte
-    /// read did not run or could not be verified: the byte
-    /// rules then report skipped and the source leg reads
-    /// Unknown, never a silent Pass. `Some` (possibly empty)
-    /// is a complete read of every byte-judged listing entry.
+    /// geectl's `ByteContentValidator` signature
+    /// verification. `None` when the byte read did not run
+    /// or could not be verified: the byte rules then report
+    /// skipped and the source leg reads Unknown, never a
+    /// silent Pass. `Some` (possibly empty) is a complete
+    /// read of every byte-judged and signed-payload listing
+    /// entry.
     pub byte_files: Option<&'a BTreeMap<String, Vec<u8>>>,
+    /// The filing target's signing state (keyring names and
+    /// verified bytes, signature names), the previous side
+    /// of the signing delta guard
+    /// (`crate::signing_delta`). `Some` with empty sets is a
+    /// proven-unsigned previous package (or a first
+    /// submission): signing added against it is accepted.
+    /// `None` is a previous state that was not read: the
+    /// delta comparison did not run and the source leg
+    /// reads Unknown, never a proven Pass over it.
+    pub target_signing: Option<&'a SigningState>,
     /// The filing target's project, naming the target the
     /// EVR downgrade guard judges against: the changelog
     /// target's project, or the Leap release project on the
@@ -2002,10 +2016,15 @@ fn url_skip_is_pure(line: &str) -> bool {
 /// geectl's typed validators — copyright holder, source files
 /// (the unmentioned-file rule), patches applied, byte content
 /// (empty/non-validating patch, encrypted/empty zip,
-/// signature/keyring shape over the evidence bytes), spec shape
+/// signature verification against the package keyring over
+/// the evidence bytes), spec shape
 /// (`Name:`/`Version:` and the deprecated `rust-packaging`
 /// requirement) and the URL enforce
-/// comparison — beside freshcrab's EVR downgrade guard and
+/// comparison — beside freshcrab's EVR downgrade guard, the
+/// signing delta guard (keyring/signature dropped or keyring
+/// material changed against the target refuses for human
+/// analysis; verification alone passes a dropped keyring
+/// vacuously), and
 /// the source-policy judge (`_service` modes, stray
 /// generated files, `Name:`/spec/target match, and the
 /// ingested Factory rules: keyring count, stale `.changes`,
@@ -2079,6 +2098,33 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             warning.rule, warning.message
         );
     }
+    // The signing delta guard over the exact listing and the
+    // target's signing state: a dropped keyring/signature or
+    // changed keyring material is a proven trust downgrade
+    // and refuses beside the policy findings on every path
+    // below; an unread previous state or unread keyring
+    // bytes read Unknown, never a silent Pass.
+    let current_signing = SigningState::from_names(
+        evidence
+            .listing
+            .keys()
+            .filter(|name| {
+                !matches!(
+                    listing_metadata(name),
+                    Some(ListingMetadata::Link | ListingMetadata::Aggregate)
+                )
+            })
+            .map(|name| generated_plain_name(name).unwrap_or(name.as_str())),
+        |name| {
+            evidence
+                .byte_files
+                .and_then(|bytes| bytes.get(name).cloned())
+        },
+    );
+    let signing_delta = judge_signing_delta(evidence.target_signing, &current_signing);
+    for (rule, message) in &signing_delta.findings {
+        eprintln!("source validator: error: {rule}: {message}");
+    }
     if !local.files.keys().any(|name| is_spec_file(name)) {
         // A proven byte-content refusal stands beside the
         // policy findings even with no spec to judge.
@@ -2089,13 +2135,22 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .filter(|finding| finding.severity == Severity::Error)
             .map(|finding| (finding.rule.to_string(), finding.message.clone()))
             .collect();
-        if !policy.findings.is_empty() || !byte_pairs.is_empty() {
+        if !policy.findings.is_empty()
+            || !byte_pairs.is_empty()
+            || !signing_delta.findings.is_empty()
+        {
             let mut pairs: Vec<(String, String)> = policy
                 .findings
                 .iter()
                 .map(|finding| (finding.rule.to_string(), finding.message.clone()))
                 .collect();
             pairs.extend(byte_pairs);
+            pairs.extend(
+                signing_delta
+                    .findings
+                    .iter()
+                    .map(|(rule, message)| (rule.to_string(), message.clone())),
+            );
             return CheckOutcome::Fail {
                 reason: fail_reason(
                     &pairs,
@@ -2109,6 +2164,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         }
         let mut reasons = vec!["branch snapshot carries no spec to validate".to_string()];
         reasons.extend(policy.unknowns.iter().cloned());
+        reasons.extend(signing_delta.unknowns.iter().cloned());
         return CheckOutcome::Unknown {
             reason: reasons.join("; "),
         };
@@ -2129,6 +2185,12 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .iter()
             .map(|finding| (finding.rule.to_string(), finding.message.clone()))
             .collect();
+        pairs.extend(
+            signing_delta
+                .findings
+                .iter()
+                .map(|(rule, message)| (rule.to_string(), message.clone())),
+        );
         let read_pairs: Vec<(String, String)> = snapshot_pairs(local)
             .into_iter()
             .filter(|(name, _)| !unread.contains(name))
@@ -2237,6 +2299,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             };
         }
         let mut reasons = policy.unknowns.clone();
+        reasons.extend(signing_delta.unknowns.iter().cloned());
         reasons.push(format!(
             "branch listing carries spec/changes the snapshot did not read: {}",
             unread.join(", ")
@@ -2312,6 +2375,12 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .iter()
             .map(|finding| (finding.rule.to_string(), finding.message.clone())),
     );
+    pairs.extend(
+        signing_delta
+            .findings
+            .iter()
+            .map(|(rule, message)| (rule.to_string(), message.clone())),
+    );
     if !pairs.is_empty() {
         // A proven red on the bytes read stays Fail whatever
         // comparison could not run beside it.
@@ -2319,9 +2388,11 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             reason: fail_reason(&pairs, &[]),
         };
     }
-    if !policy.unknowns.is_empty() {
+    if !policy.unknowns.is_empty() || !signing_delta.unknowns.is_empty() {
+        let mut reasons = policy.unknowns.clone();
+        reasons.extend(signing_delta.unknowns.iter().cloned());
         return CheckOutcome::Unknown {
-            reason: policy.unknowns.join("; "),
+            reason: reasons.join("; "),
         };
     }
     // A patches-applied, spec-shape, or byte-content rule
@@ -4080,6 +4151,12 @@ mod tests {
         results[position].outcome = outcome;
     }
 
+    static EMPTY_SIGNING: SigningState = SigningState {
+        keyring_names: BTreeSet::new(),
+        keyring_bytes: BTreeMap::new(),
+        signatures: BTreeSet::new(),
+    };
+
     fn daemon_evidence<'a>(
         listing: &'a BTreeMap<String, String>,
         local: Option<&'a PackageSnapshot>,
@@ -4115,6 +4192,10 @@ mod tests {
             duplicated_binaries: CheckOutcome::Pass,
             installcheck: CheckOutcome::Pass,
             byte_files: None,
+            // The base is proven-unsigned by default: signing
+            // in a test listing reads as added. Tests judging
+            // a signed base override `target_signing`.
+            target_signing: Some(&EMPTY_SIGNING),
         }
     }
 
@@ -4606,6 +4687,162 @@ mod tests {
         );
         evidence.byte_files = Some(&byte_files);
         assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    }
+
+    // Real signature vectors (throwaway Ed25519 key over
+    // SIGNING_PAYLOAD), the same shape geectl's validator
+    // tests pin: no private material.
+    const SIGNING_PAYLOAD: &[u8] = b"payload bytes for signature tests\n";
+    const SIGNING_KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEay+T/BYJKwYBBAHaRw8BAQdArbqowzxxrqzTQ3qn6qRSH/FV5s1KfSyd1Ove\niqWVgxi0IlRlc3QgU2lnbmVyIDx0ZXN0QGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBAMw8XtJolzgyqyQ5QV/D9uJChQjBQJrL5P8GxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDAsMwIbIwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAFfw/b\niQoUIxL2AQDTfgQJFAFEdW/cUbPV/IF6hMrMHIp1oZwPL6yOLAdbrQEAkVX69dK4\nby9uc0zojKE8/vY5wgmW55CQxrWsrEXM7AM=\n=3e4j\n-----END PGP PUBLIC KEY BLOCK-----\n";
+    const SIGNING_SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+T/BsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQBX8P24kKFCNr6AEAxunXbtZ9GMM0d4ye89PX\n75zpF5deReuCPPkdbcxuD+QBAKjTH7QJqNuOqkXLHtyD3VVwMD2KRxpkBGnvqtme\nsIMI\n=Rs19\n-----END PGP SIGNATURE-----\n";
+
+    fn signed_listing_and_snapshot() -> (BTreeMap<String, String>, PackageSnapshot) {
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("foo-2.0.tar.gz.asc".to_string(), "s".repeat(32));
+        listing.insert("foo.keyring".to_string(), "k".repeat(32));
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nSource1:        foo-2.0.tar.gz.asc\nSource2:        foo.keyring\n\n%description\nFoo.\n".to_string(),
+        );
+        (listing, local)
+    }
+
+    fn signed_byte_files() -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([
+            ("foo-2.0.tar.gz".to_string(), SIGNING_PAYLOAD.to_vec()),
+            ("foo-2.0.tar.gz.asc".to_string(), SIGNING_SIG.to_vec()),
+            ("foo.keyring".to_string(), SIGNING_KEYRING.to_vec()),
+        ])
+    }
+
+    #[test]
+    fn source_validator_added_verifying_signing_passes() {
+        // Signing added against a proven-unsigned target,
+        // verifying against the keyring over the payload
+        // bytes the evidence carries: Pass.
+        let (listing, local) = signed_listing_and_snapshot();
+        let byte_files = signed_byte_files();
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.byte_files = Some(&byte_files);
+        assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn source_validator_invalid_signature_refuses() {
+        // A well-formed signature over different bytes than
+        // the payload carried refuses: shape alone no longer
+        // passes the source leg.
+        let (listing, local) = signed_listing_and_snapshot();
+        let mut byte_files = signed_byte_files();
+        byte_files.insert("foo-2.0.tar.gz".to_string(), b"tampered payload\n".to_vec());
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.byte_files = Some(&byte_files);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("signature-invalid")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_missing_signed_payload_reads_unknown() {
+        // Signature and keyring bytes carried but not the
+        // signed payload's: verification cannot run, so the
+        // leg reads Unknown, never a silent Pass.
+        let (listing, local) = signed_listing_and_snapshot();
+        let mut byte_files = signed_byte_files();
+        byte_files.remove("foo-2.0.tar.gz");
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.byte_files = Some(&byte_files);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Unknown { reason } if reason.contains("foo-2.0.tar.gz")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_dropped_signing_refuses() {
+        // The target carried keyring and signature, the
+        // candidate carries neither: verification passes
+        // vacuously, the delta guard refuses for analysis.
+        let (listing, local) = clean_listing_and_snapshot();
+        let previous = SigningState::from_names(["foo.keyring", "foo-1.0.tar.gz.asc"], |_| {
+            Some(SIGNING_KEYRING.to_vec())
+        });
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target_signing = Some(&previous);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason }
+                if reason.contains("signing-keyring-dropped")
+                    && reason.contains("signing-signature-dropped")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_changed_keyring_refuses() {
+        // Same signature count, different keyring material:
+        // trust must not re-root silently.
+        let (listing, local) = signed_listing_and_snapshot();
+        let byte_files = signed_byte_files();
+        let previous = SigningState::from_names(["foo.keyring", "foo-1.0.tar.gz.asc"], |_| {
+            Some(b"different key material".to_vec())
+        });
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.byte_files = Some(&byte_files);
+        evidence.target_signing = Some(&previous);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("signing-keyring-changed")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_unread_previous_signing_reads_unknown() {
+        // No previous signing state read: the delta
+        // comparison did not run, so even a clean unsigned
+        // candidate reads Unknown, never proven Pass.
+        let (listing, local) = clean_listing_and_snapshot();
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target_signing = None;
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Unknown { reason } if reason.contains("signing delta")),
+            "{outcome:?}"
+        );
     }
 
     #[test]

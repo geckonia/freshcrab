@@ -69,6 +69,7 @@ pub mod queue;
 pub(crate) mod rdeps;
 pub mod review_queue;
 pub(crate) mod scope;
+pub(crate) mod signing_delta;
 pub(crate) mod source_policy;
 pub mod sources;
 pub mod status;

@@ -42,13 +42,15 @@
 //! (`70-baselibs`), and the rust audit warnings
 //! (`80-rust-enforce-audit-capability`). Byte-judging
 //! rules — empty or non-validating patches,
-//! encrypted/empty zips (`20`), signature/keyring shape
-//! (`25`) — run beside this judge in geectl's
-//! `ByteContentValidator` over the daemon evidence bytes;
-//! skipped byte rules read Unknown. Not ingested, with
-//! reason: full signature verification (`25`) is not in
-//! the pinned geectl release and is not claimed here;
-//! the interactive special-file prompts and the
+//! encrypted/empty zips (`20`), signature verification
+//! against the package keyring (`25`) — run beside this
+//! judge in geectl's `ByteContentValidator` over the daemon
+//! evidence bytes (signed payloads included); skipped byte
+//! rules read Unknown, and the signing delta guard
+//! (`crate::signing_delta`) refuses a dropped keyring or
+//! signature and changed keyring material against the
+//! target. Not ingested, with reason: the interactive
+//! special-file prompts and the
 //! `setBadness` rpmlintrc prompt (`20`) are review prompts,
 //! not filing rules, and `setBadness` is rpmcrab's; the
 //! `%doc` COPYING/LICENSE warning (`60`) is rpmcrab's
