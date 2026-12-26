@@ -15571,6 +15571,7 @@ mod tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,

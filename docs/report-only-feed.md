@@ -32,6 +32,7 @@ partial sweep looks like, and how to scope the run.
     "warnings": ["WARNING: source anitya lost for bar: 403"]
   },
   "save_failed": false,
+  "review_classification": null,
   "paused": false,
   "notes": [
     {
@@ -49,6 +50,7 @@ partial sweep looks like, and how to scope the run.
 | `entries` | The candidates this sweep found, in watcher order. Empty when nothing is behind. |
 | `coverage` | What the sweep could and could not check (below). |
 | `save_failed` | Whether the queue state file failed to save after the sweep. The entries are still the sweep's result; the failure is on stderr too. |
+| `review_classification` | The review classification's health (`ruleset_path`, `error`, `at`), additive within schema version 1. A ruleset that failed to load at any review stage reads degraded here; `null` when the run classified nothing. |
 | `paused` | Whether the kill switch paused the pipeline. A paused run prints the envelope with `paused: true` and empty entries (below). |
 | `notes` | The override applications that suppressed an entry this sweep, in package order (below). Empty when no override applied. Additive within schema version 1. |
 

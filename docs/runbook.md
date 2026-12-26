@@ -1219,6 +1219,7 @@ entry through the worker, and prints the dispatch report as JSON:
   "cap_stopped": 0,
   "escalated": 0,
   "save_failed": false,
+  "review_classification": null,
   "stuck": 0,
   "parked": 0,
   "held": 0,
@@ -2007,6 +2008,7 @@ documented in `docs/report-only-feed.md`:
     "warnings": []
   },
   "save_failed": false,
+  "review_classification": null,
   "paused": false
 }
 ```

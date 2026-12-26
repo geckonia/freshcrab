@@ -355,6 +355,13 @@ pub struct DispatchReport {
     /// stays false here — the pipeline sets it before the report
     /// prints.
     pub save_failed: bool,
+    /// The review classification's health this run, additive
+    /// in the stdout JSON: a ruleset that failed to load at
+    /// any review stage reads degraded here, not only on
+    /// stderr. The dispatcher itself never classifies, so it
+    /// stays `None` here — the pipeline sets it before the
+    /// report prints, like `save_failed`.
+    pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
     /// Entries parked with a handoff record for re-spawn with
     /// context (the LLM-side takeover).
     pub stuck: usize,
@@ -1890,6 +1897,7 @@ impl<'a> Dispatcher<'a> {
                 cap_stopped: 0,
                 escalated: 0,
                 save_failed: false,
+                review_classification: None,
                 stuck: 0,
                 parked: 0,
                 held: 0,
@@ -2172,6 +2180,7 @@ impl<'a> Dispatcher<'a> {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
@@ -15389,6 +15398,7 @@ pub(crate) mod tests {
             cap_stopped: 0,
             escalated: 0,
             save_failed: false,
+            review_classification: None,
             stuck: 0,
             parked: 0,
             held: 0,
