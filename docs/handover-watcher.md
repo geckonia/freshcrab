@@ -74,7 +74,7 @@ except for the claim rename and the state transitions below.
 | --- | --- | --- |
 | `requested` | daemon | The item is handed over. The watcher has not claimed it yet. A live watcher with no free slot leaves it here; the daemon does not fall back while the watcher reports liveness (see Watcher liveness below). |
 | `completed` | watcher | The worker finished and the completion + verdict pair is on disk. The watcher attests the pair by writing this state; the daemon collects only an attested pair. |
-| `collected` | daemon | The daemon collected the pair. Never written by the watcher. |
+| `collected` | daemon | The daemon collected the pair and archives the file under `done/`. Never written or moved by the watcher. |
 | `revoked` | daemon | The daemon revoked the run (see below). |
 | `failed` | watcher | The worker stopped terminally without a completion. The daemon re-spawns or escalates from the report. |
 
@@ -85,7 +85,20 @@ first, so a claimed run is never stranded. The watcher
 transitions a claimed file to `completed` (both files present)
 or `failed` (terminal stop, no completion) and nothing else.
 The daemon transitions to `collected` after a successful
-collect, and to `revoked` on revoke. Clearing a run's spawn
+collect and renames the file to
+`<data-dir>/handover/done/<run_id>.json` — the `.claimed`
+marker names in-flight work and does not survive into the
+archive, so a collected run is distinguishable by location
+as well as by state and leaves the claimed scan. The watcher
+never claims, moves, or rewrites anything under `done/`; a
+`collected` file briefly standing at its claimed path is the
+daemon's to archive, and its absence after collect is the
+terminal state, not a lost run. The archive is retained for
+audit and is not pruned automatically. The operator may
+prune a `done/` entry once its collect acknowledgement has
+settled; while the pending mark still stands, its replay
+reads the archive to confirm the collect. The daemon
+transitions to `revoked` on revoke. Clearing a run's spawn
 also drops the run worktree's build cache
 (`<data-dir>/worktrees/freshcrab-muse-<run_id>/target`) — but
 only once the run is confirmed terminal: the handover reads

@@ -747,9 +747,9 @@ is the claim, there is no lock file and no second writer —
 runs the worker, and attests the result by transitioning
 the claimed file to `completed` (completion + verdict pair
 on disk) or `failed` (terminal stop, no completion). The
-daemon collects only an attested pair and transitions it to
-`collected`; it transitions to `revoked` when it revokes
-the run. The worker never files: it reports
+daemon collects only an attested pair, transitions it to
+`collected`, and archives it under `handover/done/`; it
+transitions to `revoked` when it revokes the run. The worker never files: it reports
 `--step file --pending-filing` and carries the filing refs
 in its completion file, and a separate submitter run files
 after the gate-stamp re-check. The full contract — file

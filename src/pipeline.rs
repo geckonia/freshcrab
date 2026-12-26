@@ -28111,7 +28111,7 @@ pub(crate) mod tests {
                 assert!(queue.pending_collection.is_none() && queue.retire_charge.is_none());
             }
             assert_eq!(
-                read_muse_handover(&dir.join("handover/run-1.json")).state,
+                read_muse_handover(&dir.join("handover/done/run-1.json")).state,
                 "collected"
             );
             let _ = std::fs::remove_dir_all(dir);
@@ -28132,7 +28132,11 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&store).unwrap();
         assert_eq!(queue.pending_marks.len(), 1);
         muse_collect(&mut queue, &dry, &mut None);
-        assert_eq!(read_muse_handover(&handover).state, "collected");
+        assert!(!handover.exists());
+        assert_eq!(
+            read_muse_handover(&dir.join("handover/done/run-1.json")).state,
+            "collected"
+        );
         assert!(Queue::open_read(&store).unwrap().pending_marks.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -28378,7 +28382,11 @@ pub(crate) mod tests {
                 assert_eq!(observer.snapshot().attribution_today[0].input, 1_000_000);
             }
             assert_eq!(metrics.stage(STAGE_WORKER_RUN).unwrap().count, 1);
-            assert_eq!(read_muse_handover(&handover).state, "collected");
+            assert!(!handover.exists());
+            assert_eq!(
+                read_muse_handover(&dir.join("handover/done/run-1.json")).state,
+                "collected"
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -28424,6 +28432,11 @@ pub(crate) mod tests {
         assert_eq!(read_muse_handover(&handover).state, "collected");
         muse_collect(&mut queue, &dry, &mut Some(&mut observer));
         assert!(Queue::open_read(&store).unwrap().pending_marks.is_empty());
+        assert!(!handover.exists());
+        assert_eq!(
+            read_muse_handover(&dir.join("handover/done/run-1.json")).state,
+            "collected"
+        );
         assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -28624,7 +28637,11 @@ pub(crate) mod tests {
             assert!(!gateway.maintained_instances_calls().is_empty());
             assert!(queue.find("foo").unwrap().pending_filing.is_some());
             assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
-            assert_eq!(read_muse_handover(&handover).state, "collected");
+            assert!(!handover.exists());
+            assert_eq!(
+                read_muse_handover(&dir.join("handover/done/run-1.json")).state,
+                "collected"
+            );
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -28900,10 +28917,10 @@ pub(crate) mod tests {
                     FAIL_DIR_SYNC.replace(Some(handover.clone().into()));
                     poll(&mut queue, &mut observer, &dry, 1, false, false);
                     assert!(FAIL_DIR_SYNC.take().is_none());
-                    assert_eq!(
-                        read_muse_handover(std::path::Path::new(&handover)).state,
-                        "collected"
-                    );
+                    let live = std::path::Path::new(&handover);
+                    let archived = live.parent().unwrap().join("done/run-1.json");
+                    let standing = if live.exists() { live } else { &archived };
+                    assert_eq!(read_muse_handover(standing).state, "collected");
                     drop(queue);
                     queue = Queue::open(&store).unwrap();
                     assert_eq!(queue.pending_marks.len(), 1);
@@ -28926,8 +28943,15 @@ pub(crate) mod tests {
                 None => 3,
             }
         );
+        assert!(!std::path::Path::new(&handover).exists());
         assert_eq!(
-            read_muse_handover(std::path::Path::new(&handover)).state,
+            read_muse_handover(
+                &std::path::Path::new(&handover)
+                    .parent()
+                    .unwrap()
+                    .join("done/run-1.json")
+            )
+            .state,
             "collected"
         );
         assert_eq!(metrics.stage(STAGE_WORKER_RUN).unwrap().count, 1);
@@ -30463,10 +30487,10 @@ pub(crate) mod tests {
 
     #[test]
     fn collect_muse_collect_marks_handover_collected() {
-        // The daemon's own collect mark: once the
-        // outcome was routed, the handover file reads
-        // `collected`, so the watcher archives it and a later
-        // cycle never collects the run twice.
+        // The daemon's own collect mark: once the outcome was
+        // routed, the handover file reads `collected` under
+        // `done/`, so a later cycle never collects the run
+        // twice and the claimed scan leaves it behind.
         let (dir, mut queue, dry, workdir, completion, verdict) =
             muse_valid_setup("muse-mark-collected", "completed", true);
         write_muse_completion(&workdir, &completion);
@@ -30475,7 +30499,8 @@ pub(crate) mod tests {
         assert_eq!(report.stuck, 0);
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
-        let marked = read_muse_handover(&dir.join("handover").join("run-1.json"));
+        assert!(!dir.join("handover").join("run-1.json").exists());
+        let marked = read_muse_handover(&dir.join("handover").join("done").join("run-1.json"));
         assert_eq!(marked.state, HANDOVER_STATE_COLLECTED);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -30640,7 +30665,8 @@ pub(crate) mod tests {
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
-        let marked = read_muse_handover(&dir.join("handover").join("run-1.claimed.json"));
+        assert!(!dir.join("handover").join("run-1.claimed.json").exists());
+        let marked = read_muse_handover(&dir.join("handover").join("done").join("run-1.json"));
         assert_eq!(marked.state, HANDOVER_STATE_COLLECTED);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -30686,7 +30712,11 @@ pub(crate) mod tests {
         assert!(stored.spawn_record.is_none() && stored.lock.is_none());
         let filing_before = stored.pending_filing.clone();
         assert!(filing_before.is_some());
-        assert_eq!(read_muse_handover(&claimed).state, HANDOVER_STATE_COLLECTED);
+        assert!(!claimed.exists());
+        assert_eq!(
+            read_muse_handover(&dir.join("handover").join("done").join("run-1.json")).state,
+            HANDOVER_STATE_COLLECTED
+        );
         // No-op recollect, sensitive to a repeated outcome or a
         // replaced filing: neither may appear.
         let report = muse_collect(&mut queue, &dry, &mut None);
