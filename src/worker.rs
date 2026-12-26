@@ -19103,24 +19103,7 @@ mod tests {
         }
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
-        let plan = UpdatePlan {
-            package: "foo".to_string(),
-            instance: String::new(),
-            factory_version: "1.9".to_string(),
-            upstream_version: "2.0".to_string(),
-            source: "repology".to_string(),
-            devel_project: Some("devel:languages:python".to_string()),
-            devel_package: Some("foo".to_string()),
-            branch_project: Some("home:scarabeus_iv".to_string()),
-            kind: UpdateKind::Routine,
-            target: Target::Factory,
-            changes_entry: "- Update to version 2.0.".to_string(),
-            description: "Update foo to 2.0.".to_string(),
-            cves: Vec::new(),
-            cve_regression_test: None,
-            dispatch_run_id: None,
-            mode: None,
-        };
+        let plan = factory_plan_with_instance("");
         let executor = VerdictExecutor {
             verdict: test_verdict(),
         };
