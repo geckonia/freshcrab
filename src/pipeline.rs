@@ -9418,12 +9418,15 @@ pub(crate) fn discover_updates(
             }
         };
         // A Leap entry is admitted marked testing: Leap filings
-        // hold for review until live Leap filing is proven, and
-        // the mark makes the hold stick whatever run files the
-        // entry — one left in the queue across a restart onto a
-        // non-testing Factory run must not file live. An exact
-        // approval or graduation releases it, as for any held
-        // filing.
+        // hold for review until live Leap filing is proven. The
+        // hold itself is the target's, not the mark's
+        // (`testing_hold_applies` holds every Leap entry whatever
+        // run files it, so one left in the queue across a restart
+        // onto a non-testing Factory run cannot file live even
+        // after a filing-drop cleared the mark); the mark keeps
+        // the held filing on the review surface from admission.
+        // An exact approval or graduation releases it, as for any
+        // held filing.
         let mut admitted = QueueEntry::new(
             package,
             &entry.factory_version,
@@ -24765,7 +24768,10 @@ pub(crate) mod tests {
     }
 
     fn leap_entry() -> QueueEntry {
-        QueueEntry::new(
+        // A Leap entry holds for testing review whatever run
+        // files it; the fixture is graduated, so the filing
+        // machinery under test files live.
+        let mut entry = QueueEntry::new(
             "foo",
             "1.9",
             "2.0",
@@ -24774,7 +24780,9 @@ pub(crate) mod tests {
                 version: "15.6".to_string(),
             },
             UpdateKind::Routine,
-        )
+        );
+        entry.testing_graduated = true;
+        entry
     }
 
     fn test_verdict() -> OcrVerdict {
@@ -27121,6 +27129,11 @@ pub(crate) mod tests {
         // instead of cap-stopping (or reserving a slot)
         // before the submitter sees the hold.
         let (dir, mut queue, dry, workdir, completion) = valid_setup("collect-testing-flip");
+        // The fixture entry is graduated (Leap entries hold
+        // whatever run files them, so the machinery fixtures
+        // graduate); revoke it so the flip holds a
+        // non-graduated result.
+        queue.mark_drain_held_for("foo", "", &dry).unwrap();
         write_completion(&workdir, &completion);
         let gateway = leap_gateway();
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
