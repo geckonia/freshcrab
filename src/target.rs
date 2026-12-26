@@ -207,15 +207,21 @@ pub fn sle_routing(kind: &SleMembershipKind) -> SleRouting {
     }
 }
 
-/// The SLE update project beside a `SUSE:SLE-*:GA` project, or
-/// `None` for any other shape: the derivation is the one
-/// verified live (`SUSE:SLE-15-SP6:GA` /
-/// `SUSE:SLE-15-SP6:Update`), never a guess from an arbitrary
-/// configured project name.
+/// The SLE update project beside a proven-shape SLE GA
+/// project (`SUSE:SLE-<digits>:GA` or
+/// `SUSE:SLE-<digits>-SP<digits>:GA`), or `None` for any
+/// other shape: the derivation is the one verified live
+/// (`SUSE:SLE-15-SP6:GA` / `SUSE:SLE-15-SP6:Update`), never
+/// a guess from an arbitrary configured project name.
 fn sle_update_project(sle_project: &str) -> Option<String> {
-    let base = sle_project.strip_suffix(":GA")?;
-    if base.starts_with("SUSE:SLE-") && base.len() > "SUSE:SLE-".len() {
-        Some(format!("{base}:Update"))
+    let release = sle_project.strip_prefix("SUSE:SLE-")?.strip_suffix(":GA")?;
+    let (major, service_pack) = match release.split_once("-SP") {
+        Some((major, service_pack)) => (major, Some(service_pack)),
+        None => (release, None),
+    };
+    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    if digits(major) && service_pack.is_none_or(digits) {
+        Some(format!("SUSE:SLE-{release}:Update"))
     } else {
         None
     }
@@ -518,6 +524,31 @@ mod tests {
                 update_project: None,
             }
         );
+        // Only the proven release shape derives an update
+        // project: SLE-<digits> and SLE-<digits>-SP<digits>.
+        // Anything else under SUSE:SLE- names no update
+        // project rather than guessing one.
+        for (project, update) in [
+            ("SUSE:SLE-15:GA", Some("SUSE:SLE-15:Update")),
+            ("SUSE:SLE-12-SP5:GA", Some("SUSE:SLE-12-SP5:Update")),
+            ("SUSE:SLE-foo:GA", None),
+            ("SUSE:SLE-15-SP6:GA:GA", None),
+            ("SUSE:SLE-15-SP:GA", None),
+            ("SUSE:SLE-15-SP6x:GA", None),
+            ("SUSE:SLE-:GA", None),
+            ("SUSE:SLE-15-SP6:Update", None),
+        ] {
+            assert_eq!(
+                sle_routing(&SleMembershipKind::SleBase {
+                    sle_project: project.to_string(),
+                }),
+                SleRouting::SleWorkflow {
+                    sle_project: project.to_string(),
+                    update_project: update.map(str::to_string),
+                },
+                "{project}"
+            );
+        }
         // The live Leap 16.0 verdict for bash: SLFO, refused
         // to the feature-request route with the packagelist
         // coordinates named.

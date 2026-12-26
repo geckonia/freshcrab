@@ -2782,9 +2782,6 @@ pub struct FakeObsGateway {
     pub maintenance_branch_gitea: Result<Option<GiteaMaintenanceBranchResult>, GeectlError>,
     pub file_change_devel: Result<Option<String>, GeectlError>,
     pub file_delete_request: Result<Option<String>, GeectlError>,
-    /// Packages `maintained_instances` was called for, in call order
-    /// (test pin: routing must refuse a not-maintained release before
-    /// any listing lookup, so no round-trip is spent on it).
     /// The canned SLE/SLFO membership verdict. Default:
     /// `NotSle`, so an unpinned filing takes the community
     /// route it took before the guard; a test that judges the
@@ -2795,6 +2792,9 @@ pub struct FakeObsGateway {
     /// was called with, in call order (test pin: the guard
     /// consults the entry target, before any listing lookup).
     pub sle_membership_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// Packages `maintained_instances` was called for, in call order
+    /// (test pin: routing must refuse a not-maintained release before
+    /// any listing lookup, so no round-trip is spent on it).
     pub maintained_instances_calls: std::cell::RefCell<Vec<String>>,
     /// Packages `maintenance_branch` was called for, in call order
     /// (test pin: the executor's Leap branch step must request the
@@ -3052,11 +3052,13 @@ impl FakeObsGateway {
         self.workflow_reviewers_calls.borrow().clone()
     }
 
-    /// Packages `maintained_instances` was called for, in call order.
+    /// (target project, package) pairs `sle_membership_kind`
+    /// was called with, in call order.
     pub fn sle_membership_calls(&self) -> Vec<(String, String)> {
         self.sle_membership_calls.borrow().clone()
     }
 
+    /// Packages `maintained_instances` was called for, in call order.
     pub fn maintained_instances_calls(&self) -> Vec<String> {
         self.maintained_instances_calls.borrow().clone()
     }
