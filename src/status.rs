@@ -4085,6 +4085,7 @@ mod tests {
             1,
             &missing_queue_path(),
             &missing_config_path(),
+            &shipped_ruleset_path(),
         )
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
