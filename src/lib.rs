@@ -17,6 +17,7 @@
 pub mod api;
 pub mod api_dto;
 pub(crate) mod atomic;
+pub mod batch;
 pub mod bounded_net;
 pub(crate) mod build_cycle;
 pub mod cleanup;

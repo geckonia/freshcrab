@@ -46,6 +46,15 @@ concurrency: 4
 # this many SRs were filed today). 0 means unlimited.
 daily_sr_cap: 20
 
+# Minimum size of a batched coordinated release: pending routine
+# entries sharing a devel project and a factory-to-upstream
+# version pair group into one batch and are held from solo
+# dispatch (see docs/batched-updates.md). 0 disables grouping.
+# Grouping is implemented; batch dispatch is not yet, so leave
+# this at 0 outside a lab proving the route (8 is the
+# recommended size there, lower for a small proof batch).
+batch_min_size: 0
+
 # The review-action caps: how many reviewer actions
 # (comments, request-changes, trivial-fix follow-ups) the daemon
 # may post per run and per UTC day, in total and per kind — the

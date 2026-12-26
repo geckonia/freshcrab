@@ -27,6 +27,7 @@
 //! escalated until a newer upstream version arrives (a new update) or a
 //! human clears it.
 
+use crate::batch::{BatchRecord, BatchRegroupReport, DevelResolution};
 use crate::cli::HEARTBEAT_STEPS;
 use crate::config::{AgentBackend, PreparedPriorityOverrides, PreparedWatchScope, Priority};
 use crate::digest::is_gate_tree_prefix;
@@ -2687,6 +2688,14 @@ pub struct QueueEntry {
     /// Routine version bump or security (CVE-driven) update.
     #[serde(default)]
     pub kind: UpdateKind,
+    /// The batched coordinated release this entry belongs to
+    /// (see `crate::batch`): while set, the entry is not
+    /// independently dispatchable and its lock and attempts do
+    /// not move; the batch record carries the operation state.
+    /// None for a solo entry and on queue files written before
+    /// the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     /// The assignment lock for this entry (the daemon's item
     /// locking): who holds it, since when, and when it last made
     /// progress. None when unassigned. Queue files without a `lock`
@@ -3611,6 +3620,7 @@ impl QueueEntry {
             status: "pending".to_string(),
             target: target.clone(),
             kind,
+            batch_id: None,
             lock: None,
             action_intent: None,
             dispatch_intent: None,
@@ -5380,6 +5390,7 @@ const STORE_FIELDS: &[&str] = &[
     "schema_version",
     "entries",
     "reviews",
+    "batches",
     "pool_stamps",
     "cleanup_last_run_unix",
     "cleanup_retry_after_unix",
@@ -5467,6 +5478,11 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     entries: Entries,
     #[serde(default)]
     reviews: Reviews,
+    /// The batched coordinated-release records (see
+    /// `crate::batch`). Queue files without a `batches` field
+    /// load with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    batches: Vec<BatchRecord>,
     /// The pool-stamp records (see `PoolStamp`): one per pool key.
     /// Queue files without a `pool_stamps` field load with none.
     #[serde(default)]
@@ -5772,6 +5788,10 @@ pub struct Queue {
     record_locks_taken: std::collections::HashSet<(String, String)>,
     entries: Vec<QueueEntry>,
     reviews: Vec<ReviewRecord>,
+    /// The batched coordinated-release records beside the
+    /// entries (see `crate::batch`). Persisted with the store
+    /// (see `QueueStoreFile`).
+    batches: Vec<BatchRecord>,
     /// Shape generations for the prepared indexes
     /// (`EntryIndex`, `ReviewIndex`, and the pipeline gate's
     /// review index): bumped whenever existing entries or
@@ -7269,6 +7289,7 @@ impl Queue {
             record_locks_taken: std::collections::HashSet::new(),
             entries: Vec::new(),
             reviews: Vec::new(),
+            batches: Vec::new(),
             entries_shape: 0,
             reviews_shape: 0,
             pool_stamps: Vec::new(),
@@ -7392,6 +7413,7 @@ impl Queue {
                 schema_version: None,
                 entries,
                 reviews: Vec::new(),
+                batches: Vec::new(),
                 pool_stamps: Vec::new(),
                 cleanup_last_run_unix: None,
                 cleanup_retry_after_unix: None,
@@ -7487,6 +7509,11 @@ impl Queue {
         }
         // The same for review records: one record per (instance, ref).
         self.reviews = repair_review_records(compact_review_records(store.reviews));
+        // Batch records repair against the entry stamps: a
+        // dangling stamp clears and an inconsistent record drops
+        // (see `crate::batch::repair_batches`), so a corrupt
+        // store cannot hold entries from dispatch forever.
+        self.batches = crate::batch::repair_batches(&mut self.entries, store.batches);
         self.pool_stamps = store.pool_stamps;
         self.cleanup_last_run_unix = store.cleanup_last_run_unix;
         self.cleanup_backoff = CleanupBackoff::from_persisted(
@@ -8198,6 +8225,40 @@ impl Queue {
             )? {
                 merged = true;
                 records_changed = true;
+            }
+        }
+        // The merge adopts entry fields (a `batch_id` stamp
+        // among them) without adopting batch records, which stay
+        // in-memory queue-level state: repair the pair so an
+        // adopted stamp naming no record clears here instead of
+        // holding its entry from dispatch, and a record's member
+        // list follows the merged stamps.
+        {
+            let batches_before = self.batches.clone();
+            let stamps_before: Vec<Option<String>> =
+                self.entries.iter().map(|e| e.batch_id.clone()).collect();
+            let mut batches = std::mem::take(&mut self.batches);
+            // A disk-only batch record adopts like a disk-only
+            // review record; the in-memory copy of a shared id
+            // wins, and the repair below drops any adopted
+            // record the merged stamps do not support (a batch
+            // this daemon dissolved leaves no stamps, so its
+            // stale disk record cannot resurrect it).
+            for disk_batch in &disk.batches {
+                if !batches.iter().any(|b| b.id == disk_batch.id) {
+                    batches.push(disk_batch.clone());
+                }
+            }
+            self.batches = crate::batch::repair_batches(&mut self.entries, batches);
+            if self.batches != batches_before
+                || self
+                    .entries
+                    .iter()
+                    .map(|e| &e.batch_id)
+                    .ne(stamps_before.iter())
+            {
+                merged = true;
+                entries_changed = true;
             }
         }
         if entries_changed {
@@ -9032,6 +9093,7 @@ impl Queue {
             schema_version: Some(STORE_SCHEMA_VERSION),
             entries: &self.entries,
             reviews,
+            batches: self.batches.clone(),
             pool_stamps: self.pool_stamps.clone(),
             cleanup_last_run_unix: self.cleanup_last_run_unix,
             cleanup_retry_after_unix: self.cleanup_backoff.retry_after(),
@@ -10772,6 +10834,10 @@ impl Queue {
             // A refresh is a new update: the old assignment, attempt
             // count, and per-source states belong to the old version.
             existing.lock = None;
+            // A refresh is a new update: it leaves any batch the
+            // old version belonged to, and regroup re-forms the
+            // rest without it.
+            existing.batch_id = None;
             existing.attempts = 0;
             existing.source_states = BTreeMap::new();
             // The old wait belongs to the old version too: a new
@@ -10889,6 +10955,9 @@ impl Queue {
         let mut pending: Vec<&QueueEntry> = self
             .entries
             .iter()
+            // A batched member is not independently
+            // dispatchable: the batch dispatches as one unit.
+            .filter(|e| e.batch_id.is_none())
             .filter(|e| e.status == "pending" && !e.cancelling() && !e.needs_cancel_collection())
             .filter(|e| {
                 e.cancellation
@@ -10916,6 +10985,259 @@ impl Queue {
             )
         });
         pending
+    }
+
+    /// The batched coordinated-release records beside the
+    /// entries (see `crate::batch`).
+    pub fn batches(&self) -> &[BatchRecord] {
+        &self.batches
+    }
+
+    /// Re-run the batch grouping pass over the pending entries
+    /// (see `docs/batched-updates.md` section 1): regroupable
+    /// batches (pending, unlocked) dissolve and re-form from
+    /// current eligibility, so a member refreshed, escalated or
+    /// otherwise ineligible leaves, a batch below `min_size`
+    /// dissolves back to solo entries, and a release discovered
+    /// across several sweeps still groups. A dispatched batch
+    /// (locked or past pending) is never regrouped under its
+    /// run and its members stay held. `min_size` below 2
+    /// disables grouping and dissolves every regroupable batch.
+    /// Nothing about grouping changes a member's own state
+    /// beyond its `batch_id`. The caller saves when the report
+    /// says the store changed.
+    ///
+    /// Devel resolution is a tri-state (see
+    /// [`DevelResolution`]): a standing member whose resolution
+    /// is unknown freezes its batch whole — the batch neither
+    /// shrinks (beyond members already known to have departed)
+    /// nor dissolves, and nobody is released to solo dispatch on
+    /// a lookup that did not answer. New grouping still proceeds
+    /// for fully-resolved sets. While an auth rejection stands
+    /// the pass is skipped entirely, with no mutation: checked
+    /// before resolving and again after, so a rejection noted by
+    /// a lookup mid-pass also aborts before anything moves.
+    /// Each eligible package resolves at most once per pass.
+    pub fn regroup_batches(
+        &mut self,
+        min_size: u32,
+        dry_run: &DryRun,
+        devel_of: impl Fn(&QueueEntry) -> DevelResolution,
+    ) -> BatchRegroupReport {
+        let unchanged = |queue: &Self| BatchRegroupReport {
+            members: queue.batches.iter().map(|b| b.members.len()).sum(),
+            ..BatchRegroupReport::default()
+        };
+        if !self.state_allowed(dry_run, "group batched coordinated-release updates")
+            || crate::error::auth_rejection_noted()
+        {
+            return unchanged(self);
+        }
+        // Resolve before mutating anything: one read per eligible
+        // package, cached for the grouping below, so an auth
+        // rejection noted by a lookup aborts with the store
+        // exactly as it stood.
+        let mut resolutions: std::collections::HashMap<String, DevelResolution> =
+            std::collections::HashMap::new();
+        if min_size >= 2 {
+            for entry in self
+                .entries
+                .iter()
+                .filter(|e| crate::batch::eligible_inner(e, true))
+            {
+                // A rejection noted by an earlier lookup stops
+                // the pass presenting credentials for the rest.
+                if crate::error::auth_rejection_noted() {
+                    break;
+                }
+                resolutions
+                    .entry(entry.package.clone())
+                    .or_insert_with(|| devel_of(entry));
+            }
+            if crate::error::auth_rejection_noted() {
+                return unchanged(self);
+            }
+        }
+        let old_batches = self.batches.clone();
+        let initial_batch_ids: Vec<Option<String>> =
+            self.entries.iter().map(|e| e.batch_id.clone()).collect();
+        // Self-heal the record/stamp pair first (the load and
+        // merge repairs normally keep it consistent): a dangling
+        // stamp clears instead of holding its entry forever,
+        // whatever path produced it.
+        let batches = std::mem::take(&mut self.batches);
+        let repaired = crate::batch::repair_batches(&mut self.entries, batches);
+        // A dispatched batch is never regrouped; the repair has
+        // already pruned members whose stamp departed (a refresh
+        // cleared it), so the record names only held members.
+        let preserved: Vec<BatchRecord> = repaired
+            .iter()
+            .filter(|b| !b.regroupable())
+            .cloned()
+            .collect();
+        // A regroupable batch with an unknown standing member
+        // freezes: members still eligible under the batch's
+        // release key stay held under the standing record, even
+        // below the minimum or beside a member now resolving
+        // elsewhere. A member known to have departed (ineligible,
+        // refreshed to another version pair, stamp gone) prunes.
+        let mut frozen: Vec<BatchRecord> = Vec::new();
+        if min_size >= 2 {
+            for batch in repaired.iter().filter(|b| b.regroupable()) {
+                let standing: Vec<&QueueEntry> = self
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.batch_id.as_deref() == Some(batch.id.as_str())
+                            && batch.members.contains(&e.package)
+                            && crate::batch::eligible_inner(e, true)
+                            && e.factory_version == batch.factory_version
+                            && e.upstream_version == batch.upstream_version
+                    })
+                    .collect();
+                let unknown_member = standing.iter().any(|e| {
+                    resolutions
+                        .get(&e.package)
+                        .is_some_and(DevelResolution::is_unknown)
+                });
+                // A batch already below the minimum whose
+                // missing member may be an unknown same-pair
+                // candidate freezes too: dissolving it would
+                // release held members on a lookup that did not
+                // answer, when a resolved candidate would have
+                // restored the minimum.
+                let unknown_joiner = standing.len() < min_size as usize
+                    && self.entries.iter().any(|e| {
+                        e.batch_id.is_none()
+                            && crate::batch::eligible_inner(e, true)
+                            && e.factory_version == batch.factory_version
+                            && e.upstream_version == batch.upstream_version
+                            && resolutions
+                                .get(&e.package)
+                                .is_some_and(DevelResolution::is_unknown)
+                    });
+                let unknown = unknown_member || unknown_joiner;
+                if unknown && !standing.is_empty() {
+                    let mut kept = batch.clone();
+                    let mut members: Vec<String> =
+                        standing.iter().map(|e| e.package.clone()).collect();
+                    members.sort();
+                    members.dedup();
+                    kept.members = members;
+                    frozen.push(kept);
+                }
+            }
+        }
+        let held_ids: std::collections::HashSet<&str> = preserved
+            .iter()
+            .chain(frozen.iter())
+            .map(|b| b.id.as_str())
+            .collect();
+        for entry in &mut self.entries {
+            if entry
+                .batch_id
+                .as_deref()
+                .is_some_and(|id| !held_ids.contains(id))
+            {
+                entry.batch_id = None;
+            }
+        }
+        let desired = if min_size < 2 {
+            Vec::new()
+        } else {
+            crate::batch::group_batches(
+                &self.entries,
+                min_size as usize,
+                |entry| {
+                    resolutions
+                        .get(&entry.package)
+                        .cloned()
+                        .unwrap_or(DevelResolution::Unknown)
+                },
+                &now_iso(),
+            )
+        };
+        // The same set re-derives the same id: keep the standing
+        // record (its created_at and operation state) instead of
+        // a fresh one, so a steady batch is a no-op regroup.
+        let desired: Vec<BatchRecord> = desired
+            .into_iter()
+            .map(|batch| {
+                old_batches
+                    .iter()
+                    .find(|old| old.regroupable() && old.id == batch.id)
+                    .cloned()
+                    .unwrap_or(batch)
+            })
+            .collect();
+        let old_ids: std::collections::HashSet<&str> = old_batches
+            .iter()
+            .filter(|b| b.regroupable())
+            .map(|b| b.id.as_str())
+            .collect();
+        let desired_ids: std::collections::HashSet<&str> =
+            desired.iter().map(|b| b.id.as_str()).collect();
+        let frozen_ids: std::collections::HashSet<&str> =
+            frozen.iter().map(|b| b.id.as_str()).collect();
+        let formed = desired_ids.difference(&old_ids).count();
+        let preserved_dropped = old_batches
+            .iter()
+            .filter(|b| !b.regroupable())
+            .filter(|b| !preserved.iter().any(|kept| kept.id == b.id))
+            .count();
+        let dissolved = old_ids
+            .difference(&desired_ids)
+            .filter(|id| !frozen_ids.contains(**id))
+            .count()
+            + preserved_dropped;
+        let member_batch: std::collections::HashMap<&str, &str> = desired
+            .iter()
+            .flat_map(|b| b.members.iter().map(move |m| (m.as_str(), b.id.as_str())))
+            .collect();
+        for entry in &mut self.entries {
+            if entry
+                .batch_id
+                .as_deref()
+                .is_some_and(|id| held_ids.contains(id))
+            {
+                continue;
+            }
+            // Stamp only an entry that itself grouped: a
+            // same-package sibling that stayed out (an instance
+            // row, an ineligible row) never takes the stamp by
+            // package name alone.
+            let want = if crate::batch::eligible(entry) {
+                member_batch.get(entry.package.as_str()).copied()
+            } else {
+                None
+            };
+            if entry.batch_id.as_deref() != want {
+                entry.batch_id = want.map(str::to_string);
+            }
+        }
+        let frozen_count = frozen.len();
+        let members = preserved.iter().map(|b| b.members.len()).sum::<usize>()
+            + frozen.iter().map(|b| b.members.len()).sum::<usize>()
+            + desired.iter().map(|b| b.members.len()).sum::<usize>();
+        let mut batches = preserved;
+        batches.extend(frozen);
+        batches.extend(desired);
+        // Changed is final state against initial: clearing and
+        // re-marking the same batch within one pass is a no-op.
+        let changed = batches != old_batches
+            || self
+                .entries
+                .iter()
+                .map(|e| &e.batch_id)
+                .ne(initial_batch_ids.iter());
+        self.batches = batches;
+        BatchRegroupReport {
+            formed,
+            dissolved,
+            frozen: frozen_count,
+            members,
+            changed,
+        }
     }
 
     /// The prioritized pending list, rotated to start after the
