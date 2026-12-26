@@ -22,10 +22,11 @@ permissions:
   contents: read
 
 # Monthly + manual: one pin check at a time, never cancelled.
-# queue: max keeps pending runs queued instead of letting a
-# newer run replace them.
+# The workflow-only group makes a dispatch off any ref queue
+# behind the scheduled run; queue: max keeps pending runs
+# queued instead of letting a newer run replace them.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
   queue: max
 
