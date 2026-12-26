@@ -1397,25 +1397,29 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   alone: an unbound daemon GO drops the filing to be
   rebuilt graded, while an attested GO escalates at live
   filing — one explicit policy per shape, and neither
-  earns a waiver. The `spec-notices` leg remains attested, named —
-  and attested is not fabrication-proof: rpmcrab over built
-  RPMs the daemon does not hold, accepted only as a claim
-  when the reported counters are present with the rpmcrab
-  tool/version identity, checks actually ran, parsed counts
-  reconcile with the stamped listing's spec files and stay
-  under a generous plausible ceiling, and counters are
-  clean, digested over the exact tree and tool identity.
-  Missing or unverifiable evidence — a bare step boolean,
-  missing counters or tool identity, no checks run,
-  unreconciled or implausible counters — leaves it UNKNOWN
-  (NOT-PROVEN); reconciled counters carrying parse
-  failures, errors or warnings leave it FAIL (RED): the
-  run happened and found problems, which is proven, not
-  unproven. Never Pass on either. A worker could still
-  fabricate clean counters within the bounds; the digest
-  binds that claim to the tree and the provenance stays
-  `attested` until the daemon holds the built RPMs and runs
-  rpmcrab itself.
+  earns a waiver. The `spec-notices` leg is daemon-proven:
+  the daemon downloads the built RPMs from the judged build
+  cells (the build leg's cell discipline, source RPMs
+  included, each file verified against its listed size and
+  digested, the set bounded in count and total bytes) and
+  runs the pinned rpmcrab itself over them plus the branch
+  specs from the verified snapshot, with the listing's
+  rpmlintrc filter files (read from the branch,
+  hash-verified against the stamped listing) staged beside
+  the specs where rpmcrab discovers them. Clean counters — checks
+  actually run, parsed counts reconciling exactly with the
+  RPM and spec inputs, no parse failures, errors or
+  warnings — Pass proven, digested over the exact tree,
+  tool identity, counters and RPM bytes. Counters carrying
+  parse failures, errors or warnings leave it FAIL (RED):
+  the daemon's own run found problems. An incomplete RPM
+  set, an unavailable pinned tool, no checks run, or
+  counters that do not reconcile with the inputs leave it
+  UNKNOWN (NOT-PROVEN). The executor's reported counters
+  prove nothing here: a worker fabricating clean counters
+  stamps nothing, and there is no attested fallback. The
+  download runs only when every other non-grader leg
+  passes, so a gate that cannot stamp GREEN spends none.
   Legs the daemon does not judge itself are attested,
   never proven: a resolved `target`, `skill-scripts` (the
   executor's attested skill-driven steps), passing
@@ -1608,7 +1612,8 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   is the build sub-record when the daemon build leg passed; the
   adversarial-audit leg and the review sub-record are `proven`
   only from the daemon grader, carrying its evidence digest;
-  the spec-notices leg is `attested` with its counter digest;
+  the spec-notices leg is `proven` with its daemon-rpmcrab
+  run digest;
   a worker-handed OCR verdict is `attested` and never proves a
   filing, and a waiver waives only daemon-proven nits.
   GREEN is the verdict, provenance is who stands behind it — a

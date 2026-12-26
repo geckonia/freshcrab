@@ -209,9 +209,9 @@ impl View {
             ("Unverifiable · last review, no pending filing", None)
         };
         // A bound GO carries the verdict's own provenance: a
-        // daemon-grader GO reads proven even when another leg
-        // (spec-notices) keeps the stamp attested, and an
-        // attested claim never reads as a proven GO.
+        // daemon-grader GO reads proven even when other legs
+        // keep the stamp attested, and an attested claim
+        // never reads as a proven GO.
         let verdict: String = match bound_proof {
             Some(VerdictProof::CleanGo) => {
                 format!("GO · {}", source.provenance().label())

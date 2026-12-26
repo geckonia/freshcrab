@@ -15,8 +15,8 @@ use crate::dry_run::DryRun;
 use crate::duplicated_binaries::{CandidateBinaries, PublishedBinaryRow, parse_rpm_file_name};
 use crate::forward::ReviewerRole;
 use crate::gates::{
-    BinaryAbi, CheckOutcome, GroupLookup, OwnershipHolder, OwnershipRead, PersonLookup,
-    judged_soname, ownership_outcome,
+    BinaryAbi, CandidateRpm, CandidateRpms, CheckOutcome, GroupLookup, OwnershipHolder,
+    OwnershipRead, PersonLookup, judged_soname, ownership_outcome,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{
@@ -829,6 +829,31 @@ pub trait ObsGateway {
         context: crate::scope::ValidationContext,
         specified_repository: Option<&str>,
     ) -> Result<CandidateBinaries, GeectlError>;
+    /// The built RPMs the candidate build produced in its
+    /// judged cells — the same cell discipline as
+    /// [`ObsGateway::candidate_binaries`] — downloaded into
+    /// `dest_dir` (one subdirectory per cell) for the daemon
+    /// rpmcrab leg. Every listed `.rpm` is downloaded,
+    /// source RPMs included: the leg judges the spec notices
+    /// over the whole built set, like the worker's broker
+    /// download. The set is complete only when every judged
+    /// cell settled succeeded, listed, and downloaded within
+    /// bounds, each file's bytes verified against the size
+    /// its listing reported and digested; anything else —
+    /// an unsettled or unread cell, an empty cell, an unsafe
+    /// or duplicate name, a missing size, a count or total
+    /// size over bound, a short download — returns the set
+    /// incomplete naming why, and the leg reads NOT-PROVEN
+    /// over it. Only an auth failure (or the build-results
+    /// read itself) is an error.
+    fn candidate_rpms(
+        &self,
+        project: &str,
+        package: &str,
+        context: crate::scope::ValidationContext,
+        specified_repository: Option<&str>,
+        dest_dir: &std::path::Path,
+    ) -> Result<CandidateRpms, GeectlError>;
     /// The published rows for one binary name in one project
     /// repository (geectl's published-binary search): name, arch
     /// and the source package each row was built from, when the
@@ -2680,6 +2705,24 @@ fn binary_abi_arches(
         .collect())
 }
 
+/// The most built RPM files one daemon rpmcrab leg
+/// downloads across its judged cells. A package past the
+/// bound reads NOT-PROVEN naming it, never a partial set.
+const MAX_CANDIDATE_RPMS: usize = 4096;
+/// The most listed bytes one daemon rpmcrab leg downloads
+/// across its judged cells, verified per file against the
+/// listing. The bound covers a large package's judged cell
+/// set (debuginfo included, per architecture) while
+/// keeping a runaway listing from filling the daemon disk.
+/// The bound judges the listed sizes before any download
+/// and each downloaded file is verified against its
+/// listing, but the geectl download itself streams
+/// unbounded: a body larger than the listing claims lands
+/// on disk in full before the size check refuses it. The
+/// bounded download is geectl#1475; this leg passes the
+/// listed size once it lands.
+const MAX_CANDIDATE_RPM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
 /// The judged candidate cells whose binaries the
 /// duplicated-binaries leg reads, with whether the set is
 /// complete: `(repository, arch, cell package)` per succeeded,
@@ -3324,6 +3367,201 @@ impl ObsGateway for GeectlObsGateway<'_> {
             Ok(CandidateBinaries {
                 binaries: binaries.into_iter().collect(),
                 complete,
+            })
+        })
+    }
+
+    fn candidate_rpms(
+        &self,
+        project: &str,
+        package: &str,
+        context: crate::scope::ValidationContext,
+        specified_repository: Option<&str>,
+        dest_dir: &std::path::Path,
+    ) -> Result<CandidateRpms, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            let incomplete = |reason: String| CandidateRpms {
+                files: Vec::new(),
+                complete: false,
+                incomplete_reason: Some(reason),
+            };
+            let results = self.obs.results(
+                project,
+                &ResultsQuery {
+                    package: Some(package.to_string()),
+                    multibuild: true,
+                    ..ResultsQuery::default()
+                },
+            )?;
+            let (cells, complete) =
+                candidate_cells(&results, project, package, context, specified_repository);
+            if !complete || cells.is_empty() {
+                return Ok(incomplete(format!(
+                    "judged build cells for {package} in {project} are not all settled succeeded, so the built RPM set is incomplete"
+                )));
+            }
+            // List and validate every cell before downloading
+            // any: an unread cell, an empty cell, an unsafe or
+            // duplicate name, a missing size, or a set over
+            // bound refuses the whole set, never a partial
+            // download under a proven label.
+            let mut planned: Vec<(String, String, String, String, u64)> = Vec::new();
+            let mut total_bytes = 0u64;
+            for (repository, arch, cell_package) in &cells {
+                let files = match self.obs.list_binaries(
+                    project,
+                    Some(cell_package),
+                    repository,
+                    arch,
+                ) {
+                    Ok(files) => files,
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    Err(e) => {
+                        return Ok(incomplete(format!(
+                            "built RPM listing for {cell_package} in {project} {repository}/{arch} could not be read ({e})"
+                        )));
+                    }
+                };
+                let mut cell_rpms = 0usize;
+                for file in files {
+                    if !file.name.ends_with(".rpm") {
+                        continue;
+                    }
+                    if !geectl::download::is_safe_download_name(&file.name) {
+                        return Ok(incomplete(format!(
+                            "binary name {:?} in {project} {repository}/{arch} is not a safe download name; refusing",
+                            file.name
+                        )));
+                    }
+                    if planned.iter().any(|(repo, cell_arch, cell_pkg, name, _)| {
+                        repo == repository
+                            && cell_arch == arch
+                            && cell_pkg == cell_package
+                            && name == &file.name
+                    }) {
+                        return Ok(incomplete(format!(
+                            "binary name {:?} is listed twice in {project} {repository}/{arch}; refusing",
+                            file.name
+                        )));
+                    }
+                    let Some(size) = file.size else {
+                        return Ok(incomplete(format!(
+                            "binary {:?} in {project} {repository}/{arch} carries no listed size to verify the download against",
+                            file.name
+                        )));
+                    };
+                    total_bytes = total_bytes.saturating_add(size);
+                    if planned.len() >= MAX_CANDIDATE_RPMS || total_bytes > MAX_CANDIDATE_RPM_BYTES
+                    {
+                        return Ok(incomplete(format!(
+                            "built RPM set for {package} in {project} exceeds the daemon download bound ({MAX_CANDIDATE_RPMS} files, {MAX_CANDIDATE_RPM_BYTES} bytes)"
+                        )));
+                    }
+                    cell_rpms += 1;
+                    planned.push((
+                        repository.clone(),
+                        arch.clone(),
+                        cell_package.clone(),
+                        file.name,
+                        size,
+                    ));
+                }
+                if cell_rpms == 0 {
+                    return Ok(incomplete(format!(
+                        "judged cell {repository}/{arch} for {cell_package} in {project} lists no built RPMs"
+                    )));
+                }
+            }
+            // Download into one subdirectory per cell, in
+            // cell order, verifying each file against its
+            // listed size and digesting the bytes the leg
+            // will judge.
+            let mut downloaded: Vec<CandidateRpm> = Vec::new();
+            let mut cell_index = 0usize;
+            let mut current_cell: Option<(&str, &str, &str)> = None;
+            for (repository, arch, cell_package, name, size) in &planned {
+                let cell = (repository.as_str(), arch.as_str(), cell_package.as_str());
+                if current_cell != Some(cell) {
+                    if current_cell.is_some() {
+                        cell_index += 1;
+                    }
+                    current_cell = Some(cell);
+                }
+                let cell_dir = dest_dir.join(format!("cell-{cell_index}"));
+                if let Err(e) = std::fs::create_dir_all(&cell_dir) {
+                    return Ok(CandidateRpms {
+                        files: downloaded,
+                        complete: false,
+                        incomplete_reason: Some(format!(
+                            "cannot stage built RPMs for {package} in {project}: {e}"
+                        )),
+                    });
+                }
+                let dest = cell_dir.join(name);
+                match self.obs.download_binary_to_file(
+                    project,
+                    cell_package,
+                    repository,
+                    arch,
+                    name,
+                    &dest,
+                ) {
+                    Ok(bytes) if bytes == *size => {}
+                    Ok(bytes) => {
+                        return Ok(CandidateRpms {
+                            files: downloaded,
+                            complete: false,
+                            incomplete_reason: Some(format!(
+                                "downloaded RPM {name} from {project} {repository}/{arch} is {bytes} bytes, listing reported {size}"
+                            )),
+                        });
+                    }
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    Err(e) => {
+                        return Ok(CandidateRpms {
+                            files: downloaded,
+                            complete: false,
+                            incomplete_reason: Some(format!(
+                                "built RPM {name} from {project} {repository}/{arch} could not be downloaded ({e})"
+                            )),
+                        });
+                    }
+                }
+                let (sha256, staged_size) = match crate::gates::sha256_file(&dest) {
+                    Ok(digest) => digest,
+                    Err(e) => {
+                        return Ok(CandidateRpms {
+                            files: downloaded,
+                            complete: false,
+                            incomplete_reason: Some(format!(
+                                "cannot read downloaded RPM {name} from {project} {repository}/{arch}: {e}"
+                            )),
+                        });
+                    }
+                };
+                if staged_size != *size {
+                    return Ok(CandidateRpms {
+                        files: downloaded,
+                        complete: false,
+                        incomplete_reason: Some(format!(
+                            "downloaded RPM {name} from {project} {repository}/{arch} is {staged_size} bytes on disk, listing reported {size}"
+                        )),
+                    });
+                }
+                downloaded.push(CandidateRpm {
+                    repository: repository.clone(),
+                    arch: arch.clone(),
+                    package: cell_package.clone(),
+                    name: name.clone(),
+                    path: dest,
+                    sha256,
+                    size: *size,
+                });
+            }
+            Ok(CandidateRpms {
+                files: downloaded,
+                complete: true,
+                incomplete_reason: None,
             })
         })
     }
@@ -8050,6 +8288,92 @@ mod workflow_reviewers_tests {
         let err = read(401).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
         let _ = crate::error::take_auth_rejection();
+    }
+
+    /// The daemon rpmcrab leg's RPM download: every judged
+    /// cell's listed RPMs (source RPMs included) download
+    /// verified against their listed sizes and digested; an
+    /// unread cell or a short download returns the set
+    /// incomplete naming why, and an auth failure
+    /// propagates.
+    #[test]
+    fn candidate_rpms_downloads_the_judged_cells_verified() {
+        use super::{ErrorKind, GeectlObsGateway, ObsGateway};
+        use crate::http::FakeHttpClient;
+        let results = "<resultlist state=\"abc\"><result project=\"home:alice:branches:foo\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>";
+        let build =
+            "https://api.opensuse.org/build/home:alice:branches:foo/openSUSE_Factory/x86_64/foo";
+        let listing = "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"9\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" size=\"9\" mtime=\"1\"/><binary filename=\"rpmlint.log\" size=\"3\" mtime=\"1\"/></binarylist>";
+        let read = |http: FakeHttpClient| {
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            let dir = crate::test_support::test_tempdir().expect("tempdir");
+            let rpms = gateway.candidate_rpms(
+                "home:alice:branches:foo",
+                "foo",
+                crate::scope::ValidationContext::Devel,
+                None,
+                dir.path(),
+            );
+            (dir, rpms)
+        };
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/build/home:alice:branches:foo/_result?package=foo&multibuild=1",
+                results,
+            )
+            .with(build, listing)
+            .with(&format!("{build}/foo-1.0-1.x86_64.rpm"), "rpm-bytes")
+            .with(&format!("{build}/foo-1.0-1.src.rpm"), "src-bytes");
+        let (_dir, rpms) = read(http);
+        let rpms = rpms.expect("complete download");
+        assert!(rpms.complete, "{rpms:?}");
+        assert_eq!(rpms.files.len(), 2, "{rpms:?}");
+        assert_eq!(rpms.files[0].name, "foo-1.0-1.x86_64.rpm");
+        assert_eq!(rpms.files[0].size, 9);
+        assert_eq!(
+            std::fs::read_to_string(&rpms.files[0].path).expect("staged rpm"),
+            "rpm-bytes"
+        );
+        assert_eq!(rpms.files[1].name, "foo-1.0-1.src.rpm");
+        // A short download against the listed size: the set
+        // is incomplete, never judged partial.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/build/home:alice:branches:foo/_result?package=foo&multibuild=1",
+                results,
+            )
+            .with(build, listing)
+            .with(&format!("{build}/foo-1.0-1.x86_64.rpm"), "short")
+            .with(&format!("{build}/foo-1.0-1.src.rpm"), "src-bytes");
+        let (_dir, rpms) = read(http);
+        let rpms = rpms.expect("incomplete set reads");
+        assert!(!rpms.complete, "{rpms:?}");
+        assert!(
+            rpms.incomplete_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("listing reported 9")),
+            "{rpms:?}"
+        );
+        // An unread listing incompletes; an auth failure
+        // propagates.
+        for (status, auth) in [(500, false), (401, true)] {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/build/home:alice:branches:foo/_result?package=foo&multibuild=1",
+                    results,
+                )
+                .with_status(build, status, "boom");
+            let (_dir, rpms) = read(http);
+            if auth {
+                assert_eq!(rpms.unwrap_err().kind(), ErrorKind::AuthFailed);
+                let _ = crate::error::take_auth_rejection();
+            } else {
+                let rpms = rpms.expect("incomplete set reads");
+                assert!(!rpms.complete, "{rpms:?}");
+                assert!(rpms.files.is_empty(), "{rpms:?}");
+            }
+        }
     }
 
     /// The production installcheck adapter through fake

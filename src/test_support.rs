@@ -168,9 +168,9 @@ impl<E: crate::worker::UpdateExecutor> crate::worker::UpdateExecutor for FakeCon
 }
 
 /// Per-check provenance for a fixture gate stamp: the shape a
-/// daemon-graded GREEN run stamps — adversarial-audit proven
-/// with its evidence digest, spec-notices attested with its
-/// bound-metrics digest, every other red-able check attested.
+/// daemon-graded GREEN run stamps — adversarial-audit and
+/// spec-notices proven with their evidence digests, every
+/// other red-able check attested.
 /// The digests are fixture values; tests that re-bind a verdict
 /// to a stamp build their stamp through the worker gate or
 /// name the same digest on both sides.
@@ -185,7 +185,7 @@ pub fn attested_gate_checks() -> Vec<crate::queue::GateCheckProvenance> {
                     Some(TEST_GRADER_EVIDENCE_DIGEST.to_string()),
                 ),
                 "spec-notices" => (
-                    crate::provenance::EvidenceProvenance::Attested,
+                    crate::provenance::EvidenceProvenance::Proven,
                     Some("f".repeat(64)),
                 ),
                 _ => (crate::provenance::EvidenceProvenance::Attested, None),
@@ -2501,6 +2501,17 @@ pub struct FakeObsGateway {
     /// a test that judges a duplicate or an incomplete set pins
     /// both fields.
     pub candidate_binaries: Result<crate::duplicated_binaries::CandidateBinaries, GeectlError>,
+    /// The canned candidate-RPMs answer for the daemon
+    /// rpmcrab leg. `None` (default) stages one complete
+    /// binary+source pair under the call's dest dir, so an
+    /// unpinned filing passes the leg beside the clean
+    /// rpmcrab double; a test judging an incomplete set or
+    /// a failed download pins `Some(..)` here.
+    pub candidate_rpms: Option<Result<crate::gates::CandidateRpms, GeectlError>>,
+    /// (project, package, context, specified repository)
+    /// tuples `candidate_rpms` was called with, in call
+    /// order.
+    pub candidate_rpms_calls: std::cell::RefCell<Vec<CandidateBinariesCall>>,
     /// The canned published-binary rows, returned for every
     /// searched name. Default: no rows and completeness
     /// unproven (`false`), so the leg reads Unknown by
@@ -2840,6 +2851,8 @@ impl FakeObsGateway {
             published_binary_rows: Ok((Vec::new(), false)),
             published_binary_calls: Default::default(),
             candidate_binaries_calls: Default::default(),
+            candidate_rpms: None,
+            candidate_rpms_calls: Default::default(),
             merged_repo_cells: None,
             merged_repo_clean_default: false,
             repositories_by_project: Default::default(),
@@ -3335,6 +3348,52 @@ impl ObsGateway for FakeObsGateway {
             specified_repository.map(str::to_string),
         ));
         self.candidate_binaries.clone()
+    }
+    fn candidate_rpms(
+        &self,
+        project: &str,
+        package: &str,
+        context: crate::scope::ValidationContext,
+        specified_repository: Option<&str>,
+        dest_dir: &std::path::Path,
+    ) -> Result<crate::gates::CandidateRpms, GeectlError> {
+        self.candidate_rpms_calls.borrow_mut().push((
+            project.to_string(),
+            package.to_string(),
+            context,
+            specified_repository.map(str::to_string),
+        ));
+        if let Some(canned) = &self.candidate_rpms {
+            return canned.clone();
+        }
+        let cell_dir = dest_dir.join("cell-0");
+        std::fs::create_dir_all(&cell_dir).expect("stage candidate rpms");
+        let mut files = Vec::new();
+        for (name, bytes) in [
+            (
+                format!("{package}-2.0-0.x86_64.rpm"),
+                b"binary-rpm".as_slice(),
+            ),
+            (format!("{package}-2.0-0.src.rpm"), b"source-rpm".as_slice()),
+        ] {
+            let path = cell_dir.join(&name);
+            std::fs::write(&path, bytes).expect("stage candidate rpm");
+            let (sha256, size) = crate::gates::sha256_file(&path).expect("digest candidate rpm");
+            files.push(crate::gates::CandidateRpm {
+                repository: "openSUSE_Factory".to_string(),
+                arch: "x86_64".to_string(),
+                package: package.to_string(),
+                name,
+                path,
+                sha256,
+                size,
+            });
+        }
+        Ok(crate::gates::CandidateRpms {
+            files,
+            complete: true,
+            incomplete_reason: None,
+        })
     }
     fn published_binary_sources(
         &self,
@@ -5195,6 +5254,47 @@ impl crate::gates::SpecCleanerRunner for CleanSpecCleaner {
 /// The shared clean spec-cleaner test double.
 pub static CLEAN_SPEC_CLEANER: CleanSpecCleaner = CleanSpecCleaner;
 
+/// Test double for the daemon rpmcrab leg: the run reads
+/// clean, counters reconciling exactly with the inputs it
+/// was handed (packages the `.rpm` inputs, specfiles the
+/// `.spec` inputs), so gate tests that are not about
+/// rpmcrab do not exec the pinned tool. Forged-claim probes
+/// inject their own runner through
+/// `Worker::with_rpmcrab_runner`.
+pub struct CleanRpmcrab;
+
+impl crate::gates::RpmcrabRunner for CleanRpmcrab {
+    fn run(&self, inputs: &[std::path::PathBuf]) -> Result<crate::gates::RpmcrabRun, String> {
+        let count = |suffix: &str| {
+            inputs
+                .iter()
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.to_ascii_lowercase().ends_with(suffix))
+                })
+                .count() as u64
+        };
+        Ok(crate::gates::RpmcrabRun {
+            tool: "rpmcrab 0.4.8".to_string(),
+            metrics: crate::api_dto::RpmcrabMetricsDto {
+                checks_run: 10,
+                checks_skipped: 0,
+                packages_parsed: count(".rpm"),
+                specfiles_parsed: count(".spec"),
+                parse_failures: 0,
+                findings_error: 0,
+                findings_warning: 0,
+                findings_info: 0,
+                findings_filtered: 0,
+            },
+        })
+    }
+}
+
+/// The shared clean rpmcrab test double.
+pub static CLEAN_RPMCRAB: CleanRpmcrab = CleanRpmcrab;
+
 /// Test double for the daemon grader: a clean GO bound to the
 /// request's exact tree and evidence, so gate tests that are
 /// not about grading do not spawn a container. Forged-claim
@@ -6697,8 +6797,10 @@ mod tests {
                 // system-temp line in `test_tmp_fallback_base()` (and
                 // the pinning test's), the helper's own construction,
                 // the production checkout scratch dir in
-                // `follow_up_write_obs`, and the production
-                // spec-cleaner scratch dir in `gates.rs` (runtime
+                // `follow_up_write_obs`, the production
+                // spec-cleaner/rpmcrab scratch dirs in
+                // `gates.rs`, and the production built-RPM
+                // download scratch dir in `worker.rs` (runtime
                 // dirs, auto-deleted on drop).
                 let sanctioned = (file.ends_with("test_support.rs")
                     && trimmed.starts_with("let fallback = ")
@@ -6711,6 +6813,9 @@ mod tests {
                         && trimmed.starts_with("let dir = ")
                         && trimmed.contains(".map_err(|e| {"))
                     || (file.ends_with("gates.rs")
+                        && trimmed.starts_with("let dir = ")
+                        && trimmed.contains(".map_err(|e|"))
+                    || (file.ends_with("worker.rs")
                         && trimmed.starts_with("let dir = ")
                         && trimmed.contains(".map_err(|e|"));
                 if sanctioned {

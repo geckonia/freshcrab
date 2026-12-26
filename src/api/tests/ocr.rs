@@ -523,7 +523,7 @@ fn block_withholds_evidence_including_handoff_and_escalation_copies() {
 
 #[test]
 fn bound_daemon_go_labels_proven_beside_attested_stamp() {
-    // The stamp stays attested (spec-notices leg); the bound
+    // The stamp stays attested (unjudged legs); the bound
     // daemon-grader verdict itself is proven, and the label
     // names the verdict provenance, never the stamp's.
     let mut entry = proved_entry();
