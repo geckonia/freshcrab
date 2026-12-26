@@ -12525,7 +12525,7 @@ mod tests {
                 // The membership lookup for bob: no groups, one
                 // maintained project (home:alice). The search page
                 // is short, so the paged read stops after it.
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=bob",
                 "<directory></directory>",
             )
             .with(

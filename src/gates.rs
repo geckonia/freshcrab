@@ -8263,6 +8263,9 @@ mod tests {
                 tag_prefix: None,
             }),
             expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            // A clock after the fixture entry (6 Dec 2026), so
+            // future-entry-date judges instead of skipping.
+            now: Some(1_798_243_200),
             ..Default::default()
         }
     }
@@ -9457,9 +9460,11 @@ mod tests {
                 );
                 // The skipped rules are named too, sorted like the
                 // Note detail: the fixture supplies neither releases
-                // nor an identity, so both rules skip.
+                // nor an identity, and no clock, so all three skip.
                 assert!(
-                    reason.contains("; skipped entry-author-matches-submitter, upstream-releases"),
+                    reason.contains(
+                        "; skipped entry-author-matches-submitter, future-entry-date, upstream-releases"
+                    ),
                     "Fail names the skipped rules: {reason}"
                 );
             }

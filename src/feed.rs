@@ -533,7 +533,10 @@ mod tests {
     /// groups, and the membership search answering `search`.
     fn maintainer_http(search: &str) -> crate::http::FakeHttpClient {
         crate::http::FakeHttpClient::new()
-            .with("https://api.opensuse.org/group", "<directory></directory>")
+            .with(
+                "https://api.opensuse.org/group?login=bob",
+                "<directory></directory>",
+            )
             .with(BOB_SEARCH, search)
     }
 
@@ -672,7 +675,10 @@ mod tests {
     fn maintainer_scope_lookup_auth_failure_carries_marker() {
         for (status, marker) in [(401, true), (500, false)] {
             let http = crate::http::FakeHttpClient::new()
-                .with("https://api.opensuse.org/group", "<directory></directory>")
+                .with(
+                    "https://api.opensuse.org/group?login=bob",
+                    "<directory></directory>",
+                )
                 .with_status(BOB_SEARCH, status, "nope");
             let err = resolve_scope(&http, None, None, "bob").unwrap_err();
             assert_eq!(

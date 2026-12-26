@@ -40976,13 +40976,15 @@ mod tests {
     }
 
     #[test]
-    fn read_signals_validator_duplicate_byte_copies_differing_is_unknown() {
+    fn read_signals_validator_duplicate_byte_copies_differing_never_clean() {
         // A plain byte-judged file and defined generated
         // output under the same plain name collapse to one
         // effective file: differing copies that each judge
         // valid alone are ambiguous, so the byte rule reads
-        // unknown, never clean over two distinct names.
-        // Identical copies judge clean.
+        // unknown, never clean over two distinct names. The
+        // keyring case refuses instead: the validator counts
+        // both entry names as two keyring files and errors
+        // keyring-multiple. Identical copies judge clean.
         fn zip_named(entry: u8) -> Vec<u8> {
             let mut zip = Vec::new();
             zip.extend_from_slice(b"PK\x01\x02");
@@ -41061,20 +41063,37 @@ mod tests {
                 generated_bytes.clone(),
             );
             let snapshot = validator_snapshot(&source);
-            assert_eq!(
-                snapshot.validator.status, "unknown",
-                "{name}: validator: {:?}",
-                snapshot.validator
-            );
-            assert!(
-                snapshot
-                    .validator
-                    .skipped
-                    .iter()
-                    .any(|skip| skip.contains("byte-content")),
-                "{name}: skipped: {:?}",
-                snapshot.validator.skipped
-            );
+            if *name == "foo.keyring" {
+                assert_eq!(
+                    snapshot.validator.status, "errors",
+                    "{name}: validator: {:?}",
+                    snapshot.validator
+                );
+                assert!(
+                    snapshot
+                        .validator
+                        .findings
+                        .iter()
+                        .any(|finding| finding.rule == "keyring-multiple"),
+                    "{name}: findings: {:?}",
+                    snapshot.validator.findings
+                );
+            } else {
+                assert_eq!(
+                    snapshot.validator.status, "unknown",
+                    "{name}: validator: {:?}",
+                    snapshot.validator
+                );
+                assert!(
+                    snapshot
+                        .validator
+                        .skipped
+                        .iter()
+                        .any(|skip| skip.contains("byte-content")),
+                    "{name}: skipped: {:?}",
+                    snapshot.validator.skipped
+                );
+            }
         }
         // Identical copies of one valid patch judge clean.
         let patch = b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-foo\n+bar\n".to_vec();
