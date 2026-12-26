@@ -58,11 +58,17 @@ fn sweep_url() -> String {
 /// Geectl 0.3.2 verifies the filing target against the Factory
 /// record before filing: it reads the target package meta in
 /// Factory and requires the recorded devel to match the target.
-/// The canned meta records this test target as the devel.
+/// The canned meta records this test target as the devel. The
+/// scmsync guard reads the target project meta too: no scmsync
+/// element, so the target is not scmsync-fed.
 fn with_factory_meta(http: FakeHttpClient) -> FakeHttpClient {
     http.with(
         "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
         "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+    )
+    .with(
+        "https://api.opensuse.org/source/devel:languages:python/_meta",
+        "<project name=\"devel:languages:python\"><title>python</title></project>",
     )
 }
 

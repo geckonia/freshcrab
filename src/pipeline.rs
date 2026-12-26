@@ -13502,7 +13502,7 @@ mod delta_watch_tests {
     #[test]
     fn scoped_dispatch_routes_a_verified_renamed_obs_fix() {
         let http = crate::http::FakeHttpClient::new()
-            .with("https://api.opensuse.org/group", "<directory/>")
+            .with("https://api.opensuse.org/group?login=test", "<directory/>")
             .with("https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0",
                 r#"<collection matches="1"><package project="openSUSE:Factory" name="foo"/></collection>"#)
             .with("https://api.opensuse.org/source/openSUSE:Factory", r#"<directory><entry name="foo"/></directory>"#)
@@ -15567,7 +15567,7 @@ mod discovery_tests {
 
     fn git_scope_http(index_failed: bool, status: u16) -> FakeHttpClient {
         recovery_http(false)
-            .with("https://api.opensuse.org/group", "<directory></directory>")
+            .with("https://api.opensuse.org/group?login=test", "<directory></directory>")
             .with(
                 "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0",
                 r#"<collection matches="3"><package name="current" project="devel:current"><title>Current</title></package><package name="broken" project="devel:broken"><title>Broken</title></package><package name="skipped" project="devel:bar"><title>Skipped</title></package></collection>"#,
@@ -16622,7 +16622,7 @@ mod discovery_tests {
                 r#"<collection matches="0"/>"#
             };
             let fake = FakeHttpClient::new()
-                .with("https://api.opensuse.org/group", "<directory></directory>")
+                .with("https://api.opensuse.org/group?login=test", "<directory></directory>")
                 .with("https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0", "<collection matches=\"0\"></collection>")
                 .with("https://api.opensuse.org/source/openSUSE:Factory", r#"<directory><entry name="foo"/></directory>"#)
                 .with(&sr, submissions)
@@ -37048,7 +37048,7 @@ pub(crate) mod tests {
         // `test_obs_client` carries Signature username "test".
         let http = crate::http::FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=test",
                 "<directory></directory>",
             )
             .with(
@@ -37106,7 +37106,7 @@ pub(crate) mod tests {
         // configured".
         let http = crate::http::FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=test",
                 "<directory></directory>",
             )
             .with(

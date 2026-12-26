@@ -2643,7 +2643,7 @@ mod tests {
     fn maintained_projects_lookup_preserves_auth_kind() {
         let http = crate::http::FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=test",
                 "<directory></directory>",
             )
             .with_status(
@@ -2691,7 +2691,7 @@ mod tests {
     fn lookup_maintained_projects_skips_a_404_project_and_keeps_the_live_one() {
         let http = crate::http::FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=bob",
                 "<directory></directory>",
             )
             .with(
@@ -2730,7 +2730,7 @@ mod tests {
         let _ = crate::error::take_auth_rejection();
         let http = crate::http::FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=bob",
                 "<directory></directory>",
             )
             .with(
@@ -2770,7 +2770,7 @@ mod tests {
     fn lookup_maintained_packages_skips_a_404_package_and_keeps_the_live_one() {
         let http = crate::http::FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=bob",
                 "<directory></directory>",
             )
             .with(
@@ -2805,7 +2805,7 @@ mod tests {
         let _ = crate::error::take_auth_rejection();
         let http = crate::http::FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/group",
+                "https://api.opensuse.org/group?login=bob",
                 "<directory></directory>",
             )
             .with(
@@ -2831,16 +2831,8 @@ mod tests {
     fn lookup_maintained_packages_admits_direct_and_group_grants() {
         let http = crate::http::FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/group",
-                "<directory count=\"2\"><entry name=\"factory-maintainers\"/><entry name=\"python-maintainers\"/></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/group/factory-maintainers",
-                "<group><title>Factory maintainers</title><person userid=\"alice\"/><person userid=\"carol\"/></group>",
-            )
-            .with(
-                "https://api.opensuse.org/group/python-maintainers",
-                "<group><title>Python maintainers</title><person userid=\"bob\"/></group>",
+                "https://api.opensuse.org/group?login=alice",
+                "<directory count=\"1\"><entry name=\"factory-maintainers\"/></directory>",
             )
             .with(
                 "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27alice%27%20or%20group%2F%40groupid%3D%27factory-maintainers%27&limit=1000&offset=0",
@@ -4560,7 +4552,7 @@ mod tests {
         ] {
             let http = crate::http::FakeHttpClient::new()
                 .with(
-                    "https://api.opensuse.org/group",
+                    "https://api.opensuse.org/group?login=bob",
                     "<directory></directory>",
                 )
                 .with(
