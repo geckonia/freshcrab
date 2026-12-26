@@ -299,6 +299,7 @@ use crate::scope::{
     CellBuildState, CellParity, DuplicateRelation, canonical_repository, cell_carries_no_evidence,
     cell_key, cell_parity, dedupe_duplicate_cells, flavor_suffix, repository_in_scope,
 };
+use crate::signing_delta::{SigningState, judge_signing_delta};
 use crate::sources::{BatchedSummaries, ForgeKind, RowDedup, RowVerdict, summary_is_open_on_arm};
 use crate::target::Target;
 use geectl::auth::{Credentials, EnvGiteaAuth, EnvObsAuth, ResolvedCredential, same_api_url};
@@ -2195,6 +2196,17 @@ const MAX_VALIDATOR_FILE_BYTES: usize = 1_048_576;
 /// fails closed to unknown, like the per-file cap.
 const MAX_VALIDATOR_CONTENT_BYTES: u64 = 16 * 1_048_576;
 
+/// The signed-payload budget for one submission: a detached
+/// signature's payload (the source tarball) rides the source
+/// view so signature verification judges the signed bytes
+/// instead of reporting them skipped. Payloads are tarball-
+/// sized, so they carry their own retained budget — the
+/// 100 MiB bound geectl's remote validator views apply —
+/// beside the 16 MiB text budget, never inside it: a payload
+/// past the budget fails closed to unknown, exactly as an
+/// unjudged signature must.
+const MAX_SIGNED_PAYLOAD_BYTES: u64 = 100 * 1_048_576;
+
 /// One `.spec`/`.changes` file's content, read at `rev`
 /// through the capped read (`MAX_VALIDATOR_FILE_BYTES`): a
 /// file over the cap refuses with `ContentTooLarge`, mapped
@@ -2239,11 +2251,14 @@ fn read_validator_content(
     }
 }
 
-/// Read one byte-judged file's raw bytes into the validator
-/// view, under the same per-file cap and shared total budget
-/// as the text reads: an oversized patch/zip or a budget
-/// overrun fails closed to unknown, never a view whose byte
-/// rules skip silently beside a clean signal.
+/// Read one byte file's raw bytes into the validator view
+/// under a per-file cap and a total budget: byte-judged
+/// files under the same 1 MiB cap and shared 16 MiB budget
+/// as the text reads, signed payloads under the 100 MiB
+/// payload budget (`MAX_SIGNED_PAYLOAD_BYTES`). An oversized
+/// file or a budget overrun fails closed to unknown, never
+/// a view whose byte rules skip silently beside a clean
+/// signal.
 #[allow(clippy::too_many_arguments)]
 fn read_validator_byte_file(
     source: &dyn PullRequestSource,
@@ -2251,15 +2266,17 @@ fn read_validator_byte_file(
     package: &str,
     file: &str,
     rev: Option<&str>,
-    content_bytes: &mut u64,
+    cap: usize,
+    budget_bytes: &mut u64,
+    budget_limit: u64,
     read_errors: &mut Vec<String>,
 ) -> Result<Vec<u8>, String> {
-    match source.source_file_bytes_capped(project, package, file, rev, MAX_VALIDATOR_FILE_BYTES) {
+    match source.source_file_bytes_capped(project, package, file, rev, cap) {
         Ok(bytes) => {
-            *content_bytes = content_bytes.saturating_add(bytes.len() as u64);
-            if *content_bytes > MAX_VALIDATOR_CONTENT_BYTES {
+            *budget_bytes = budget_bytes.saturating_add(bytes.len() as u64);
+            if *budget_bytes > budget_limit {
                 let reason = format!(
-                    "validator: refusing {file:?}: the validator content reads for this submission exceed the {MAX_VALIDATOR_CONTENT_BYTES}-byte total budget"
+                    "validator: refusing {file:?}: the validator byte reads for this submission exceed the {budget_limit}-byte total budget"
                 );
                 read_errors.push(reason.clone());
                 return Err(reason);
@@ -2267,7 +2284,11 @@ fn read_validator_byte_file(
             Ok(bytes)
         }
         Err(e) if e.kind() == ErrorKind::ContentTooLarge => {
-            let reason = format!("validator: refusing {file:?} over the 1 MiB validator cap: {e}");
+            let reason = if cap == MAX_VALIDATOR_FILE_BYTES {
+                format!("validator: refusing {file:?} over the 1 MiB validator cap: {e}")
+            } else {
+                format!("validator: refusing {file:?} over the {cap}-byte signed-payload cap: {e}")
+            };
             read_errors.push(reason.clone());
             Err(reason)
         }
@@ -2320,14 +2341,38 @@ fn validator_content_name(side: &str, name: &str) -> bool {
     is_text_file(name) || (side == "source" && (name == "_service" || plain == "baselibs.conf"))
 }
 
+/// Whether one entry's raw bytes ride the validator view:
+/// the source side's byte-judged files and signed payloads
+/// (signature verification judges the signed bytes), and
+/// the target side's keyrings (the signing delta guard
+/// compares keyring material; the target feeds no byte
+/// rule itself).
+fn byte_read_wanted(side: &str, name: &str, payloads: &std::collections::HashSet<String>) -> bool {
+    if side == "source" {
+        crate::worker::byte_judged_name(name) || payloads.contains(name)
+    } else {
+        let plain = crate::validate::generated_plain_name(name).unwrap_or(name);
+        crate::validate::has_suffix_ignore_case(plain, ".keyring")
+    }
+}
+
+/// Whether an entry is a signed payload riding the view for
+/// verification rather than a byte-judged file in its own
+/// right: payloads read under the payload budget, byte-
+/// judged files under the validator cap.
+fn is_signed_payload(name: &str, payloads: &std::collections::HashSet<String>) -> bool {
+    payloads.contains(name) && !crate::worker::byte_judged_name(name)
+}
+
 /// The effective package of one side of a submission: the
 /// listing's files resolved — expanded through the link when
 /// the listing carries one — with `.spec`/`.changes` contents
 /// (and the source side's `_service`) read at the revision
 /// the listing pins. Every other file is
 /// present by name only with empty content, which is all the
-/// file-reference checks need; a source tarball is never read
-/// over the API. `.spec`/`.changes` contents are read through
+/// file-reference checks need; a source tarball is read only
+/// as a signed payload, so signature verification judges the
+/// signed bytes instead of reporting them skipped. `.spec`/`.changes` contents are read through
 /// the 1 MiB-capped read; an oversized file or a side naming
 /// more than `MAX_DIFF_FILES` content files fails closed to
 /// unknown — the count is checked before any read on the
@@ -2341,8 +2386,9 @@ fn validator_content_name(side: &str, name: &str) -> bool {
 /// diff validators even when it carries no `.spec` file. The
 /// validator content reads for one submission share a 16 MiB
 /// total budget across both sides, counted on the text
-/// actually read; over the budget the run fails closed to
-/// unknown. Byte-judged copies under one plain name with
+/// actually read, and signed payloads share the separate
+/// 100 MiB payload budget; over either budget the run fails
+/// closed to unknown. Byte-judged copies under one plain name with
 /// differing bytes carry no bytes into the view, so the
 /// byte rule skips and reads unknown. A rev-less
 /// expansion level fails closed too:
@@ -2359,6 +2405,7 @@ fn read_effective_package(
     side: &str,
     read_errors: &mut Vec<String>,
     content_bytes: &mut u64,
+    payload_bytes: &mut u64,
 ) -> Result<EffectivePackage, String> {
     if crate::error::auth_rejection_noted() {
         let reason = format!("validator: {}", crate::error::auth_guard_error());
@@ -2370,9 +2417,10 @@ fn read_effective_package(
     }
     let linked = listing_is_link(listing);
     let mut files: Vec<(String, String)> = Vec::new();
-    // Source-side byte-judged files ride the view as raw
-    // bytes for `ByteContentValidator`; the target side
-    // feeds no byte rule and is not read.
+    // Source-side byte-judged files and signed payloads ride
+    // the view as raw bytes for `ByteContentValidator`
+    // verification; the target side's keyrings ride it for
+    // the signing delta guard.
     let mut byte_files: Vec<(String, Vec<u8>)> = Vec::new();
     if linked {
         let expanded = match source.expand_link(project, package, pin) {
@@ -2413,6 +2461,16 @@ fn read_effective_package(
                     .collect(),
             ));
         }
+        // The signed payloads among the expanded names,
+        // derived by the validator itself so the payload read
+        // is the payload verification judges.
+        let payloads = if side == "source" {
+            opensuse_source_validator::validators::signed_payload_names(
+                expanded.files.iter().map(|entry| entry.name.as_str()),
+            )
+        } else {
+            std::collections::HashSet::new()
+        };
         // Pre-count the content files the expansion names:
         // an over-cap side is refused before any of its files
         // is read.
@@ -2422,7 +2480,7 @@ fn read_effective_package(
                 .iter()
                 .filter(|entry| {
                     validator_content_name(side, &entry.name)
-                        || (side == "source" && crate::worker::byte_judged_name(&entry.name))
+                        || byte_read_wanted(side, &entry.name, &payloads)
                 })
                 .count(),
             side,
@@ -2466,7 +2524,7 @@ fn read_effective_package(
             } else {
                 String::new()
             };
-            if side == "source" && crate::worker::byte_judged_name(&entry.name) {
+            if byte_read_wanted(side, &entry.name, &payloads) {
                 let Some((level_project, level_package, level_rev)) =
                     expansion_provider(&expanded, &entry.name, entry.md5.as_deref())
                 else {
@@ -2487,13 +2545,28 @@ fn read_effective_package(
                     read_errors.push(reason.clone());
                     return Err(reason);
                 };
+                let (cap, budget, limit) = if is_signed_payload(&entry.name, &payloads) {
+                    (
+                        MAX_SIGNED_PAYLOAD_BYTES as usize,
+                        &mut *payload_bytes,
+                        MAX_SIGNED_PAYLOAD_BYTES,
+                    )
+                } else {
+                    (
+                        MAX_VALIDATOR_FILE_BYTES,
+                        &mut *content_bytes,
+                        MAX_VALIDATOR_CONTENT_BYTES,
+                    )
+                };
                 let bytes = read_validator_byte_file(
                     source,
                     level_project,
                     level_package,
                     &entry.name,
                     Some(&level_rev),
-                    content_bytes,
+                    cap,
+                    budget,
+                    limit,
                     read_errors,
                 )?;
                 byte_files.push((entry.name.clone(), bytes));
@@ -2523,6 +2596,13 @@ fn read_effective_package(
                     .collect(),
             ));
         }
+        let payloads = if side == "source" {
+            opensuse_source_validator::validators::signed_payload_names(
+                listing.entries.iter().map(|entry| entry.name.as_str()),
+            )
+        } else {
+            std::collections::HashSet::new()
+        };
         // Pre-count the content files the listing names:
         // an over-cap side is refused before any of its files
         // is read.
@@ -2532,7 +2612,7 @@ fn read_effective_package(
                 .iter()
                 .filter(|entry| {
                     validator_content_name(side, &entry.name)
-                        || (side == "source" && crate::worker::byte_judged_name(&entry.name))
+                        || byte_read_wanted(side, &entry.name, &payloads)
                 })
                 .count(),
             side,
@@ -2552,14 +2632,29 @@ fn read_effective_package(
             } else {
                 String::new()
             };
-            if side == "source" && crate::worker::byte_judged_name(&entry.name) {
+            if byte_read_wanted(side, &entry.name, &payloads) {
+                let (cap, budget, limit) = if is_signed_payload(&entry.name, &payloads) {
+                    (
+                        MAX_SIGNED_PAYLOAD_BYTES as usize,
+                        &mut *payload_bytes,
+                        MAX_SIGNED_PAYLOAD_BYTES,
+                    )
+                } else {
+                    (
+                        MAX_VALIDATOR_FILE_BYTES,
+                        &mut *content_bytes,
+                        MAX_VALIDATOR_CONTENT_BYTES,
+                    )
+                };
                 let bytes = read_validator_byte_file(
                     source,
                     project,
                     package,
                     &entry.name,
                     pin,
-                    content_bytes,
+                    cap,
+                    budget,
+                    limit,
                     read_errors,
                 )?;
                 byte_files.push((entry.name.clone(), bytes));
@@ -2689,6 +2784,25 @@ fn unjudged_validator_skip(skip: &str) -> bool {
         .any(|rule| skip.contains(rule))
 }
 
+/// One view's signing state for the delta guard: plain
+/// names, with keyring bytes from the view's byte files. A
+/// keyring whose bytes the view does not carry (dropped
+/// differing duplicates) leaves the identity comparison
+/// unknown, never assumed unchanged.
+fn signing_state_of(view: &EffectivePackage) -> SigningState {
+    let names = view.names();
+    fn plain(name: &str) -> &str {
+        crate::validate::generated_plain_name(name).unwrap_or(name)
+    }
+    SigningState::from_names(names.iter().map(|name| plain(name)), |plain_name| {
+        names
+            .iter()
+            .find(|name| plain(name) == plain_name)
+            .and_then(|name| view.file_bytes(name))
+            .map(<[u8]>::to_vec)
+    })
+}
+
 /// The validator signal for a single-submit OBS request: the
 /// registry run over the submission's file sets, read from OBS
 /// at the reviewed rev (source) and current rev (target). The
@@ -2777,6 +2891,7 @@ fn read_validator_signal(
     // across both sides, where the per-side file-count cap
     // bounds only the reads.
     let mut validator_content_bytes = 0u64;
+    let mut validator_payload_bytes = 0u64;
     let source_view = match read_effective_package(
         source,
         source_project,
@@ -2786,6 +2901,7 @@ fn read_validator_signal(
         "source",
         read_errors,
         &mut validator_content_bytes,
+        &mut validator_payload_bytes,
     ) {
         Ok(view) => view,
         Err(reason) => {
@@ -2859,6 +2975,37 @@ fn read_validator_signal(
             severity: finding.severity.as_str().to_string(),
             message: finding.message,
         }));
+        // The signing delta guard beside the byte rules: a
+        // dropped keyring/signature refuses even spec-less.
+        // The target side is not read on this path, so the
+        // previous state is its listing names alone — dropped
+        // signing is proven by names, keyring identity reads
+        // unknown below rather than assumed unchanged. A
+        // missing target is a first submission (proven-empty);
+        // an unreadable one is no comparison.
+        let previous_signing = match target_listing {
+            Ok(listing) => Some(SigningState::from_names(
+                listing.entries.iter().map(|entry| {
+                    crate::validate::generated_plain_name(&entry.name)
+                        .unwrap_or(entry.name.as_str())
+                }),
+                |_| None,
+            )),
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(SigningState::empty()),
+            Err(_) => None,
+        };
+        let signing_delta =
+            judge_signing_delta(previous_signing.as_ref(), &signing_state_of(&source_view));
+        findings.extend(
+            signing_delta
+                .findings
+                .iter()
+                .map(|(rule, message)| ValidatorFinding {
+                    rule: rule.to_string(),
+                    severity: "error".to_string(),
+                    message: message.clone(),
+                }),
+        );
         let mut skipped = vec![format!(
             "skipped: source-vs-base validators: no .spec file in {source_project}/{source_package}"
         )];
@@ -2870,6 +3017,7 @@ fn read_validator_signal(
         );
         skipped.extend(byte_skipped);
         let mut unknowns = policy.unknowns.clone();
+        unknowns.extend(signing_delta.unknowns.iter().cloned());
         unknowns.extend(
             skipped
                 .iter()
@@ -2926,6 +3074,7 @@ fn read_validator_signal(
                 "target",
                 read_errors,
                 &mut validator_content_bytes,
+                &mut validator_payload_bytes,
             ) {
                 Ok(view) => (Some(view), srcmd5),
                 Err(reason) => {
@@ -3025,7 +3174,7 @@ fn read_validator_signal(
         }
         (findings, skipped)
     }));
-    let (findings, skipped) = match run {
+    let (mut findings, skipped) = match run {
         Ok(pair) => pair,
         Err(payload) => {
             let reason = format!(
@@ -3098,7 +3247,27 @@ fn read_validator_signal(
     // a macro patch number, an unjudgeable spec shape, or
     // a corrupt/duplicate zip is unjudged, never
     // clean/warnings.
+    // The signing delta guard beside the registry: dropped
+    // keyring/signature or changed keyring material against
+    // the target refuses for human analysis — verification
+    // of the source alone passes a dropped keyring
+    // vacuously. No target view is a first submission:
+    // signing added against the proven-empty previous state
+    // is accepted, judged by verification itself.
+    let previous_signing = target_view
+        .as_ref()
+        .map(signing_state_of)
+        .unwrap_or_else(SigningState::empty);
+    let signing_delta =
+        judge_signing_delta(Some(&previous_signing), &signing_state_of(&source_view));
+    findings.extend(
+        signing_delta
+            .findings
+            .iter()
+            .map(|(rule, message)| geectl::validators::Finding::error(rule, message.clone())),
+    );
     let mut policy_unknowns = policy.unknowns.clone();
+    policy_unknowns.extend(signing_delta.unknowns.iter().cloned());
     policy_unknowns.extend(
         skipped
             .iter()
@@ -21599,6 +21768,7 @@ mod tests {
         );
         let mut read_errors = Vec::new();
         let mut content_bytes = 0;
+        let mut payload_bytes = 0;
         let result = read_effective_package(
             &source,
             "home:alice",
@@ -21608,6 +21778,7 @@ mod tests {
             "source",
             &mut read_errors,
             &mut content_bytes,
+            &mut payload_bytes,
         );
         let Err(reason) = result else {
             panic!("a present-only link must not take the plain-file path");
@@ -21653,6 +21824,7 @@ mod tests {
             );
         let mut read_errors = Vec::new();
         let mut content_bytes = 0;
+        let mut payload_bytes = 0;
         let view = read_effective_package(
             &source,
             "home:alice",
@@ -21662,6 +21834,7 @@ mod tests {
             "source",
             &mut read_errors,
             &mut content_bytes,
+            &mut payload_bytes,
         )
         .expect("effective package");
         assert_eq!(view.file_bytes("fix.patch"), Some(&[][..]));
@@ -40517,6 +40690,186 @@ mod tests {
     }
 
     #[test]
+    fn read_signals_validator_signing_delta() {
+        // Real signature vectors (throwaway Ed25519 key over
+        // the payload), as the gate tests pin.
+        const PAYLOAD: &[u8] = b"payload bytes for signature tests\n";
+        const KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEay+T/BYJKwYBBAHaRw8BAQdArbqowzxxrqzTQ3qn6qRSH/FV5s1KfSyd1Ove\niqWVgxi0IlRlc3QgU2lnbmVyIDx0ZXN0QGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBAMw8XtJolzgyqyQ5QV/D9uJChQjBQJrL5P8GxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDAsMwIbIwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAFfw/b\niQoUIxL2AQDTfgQJFAFEdW/cUbPV/IF6hMrMHIp1oZwPL6yOLAdbrQEAkVX69dK4\nby9uc0zojKE8/vY5wgmW55CQxrWsrEXM7AM=\n=3e4j\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        const SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+T/BsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQBX8P24kKFCNr6AEAxunXbtZ9GMM0d4ye89PX\n75zpF5deReuCPPkdbcxuD+QBAKjTH7QJqNuOqkXLHtyD3VVwMD2KRxpkBGnvqtme\nsIMI\n=Rs19\n-----END PGP SIGNATURE-----\n";
+        let signed_spec = |version: &str, tarball: &str| {
+            validator_spec(version, tarball, false).replace(
+                "%changelog\n",
+                &format!(
+                    "Source1:        {tarball}.asc\nSource2:        foo.keyring\n%changelog\n"
+                ),
+            )
+        };
+        // Added verifying signing against an unsigned target
+        // grades clean: the payload rides the source view, so
+        // verification runs instead of skipping.
+        let source = validator_both_sides_files(
+            &signed_spec("1.2", "foo-1.2.tar.gz"),
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("foo-1.2.tar.gz.asc", &"s".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+            ],
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz",
+            Some(&"a".repeat(32)),
+            PAYLOAD.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz.asc",
+            Some(&"a".repeat(32)),
+            SIG.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo.keyring",
+            Some(&"a".repeat(32)),
+            KEYRING.to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "clean",
+            "validator: {:?}",
+            snapshot.validator
+        );
+
+        // Dropped signing against a signed target grades
+        // errors under both delta rules, never clean over a
+        // vacuous verification.
+        let source = validator_both_sides_files(
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+            ],
+            &signed_spec("1.1", "foo-1.1.tar.gz"),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+                ("foo-1.1.tar.gz.asc", &"s".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
+            ],
+        )
+        .with_source_file_bytes(
+            "devel:foo",
+            "foo",
+            "foo.keyring",
+            Some(&"d".repeat(32)),
+            KEYRING.to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "errors",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "signing-keyring-dropped")
+                && snapshot
+                    .validator
+                    .rules
+                    .iter()
+                    .any(|rule| rule == "signing-signature-dropped"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+
+        // Changed keyring material grades errors even though
+        // the source signature verifies against its keyring.
+        let source = validator_both_sides_files(
+            &signed_spec("1.2", "foo-1.2.tar.gz"),
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("foo-1.2.tar.gz.asc", &"s".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
+            ],
+            &signed_spec("1.1", "foo-1.1.tar.gz"),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+                ("foo-1.1.tar.gz.asc", &"s".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
+            ],
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz",
+            Some(&"a".repeat(32)),
+            PAYLOAD.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz.asc",
+            Some(&"a".repeat(32)),
+            SIG.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo.keyring",
+            Some(&"a".repeat(32)),
+            KEYRING.to_vec(),
+        )
+        .with_source_file_bytes(
+            "devel:foo",
+            "foo",
+            "foo.keyring",
+            Some(&"d".repeat(32)),
+            b"different key material".to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "errors",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "signing-keyring-changed"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+    }
+
+    #[test]
     fn read_signals_validator_macro_patch_is_unknown_not_clean() {
         // Spec path: a macro patch number the patches-applied
         // rule cannot judge is unknown, as in the daemon leg,
@@ -40595,6 +40948,7 @@ mod tests {
         let source = FakeSource::new(vec![]);
         let mut read_errors = Vec::new();
         let mut content_bytes = 0;
+        let mut payload_bytes = 0;
         let result = read_effective_package(
             &source,
             "home:alice",
@@ -40604,6 +40958,7 @@ mod tests {
             "source",
             &mut read_errors,
             &mut content_bytes,
+            &mut payload_bytes,
         );
         let Err(reason) = result else {
             panic!("over-cap byte entries must refuse before reads");
@@ -40652,6 +41007,7 @@ mod tests {
         );
         let mut read_errors = Vec::new();
         let mut content_bytes = 0;
+        let mut payload_bytes = 0;
         let result = read_effective_package(
             &source,
             "home:alice",
@@ -40661,6 +41017,7 @@ mod tests {
             "source",
             &mut read_errors,
             &mut content_bytes,
+            &mut payload_bytes,
         );
         let Err(reason) = result else {
             panic!("over-cap linked byte entries must refuse before reads");
@@ -41064,6 +41421,11 @@ mod tests {
             );
             let snapshot = validator_snapshot(&source);
             if *name == "foo.keyring" {
+                // Two keyring names in the view refuse as
+                // keyring-multiple even with the differing
+                // bytes dropped: the validator counts names,
+                // and a generated keyring beside a committed
+                // one is two keyrings to upstream too.
                 assert_eq!(
                     snapshot.validator.status, "errors",
                     "{name}: validator: {:?}",
@@ -41245,6 +41607,13 @@ mod tests {
             "foo-1.2.tar.gz.asc",
             Some(&"a".repeat(32)),
             b"-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz",
+            Some(&"a".repeat(32)),
+            b"payload".to_vec(),
         );
         let snapshot = validator_snapshot(&source);
         assert_eq!(

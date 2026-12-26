@@ -3561,7 +3561,8 @@ fn post_failure_ambiguous(err: &FilingError) -> bool {
         | ErrorKind::ScmsyncFedTarget
         | ErrorKind::SleRoutedTarget
         | ErrorKind::DevelProjectWrite
-        | ErrorKind::DerivedDirectoryRedirected => false,
+        | ErrorKind::DerivedDirectoryRedirected
+        | ErrorKind::SleRoutedTarget => false,
     }
 }
 
