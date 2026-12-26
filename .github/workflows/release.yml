@@ -66,9 +66,12 @@ permissions:
 # One release run per tag: overlapping tag or dispatch runs would race
 # the post-release-bump push to the same bump branch. A release in
 # flight is never cancelled.
+# queue: max keeps pending runs queued instead of letting a
+# newer run replace them.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   # Derive the release version and refuse anything that disagrees with the

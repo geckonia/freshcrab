@@ -21,10 +21,13 @@ on:
 permissions:
   contents: read
 
-# Monthly + manual: one pin check at a time.
+# Monthly + manual: one pin check at a time, never cancelled.
+# queue: max keeps pending runs queued instead of letting a
+# newer run replace them.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   toolchain-pin:
