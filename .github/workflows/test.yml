@@ -12,18 +12,20 @@ on:
 permissions:
   contents: read
 
-# A newer run cancels the superseded run of the same workflow on
-# the same ref for pull requests, pushes to main, and workflow
-# dispatches off main; the latest main run is kept. A manual
-# dispatch on main does not cancel a running main build.
-# Dispatches share the group with the branch ref, so a
-# re-dispatch supersedes the earlier dispatch run instead of
-# piling up beside it. Dispatch runs use the branch ref while PR
-# runs use the merge ref, so a dispatch run and a later PR run
-# execute side by side and both report checks.
+# Pull request, non-main non-tag push, and non-main workflow
+# dispatch runs cancel superseded runs on the same ref.
+# Main-push and main dispatch runs get a per-run group, so
+# they are never cancelled or queued behind another run. A
+# re-dispatch off main supersedes the earlier dispatch run on
+# the same branch ref. Dispatch runs use the branch ref while
+# pull request runs use the merge ref, so a dispatch run and a
+# later pull request run execute side by side and both report
+# checks.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') }}
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}${{
+    !(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') }}
 
 jobs:
   test:

@@ -35,9 +35,12 @@ permissions:
 # One bump at a time; a scheduled run is never cancelled and a
 # dispatch queues behind it. The workflow-only group makes a
 # dispatch off any ref queue behind the scheduled run.
+# queue: max keeps pending runs queued instead of letting a
+# newer run replace them.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   bump:
