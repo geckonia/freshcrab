@@ -2452,7 +2452,7 @@ impl<'a> Dispatcher<'a> {
             // list, but its final state is unknown — it may have
             // been declined. Re-running the worker now would
             // rebuild the filing and the submitter would file the
-            // same version blind (#766). The entry waits, spending
+            // same version blind. The entry waits, spending
             // no batch slot, until the watch resolves the outcome
             // (a decline escalates it, an acceptance clears it).
             if let Some(filed) = &entry.filed_filing {
@@ -5040,7 +5040,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dispatch_skips_entry_with_unresolved_prior_filing() {
-        // #766: a prior filing whose outcome the delta watch
+        // A prior filing whose outcome the delta watch
         // could not read defers the filing — the dispatcher
         // skips before the worker runs, so the same version is
         // never re-filed blind.

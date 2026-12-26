@@ -2,7 +2,7 @@
 
 Rootless podman user units for the daemon and the dashboard,
 ported from the
-packaging skill's `contrib/container/` skeleton (issue #44).
+packaging skill's `contrib/container/` skeleton.
 
 | File | What it is |
 |---|---|

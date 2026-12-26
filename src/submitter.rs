@@ -1014,8 +1014,8 @@ fn run_direct_filings(
         // A prior filing whose outcome the delta watch could not
         // read is unresolved: the request left the open list, but
         // its final state is unknown — it may have been declined.
-        // Filing this entry now would file the same version blind
-        // (#766). The dispatcher skips such entries before the
+        // Filing this entry now would file the same version blind.
+        // The dispatcher skips such entries before the
         // worker runs; this is the backstop for a filing recorded
         // before the read failed. Like the backoff skip, the
         // deferral is a decision, so the cap slot is released.
@@ -14539,7 +14539,7 @@ mod tests {
 
     #[test]
     fn validator_refusal_escalates_submit_on_third_consecutive_refusal() {
-        // #563 item 4: a deterministic validator refusal escalates
+        // A deterministic validator refusal escalates
         // after the third consecutive refusal (first refusal + 2
         // hourly retries) instead of retrying forever.
         let dry = live();
@@ -14596,7 +14596,7 @@ mod tests {
 
     #[test]
     fn validator_refusal_escalates_changelog_submit_on_third_consecutive_refusal() {
-        // #575 OCR low: a changelog refusal renders a PascalCase
+        // A changelog refusal renders a PascalCase
         // rule id (geectl 0.3.8 `Rule::id()`), so the kebab-only
         // matcher parsed it as None and the streak reset as a
         // transient failure — retrying forever instead of
@@ -14712,7 +14712,7 @@ mod tests {
 
     #[test]
     fn transient_submit_failure_between_refusals_resets_the_streak() {
-        // #563 item 4 (plusky round-1 review): a transient failure
+        // A transient failure
         // between two same-rule refusals resets the streak — the
         // submitter's reset must stick across the worker's rebuild,
         // so the later same-rule refusal counts from 1, not 2.
@@ -14777,7 +14777,7 @@ mod tests {
 
     #[test]
     fn pre_post_transient_failure_between_refusals_preserves_the_streak() {
-        // Round-2 review (plusky): a transient failure that never
+        // A transient failure that never
         // reached the filing POST preserves the streak — only a
         // POST failure proves the refusal shape changed. An
         // alternating refusal / pre-POST transient sequence still
@@ -14865,7 +14865,7 @@ mod tests {
         assert!(entry.pending_filing.is_none());
     }
 
-    /// A forward candidate for `foo`, as in the #563 refusal test.
+    /// A forward candidate for `foo` for the refusal tests.
     fn refusal_candidate() -> ForwardCandidate {
         ForwardCandidate {
             factory_package: "foo".into(),
@@ -14908,7 +14908,7 @@ mod tests {
 
     #[test]
     fn validator_refusal_escalates_forward_on_third_consecutive_refusal() {
-        // #563 item 4, forward arm: three consecutive validator
+        // Three consecutive validator
         // refusals escalate the review record to the human tier.
         let dry = live();
         let mut queue = test_queue();
@@ -15149,7 +15149,7 @@ mod tests {
 
     #[test]
     fn submitter_defers_filing_with_unresolved_prior_filing() {
-        // #766 (backstop): a filing recorded before the delta
+        // A filing recorded before the delta
         // watch failed to read the prior filing's outcome is
         // not executed — the same version is never re-filed
         // blind while the outcome is unknown.
@@ -16828,7 +16828,7 @@ mod tests {
 
     #[test]
     fn testing_graduated_filing_with_declined_tree_stays_held() {
-        // HIGH 2 (plusky round 1): graduation never overrides an
+        // Graduation never overrides an
         // explicit NO on the current tree. The entry graduates
         // through the real path (clean GO, approve, graduation
         // decision), then a decline answers the same held filing:
@@ -16893,7 +16893,7 @@ mod tests {
 
     #[test]
     fn testing_graduated_filing_with_declined_new_tree_stays_held() {
-        // HIGH 2, plusky's scenario: graduate on old trees, a new
+        // Graduate on old trees, a new
         // tree T2 is held, the human declines T2 — the next cycle
         // must hold T2, not file it live on graduation alone.
         let dry = live();

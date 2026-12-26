@@ -46,7 +46,7 @@ concurrency: 4
 # this many SRs were filed today). 0 means unlimited.
 daily_sr_cap: 20
 
-# The review-action caps (gap 9): how many reviewer actions
+# The review-action caps: how many reviewer actions
 # (comments, request-changes, trivial-fix follow-ups) the daemon
 # may post per run and per UTC day, in total and per kind — the
 # per-kind caps sit inside the totals, so one kind cannot spend
@@ -110,12 +110,11 @@ home_project: ""
 # maintenance_gitea_host: ""
 
 # The Bugzilla search the bugwarden source polls (quicksearch text)
-# and the assignee emails it selects for (issue #74): only bugs
+# and the assignee emails it selects for: only bugs
 # assigned to one of these enter the queue; unassigned bugs never
-# enter. The search is the confirmed initial search; the assignees
-# seed with the operator's own Bugzilla account only, expanding to
-# the lab reviewers once bug records flow end to end. Empty (the
-# default) leaves the source unconfigured, and a search without
+# enter. The assignees seed with the operator's own Bugzilla
+# account only. Empty (the default) leaves the source
+# unconfigured, and a search without
 # assignees polls nothing.
 bugzilla_search: product:openSUSE Tumbleweed
 # bugzilla_assignees:
@@ -138,7 +137,7 @@ bugzilla_search: product:openSUSE Tumbleweed
 # github_repos:
 #   - geckonia/freshcrab
 
-# The review-queue stages (steps 5-7 of issue #21). Each stage is
+# The review-queue stages (steps 5-7). Each stage is
 # off by default and starts only on an explicit go-ahead, in order:
 # comment-only first, then request-changes, then trivial-fix
 # accept, then the grace-expiry follow-up (which needs the accept

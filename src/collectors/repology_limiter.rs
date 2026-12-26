@@ -1,6 +1,6 @@
 //! Hard rate limiting for the Repology API client.
 //!
-//! Repology's terms (https://repology.org/api, verified 2026-12-16):
+//! Repology's terms (https://repology.org/api):
 //! bulk clients must identify with a custom User-Agent and must not
 //! do more than one request per second; miscomplying clients are
 //! blocked. Third-party client configs report a block after ~1000
@@ -887,7 +887,7 @@ mod tests {
 
     #[test]
     fn corrupt_counter_file_rejects_reservations() {
-        // The CR: an unreadable counter was treated as zero, so a
+        // An unreadable counter was treated as zero, so a
         // corrupt file silently reset the day's count. A corrupt
         // counter fails the reservation closed instead.
         let dir = crate::test_support::test_tempdir().unwrap();
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn transient_block_write_failure_preserves_local_block() {
-        // The CR: a failed block write followed by a successful
+        // A failed block write followed by a successful
         // reservation resumed API traffic the same day — the disk
         // value (no block) overwrote the in-memory block. While
         // the state dir is read-only the block cannot be
@@ -1010,7 +1010,7 @@ mod tests {
 
     #[test]
     fn persist_failure_fails_closed() {
-        // The CR: a write/rename error silently dropped the count
+        // A write/rename error silently dropped the count
         // and the cap failed open. The counter path is a directory
         // here, so the atomic write cannot rename over it: the
         // reservation must fail instead of counting in memory only.

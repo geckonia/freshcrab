@@ -317,7 +317,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-/// Grace periods for the trivial-fix tiers, decided 2026-11-27:
+/// Grace periods for the trivial-fix tiers:
 /// package maintainer 7 days, project maintainer 3 days, factory
 /// maintainer 1 day. Carried on the record so the state names the
 /// values the ruleset (step 3) enforces; this step does not enforce
@@ -454,13 +454,13 @@ pub const VERDICTS: &[&str] = &["PASS", "FIXABLE", "BLOCK"];
 pub const VERDICT_ROLES: &[&str] = &["own-change", "contributor"];
 
 /// The grades a FIXABLE verdict carries: an OCR/review-graded low
-/// or nit. The grade is the criterion (gap-1 design §1.7): a
+/// or nit. The grade is the criterion: a
 /// FIXABLE verdict without a grade is not a graded finding, so
 /// the producer refuses it.
 pub const VERDICT_GRADES: &[&str] = &["low", "nit"];
 
 /// One graded finding behind a FIXABLE verdict: the grade the
-/// independent OCR or review gave, the §1.7 exclusions it was
+/// independent OCR or review gave, the exclusions it was
 /// checked against, and whether the grade is borderline. The
 /// producer refuses a FIXABLE whose finding touches secrets,
 /// auth, or the secrecy rule, and escalates a borderline finding
@@ -832,7 +832,7 @@ pub struct ReviewRecord {
     #[serde(default)]
     pub submitter_retry_after: Option<String>,
     /// The validator rule refusing this record's forward, and how
-    /// many cycles in a row it has refused it (#563 item 4) — the
+    /// many cycles in a row it has refused it — the
     /// forward arm's half of the `PendingFiling` streak. Both
     /// default to no streak; `record_self_filed` clears them (a
     /// filed forward ends the streak).
@@ -846,8 +846,8 @@ pub struct ReviewRecord {
     /// newest last. Empty for records that never reset.
     #[serde(default)]
     pub audit_log: Vec<String>,
-    /// The grace periods for the trivial-fix tiers (decided
-    /// 2026-11-27). Carried on the record; enforced by step 7.
+    /// The grace periods for the trivial-fix tiers. Carried on
+    /// the record; enforced by step 7.
     #[serde(default)]
     pub grace_periods: GracePeriods,
     /// When the record was last checked against the server (epoch
@@ -21273,7 +21273,7 @@ mod tests {
 
     #[test]
     fn record_verdict_refuses_a_first_grade_whose_key_does_not_match_current_obs_inputs() {
-        // The CR case: the head moved after the reviewer derived
+        // The head moved after the reviewer derived
         // the grade, so the record holds inputs for the current
         // head, no stored key and no previous verdict. The grade
         // names the old head and must be refused, never stamped
@@ -23229,7 +23229,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_skips_a_closed_snapshot() {
-        // plusky CR: discovery saw an open request, then the
+        // Discovery saw an open request, then the
         // request closed before the refresh — the fresh snapshot
         // carries the closed server state and valid stamp inputs,
         // so without the status gate dispatch writes a handover
@@ -23257,7 +23257,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_retires_an_unclaimed_request_when_the_submission_closes() {
-        // plusky CR: open -> requested -> closed before claim.
+        // Open -> requested -> closed before claim.
         // The submission closes after dispatch published the
         // request and the watcher claimed the old-key file but
         // before it claims the new-key one: the refresh retires
@@ -23933,7 +23933,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_without_an_escalated_record_does_not_load_the_ruleset() {
-        // Fail-first probe for the #760 nit: with no escalated
+        // With no escalated
         // record in the queue, nothing in the dispatch needs the
         // ruleset version — the parked check (cleanup) and the
         // escalated check (loop) are its only consumers — so a
@@ -24030,8 +24030,8 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_defers_a_failed_handover_for_another_review() {
-        // plusky CR: a `failed` file currently bypasses even the
-        // key check — a failed file that belongs to another review
+        // A `failed` file goes through the key check like any
+        // other — a failed file that belongs to another review
         // (foreign handle, foreign grader, stamp key disagreeing
         // with the path that names it) must defer instead of
         // being replaced with a fresh request for this review.
@@ -24169,7 +24169,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_defers_a_completed_handover_with_a_foreign_grader() {
-        // plusky CR: the existing handover must belong to this
+        // The existing handover must belong to this
         // review (kind, instance, handle, grader) before its
         // state is trusted — a `completed` file carrying another
         // grader is not this review's outcome, so it must defer
@@ -24208,7 +24208,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_defers_a_completed_handover_with_a_staged_grade() {
-        // plusky CR: a matching grade staged but not recorded
+        // A matching grade staged but not recorded
         // yet — here the verdict stage fails to load its
         // ruleset — must not remove the completed file and
         // dispatch the review again. The staged grade is the
@@ -24281,7 +24281,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_defers_a_completed_handover_with_a_grade_staged_on_disk() {
-        // plusky CR: the CLI saves after this cycle's verdict
+        // The CLI saves after this cycle's verdict
         // stage — the grade lands on disk while the in-memory
         // queue still shows no grade. Dispatch reconciles the
         // stored grade before replacing the completed file.
@@ -24352,7 +24352,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_skips_a_parked_escalation() {
-        // plusky CR: a borderline FIXABLE grade escalates and
+        // A borderline FIXABLE grade escalates and
         // clears the staged grade, so the next unchanged cycle
         // must not replace the completed file and request the
         // same review again: the record is parked until the
@@ -24453,7 +24453,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_serializes_the_final_check_with_a_racing_cli_writer() {
-        // plusky CR: a CLI save racing the final grade check
+        // A CLI save racing the final grade check
         // must not land between the check and the publication.
         // The check, the stale-file removal and the fresh write
         // run under the queue writer guard, which the CLI's
@@ -24571,7 +24571,7 @@ mod tests {
 
     #[test]
     fn dispatch_review_handovers_defers_when_the_stored_grade_cannot_be_rechecked() {
-        // Re-OCR #2 nit: the removal-branch re-check fails
+        // The removal-branch re-check fails
         // closed on a read error — deferring beats removing
         // the completed file on an unreconciled guess. The
         // store is a directory here, so every stored read
@@ -24616,7 +24616,7 @@ mod tests {
     #[test]
     fn dispatch_review_handovers_defers_a_fileless_record_when_the_stored_grade_cannot_be_rechecked()
      {
-        // Re-OCR #2 low: the no-file branch shares the
+        // The no-file branch shares the
         // re-check — a grade staged mid-loop for a file-less
         // record must not write a fresh `requested` file. The
         // staged-grade half cannot be pinned without a hook:
@@ -42547,7 +42547,7 @@ mod tests {
 
     #[test]
     fn fingerprint_matches_forgive_pin_learn() {
-        // #643: the fingerprints themselves still move when the
+        // The fingerprints themselves still move when the
         // pin is first learned (see `fingerprints_keep_target_commit`) —
         // but the comparisons that read them forgive that one move.
         // A moved pin, a moved source commit, a changed snapshot,
@@ -42839,7 +42839,7 @@ mod tests {
 
     #[test]
     fn classify_records_parks_escalated_on_pin_learn() {
-        // #643: a summary with no target pin escalates (failed
+        // A summary with no target pin escalates (failed
         // read), and a later detail read learns the pin. The pin
         // is a read gap, not a change: the record stays parked,
         // not re-escalated, and the escalation timestamp does not
@@ -42948,7 +42948,7 @@ mod tests {
 
     #[test]
     fn classify_records_reopens_escalated_on_base_move() {
-        // #643, contrast: a pin that MOVES (both sides know a
+        // A pin that MOVES (both sides know a
         // pin, and they differ) is a real base move, not a
         // read gap — the upsert resets the classification, the
         // escalation clears, and the next classify run re-opens
@@ -45322,7 +45322,7 @@ mod tests {
             id: "200".to_string(),
             fingerprint: "fp0".to_string(),
         };
-        // The hole: the comment verifies -- the canary cannot
+        // The comment verifies -- the canary cannot
         // tell this crash from a completed accept.
         assert_eq!(
             verify_canary_action(
@@ -50684,7 +50684,7 @@ mod tests {
 
     #[test]
     fn follow_up_trivial_on_keeps_grace_when_pin_learned() {
-        // #643: the grace was seeded for a summary-discovered
+        // The grace was seeded for a summary-discovered
         // record (no target pin); a later detail read learns the
         // pin. The pin is a read gap, not a content move: the
         // follow-up still runs against the original deadline
@@ -52196,7 +52196,7 @@ mod tests {
 
     #[test]
     fn accept_trivial_on_keeps_grace_when_pin_learned() {
-        // #643: the grace was seeded for a summary-discovered
+        // The grace was seeded for a summary-discovered
         // record (no target pin); a later detail read learns the
         // pin. The pin is a read gap, not a content move: the
         // comment is adopted, not reposted, and the grace keeps
@@ -55562,7 +55562,7 @@ mod tests {
 
     #[test]
     fn detection_keeps_the_validator_streak_filed_path_clears_it() {
-        // Round-2 review (plusky): detection only observes a
+        // Detection only observes a
         // direct filing (sr_id match), so it must not wipe the
         // forward validator streak — a late-matching detection
         // would delay escalation for an unrelated filing. The
@@ -55711,7 +55711,7 @@ mod tests {
 
     #[test]
     fn testing_review_approval_survives_pin_learn() {
-        // #643: the forward was approved while the record carried
+        // The forward was approved while the record carried
         // no target pin; a later detail read learns the pin. The
         // pin is a read gap, not a change: the approval still
         // releases the forward, and a refusal still holds it. A

@@ -2827,8 +2827,7 @@ pub fn render_final_state(request: &Request) -> String {
     }
 }
 
-/// Compatibility wrapper for the pre-#766 `fetch_final_states`
-/// (#766): the final state strings for RESOLVE lines, for
+/// The final state strings for RESOLVE lines, for
 /// outgoing OBS SRs only (the script's `--resolve` shape):
 /// `accepted by X` / `declined by X: "…"` / `superseded by #N` /
 /// `revoked by X`. A fetch failure for one id reads "final state
@@ -4394,7 +4393,7 @@ mod tests {
 
     #[test]
     fn listed_gitea_unknown_survives_a_skipped_read_back() {
-        // plusky CR on freshcrab #626: a listed Gitea unknown whose
+        // A listed Gitea unknown whose
         // detail read-back 404s survives the poll that never observed
         // it — the search adapter errors on a nonempty skipped_items,
         // so the leg reads UNKNOWN and the poll is incomplete — and
@@ -5554,7 +5553,7 @@ mod tests {
 
     #[test]
     fn scoped_discovery_cap_retargeted_tail_row_reads_truncated() {
-        // The round-17 fail-open: a tail row whose summary target
+        // A tail row whose summary target
         // is out of scope but whose detail target retargeted into
         // a queued package, dropped by the cap before any detail
         // fetch. The leg must read Truncated, never Known over a
@@ -5621,7 +5620,7 @@ mod tests {
 
     #[test]
     fn scoped_discovery_keeps_retarget_into_queued_package() {
-        // The named retarget hole: the summary's target predates
+        // The summary's target predates
         // a retarget into a queued package, so the summary alone
         // would drop the row before any detail fetch. Scope is
         // decided on the detail target, so the row classifies —

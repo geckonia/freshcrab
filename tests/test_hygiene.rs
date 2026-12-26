@@ -1,4 +1,4 @@
-//! Integration tests for the project-hygiene sweeps (issue #22):
+//! Integration tests for the project-hygiene sweeps:
 //! the obsolete-platforms sweep and the long-broken sweep, and the
 //! enforcement executor that deletes the due entries, over canned
 //! OBS responses through geectl's client.

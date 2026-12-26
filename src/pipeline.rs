@@ -3287,7 +3287,7 @@ fn fold_collect_report(
 }
 
 /// The default claim window for a handover backend: 2 watcher
-/// cycles at the 10-minute watcher cadence (design §1e/§6). A
+/// cycles at the 10-minute watcher cadence. A
 /// handover still `requested` past it, with no fresh watcher
 /// liveness signal, means the watcher never claimed it — the
 /// backend is down. The configured per-backend window
@@ -3432,8 +3432,7 @@ fn handover_grader_names_run(grader: &str, run_id: &str) -> bool {
 }
 
 /// The executor the dispatcher drives: the `agent:` section's
-/// backend picks it, with fallback on backend-down (design
-/// §1e/§8).
+/// backend picks it, with fallback on backend-down.
 /// `opencode` (the default) runs the worker container, as
 /// before; a declared LLM outage never reroutes it — the
 /// dispatcher's probe mode is the established outage path.
@@ -7223,7 +7222,7 @@ impl TrackedFilings {
     }
 
     /// Whether a baseline handle is an explicitly tracked
-    /// filing (#766): only a keyed OBS handle can match — a
+    /// filing: only a keyed OBS handle can match — a
     /// bare key or a Gitea reference names no filing, so it
     /// stays unknown — an unknown pre-baseline request keeps
     /// the deferred skip, while a tracked filing earns the
@@ -7481,20 +7480,20 @@ impl<'a> MaintenanceIndex<'a> {
 /// maintenance item still resolves it. A resolved maintenance
 /// item still reads its final state, silently — the aggregated
 /// line is the only log line — so a declined maintenance filing
-/// of ours is recorded like any other incoming resolve (#766).
+/// of ours is recorded like any other incoming resolve.
 /// A first run establishes
 /// the baseline without emitting NEW lines for everything it
 /// already holds. Returns true when a baseline save failed: the
 /// baseline is in memory only, so the caller must take the rescue
 /// save instead of the flush shortcut.
-/// Record a declined own devel filing on the queue entry (#731):
+/// Record a declined own devel filing on the queue entry:
 /// the delta watch resolved an incoming OBS SR whose final state
 /// is Declined, with a submit action targeting a non-Factory
 /// project (a devel filing, not a forward). Each such action's
 /// package gets the decline recorded through
 /// `Queue::record_declined_filing`; a forward (Factory target)
 /// or a request with no devel submit action records nothing.
-/// The originating OBS instance rides along (#766): the queue
+/// The originating OBS instance rides along: the queue
 /// matches the decline against the filing evidence for that
 /// instance, so equal numeric ids on two instances are two
 /// filings.
@@ -7579,7 +7578,7 @@ fn record_declined_devel_filing(
                 );
                 // The outcome is unknown, not resolved: the decline
                 // was observed but not recorded, so the handle is
-                // retained for a later run instead of consumed (#766).
+                // retained for a later run instead of consumed.
                 return false;
             }
         }
@@ -7822,17 +7821,17 @@ fn run_delta_watch(
     // A resolved maintenance handle and its display text: the
     // aggregate prints after the final-state reads, so a handle
     // whose read failed — or whose detail is still open — is
-    // retained, not closed, and must not be counted (#766).
+    // retained, not closed, and must not be counted.
     let mut maintenance_resolved: Vec<(String, String)> = Vec::new();
     // Resolved OBS handles whose final state is read live: the
-    // outgoing leg (as before) and the incoming leg (#731 — a
-    // declined devel filing is an incoming resolve, and its
-    // outcome is otherwise never read). Each entry carries its
+    // outgoing leg and the incoming leg (a declined devel
+    // filing is an incoming resolve, and its outcome is
+    // otherwise never read). Each entry carries its
     // leg, so the log line names it.
     // Each entry carries its baseline handle: a final-state
     // read that fails — or reports the request still open —
     // retains the handle, so the next cycle retries it instead
-    // of resolving it away for good (#766).
+    // of resolving it away for good.
     let mut resolve_final: Vec<(String, u64, &'static str, String)> = Vec::new();
     // Baseline indexes prepared once: the diff asks per
     // handle, never re-scanning entries, skipped keys, or
@@ -7895,7 +7894,7 @@ fn run_delta_watch(
             // A failed, identity-unknown or deferred instance
             // keeps its old entries: its keys skip the diff,
             // never read as RESOLVE — except an explicitly
-            // tracked filing (#766, plusky CR 6386493844): a
+            // tracked filing: a
             // filing recorded while its instance was deferred
             // is known, not a pre-baseline unknown, so its
             // absence from a healthy listing resolves it
@@ -7929,8 +7928,8 @@ fn run_delta_watch(
                 // RESOLVE that reads like a review to-do — but
                 // its outcome is still read below: a maintenance
                 // filing of ours that was declined must record
-                // the decline like any other incoming resolve
-                // (#766); the read itself stays silent, the
+                // the decline like any other incoming resolve.
+                // The read itself stays silent, the
                 // aggregated line is the only log line.
                 if leg == "incoming" && maintenance_index.is_maintenance(handle) {
                     maintenance_resolved
@@ -7973,13 +7972,13 @@ fn run_delta_watch(
     // Final-state reads whose outcome is still unknown this run,
     // as (leg, handle): a failed fetch, no client, or a detail
     // that still reports an open state. Their handles are
-    // retained and their filings deferred until resolved (#766).
+    // retained and their filings deferred until resolved.
     let mut failed_final: Vec<(&'static str, String)> = Vec::new();
     if !resolve_final.is_empty() {
         // One pending final-state read: the request id, its leg,
         // and its baseline handle — the handle rides along so a
         // failed read retains the exact key, never a
-        // reconstruction (#766).
+        // reconstruction.
         type PendingFinalRead = (u64, &'static str, String);
         let mut by_instance: Vec<(String, Vec<PendingFinalRead>)> = Vec::new();
         let mut group_of: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -8004,8 +8003,8 @@ fn run_delta_watch(
                 );
                 // No client is a failed read, not a resolve: the
                 // outcomes are unknown, so the handles are retained
-                // and their filings deferred like a failed fetch
-                // (#766) — dropping them would lose the
+                // and their filings deferred like a failed fetch.
+                // Dropping them would lose the
                 // disappearance the same way.
                 for (_, leg, handle) in &ids {
                     failed_final.push((leg, handle.clone()));
@@ -8023,7 +8022,7 @@ fn run_delta_watch(
                 // A maintenance resolve reads silently: its
                 // closure is already in the aggregated line,
                 // never a per-item RESOLVE — but a decline is
-                // still recorded below (#766).
+                // still recorded below.
                 let silent = *leg == "incoming" && maintenance_index.is_maintenance(handle);
                 match result {
                     Ok(request) => {
@@ -8032,8 +8031,8 @@ fn run_delta_watch(
                         // listing omitted it — it is still awaiting
                         // a decision. Treat it like a failed read:
                         // retain the handle and defer the matching
-                        // filing until a terminal state is read
-                        // (#766). Resolving it away here would lose
+                        // filing until a terminal state is read.
+                        // Resolving it away here would lose
                         // the outcome if the request is declined
                         // before the next listing, leaving nothing
                         // to poll. `is_open` is the library's own
@@ -8061,7 +8060,7 @@ fn run_delta_watch(
                                 // handle: the outcome is unresolved
                                 // until the decline is recorded, so
                                 // a later run retries it instead of
-                                // resolving it away for good (#766).
+                                // resolving it away for good.
                                 if !record_declined_devel_filing(
                                     queue,
                                     &request,
@@ -8086,7 +8085,7 @@ fn run_delta_watch(
                         }
                         // The outcome is unknown, not resolved:
                         // retain the handle and defer the matching
-                        // filing until a later run reads it (#766).
+                        // filing until a later run reads it.
                         failed_final.push((leg, handle.clone()));
                     }
                 }
@@ -8097,7 +8096,7 @@ fn run_delta_watch(
     // reads, not with the diff: a maintenance handle whose read
     // failed — or whose detail is still open — is retained and
     // its filing deferred, so counting it closed would
-    // contradict the persisted state (#766). Only handles whose
+    // contradict the persisted state. Only handles whose
     // outcome was actually read are listed; if none resolved,
     // no line prints at all.
     let failed_incoming: std::collections::HashSet<&str> = failed_final
@@ -8163,7 +8162,7 @@ fn run_delta_watch(
     // declined, or it may still be open behind a listing gap.
     // Dropping the handle would lose the disappearance, so the
     // next cycle would have nothing to retry and the same
-    // version could file blind (#766).
+    // version could file blind.
     for (leg, handle) in &failed_final {
         match *leg {
             "outgoing" => {
@@ -8195,8 +8194,8 @@ fn run_delta_watch(
     for (_, handle) in &failed_final {
         new_unresolved_obs.insert(handle.clone());
     }
-    // A tracked filing on a failed arm is unresolved too (#766,
-    // plusky CR 6390591889): the diff skipped its handle and the
+    // A tracked filing on a failed arm is unresolved too:
+    // The diff skipped its handle and the
     // save retained it, but it reached neither `failed_final`
     // nor the carry-forward above, so the dispatcher and the
     // submitter would see a known outcome and re-file the same
@@ -10653,7 +10652,7 @@ mod delta_watch_tests {
 
     /// A decline on another OBS instance must not touch the
     /// entry filed here: the same numeric SR id on two
-    /// instances is two filings (#766).
+    /// instances is two filings.
     #[test]
     fn delta_watch_ignores_decline_from_another_instance() {
         let path = tmp_path();
@@ -10752,7 +10751,7 @@ mod delta_watch_tests {
     /// Both instances resolving the same numeric id in one
     /// run: the decline on the filing instance records and
     /// escalates; the same id on the other instance is a
-    /// different filing and touches nothing (#766, F9).
+    /// different filing and touches nothing.
     #[test]
     fn delta_watch_resolves_same_id_on_both_instances_in_one_run() {
         let path = tmp_path();
@@ -10889,8 +10888,8 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A fast decline still bypasses the final-state read (#766,
-    /// plusky CR2): the filing lands after the delta watch took
+    /// A fast decline still bypasses the final-state read:
+    /// The filing lands after the delta watch took
     /// the baseline, and the SR is declined before the next poll,
     /// so it never appears in any open listing. The filing itself
     /// tracks the handle in the baseline, so the next poll reads
@@ -11018,8 +11017,8 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A declined tracked SR with no resolved acting login (#766,
-    /// plusky CR 2026-12-17T09:17:55Z): no login in
+    /// A declined tracked SR with no resolved acting login:
+    /// No login in
     /// `review_queue::acting_login`, so the creator check cannot
     /// run — but the queue's own filing evidence attributes the
     /// decline, and it is recorded on the first poll. A later poll
@@ -11169,7 +11168,7 @@ mod delta_watch_tests {
     }
 
     /// A foreign decline with no resolved acting login records
-    /// nothing (#766, plusky CR 2026-12-17T09:17:55Z): without a
+    /// nothing: without a
     /// login the creator check cannot run, and with no filed
     /// evidence the decline is not ours to park — the handle
     /// resolves away instead of accumulating as an unresolved
@@ -11282,8 +11281,8 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A declined tracked SR whose entry is in progress (#766,
-    /// OCR on 4b17b05): `record_declined_filing` matches only
+    /// A declined tracked SR whose entry is in progress:
+    /// `record_declined_filing` matches only
     /// done/pending/blocked entries, so the decline is unrecordable
     /// while a worker holds the entry — but the handle must not
     /// resolve away, or the worker's completion re-files the same
@@ -11512,8 +11511,8 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A declined tracked SR whose entry is already escalated
-    /// (#766, OCR on d2be2d2): the entry has settled terminally,
+    /// A declined tracked SR whose entry is already escalated:
+    /// the entry has settled terminally,
     /// so the decline can never record — retaining its handle
     /// would re-read it once per poll forever. The handle resolves
     /// away instead: the entry is parked, the human owns it, and
@@ -11664,8 +11663,8 @@ mod delta_watch_tests {
     }
 
     /// A filing recorded while its instance is in deferred_obs
-    /// is skipped on the first healthy poll (#766, plusky CR
-    /// 6386493844): the baseline rebuild drops it and clears the
+    /// is skipped on the first healthy poll:
+    /// The baseline rebuild drops it and clears the
     /// deferral without a detail read, so the decline is never
     /// recorded and the same version files again. An explicitly
     /// tracked filing is not an unknown pre-baseline request:
@@ -11800,8 +11799,8 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The other half of the distinction (#766, plusky CR
-    /// 6386493844): an unknown pre-baseline request for a
+    /// The other half of the distinction:
+    /// An unknown pre-baseline request for a
     /// deferred instance earns no final-state read on the first
     /// healthy poll — it drops silently, as before — while the
     /// explicitly tracked filing beside it resolves.
@@ -11910,8 +11909,7 @@ mod delta_watch_tests {
 
     /// The tracked handle must not fabricate a resolve while the
     /// SR is still open: the next poll's open listing upserts the
-    /// record, the states match, and no final-state read happens
-    /// (#766, plusky CR2).
+    /// record, the states match, and no final-state read happens.
     #[test]
     fn delta_watch_does_not_read_final_state_for_still_open_filed_sr() {
         let path = tmp_path();
@@ -12124,7 +12122,7 @@ mod delta_watch_tests {
     /// the unresolved incoming handle is retained and retried,
     /// and the matching filing is deferred until the retry
     /// resolves it — then the decline escalates exactly once
-    /// and the version is never re-filed (#766).
+    /// and the version is never re-filed.
     #[test]
     fn delta_watch_retries_failed_final_state_read_then_escalates_once() {
         let path = tmp_path();
@@ -12257,8 +12255,8 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A still-open detail is not a resolution (#766, plusky
-    /// CR3): the listing omits the SR while its detail reports
+    /// A still-open detail is not a resolution:
+    /// The listing omits the SR while its detail reports
     /// Review, so the handle is retained and the filing
     /// deferred; the next poll reads the decline and escalates
     /// exactly once.
@@ -12609,7 +12607,7 @@ mod delta_watch_tests {
     }
 
     /// A binding-less tracked filing is unresolved on a failed
-    /// arm too (#766, plusky CR 6390591889, OCR on 215d650):
+    /// arm too:
     /// the record never gained a binding — discover skips the
     /// item when its target read fails instead of upserting
     /// binding-less over a bound one — so its open status is
@@ -12748,8 +12746,8 @@ mod delta_watch_tests {
     }
 
     /// A filing made while its instance is deferred is tracked
-    /// from filing time (#766, plusky CR 6390591889, OCR on
-    /// d95d652): the baseline is established with the instance
+    /// from filing time:
+    /// The baseline is established with the instance
     /// deferred, the same cycle's dispatch files the SR, and
     /// `mark_filed_for` records the handle — so a second failed
     /// refresh still marks it unresolved, and the next healthy
@@ -12884,7 +12882,7 @@ mod delta_watch_tests {
     }
 
     /// A filing that lands before any delta watch run still tracks
-    /// its handle (#766, OCR nit on 061a9ee): `mark_filed_for`
+    /// its handle: `mark_filed_for`
     /// establishes a minimal baseline holding just the handle, so
     /// a fast decline is observed through the final-state read
     /// instead of re-filing once blind — and a failed refresh
@@ -13303,8 +13301,8 @@ mod delta_watch_tests {
     }
 
     /// A filing whose alias cannot be resolved records no baseline
-    /// handle — and that is the bound, not the gap (#766, OCR nit
-    /// on 061a9ee): no instance names the filing, so no handle can
+    /// handle — and that is the bound, not the gap:
+    /// No instance names the filing, so no handle can
     /// name it. Recording `"::obs:..."` would strand the entry:
     /// no client can ever read its outcome, so the filing would
     /// defer forever instead of re-filing once. The cost is
@@ -13317,8 +13315,7 @@ mod delta_watch_tests {
     /// `dispatch_skips_entry_with_unresolved_prior_filing` and
     /// `submitter_defers_filing_with_unresolved_prior_filing`);
     /// this test drives that path end-to-end instead of
-    /// simulating it with a direct `mark_filed_for` (#815, OCR
-    /// nit on 97621a9).
+    /// simulating it with a direct `mark_filed_for`.
     #[test]
     fn delta_watch_unresolvable_alias_filing_refiles_once_then_tracks() {
         let path = tmp_path();
@@ -13413,8 +13410,8 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The still-open retention covers the outgoing leg too
-    /// (#766, OCR on the CR3 fix): a forward to Factory whose
+    /// The still-open retention covers the outgoing leg too:
+    /// a forward to Factory whose
     /// detail reports Review keeps its handle and defers the
     /// filing; the next poll reads the decline and the handle
     /// resolves away without recording a devel decline.
@@ -13536,8 +13533,8 @@ mod delta_watch_tests {
     }
 
     /// A maintenance SR whose detail is still open is retained
-    /// like any other incoming resolve (#766, OCR on the CR3
-    /// fix): the listing omits it while its detail reports
+    /// like any other incoming resolve:
+    /// The listing omits it while its detail reports
     /// Review, so the handle stays tracked and the filing
     /// deferred; the next poll reads the decline and escalates
     /// exactly once. The aggregate "closed" line must not count
@@ -13698,8 +13695,7 @@ mod delta_watch_tests {
 
     /// No OBS client for the instance is a failed read, not a
     /// resolve: the handle is retained and retried, and the
-    /// decline escalates exactly once when the client returns
-    /// (#766).
+    /// decline escalates exactly once when the client returns.
     #[test]
     fn delta_watch_retries_final_state_read_without_client_then_escalates_once() {
         let path = tmp_path();
@@ -22488,8 +22484,9 @@ mod gate_tests {
 
     /// The OBS identity is scoped per instance: `scarabeusiv` on
     /// `api` does not make a record by that login on `other` the
-    /// user's own — it reads as foreign in flight. Observed with
-    /// filing_alias None (all-instance reads): with a filing alias
+    /// user's own — it reads as foreign in flight. This reads
+    /// with filing_alias None (all-instance reads); with a
+    /// filing alias
     /// the other-instance record is skipped by the instance
     /// filter, not partitioned.
     #[test]
@@ -24310,7 +24307,7 @@ pub(crate) mod tests {
 
     #[test]
     fn muse_backend_down_live_watcher_leaves_stale_handover_requested() {
-        // The #736 case: a handover still `requested` past the
+        // A handover still `requested` past the
         // claim window, but the watcher touched its liveness
         // file this cycle — the watcher is alive and queuing
         // internally, so the backend is not down and the item
@@ -30103,7 +30100,7 @@ pub(crate) mod tests {
 
     #[test]
     fn collect_muse_revoked_sidecar_refreshed_past_revoked_deadline_escalates() {
-        // The collect half of the CR8 hole: the collect path also
+        // The collect path also
         // measured the attestation window from the sidecar's mtime
         // alone, so a refreshed sidecar kept a revoked run parked
         // past the first revocation deadline. The wait is capped
@@ -30235,7 +30232,7 @@ pub(crate) mod tests {
 
     #[test]
     fn collect_muse_collect_marks_handover_collected() {
-        // The daemon's own collect mark (design §2): once the
+        // The daemon's own collect mark: once the
         // outcome was routed, the handover file reads
         // `collected`, so the watcher archives it and a later
         // cycle never collects the run twice.
@@ -31165,7 +31162,7 @@ pub(crate) mod tests {
         // A persisted revocation timestamp: the rollback must
         // restore the spawn AND the original deadline - the
         // attestation window runs from this revoke, not from a
-        // fresh one (plusky CR 6389914586).
+        // fresh one.
         entry.revoked_at = Some("4600".to_string());
         std::fs::write(workdir.join("obs-build.json"),serde_json::json!({
             "run_id":"route-rollback-run","instance":"default","project":"home:me","package":"foo",
@@ -31654,7 +31651,7 @@ pub(crate) mod tests {
 
     #[test]
     fn collected_run_timing_distinguishes_silent_skip_from_overflow() {
-        // OCR nits 1+3 on #817: the end-to-end test above pins only
+        // The end-to-end test above pins only
         // the recording side - it cannot observe the silence, and
         // it cannot tell the ordering guard from the checked
         // arithmetic. Pin the decision itself: dropping the guard
@@ -31687,7 +31684,7 @@ pub(crate) mod tests {
 
     #[test]
     fn spawn_to_collect_timing_distinguishes_silent_skip_from_overflow() {
-        // OCR nit 1 on #821: the end-to-end tests above pin only
+        // The end-to-end tests above pin only
         // the recording side - they cannot observe the silence, and
         // they cannot tell the ordering guard from the checked
         // arithmetic. Pin the decision itself: dropping the guard
@@ -31772,9 +31769,8 @@ pub(crate) mod tests {
     #[test]
     #[cfg(unix)]
     fn collect_crash_route_save_failure_keeps_the_cleared_spawn() {
-        // Round-3 ordering test, failure-injection variant: the
-        // ordering test passes under both clear orders — the crash
-        // window is the routing save itself failing. When it
+        // Failure injection: the crash window is the routing
+        // save itself failing. When it
         // fails, the entry is already routed in memory, so the
         // spawn must stay cleared: rolling it back would re-create
         // routed+spawned, and the rescue persist would hand the
@@ -33105,7 +33101,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reclaim_keeps_claimed_newly_revoked_run_worktree_target() {
-        // The lifecycle race (plusky CR4): a stale takeover or
+        // The lifecycle race: a stale takeover or
         // reclaim publishes `revoked` and clears the spawn in the
         // same cycle — but the file state proves only that the
         // daemon wrote the revoke, not that the watcher observed
@@ -33976,7 +33972,7 @@ pub(crate) mod tests {
 
     #[test]
     fn collect_routing_failure_does_not_recollect_or_double_record_spend() {
-        // High 1–2 + OCR low: a routing failure on a later entry
+        // A routing failure on a later entry
         // must not re-collect the entry an earlier entry already
         // routed — its spend would be recorded twice, and its
         // outcome routed twice. The proof is a second collect

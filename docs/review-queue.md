@@ -32,10 +32,10 @@ system overview is in `docs/architecture.md`.
 - The replacement gate for Leap `pool/` pull requests is the
   exact-tree gate: a pool PR opens only with a GREEN build + PASS
   review for HEAD's exact tree and base, and never merges.
-- Machinery dependency: the geectl pull-request surface
-  (https://github.com/scarabeusiv/geectl/issues/112) — search and show
-  for discovery and detail, review-level act for comment and
-  request-changes, PR-level act for decline, withdraw, and reopen.
+- Machinery dependency: the geectl pull-request surface —
+  search and show for discovery and detail, review-level act
+  for comment and request-changes, PR-level act for decline,
+  withdraw, and reopen.
   Labels are Gitea-only library operations and are not part of the
   queue surface.
 - OBS and Gitea access rule: all reads and acts go through geectl's
@@ -1046,7 +1046,7 @@ blocks the read-only view.
 
 Each capability needs the geectl surface it uses to be in a geectl
 release, with the freshcrab geectl pin bumped. Each capability's
-implementing PR requires plusky's review before landing.
+implementing PR requires maintainer review before landing.
 
 1. Review-record state file and discovery: search the OBS and Gitea
    arms, scoped, dedup, one record per ref — report-only. Needs the

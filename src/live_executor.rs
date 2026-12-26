@@ -490,7 +490,7 @@ impl CompletionFile {
     }
 
     /// The metered split, keeping cache reads and writes apart
-    /// from uncached input (#632): the attribution view, where
+    /// from uncached input: the attribution view, where
     /// `to_token_usage` folds the cache into the input count.
     pub fn to_token_split(&self) -> TokenSplit {
         TokenSplit {
@@ -1896,7 +1896,7 @@ impl LiveExecutor {
     /// sets the child's proxy environment, and injects the
     /// broker token toward the daemon egress proxy socket. The
     /// `--agent` flag runs the configured opencode agent
-    /// (`agent.agent`, design §3); absent, the flag is omitted
+    /// (`agent.agent`); absent, the flag is omitted
     /// and the default agent runs.
     fn agent_command(agent: &AgentSettings, run_id: &str) -> Vec<String> {
         let mut command = egress_forwarder_prefix();

@@ -779,7 +779,7 @@ mod tests {
     /// An unparsable scmsync URL fails the project instead of
     /// silently skipping it: the doc contract says an
     /// unparsable repo URL fails the project, and a silent skip
-    /// is the exact drop mode #730 fixes.
+    /// is a silent drop.
     #[test]
     fn maintainer_scope_fails_unparsable_scmsync_url() {
         let http = git_scope_http("<entry name=\"bar\"/>", "bar devel:bar\n", &[])

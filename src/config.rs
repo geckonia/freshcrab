@@ -13,10 +13,10 @@
 //! anchors, tags, block
 //! scalars, document markers, quoted keys, indented lines outside a
 //! section), so a bad config still fails fast instead of being
-//! silently misread. Evaluated against noyalib 0.0.65
-//! `ParserConfig::strict()` plus the `DenyAnchors`/`DenyTags`
-//! policies (2026-12-18): strict mode rejects only anchors, custom
-//! tags and duplicate keys of the subset shapes — flow syntax,
+//! silently misread. noyalib 0.0.65 `ParserConfig::strict()`
+//! plus the `DenyAnchors`/`DenyTags` policies reject only
+//! anchors, custom tags and duplicate keys of the subset
+//! shapes — flow syntax,
 //! `0x`/leading-zero integers, YAML 1.1 booleans, core tags, block
 //! scalars, document markers, quoted keys and `key:value` lines are
 //! all still accepted —
@@ -370,7 +370,7 @@ pub const DEFAULT_AGENT_MAX_RUN_SECS: u64 = 6 * 60 * 60;
 
 /// The default claim window for a handover backend, in seconds:
 /// 20 minutes — 2 watcher cycles at the 10-minute watcher
-/// cadence (design §1e/§6). A handover still `requested` past
+/// cadence. A handover still `requested` past
 /// it, with no fresh watcher liveness signal, means the watcher
 /// never claimed it — the backend is down. One home for the
 /// number: `require_agent` reads this as the default for both
@@ -444,7 +444,7 @@ impl AgentBackend {
 /// config.yaml): how the daemon spawns one
 /// agent per dispatched item. The section is optional — absent
 /// means the live executor is not configured and live mode keeps
-/// refusing, like today (`DryRunExecutor`). The command is config,
+/// refusing (`DryRunExecutor`). The command is config,
 /// not code: the spawner drives whatever `command`
 /// names. `model` is the provider/model form (e.g.
 /// `anthropic/claude-opus-4-1`) and must have a price entry in
@@ -472,8 +472,8 @@ pub struct AgentSettings {
     /// The backend the dispatcher hands a dispatched item to.
     /// Default `opencode`.
     pub backend: AgentBackend,
-    /// The opencode agent the worker runs as (`agent.agent`,
-    /// design §3): passed as `--agent` on the agent command.
+    /// The opencode agent the worker runs as (`agent.agent`):
+    /// passed as `--agent` on the agent command.
     /// Absent means the flag is omitted and the default agent
     /// runs. Optional; blank reads as absent.
     pub agent: Option<String>,
@@ -4468,7 +4468,7 @@ fn require_agent(
             )));
         }
     };
-    // The opencode agent name (design §3): blank reads as
+    // The opencode agent name: blank reads as
     // absent, like a blank command reads as the default — the
     // flag is omitted and the default agent runs.
     let agent = require_section_string(section, "agent", "agent")?;
@@ -4750,7 +4750,7 @@ pub(crate) fn validate_bugzilla_assignees(
 }
 
 /// The longest JQL the Jira source may execute, in bytes: the
-/// base fragment plus the invariant clauses (gap-4 design §2.2).
+/// base fragment plus the invariant clauses.
 /// The bound is on the wire size, not the character count — the
 /// executed query travels as a URL query parameter, so a multi-byte
 /// character costs its UTF-8 bytes. The bound is fail-closed at
@@ -4798,8 +4798,8 @@ fn jql_quote(value: &str) -> String {
     out
 }
 
-/// The JQL the Jira source executes for this config (gap-4 design
-/// §2.2): the base fragment, parenthesised so an operator `OR`
+/// The JQL the Jira source executes for this config: the base
+/// fragment, parenthesised so an operator `OR`
 /// cannot escape the appended clauses, plus the invariant clauses
 /// the source owns (project scope, open rule, assignee rule). A
 /// clause with nothing to select is omitted, not rendered empty:
@@ -5037,7 +5037,7 @@ fn validate_redmine_base_url(raw: String) -> Result<String, ConfigError> {
 }
 
 /// Check the built Jira JQL against `MAX_JIRA_BUILT_JQL_BYTES`
-/// at config load (gap-4 design §2.2): the executed query stays
+/// at config load: the executed query stays
 /// short — base plus the short invariant clauses — and a bound breach is
 /// a config error, not a poll that fails every cycle.
 fn validate_jira_built_jql_len(
@@ -7308,7 +7308,7 @@ mod tests {
             vec!["FACTORY".to_string(), "OBS42".to_string()]
         );
         assert_eq!(cfg.jira_base_url, "https://example.atlassian.net");
-        // The built JQL is the gap-4 design §2.2 shape exactly.
+        // The built JQL shape is exact.
         assert_eq!(
             build_jira_jql(&cfg.jira_search, &cfg.jira_projects, &cfg.jira_assignees),
             "(issuetype = Bug) AND project IN (FACTORY, OBS42) AND statusCategory != Done AND assignee IN (\"557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\", \"5b10ac8d82e05b22cc7d4ef5\")"
@@ -9801,7 +9801,7 @@ mod tests {
         assert!(load_config_text("bugzilla_search: 'abc\n").is_err());
     }
 
-    /// Round-2 review (plusky): YAML 1.1 booleans are rejected even
+    /// YAML 1.1 booleans are rejected even
     /// for string fields — the library reads them as booleans, so the
     /// pre-pass refuses them and a string field must quote them.
     /// (Without the branch, `True` would load as a boolean, so
@@ -9829,7 +9829,7 @@ mod tests {
         assert!(cfg.kill_switch);
     }
 
-    /// Round-2 review: an unquoted `: ` inside a value fails fast
+    /// An unquoted `: ` inside a value fails fast
     /// with a line number instead of failing the whole document in
     /// the library with a generic error.
     #[test]
@@ -9843,7 +9843,7 @@ mod tests {
         assert_eq!(cfg.bugzilla_search, "a: b");
     }
 
-    /// Round-2 review: document markers with trailing content and
+    /// Document markers with trailing content and
     /// `%` directives are rejected in the pre-pass.
     #[test]
     fn subset_inline_markers_and_directives_rejected() {
@@ -9853,7 +9853,7 @@ mod tests {
         assert!(load_config_text("%YAML 1.2\nconcurrency: 3\n").is_err());
     }
 
-    /// Round-2 review: duplicate keys and spaced keys fail with a
+    /// Duplicate keys and spaced keys fail with a
     /// line number, at the top level and inside sections.
     #[test]
     fn subset_duplicate_and_spaced_keys_fail_with_line() {
@@ -9938,7 +9938,7 @@ mod tests {
         );
     }
 
-    /// Round-2 review: the `+` guard only rejects valid integer
+    /// The `+` guard only rejects valid integer
     /// spellings; `+3abc` is a string.
     #[test]
     fn subset_plus_guard_only_rejects_integers() {
@@ -9947,14 +9947,14 @@ mod tests {
         assert_eq!(cfg.bugzilla_search, "+3abc");
         let cfg = load_config_text("packages:\n  - +3abc\n").unwrap();
         assert_eq!(cfg.packages, vec!["+3abc".to_string()]);
-        // OCR re-review: `+`-signed non-decimal integers must fail
+        // `+`-signed non-decimal integers must fail
         // like their unsigned forms — the library resolves them.
         assert!(load_config_text("concurrency: +0x10\n").is_err());
         assert!(load_config_text("concurrency: +0o17\n").is_err());
         assert!(load_config_text("concurrency: +0b101\n").is_err());
     }
 
-    /// OCR re-review (NIT): a trailing `:` in an unquoted value
+    /// A trailing `:` in an unquoted value
     /// fails fast with a line number, like an unquoted `: ` does.
     #[test]
     fn subset_trailing_colon_in_value_fails_with_line() {
@@ -9962,7 +9962,7 @@ mod tests {
         assert!(err.to_string().contains("line 1"), "got: {err}");
     }
 
-    /// Round-2 review (plusky), HIGH [2] and LOW [0]: a `key:value`
+    /// A `key:value`
     /// line with no space after the colon is not a mapping in YAML,
     /// so the pre-pass fails it fast with the line number instead of
     /// leaving it to the library.
@@ -9982,7 +9982,7 @@ mod tests {
         assert_eq!(cfg.bugzilla_search, "a:b");
     }
 
-    /// Round-2 review (plusky), LOW [1]: the non-decimal guard only
+    /// The non-decimal guard only
     /// rejects genuinely numeric spellings; invalid ones are plain
     /// strings in YAML and load as such.
     #[test]

@@ -1,6 +1,6 @@
-//! Contract tests for the geectl boundary #597 delegates to.
+//! Contract tests for the geectl boundary.
 //!
-//! These pin the geectl 0.4.0 surface freshcrab consumes, so a geectl
+//! These pin the geectl surface freshcrab consumes, so a geectl
 //! change fails here instead of silently changing freshcrab's behaviour:
 //! `CveId` deserialization (through `parse`: case-normalizing, invalid
 //! ids refused) and the `is_pending_code` waiting set. They test only

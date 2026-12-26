@@ -38,8 +38,7 @@
 # verification (rpmcrab does not do it either). crates.io publish is
 # its own job after the GitHub release; registry versions are
 # immutable, so a re-run skips a version already on the registry.
-# Modeled on plusky/rpmcrab's release.yml, adapted for a single crate
-# with no system dependencies.
+# Single crate, no system dependencies.
 name: release
 on:
   push:

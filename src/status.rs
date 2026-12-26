@@ -1420,7 +1420,7 @@ fn run_status_on_to(
 /// targets `owner/repo`, so the live filter reads the repo name.
 /// None when the filing names no target package: the row drops
 /// under a packages filter, like its live row would.
-/// One in-flight entry (#632): the package, its instance, the
+/// One in-flight entry: the package, its instance, the
 /// step it last reported, who holds it, and since when (epoch
 /// seconds). For a lock the holder is the lock's holder and the
 /// time is the lock's `locked_at`; for a spawn without a lock
@@ -1435,7 +1435,7 @@ pub(crate) struct InFlightEntry {
     pub since: u64,
 }
 
-/// The in-flight entries (#632): an entry or review record
+/// The in-flight entries: an entry or review record
 /// with a live (non-reclaimable) lock, whatever its phase, an
 /// unfinished spawn record at any phase, or a
 /// dispatch-intent orphan (an
@@ -1595,7 +1595,7 @@ pub fn dispatch_orphan_entries(
 }
 
 /// One open item in the `status --json` document, in the board's
-/// `open --json` shape (#632): the entry's freshcrab status, its
+/// `open --json` shape: the entry's freshcrab status, its
 /// board phase, the lock's step and holder, the escalation
 /// reason / ask / options when it waits on a human, whether it
 /// is stale, and the per-entry event journal. The ask and options
@@ -1649,7 +1649,7 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
     })
 }
 
-/// The `status --json` document (#632): the store-read view the
+/// The `status --json` document: the store-read view the
 /// orchestrator reads where it read the board's `open --json`.
 /// No live forge scan — the store, the config, and the ledger are
 /// read once, like the text view's store sections. `open` lists
@@ -1789,7 +1789,7 @@ fn in_flight_json(
     Ok(format!("{text}\n"))
 }
 
-/// Render the `--in-flight` answer (#632): with `json`, the
+/// Render the `--in-flight` answer: with `json`, the
 /// `{"in_flight": bool, "entries": [...], "verdict": {...},
 /// "shadow": bool, "queue_path": path}` document (the
 /// fail-closed form adds `error`); without it, a short human
@@ -2275,7 +2275,7 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
             format_micros(reserved_micros)
         ));
     }
-    // The metered-use breakdown by package and phase (#632):
+    // The metered-use breakdown by package and phase:
     // today's rows under today's total, the month's under the
     // month's, fresh and cached tokens apart — the rendered
     // breakdown covers the same scopes as the totals above it,

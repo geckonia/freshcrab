@@ -4260,10 +4260,10 @@ fn priority_default_for(
         })
 }
 
-/// The priority mutation (§2.6): `POST /api/priority
+/// The priority mutation: `POST /api/priority
 /// {handle, priority}` stores a priority override through the
 /// same `config::set_priority_override` the CLI uses — one path,
-/// not two. Auth (§2.7) runs before the body is parsed: loopback
+/// not two. Auth runs before the body is parsed: loopback
 /// without a presented header, or the configured bearer token,
 /// else 403 + log. After auth, a POST whose
 /// `Content-Type` is not `application/json` is refused with 415,
@@ -4544,7 +4544,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
     })
 }
 
-/// The decisions interface (§2.11): `POST /api/decide
+/// The decisions interface: `POST /api/decide
 /// {package, instance?, fingerprint | decision_revision,
 /// decision, decided_by, review_event_id?, snapshot_hash?}`
 /// records a human decision through the exact CLI `decide`
@@ -4559,7 +4559,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// cycle instead of refusing for its whole length; the daemon's
 /// next save merges it and the touched entry is overlaid onto
 /// the published snapshot, so the next GET reads the decision
-/// back. Auth (§2.7) runs before the body is parsed: loopback
+/// back. Auth runs before the body is parsed: loopback
 /// without a presented header, or the configured bearer token,
 /// else 403 + log. After auth, a POST whose `Content-Type` is
 /// not `application/json` is refused with 415, before the body
@@ -4866,7 +4866,7 @@ fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String, Opti
     ))
 }
 
-/// The decisions interface (§2.11) for review records: `POST
+/// The decisions interface for review records: `POST
 /// /api/review-decide {instance, reference, decision,
 /// decision_revision?}` records a human decision through the
 /// exact `--review-decide` sequence — the same
@@ -4878,7 +4878,7 @@ fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String, Opti
 /// `handle_decide`. The decision must be one of `approved` /
 /// `declined` / `dismissed` (the recorder's vocabulary);
 /// anything else is a 400, and a record that does not exist is
-/// a 404, like the CLI's "no review record" exit. Auth (§2.7),
+/// a 404, like the CLI's "no review record" exit. Auth,
 /// content type, and the audit line follow the decide endpoint.
 /// `record_human_decision` mutates the store it is given, so
 /// dry-run calls it only on the shadow fork; a namespace
@@ -5112,7 +5112,7 @@ pub fn item_from_query<'a>(
     }
 }
 
-/// The queue values the dashboard filter offers (§2.3): the
+/// The queue values the dashboard filter offers: the
 /// select lists exactly these, so anything else in the query
 /// string is ignored (treated as "any") rather than rendering
 /// the select with nothing selected.
@@ -5141,7 +5141,7 @@ pub const ACTIVITY_VALUES: &[&str] = &[
     "declined-to-us",
 ];
 
-/// The dashboard list filters (§2.3), parsed from the query
+/// The dashboard list filters, parsed from the query
 /// string: the queue, the state, the forge/instance, the kind,
 /// the text search, the needs-a-human preset, and the page.
 /// Every filter is optional; an empty value means "any".
@@ -5263,7 +5263,7 @@ impl ListQuery {
     }
 }
 
-/// One row of the dashboard list (§2.3): an updater entry or a
+/// One row of the dashboard list: an updater entry or a
 /// review record, normalized to the same columns. It feeds the
 /// HTML table directly and the `/api/queue` JSON through its
 /// DTO conversion, so the two views cannot disagree; the row
@@ -5331,7 +5331,7 @@ pub struct QueueRow {
     pub obs_build: Option<Box<builds::Summary>>,
 }
 
-/// The queue an updater entry belongs to (§2.3). Precedence is
+/// The queue an updater entry belongs to. Precedence is
 /// hotfix first (a hotfix entry is hotfix even while its filing
 /// is pending), then submitter (a pending filing), then cleanup
 /// (a package the hygiene sweep is watching), then updater.
@@ -5348,7 +5348,7 @@ pub fn queue_of_entry(entry: &QueueEntry, hygiene_watched: &HashSet<String>) -> 
     "updater"
 }
 
-/// The queue a review record belongs to (§2.3). Precedence is
+/// The queue a review record belongs to. Precedence is
 /// hotfix first, then submitter (a forward verdict of DUE — the
 /// submitter has something to file), then reviewer. A pending
 /// action intent does NOT put a record in the submitter queue:
@@ -5431,7 +5431,7 @@ fn remaining_secs(until: Option<&str>, now: u64) -> Option<u64> {
 }
 
 /// One updater entry as a dashboard row. Staleness reads the
-/// current time (#648): the snapshot stamp is when the snapshot
+/// current time: the snapshot stamp is when the snapshot
 /// was taken, which can lag a cycle behind — a lock that went
 /// stale after the take still shows fresh against it. The ask
 /// reads only while the entry waits on a human: a handoff record
@@ -5531,7 +5531,7 @@ pub fn record_row(
     }
 }
 
-/// The dashboard list (§2.3): every entry and record as rows,
+/// The dashboard list: every entry and record as rows,
 /// filtered, then sorted by effective priority rank and oldest
 /// first (the handle breaks an exact tie, so the order is
 /// total). The text search is a case-insensitive substring over
@@ -5637,7 +5637,7 @@ pub fn apply_status_and_sort(rows: &mut Vec<QueueRow>, query: &ListQuery) {
     });
 }
 
-/// One page of rows (§2.3): 100 rows, the cut disclosed by the
+/// One page of rows: 100 rows, the cut disclosed by the
 /// caller as "N of M shown". A page past the end renders empty
 /// rather than clamping — the navigation offers the way back.
 pub fn paginate(rows: Vec<QueueRow>, page: usize) -> (Vec<QueueRow>, usize) {
@@ -5734,7 +5734,7 @@ pub fn item_href_reviewer(record: &ReviewRecord) -> String {
     )
 }
 
-/// The forge link for one item (§2.4): the submission URL for a
+/// The forge link for one item: the submission URL for a
 /// review record; for an updater entry the OBS request page when
 /// an SR id is recorded. Entries carry no instance URL, so the
 /// entry link assumes the default OBS instance.
@@ -16279,7 +16279,7 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
     }
 
-    /// The regression test for the empty dashboard: a seeded
+    /// A seeded
     /// published state serves 200 with the daemon state as-is
     /// even while a cycle holds the queue lock — no request ever
     /// needs to land between cycles.

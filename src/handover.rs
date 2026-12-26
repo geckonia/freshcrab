@@ -3,9 +3,9 @@
 //! The daemon writes one JSON handover file per dispatched item
 //! and parks the entry; a Muse-side watcher claims the file and
 //! spawns the worker subagent. The handover file is the contract
-//! across that boundary: its field names are the schema (design
-//! `design-muse-handover-2026-12-12.md` §3), and the watcher
-//! reads it read-only except for the claim rename and state
+//! across that boundary: its field names are the schema, and
+//! the watcher reads it read-only except for the claim rename
+//! and state
 //! transitions. A handover file is written atomically, so the
 //! watcher never reads a half-written one.
 //!
@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 
 /// The handover state the daemon writes: awaiting pickup by the
 /// watcher. The watcher writes `completed` and `failed`; the
-/// daemon writes `collected` on collect and `revoked` on reclaim
-/// (Muse design §2). `claimed` is not a state: the watcher claims
+/// daemon writes `collected` on collect and `revoked` on reclaim.
+/// `claimed` is not a state: the watcher claims
 /// by renaming the file to `<run_id>.claimed.json`.
 pub const HANDOVER_STATE_REQUESTED: &str = "requested";
 
@@ -72,8 +72,8 @@ pub const HANDOVER_STATE_FAILED: &str = "failed";
 /// no repo checkout at runtime to hand an item over.
 const WORKER_BRIEF_MD: &str = include_str!("../worker/brief.md");
 
-/// The heartbeat identity the worker reports with (Muse design
-/// §3): the package and instance the handover belongs to, so
+/// The heartbeat identity the worker reports with: the package
+/// and instance the handover belongs to, so
 /// the heartbeat lands on the right entry. The instance is the
 /// entry identity — the raw entry label, never the resolved
 /// alias: the heartbeat CLI matches --instance exactly against
@@ -87,7 +87,7 @@ pub struct HandoverHeartbeat {
 
 /// One handover item: the exact JSON the daemon writes to
 /// `<data-dir>/handover/<run_id>.json` and the watcher reads.
-/// Field names are the schema (Muse design §3); a missing or
+/// Field names are the schema; a missing or
 /// mistyped field fails the reader fail-closed, so the shape is
 /// pinned by the schema test below, not by convention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4159,7 +4159,7 @@ pub enum MarkCollectedOutcome {
 }
 
 /// Write `collected` into the handover file at `path`: the
-/// daemon's own collect mark (design §2), written once the
+/// daemon's own collect mark, written once the
 /// outcome was routed, so the watcher archives the file and a
 /// later cycle never collects the run twice. The read goes
 /// through the live reader, not the path probe — a claimed
@@ -4950,7 +4950,7 @@ mod tests {
 
     #[test]
     fn render_muse_brief_quotes_a_queue_path_with_a_space_and_an_apostrophe() {
-        // CR1/CR2 on #698: a staged queue basename with a space
+        // A staged queue basename with a space
         // or an apostrophe must stay one shell argument in the
         // heartbeat command — the template single-quotes it and
         // the renderer escapes the apostrophe.
@@ -4980,7 +4980,7 @@ mod tests {
 
     #[test]
     fn render_muse_brief_keeps_literal_paths_raw_and_quotes_shell_arguments() {
-        // CR3 on #698: the worktree is both a literal path (the
+        // The worktree is both a literal path (the
         // clone destination) and a shell argument (the heartbeat's
         // --manifest-path/--target-dir), and the queue path is a
         // shell argument — one token cannot serve both. An
@@ -5018,7 +5018,7 @@ mod tests {
 
     #[test]
     fn render_muse_brief_substitutes_tokens_in_one_pass() {
-        // CR2 on #698: a literal `<queue-path>` in the worktree
+        // A literal `<queue-path>` in the worktree
         // path must not be expanded again, and a literal
         // `<worktree>` in the queue path must not be expanded
         // either — substitution is one pass, values verbatim.
@@ -5040,7 +5040,7 @@ mod tests {
 
     #[test]
     fn render_muse_brief_resolves_sections_before_interpolating_paths() {
-        // #714: a queue named `queue ## Steps (in order).json`
+        // A queue named `queue ## Steps (in order).json`
         // carries the Steps heading into the tools section when
         // the paths are interpolated — the section lookup must
         // run on the pristine brief, so the heading-like filename
@@ -5089,7 +5089,7 @@ mod tests {
 
     #[test]
     fn render_muse_brief_resolves_sections_before_interpolating_data_dir() {
-        // #714, same class via the data dir: a directory named
+        // A directory named
         // after the Steps heading carries it into the worktree
         // paths in the tools section.
         let brief = render_muse_brief(
@@ -5109,7 +5109,7 @@ mod tests {
 
     #[test]
     fn substitute_brief_tokens_once_resumes_at_a_nested_opening_delimiter() {
-        // #721: a literal `<` before the next `>` is literal text,
+        // A literal `<` before the next `>` is literal text,
         // not the start of a token -- the scan resumes at the
         // nested opening delimiter.
         let values = [("worktree", "/srv/wt"), ("queue-path", "/srv/q.json")];
@@ -5148,7 +5148,7 @@ mod tests {
 
     #[test]
     fn render_muse_brief_keeps_a_literal_less_than_before_a_token() {
-        // #721, the Muse renderer contract: a literal `<` in the
+        // A literal `<` in the
         // tools section must not swallow the token after it.
         // `Use < 2 jobs and clone into <worktree>` keeps the
         // literal comparison and substitutes `<worktree>`.
@@ -5498,7 +5498,7 @@ always `null`
 
     #[test]
     fn render_delegate_briefs_keep_literal_paths_raw_and_quote_shell_arguments() {
-        // CR3 on #698: one token cannot serve both contexts.
+        // One token cannot serve both contexts.
         // The verdict and data-dir paths carry a space, an
         // apostrophe, a dollar sign and a double quote: the
         // literal lines name the raw paths, the shell commands
@@ -6630,8 +6630,7 @@ always `null`
 
     #[test]
     fn render_external_brief_quotes_config_and_queue_paths() {
-        // Same root cause as the Muse heartbeat (CR1/CR2 on
-        // #698): the external heartbeat names the daemon's config
+        // The external heartbeat names the daemon's config
         // and queue paths, so a space or an apostrophe in either
         // must stay one shell argument.
         let brief = render_external_brief(
@@ -6655,7 +6654,7 @@ always `null`
 
     #[test]
     fn render_external_brief_resolves_sections_before_interpolating_paths() {
-        // #714, external variant: the same heading-like
+        // The same heading-like
         // filenames, in the queue path and in the config path —
         // both are interpolated into the tools section, so the
         // section lookup must run on the pristine brief.
@@ -6750,7 +6749,7 @@ always `null`
 
     #[test]
     fn render_external_brief_ignores_inline_muse_variant_mention() {
-        // #725, symmetric: in an External-only brief, an inline
+        // In an External-only brief, an inline
         // mention of `## Muse variant` in the External appendix
         // must not become a second range ending at EOF.
         let brief = strip_muse_variant_appendix(WORKER_BRIEF_MD);
@@ -6778,7 +6777,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_ignores_inline_steps_mention() {
-        // #725: an inline mention of the Steps heading must not
+        // An inline mention of the Steps heading must not
         // be mistaken for the section — the section lookup must
         // match a top-level heading line.
         let brief = WORKER_BRIEF_MD.replacen(
@@ -6804,7 +6803,7 @@ always `null`
 
     #[test]
     fn find_heading_line_matches_complete_titles_only() {
-        // #737: the heading is a complete title - a longer-titled
+        // The heading is a complete title - a longer-titled
         // section (`## External variant notes`) must not match a
         // search for `## External variant`, and the search must
         // continue to the complete title below it. The variant
@@ -6846,7 +6845,7 @@ always `null`
 
     #[test]
     fn find_heading_line_rejects_parenthetical_decoys() {
-        // plusky CR on #751: any parenthetical text is not a
+        // Any parenthetical text is not a
         // complete title — only the bare heading and that heading's
         // own appendix suffix match (see the cross-matched test).
         // A decoy before the real heading must be skipped.
@@ -6896,7 +6895,7 @@ always `null`
 
     #[test]
     fn find_heading_line_rejects_cross_matched_suffix() {
-        // Deferred OCR low on #751: the suffix allowlist was
+        // The suffix allowlist was
         // global, so `## Muse variant (external backend only)`
         // matched a search for `## Muse variant` — a heading
         // carrying the other variant suffix is
@@ -6945,7 +6944,7 @@ always `null`
 
     #[test]
     fn find_heading_line_rejects_unseparated_suffix() {
-        // plusky CR2 on #751: `## External variant(external
+        // `## External variant(external
         // backend only)` — no separator between the title and
         // the suffix — is a different, longer-titled section,
         // not the appendix: trim() accepted it, it won before
@@ -6982,7 +6981,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_skips_a_similarly_named_section_before_the_appendix() {
-        // #737: a `## Muse variant notes` section before the real
+        // A `## Muse variant notes` section before the real
         // `## Muse variant (Muse backend only)` appendix must not
         // be mistaken for the appendix: a prefix match would
         // resolve the notes section as the appendix and fail
@@ -7009,7 +7008,7 @@ always `null`
 
     #[test]
     fn render_external_brief_skips_a_similarly_named_section_before_the_appendix() {
-        // #737, symmetric: a `## External variant notes` section
+        // A `## External variant notes` section
         // before the real `## External variant (external backend
         // only)` appendix must not be mistaken for the appendix.
         let brief = WORKER_BRIEF_MD.replacen(
@@ -7035,7 +7034,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_skips_parenthetical_external_appendix_decoy() {
-        // plusky CR on #751: a `## External variant (notes)
+        // A `## External variant (notes)
         // extra (draft)` decoy before the real appendix must not
         // be resolved as the appendix — the renderer would select
         // the decoy and fail closed on its missing subsections.
@@ -7064,7 +7063,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_skips_parenthetical_tools_decoy() {
-        // plusky CR on #751: a `## Tools in the container
+        // A `## Tools in the container
         // (notes)` decoy before the real Tools section must not
         // be resolved as the Tools section — the splice would
         // replace the decoy and leave the real section behind.
@@ -7092,7 +7091,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_skips_cross_matched_muse_appendix_decoy() {
-        // Deferred OCR low on #751: a `## Muse variant
+        // A `## Muse variant
         // (external backend only)` decoy before the real appendix
         // must not be resolved as the appendix — the suffix
         // belongs to the other variant.
@@ -7120,7 +7119,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_fails_closed_on_cross_matched_only_appendix() {
-        // Deferred OCR low on #751: when the only Muse appendix
+        // When the only Muse appendix
         // heading carries the other variant suffix, there is no
         // Muse appendix to render from — fail closed instead of
         // splicing the wrong variant subsections.
@@ -7143,7 +7142,7 @@ always `null`
 
     #[test]
     fn render_external_brief_fails_closed_on_cross_matched_only_appendix() {
-        // OCR low on #751, symmetric to the Muse side: when the
+        // When the
         // only External appendix heading carries the other
         // variant suffix, there is no External appendix to render
         // from — fail closed instead of splicing the wrong
@@ -7168,7 +7167,7 @@ always `null`
 
     #[test]
     fn render_external_brief_skips_parenthetical_muse_appendix_decoy() {
-        // plusky CR on #751, symmetric: a `## Muse variant
+        // A `## Muse variant
         // (notes) extra (draft)` decoy before the real appendix
         // must not be resolved as the appendix.
         let brief = WORKER_BRIEF_MD.replacen(
@@ -7197,7 +7196,7 @@ always `null`
 
     #[test]
     fn render_external_brief_skips_parenthetical_tools_decoy() {
-        // plusky CR on #751, symmetric: a `## Tools in the
+        // A `## Tools in the
         // container (notes)` decoy before the real Tools section
         // must not be resolved as the Tools section.
         let brief = WORKER_BRIEF_MD.replacen(
@@ -7225,7 +7224,7 @@ always `null`
 
     #[test]
     fn render_external_brief_skips_cross_matched_external_appendix_decoy() {
-        // Deferred OCR low on #751, symmetric: a `## External
+        // A `## External
         // variant (Muse backend only)` decoy before the real
         // appendix must not be resolved as the appendix.
         let brief = WORKER_BRIEF_MD.replacen(
@@ -7253,7 +7252,7 @@ always `null`
 
     #[test]
     fn render_external_brief_skips_unseparated_external_appendix_decoy() {
-        // plusky CR2 on #751: a `## External variant(external
+        // A `## External variant(external
         // backend only)` decoy — no separator — before the real
         // appendix must not be resolved as the appendix: it won
         // the heading search and then failed to find Tools.
@@ -7282,7 +7281,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_skips_unseparated_muse_appendix_decoy() {
-        // plusky CR2 on #751, symmetric: a `## Muse variant(Muse
+        // A `## Muse variant(Muse
         // backend only)` decoy — no separator — before the real
         // appendix must not be resolved as the appendix.
         let brief = WORKER_BRIEF_MD.replacen(
@@ -7309,7 +7308,7 @@ always `null`
 
     #[test]
     fn render_external_brief_ignores_inline_steps_mention() {
-        // #725, external variant: same inline Steps mention.
+        // Same inline Steps mention.
         let brief = WORKER_BRIEF_MD.replacen(
             "## Steps (in order)\n",
             "See ## Steps (in order) for the order.\n\n## Steps (in order)\n",
@@ -7334,7 +7333,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_ignores_inline_tools_mention() {
-        // #725: an inline mention of the Tools heading must not
+        // An inline mention of the Tools heading must not
         // be mistaken for the section either.
         let brief = WORKER_BRIEF_MD.replacen(
             "## Tools in the container\n",
@@ -7365,7 +7364,7 @@ always `null`
 
     #[test]
     fn render_external_brief_ignores_inline_tools_mention() {
-        // #725, external variant: same inline Tools mention —
+        // Same inline Tools mention —
         // the external render resolves the Tools section the
         // same way, so the mention must not be mistaken for
         // the section either.
@@ -7399,7 +7398,7 @@ always `null`
 
     #[test]
     fn splice_ranges_must_be_disjoint() {
-        // #725: the splice ranges resolved on the pristine brief
+        // The splice ranges resolved on the pristine brief
         // must be disjoint — an overlap means the resolved
         // sections are inconsistent, and applying the splices
         // would panic or delete the wrong text.
@@ -7427,7 +7426,7 @@ always `null`
 
     #[test]
     fn strip_variant_appendix_ignores_inline_mention() {
-        // #725: an inline mention of an appendix heading is not
+        // An inline mention of an appendix heading is not
         // the appendix — the strip must leave the brief alone.
         let brief = "## Tools in the container\n\nSee `## Muse variant` for the other backend.\n\n## Steps (in order)\n\n1. **Branch.**\n";
         assert_eq!(strip_muse_variant_appendix(brief), brief);
@@ -7436,7 +7435,7 @@ always `null`
 
     #[test]
     fn render_muse_brief_ignores_inline_step_7_mention() {
-        // #725: an inline mention of a variant subsection
+        // An inline mention of a variant subsection
         // heading inside the appendix must not be mistaken for
         // the subsection — the subsection lookup matches a
         // heading line too.
@@ -7460,7 +7459,7 @@ always `null`
 
     #[test]
     fn render_external_brief_ignores_inline_step_7_mention() {
-        // #725, external variant: same inline Step 7 mention
+        // Same inline Step 7 mention
         // inside the appendix — the subsection lookup matches
         // a heading line too.
         let brief = WORKER_BRIEF_MD.replacen(
@@ -7519,7 +7518,7 @@ always `null`
             Path::new("/srv/freshcrab"),
         )
         .unwrap();
-        // CR3 on #698: the literal fields name the raw paths —
+        // The literal fields name the raw paths —
         // the escaped form there would disagree with the files
         // the daemon holds — while the heartbeat line names the
         // single-quote-escaped form.
@@ -7624,7 +7623,7 @@ always `null`
 
     #[test]
     fn heartbeat_uses_the_handover_identity_for_an_unlabeled_run() {
-        // The regression (plusky CR round 1 on #625): the handover
+        // The handover
         // wrote the resolved alias into heartbeat.instance, so the
         // worker reported `default` while the queue entry is
         // labeled with the empty string, and the heartbeat CLI

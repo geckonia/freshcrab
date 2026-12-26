@@ -284,8 +284,8 @@ impl PricedUsage {
     }
 }
 
-/// The metered token split for one run or one external report
-/// (#632): the raw counts by token type, so the cache/fresh split
+/// The metered token split for one run or one external report:
+/// the raw counts by token type, so the cache/fresh split
 /// survives into the ledger attribution. `input` is uncached
 /// input only — cache reads and writes are their own fields,
 /// never folded in here.
@@ -418,7 +418,7 @@ struct ClientSpend {
 }
 
 /// One attribution row: the metered token use for one
-/// (package, step, model, backend) key (#632). The rows are the
+/// (package, step, model, backend) key. The rows are the
 /// breakdown `status` and the web UI show: metered use, not
 /// ledger spend — the ledger totals are estimate + overshoot,
 /// while a row carries the full metered split of the run or
@@ -628,9 +628,8 @@ struct DaySpend {
     #[serde(default)]
     clients: BTreeMap<String, ClientSpend>,
     /// Per-(package, step, model, backend) metered use for the
-    /// day (#632). Rows merge on the key; the day's rows are the
-    /// breakdown source. Absent on ledgers written before
-    /// attribution landed.
+    /// day. Rows merge on the key; the day's rows are the
+    /// breakdown source. Absent on ledgers without it.
     #[serde(default)]
     pub attribution: Vec<TokenAttribution>,
     // The append-only rows retain ledger order; rebuild on first write after load.
@@ -1083,7 +1082,7 @@ pub struct BudgetSnapshot {
     /// recomputed in the UI layer; the computed allowances are
     /// already in `daily_allowances`.
     pub pacing: (Option<u64>, Option<u64>, u32),
-    /// The metered-use breakdown (#632): attribution rows for
+    /// The metered-use breakdown: attribution rows for
     /// today and for the current month, merged on
     /// (package, step, model, backend). Metered use, not ledger
     /// spend — see `TokenAttribution`.
@@ -2573,8 +2572,8 @@ impl Observer {
         self.record_spend(BudgetClient::Obs, model, overshoot, dry_run)
     }
 
-    /// Record a completed run's metered actuals with attribution
-    /// (#632): the collect path's attributed twin of
+    /// Record a completed run's metered actuals with attribution:
+    /// the collect path's attributed twin of
     /// `record_metered_actual`. The LEDGER spend is the overshoot
     /// over the action-unit estimate, exactly like
     /// `record_metered_actual` — the estimate already stands, so
@@ -2672,7 +2671,7 @@ impl Observer {
         ))
     }
 
-    /// Record metered tokens from an external watcher (#632):
+    /// Record metered tokens from an external watcher:
     /// the `freshcrab record-tokens` backend. An external session
     /// has no dispatch estimate, so the full split IS the spend:
     /// it lands in the ledger (under the Obs client) and in the
@@ -2837,8 +2836,8 @@ impl Observer {
         }
     }
 
-    /// Merge one metered split into today's attribution rows
-    /// (#632): the row for the (package, step, model, backend)
+    /// Merge one metered split into today's attribution rows:
+    /// the row for the (package, step, model, backend)
     /// key accumulates the split, priced at the model — zero
     /// tokens cost nothing and need no price, like `cost_of`.
     /// The rollover runs here too, so a zero-overshoot collect
@@ -6314,7 +6313,7 @@ mod tests {
 
     #[test]
     fn record_attributed_records_full_split_and_overshoot_only_spend() {
-        // The collect path (#632): the attribution row carries
+        // The collect path: the attribution row carries
         // the full metered split, while the ledger spend is only
         // the overshoot over the action-unit estimate — the two
         // deliberately do not agree.
@@ -6926,7 +6925,7 @@ mod tests {
 
     #[test]
     fn record_external_metered_records_the_full_split() {
-        // The external watcher (#632) has no dispatch estimate,
+        // The external watcher has no dispatch estimate,
         // so the full split is the ledger spend — and the row.
         let dir = tmpdir();
         let mut observer = observer_in(dir.path(), settings(u64::MAX / 2, u64::MAX / 2));

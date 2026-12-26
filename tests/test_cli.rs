@@ -1709,7 +1709,7 @@ fn heartbeat_watcher_with_per_item_flag_exits_two() {
 
 #[test]
 fn heartbeat_updater_json_output_records_the_instance() {
-    // Item 5 of #258: the updater report records the instance of
+    // The updater report records the instance of
     // the entry it landed on, so a caller can tell which of two
     // same-package entries on different instances was reported.
     let entry = LOCKED_ENTRY.replace(

@@ -162,7 +162,7 @@ LABEL org.opencontainers.image.description="Automatic updater and validator for 
 # checkbashisms, dash, desktop-file-utils, file, gzip, tar, xz and
 # zstd are the external tools its checks shell out to — without them those checks silently
 # degrade. `git-core` is explicit because geectl and the worker brief
-# invoke git; it previously arrived only transitively.
+# invoke git.
 
 ARG GEECTL_VERSION
 ARG RPMCRAB_VERSION

@@ -27,7 +27,7 @@
 //! restored to PostgreSQL. Every request identifies itself with a
 //! User-Agent linking to the project repository (see `crate::http`).
 //!
-//! Repology currently refuses that agent: any `User-Agent`
+//! Repology refuses that agent: any `User-Agent`
 //! containing the lowercase client name `freshcrab`, or a
 //! parenthesised URL, answers 403, while `outdated-check/1.0` and
 //! a Mozilla agent answer 200 from the same hosts. The agent is
@@ -861,10 +861,10 @@ mod tests {
 
     #[test]
     fn forbidden_api_falls_back_to_dump() {
-        // Repology refuses the freshcrab User-Agent (403, measured
-        // live 2026-12-16 from two hosts): the API path is dead
-        // until the client name is unblocked, so a 403 must answer
-        // from the seeded dump, not fail the package.
+        // Repology refuses the freshcrab User-Agent (403): the
+        // API path is dead until the client name is unblocked,
+        // so a 403 must answer from the seeded dump, not fail
+        // the package.
         use crate::collectors::repology_dump::dump_generation_date_now;
         use crate::http::FakeHttpClient;
         let dir = crate::test_support::test_tempdir().unwrap();
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn second_request_waits_for_stalled_first() {
-        // The CR: a request lasting over a second overlapped another
+        // A request lasting over a second overlapped another
         // before its 429 was recorded, because the limiter released
         // its mutex before the GET. A stalled first request must hold
         // the second behind it until the first finishes.

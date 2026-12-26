@@ -2078,8 +2078,8 @@ mod tests {
 
     #[test]
     fn prerelease_only_npm_registry_vetoes_repology_candidate() {
-        // Plusky CR 2026-12-17 (review 6397945875): a successful npm
-        // response containing only prereleases returns Ok(None),
+        // A successful npm response containing only prereleases
+        // returns Ok(None),
         // exactly like HTTP 404 - both become NotFound and fall
         // through to confirmed_candidate, so a newer multi-source
         // Repology version queues even though Source0 has no stable

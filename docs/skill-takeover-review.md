@@ -1,18 +1,8 @@
-# Skill takeover review
+# Skill takeover
 
-Review of the packaging skill scripts for takeovers into the
-planner/observer architecture. Review for #36; the adopted pieces
-are proposed as edits below and tracked in #40–#45.
-
-Method: every listed script read in full at
-`openSUSE/openSUSE-packaging-skill` `a6b1841`. Each verdict is grounded
-in what the script does, not in the issue summary. Where the issue
-description is wrong or incomplete, the item says so with evidence.
-
-The proposed `docs/architecture.md` edits quote against the design
-PR's head (`d229b53`, 637 lines). They are proposals, not applied:
-`architecture.md` is owned by #35. Proposed `docs/review-queue.md`
-edits quote against the same head (446 lines).
+Verdicts for the packaging skill scripts taken over into the
+planner/observer architecture, grounded in what each script
+does.
 
 General note, true for every ADAPT below: the skill scripts talk to
 OBS and Gitea via `osc` / `git-obs` / `tea` directly. Freshcrab
@@ -283,8 +273,8 @@ unprovable RESOLVEs.
 
 What must change: the mechanism is a shell + embedded-Python cron
 one-shot with a per-user JSON baseline file — directly in conflict
-with the decided single-store shape (the same conflict #41 already
-reconciled by folding the review records into the single store).
+with the single-store shape (review records fold into the
+single store).
 In the daemon the observer
 diffs queue-item states in the store on its loop; the baseline file
 and the cron entry point go away, keeping the delta vocabulary and
@@ -440,9 +430,9 @@ Factory while devel's files still equal the stamp's source files
 (unless Factory already holds them) — a per-package ask-gate at
 forward time, not a queue.
 
-What must change: move the stamp into the single store (#41 did
-this: the stamp key, verdict, binding and hold are fields on the
-queue record; per-submission files under `~/.local/state` are the
+What must change: move the stamp into the single store (the
+stamp key, verdict, binding and hold are fields on the queue
+record; per-submission files under `~/.local/state` are the
 same violation),
 reimplement re-derivation as a daemon-side re-check (no `osc` /
 `git-obs` CLI subprocesses, no `$TMPDIR` scratch, no 60 s timeouts),
@@ -806,7 +796,7 @@ wait cannot drift." The 55-line module defines `FACTORY_REPO`
 (`(openSUSE_Leap_)?16.\d+`), `ARCHES = {x86_64, aarch64}`, `OFF =
 {"disabled"}`, and `judged(prj, repo, arch, leap=True, repos=None,
 arches=None)` plus `factory()`, `origin()`, `codes()` (multibuild
-flavors). Verified live: imported by `gate.sh` and `obs-wait.py`,
+flavors). Imported by `gate.sh` and `obs-wait.py`,
 referenced by `incoming-review.sh`.
 
 Flags: none material — one nuance the issue omits, worth carrying
@@ -823,8 +813,8 @@ is not carried into the daemon.
 
 ## Proposed `docs/architecture.md` edits
 
-Quoted insertions against the #35 head. Anchors are the existing
-section text; insertions go after the anchor.
+Anchors are the existing section text; insertions go after
+the anchor.
 
 ### 1. Central queue planner — concurrency and ledger
 
@@ -1082,12 +1072,11 @@ Spot-checked against the same skill head; the list holds.
 | #44 | Daemon deployment: Quadlet unit from the skill container shape |
 | #45 | Shared scope module for observer and queues |
 
-Mapped to existing work, no new issue: the ruleset file + evaluator
-is #21 steps 3–7 (the pr-guard rule set is its reference); the
-`review_queue.json` conflict is #41, resolved by folding the review
-records into the single store.
+The ruleset file + evaluator is steps 3–7 (the pr-guard rule
+set is its reference); review records fold into the single
+store.
 
-## #632 orchestration helpers — implemented in freshcrab
+## Orchestration helpers
 
 The skill's orchestration helpers (`batch-status.py`,
 `heartbeat.py check`, the escalation path, the token accounting,
@@ -1135,7 +1124,7 @@ that worker (a blank worker is refused, a live holder is refused,
 a stale lock is reclaimed),
 so `heartbeat` works for it and lock progress feeds the same
 stale reclaim and content-silence escalation. The wake half is
-the generic handover watcher (#630), not built here.
+the generic handover watcher, not built here.
 
 ### Escalation → notify
 

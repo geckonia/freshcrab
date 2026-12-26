@@ -6,9 +6,9 @@
 //!
 //! * Dumps: https://dumps.repology.org/ — one complete PostgreSQL
 //!   dump per day (`repology-database-dump-latest.sql.zst`, ~2.6 GB
-//!   zstd-compressed, >10 GB restored; verified against the live
-//!   index 2026-12-16). No checksum file is published, so the
-//!   download is verified by size (against `Content-Length` /
+//!   zstd-compressed, >10 GB restored). No checksum file is
+//!   published, so the download is verified by size (against
+//!   `Content-Length` /
 //!   `Content-Range`) and by the zstd stream itself, which fails
 //!   the scan on corrupt input: the decoder is consumed to EOF
 //!   after the packages block, so a corrupt tail fails the scan
@@ -514,10 +514,9 @@ fn parse_copy_header(line: &str) -> Result<Option<Columns>, HttpError> {
         return Ok(None);
     };
     let table = table.replace('"', "");
-    // The live dump's schema is `repology` (verified against
-    // the served file 2026-12-22); `public` is the schema an
-    // older dump generation used. Either names the packages
-    // table; any other table is not it.
+    // The dump's schema is `repology`; `public` is the other
+    // schema spelling. Either names the packages table; any
+    // other table is not it.
     if table != "repology.packages" && table != "public.packages" {
         return Ok(None);
     }
@@ -1746,8 +1745,7 @@ mod tests {
 
     #[test]
     fn live_dump_schema_scans() {
-        // The live dump (verified 2026-12-22 against the served
-        // 2.6 GB file) puts the table in the `repology` schema:
+        // The dump puts the table in the `repology` schema:
         // `COPY repology.packages (...)`. A parser keyed on
         // `public.packages` scans the whole dump, finds no
         // block, and every fallback lookup fails.
@@ -3016,7 +3014,7 @@ mod tests {
 
     #[test]
     fn structural_scan_failure_remembered_across_lookups() {
-        // The CR: a structurally incompatible dump (here a
+        // A structurally incompatible dump (here a
         // packages header without a required column) stayed on disk
         // and was rescanned for every fallback package. The failure
         // is deterministic for this generation, so the second
@@ -3575,7 +3573,7 @@ mod tests {
 
     #[test]
     fn concurrent_cold_lookups_share_one_download() {
-        // The CR: two concurrent cold lookups both created and
+        // Two concurrent cold lookups both created and
         // truncated the same part file and renamed it. With the
         // download serialized under the dump lock, the second
         // caller waits out the first caller's stalled stream,
@@ -3613,7 +3611,7 @@ mod tests {
 
     #[test]
     fn stale_scan_failure_keeps_published_replacement() {
-        // The CR: a stale reader scanned the corrupt dump, then a
+        // A stale reader scanned the corrupt dump, then a
         // retry published a valid replacement, then the stale
         // reader's unconditional cleanup deleted the replacement
         // (and its meta) and forced another download. With
