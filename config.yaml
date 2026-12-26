@@ -6,14 +6,20 @@
 # watch all of Factory except the exclusions.
 # To watch only a specific set, list packages under `packages`.
 
-# Distributions to watch. Only `factory` is implemented. A Leap target
-# (e.g. `leap-16.0`) parses but the pipeline refuses to run it: the
-# worker's maintenance-incident filing path is implemented, but the
-# Leap watcher (CVE-driven entries) is still missing, so no Leap
-# entries are produced yet — see docs/leap-and-cve.md. Do not add a
-# Leap target here.
+# Distributions to watch. Exactly one target runs: queue entries
+# are keyed by package, so two targets would collide on one entry.
+# A maintained Leap target (e.g. `leap-16.0`) runs in testing mode
+# only, with an explicit `packages` list and a `leap_cves` entry
+# per CVE to check — see docs/leap-and-cve.md.
 targets:
   - factory
+
+# The CVEs the Leap watcher checks, `package:CVE-YYYY-NNNN` per
+# entry: a listed CVE the Leap package changelog does not name,
+# with a newer upstream release, queues a security entry. Only
+# read with a Leap target; the factory target refuses the list.
+#leap_cves:
+#  - curl:CVE-2026-12345
 
 # Packages to monitor. Empty = only the packages the acting user maintains
 # (unless watch_all_packages is true). Listing packages watches exactly

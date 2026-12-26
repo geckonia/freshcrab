@@ -1535,16 +1535,6 @@ fn main() -> ExitCode {
         }
     };
 
-    // Targets: only Factory is implemented. A Leap target in the config
-    // fails fast here rather than being silently skipped (see
-    // docs/leap-and-cve.md). Leap per-target processing is the remaining work.
-    for target in &config.targets {
-        if !target.is_implemented() {
-            eprintln!("target {target} is not yet implemented (see docs/leap-and-cve.md)");
-            return ExitCode::from(1);
-        }
-    }
-
     // Resolve the effective dry-run mode and log it loudly. The
     // daemon re-resolves the config-sourced value every cycle, so
     // the CLI/env override is kept alongside the resolved mode:
@@ -1589,6 +1579,17 @@ fn main() -> ExitCode {
     };
     testing.log_mode();
     testing.warn_if_dry_run(&dry_run);
+
+    // The target gate, after the testing mode resolves: one
+    // target runs, and a Leap target runs in testing mode
+    // only, with listed CVEs and an explicit package list
+    // (see `Config::validate_targets`). A reload cannot
+    // switch targets or end testing (the mode boundary), so
+    // the startup verdict holds for the daemon's lifetime.
+    if let Err(e) = config.validate_targets(testing.enabled()) {
+        eprintln!("{e}");
+        return ExitCode::from(1);
+    }
 
     // Clear the unreadable waits for one package (clear-backoff):
     // an operator action on local state, not a pipeline stage, so
@@ -2443,7 +2444,9 @@ fn main() -> ExitCode {
             }
         }
     }
-    let watcher = Watcher::new(&http, factory, None, &dry_run);
+    let watcher = Watcher::new(&http, factory, None, &dry_run)
+        .with_target(config.target())
+        .with_leap_cves(config.leap_cves.clone());
     // This watcher serves the operator-invoked one-shot
     // check (the daemon builds its own per cycle and never
     // opts in): see `with_one_shot_repology`.

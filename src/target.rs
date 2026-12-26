@@ -1,20 +1,23 @@
 //! Distribution targets: Factory and Leap.
 //!
-//! freshcrab watches Factory. Leap is the not-yet-implemented second target
-//! (see `docs/leap-and-cve.md`): stable distros backport security patches
-//! instead of bumping versions, so the "is this fixed?" question is
-//! different there — a CVE is fixed when the backported patch is present,
-//! not when the version number rises. This module is the extension point
-//! for that: the target identity, the per-target update-policy hook, and
-//! the implemented / not-yet-implemented gate.
+//! freshcrab watches Factory, and a maintained Leap release in
+//! testing mode (see `docs/leap-and-cve.md`): stable distros
+//! backport security patches instead of bumping versions, so the
+//! "is this fixed?" question is different there — a CVE is fixed
+//! when the backported patch is present, not when the version
+//! number rises. This module is the extension point for that: the
+//! target identity, the per-target update policy, and the
+//! implemented gate.
 //!
-//! Only Factory is implemented. A Leap target parses (so the config
-//! shape is real) but the pipeline refuses to run it: the worker's
-//! maintenance-incident filing path is implemented
-//! (`Worker::run_maintenance`), and what is still missing is the Leap
-//! watcher that produces Leap entries — see `Target::is_implemented`
-//! and `docs/leap-and-cve.md`.
+//! A Leap target runs only for a maintained release
+//! (`Target::maintenance_route`): an end-of-life or unknown
+//! release has no maintenance to file to and is refused. The
+//! Leap watcher produces security entries for the configured
+//! `leap_cves`; the worker's maintenance filing path
+//! (`Worker::run_maintenance`) consumes them, held by testing
+//! mode until live Leap filing is proven.
 
+use crate::cve::{CveId, unfixed_cves};
 use crate::version::{is_newer, strip_version_prefix};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -54,10 +57,16 @@ impl Target {
         }
     }
 
-    /// True when the pipeline implements this target. Only Factory;
-    /// Leap is scaffolded but not implemented (see `docs/leap-and-cve.md`).
+    /// True when the pipeline implements this target: Factory,
+    /// and a Leap release with a maintenance route. A Leap
+    /// release with no route (end-of-life, unknown) is refused
+    /// at startup and at check time. Testing mode gates the
+    /// Leap target separately (see `Config::validate_targets`).
     pub fn is_implemented(&self) -> bool {
-        matches!(self, Target::Factory)
+        match self {
+            Target::Factory => true,
+            Target::Leap { .. } => self.maintenance_route() != MaintenanceRoute::NotMaintained,
+        }
     }
 
     /// The Leap release version (`"16.0"`), or `None` for
@@ -176,13 +185,13 @@ impl<'de> Deserialize<'de> for Target {
 /// Decides whether a target needs an update, given the version the target
 /// currently ships and the candidate upstream version.
 ///
-/// Factory's policy is a plain RPM version comparison. Leap's policy
-/// (planned) is backport-aware: a CVE is fixed when the backported
-/// patch is present in the Leap package, even if the version did not
-/// rise — so it applies the CVE changelog rule (`crate::cve`) instead of
-/// comparing versions alone. The watcher holds a policy behind this
-/// trait (`Watcher::with_policy`) so the Leap policy can replace the
-/// Factory one without changing the watcher.
+/// Factory's policy is a plain RPM version comparison. Leap's
+/// policy is backport-aware: a CVE is fixed when the backported
+/// patch is present in the Leap package, even if the version did
+/// not rise — so it applies the CVE changelog rule
+/// (`crate::cve`) beside the version comparison. The watcher
+/// builds the per-target policy per package; a policy set
+/// through `Watcher::with_policy` replaces both.
 pub trait UpdatePolicy {
     /// True when the target needs an update.
     fn needs_update(&self, current: &str, candidate: &str) -> bool;
@@ -200,6 +209,37 @@ impl UpdatePolicy for FactoryPolicy {
         // spelling. The current version is the spec's own
         // `Version:` and keeps its spelling.
         is_newer(strip_version_prefix(candidate), current)
+    }
+}
+
+/// The Leap policy: an update is needed exactly when the
+/// candidate is newer than the Leap version AND at least one
+/// listed CVE is absent from the Leap package's changelog. A
+/// changelog naming every listed CVE is the backport already
+/// landed — the version staying put is the stable-release
+/// shape, not a missing update — so a newer upstream alone
+/// queues nothing. With no listed CVE there is no Leap work:
+/// routine version bumps are not Leap maintenance.
+pub struct LeapPolicy {
+    cves: Vec<CveId>,
+    changelog: String,
+}
+
+impl LeapPolicy {
+    pub fn new(cves: Vec<CveId>, changelog: String) -> Self {
+        LeapPolicy { cves, changelog }
+    }
+
+    /// The listed CVEs the changelog does not name: the set a
+    /// queued Leap entry carries.
+    pub fn unfixed(&self) -> Vec<CveId> {
+        unfixed_cves(&self.changelog, &self.cves)
+    }
+}
+
+impl UpdatePolicy for LeapPolicy {
+    fn needs_update(&self, current: &str, candidate: &str) -> bool {
+        is_newer(strip_version_prefix(candidate), current) && !self.unfixed().is_empty()
     }
 }
 
@@ -331,9 +371,18 @@ mod tests {
     #[test]
     fn implemented_gate() {
         assert!(Target::Factory.is_implemented());
+        for version in ["15.6", "16.0", "16.1"] {
+            assert!(
+                Target::Leap {
+                    version: version.to_string()
+                }
+                .is_implemented(),
+                "leap-{version}"
+            );
+        }
         assert!(
             !Target::Leap {
-                version: "16.0".to_string()
+                version: "15.5".to_string()
             }
             .is_implemented()
         );
@@ -377,6 +426,30 @@ mod tests {
         assert_eq!(json, "\"leap-16.0\"");
         assert_eq!(serde_json::from_str::<Target>(&json).unwrap(), leap);
         assert!(serde_json::from_str::<Target>("\"sles\"").is_err());
+    }
+
+    #[test]
+    fn leap_policy_is_backport_aware() {
+        let cve = CveId::parse("CVE-2026-12345").unwrap();
+        // Unfixed CVE and a newer upstream: queue the backport.
+        let policy = LeapPolicy::new(vec![cve.clone()], "- Update to 1.9.\n".to_string());
+        assert!(policy.needs_update("1.9", "2.0"));
+        assert_eq!(policy.unfixed(), vec![cve.clone()]);
+        // The changelog names the CVE: the backport landed, a
+        // newer upstream queues nothing.
+        let policy = LeapPolicy::new(
+            vec![cve.clone()],
+            "- Backport the fix for CVE-2026-12345.\n".to_string(),
+        );
+        assert!(!policy.needs_update("1.9", "2.0"));
+        assert!(policy.unfixed().is_empty());
+        // No newer upstream: no fixed version to backport from.
+        let policy = LeapPolicy::new(vec![cve], "- Update to 1.9.\n".to_string());
+        assert!(!policy.needs_update("1.9", "1.9"));
+        assert!(!policy.needs_update("1.9", "1.8"));
+        // No listed CVE: routine bumps are not Leap work.
+        let policy = LeapPolicy::new(Vec::new(), String::new());
+        assert!(!policy.needs_update("1.9", "2.0"));
     }
 
     #[test]

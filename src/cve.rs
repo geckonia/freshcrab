@@ -5,11 +5,11 @@
 //! compares the package's changelog entries against the CVE list — if
 //! the changelog for a version names the CVE, the CVE is fixed in that
 //! version; otherwise it is unfixed. This module holds the rule; the
-//! worker applies it to a submission's `.changes` entry and the gates
+//! worker applies it to a submission's `.changes` entry, the gates
 //! validate expected CVE references through geectl's changelog
-//! validator. There is no validator trait seam: a Leap data-source
-//! integration (fetching the CVE list and the changelog from OBS)
-//! builds on this rule directly when Leap work starts.
+//! validator, and the Leap watcher applies it to the Leap
+//! package's changelog: a listed CVE the changelog does not name
+//! is unfixed on that release. There is no validator trait seam.
 //!
 //! Security is the reason this exists: automated agents get exploited,
 //! so the highest-priority work this system does is security fixes, and
@@ -59,9 +59,31 @@ pub fn changelog_names_cve(changelog: &str, cve: &CveId) -> bool {
     false
 }
 
+/// The CVEs from `cves` the changelog does not name: the unfixed
+/// set a Leap entry carries. Order follows `cves`.
+pub fn unfixed_cves(changelog: &str, cves: &[CveId]) -> Vec<CveId> {
+    cves.iter()
+        .filter(|cve| !changelog_names_cve(changelog, cve))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfixed_cves_names_only_the_absent() {
+        let fixed = CveId::parse("CVE-2026-11111").unwrap();
+        let open = CveId::parse("CVE-2026-22222").unwrap();
+        let changelog = "- Fix CVE-2026-11111.\n";
+        assert_eq!(
+            unfixed_cves(changelog, &[fixed.clone(), open.clone()]),
+            vec![open]
+        );
+        assert!(unfixed_cves(changelog, &[fixed]).is_empty());
+        assert!(unfixed_cves("", &[]).is_empty());
+    }
 
     #[test]
     fn changelog_names_cve_present() {
