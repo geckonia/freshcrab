@@ -2303,10 +2303,15 @@ fn check_validator_content_count(
 /// validator view: every spec/changes file, plus the source
 /// side's `_service` definition, whose modes the
 /// source-policy judge reads, and `baselibs.conf` for its
-/// references. The target side's `_service` and
-/// `baselibs.conf` feed no rule and are not read.
+/// references — matched by plain name, so a generated
+/// `_service:<service>:baselibs.conf` copy is read beside
+/// the plain copy and the duplicate-plain-name judge
+/// compares both copies' bytes. The target side's
+/// `_service` and `baselibs.conf` feed no rule and are not
+/// read.
 fn validator_content_name(side: &str, name: &str) -> bool {
-    is_text_file(name) || (side == "source" && (name == "_service" || name == "baselibs.conf"))
+    let plain = crate::validate::generated_plain_name(name).unwrap_or(name);
+    is_text_file(name) || (side == "source" && (name == "_service" || plain == "baselibs.conf"))
 }
 
 /// The effective package of one side of a submission: the
@@ -40552,6 +40557,71 @@ mod tests {
             finding.message.contains("libgone1"),
             "message: {}",
             finding.message
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_generated_baselibs_copy_is_read() {
+        // Review grading reads a generated baselibs.conf by
+        // its plain name beside the plain copy: both copies
+        // carrying the same clean bytes judge clean. An
+        // unread generated copy stands empty in the view,
+        // differs from the plain copy, and the duplicate
+        // plain name reads unknown instead.
+        let source = validator_both_sides_files(
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("_service", &"s".repeat(32)),
+                ("baselibs.conf", &"l".repeat(32)),
+                ("_service:generate:baselibs.conf", &"g".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+            ],
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok("<services><service name=\"generate\" mode=\"manual\"/></services>".to_string()),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "baselibs.conf",
+            Some(&"a".repeat(32)),
+            Ok("foo\n".to_string()),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service:generate:baselibs.conf",
+            Some(&"a".repeat(32)),
+            Ok("foo\n".to_string()),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "clean",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            !snapshot
+                .validator
+                .skipped
+                .iter()
+                .any(|skip| skip.contains("duplicate")),
+            "skipped: {:?}",
+            snapshot.validator.skipped
         );
     }
 
