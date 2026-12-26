@@ -3672,8 +3672,14 @@ impl QueueEntry {
         instance: &str,
         version: &str,
         kind: UpdateKind,
+        target: &Target,
     ) -> bool {
-        self.matches_work_item(package, instance)
+        // A decline parks only its own target's work: a declined
+        // Factory filing must not escalate (and thereby block) a
+        // Leap security entry for the same upstream version, and
+        // the reverse holds too.
+        self.target == *target
+            && self.matches_work_item(package, instance)
             && !self.cancelling()
             && !self.cancelled()
             && !(self.kind == UpdateKind::Hotfix && kind == UpdateKind::Hotfix)
@@ -10080,10 +10086,17 @@ impl Queue {
             ));
             return Ok(None);
         }
+        // A cancelled entry parks only its own target's work at
+        // the same version: cancelling the Factory update must
+        // not park the Leap security entry for that version (and
+        // the reverse). A cancelling entry is live work still
+        // stopping, so it parks any target.
         let cancellation_park = self.entries.iter().any(|e| {
             e.matches_work_item(&entry.package, &entry.instance)
                 && (e.cancelling()
-                    || (e.cancelled() && !is_newer(&entry.upstream_version, &e.upstream_version)))
+                    || (e.cancelled()
+                        && e.target == entry.target
+                        && !is_newer(&entry.upstream_version, &e.upstream_version)))
         });
         // An escalated entry is parked: the same update (same upstream
         // version) skips the dedup API calls and the re-escalation on
@@ -10131,6 +10144,7 @@ impl Queue {
                 &entry.instance,
                 &entry.upstream_version,
                 entry.kind,
+                &entry.target,
             )
         };
         let declined_pending = (cancellation_park || parked.is_some())
@@ -10763,6 +10777,7 @@ impl Queue {
             existing.upstream_version = entry.upstream_version;
             existing.source = entry.source;
             existing.fix_work_origin = entry.fix_work_origin;
+            let old_target = existing.target.clone();
             existing.target = entry.target;
             existing.kind = entry.kind;
             // The refresh carries the incoming identity: a Hotfix
@@ -10798,7 +10813,22 @@ impl Queue {
             // spawn through the union revoke set: no unresolved
             // run reaches this clear.
             existing.clear_all_dispatch_intents();
-            existing.testing = false;
+            // The incoming entry's testing mark stands: a Leap
+            // entry is admitted marked (discovery marks it, so
+            // it holds whatever run files it) and a rediscovery
+            // refresh must not clear the mark; a Factory entry
+            // is admitted unmarked, so its refresh clears as
+            // before.
+            existing.testing = entry.testing;
+            if old_target != existing.target {
+                // Graduation is proof earned filing one target;
+                // it never releases the other target's testing
+                // hold. A cross-target refresh starts the
+                // streak over.
+                existing.testing_graduated = false;
+                existing.testing_graduation_streak = 0;
+                existing.graduation_decision = None;
+            }
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
             existing.escalated_at = None;
@@ -31372,6 +31402,71 @@ mod tests {
                 .unwrap()
                 .contains("devel SR 1400001 declined by carol")
         );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_declined_factory_entry_does_not_park_leap_entry() {
+        // A declined Factory filing parks only Factory work: a
+        // Leap security entry for the same upstream version
+        // refreshes the terminal entry instead of escalating it
+        // and never queueing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(
+            q.record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap()
+        );
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Leap {
+                        version: "16.0".to_string(),
+                    },
+                    UpdateKind::Security,
+                )
+                .with_cves(vec!["CVE-2026-12345".to_string()]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        let refreshed = refreshed.expect("Leap entry queues past the declined Factory entry");
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(
+            refreshed.target,
+            Target::Leap {
+                version: "16.0".to_string()
+            }
+        );
+        assert_eq!(refreshed.kind, UpdateKind::Security);
+        assert_eq!(refreshed.cves, vec!["CVE-2026-12345".to_string()]);
+        assert!(refreshed.declined_filing.is_none());
         drop(q);
         let _ = fs::remove_file(&path);
     }

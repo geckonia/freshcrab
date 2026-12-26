@@ -1339,6 +1339,12 @@ impl Config {
                             entry.package
                         ));
                     }
+                    if self.exclusions.iter().any(|p| p == &entry.package) {
+                        return Err(format!(
+                            "leap_cves: package {} is excluded; its Leap entry would never queue",
+                            entry.package
+                        ));
+                    }
                 }
             }
         }
@@ -5427,8 +5433,14 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
 /// running daemon live. The target list is held the same way:
 /// switching the filing target mid-run would collide queue
 /// entries keyed by package, so a reload naming other targets
-/// is refused and the startup targets stand. Every other field
-/// reloads as written.
+/// is refused and the startup targets stand. The Leap scope is
+/// held with it: the listed `leap_cves` always, and the
+/// explicit `packages` list when the startup target is Leap —
+/// emptying either on reload would defeat the startup gate
+/// (`Config::validate_targets`) and turn the bounded Leap sweep
+/// into the maintained-only or watch-all Factory scope. Changing
+/// the Leap scope takes a restart. Every other field reloads as
+/// written.
 /// The boundary moves the operating gate only: the state
 /// namespace (live or `.dry-run` shadow fork) is fixed at
 /// startup, so a dry-on reload over a live daemon stops
@@ -5449,6 +5461,12 @@ pub struct ModeBoundary {
     /// The startup target list: a reload naming other targets
     /// is refused (see the boundary doc).
     targets: Vec<Target>,
+    /// The startup Leap CVE list: a reload naming other CVEs is
+    /// refused (see the boundary doc).
+    leap_cves: Vec<LeapCve>,
+    /// The startup package list, held only when the startup
+    /// target is Leap (see the boundary doc).
+    leap_packages: Option<Vec<String>>,
     /// The refused set last logged, shared by every holder:
     /// a refusal logs once per distinct set process-wide,
     /// not once per holder or per reload. Seeded with the
@@ -5479,6 +5497,8 @@ impl ModeBoundary {
             review_accept_stage: startup.review_accept_stage,
             review_follow_up_stage: startup.review_follow_up_stage,
             targets: startup.targets.clone(),
+            leap_cves: startup.leap_cves.clone(),
+            leap_packages: startup.target().is_leap().then(|| startup.packages.clone()),
             refused_logged: Vec::new(),
         };
         // A startup override that disagrees with the file is
@@ -5575,6 +5595,16 @@ impl ModeBoundary {
         if config.targets != self.targets {
             config.targets = self.targets.clone();
             refused.push("targets");
+        }
+        if config.leap_cves != self.leap_cves {
+            config.leap_cves = self.leap_cves.clone();
+            refused.push("leap_cves");
+        }
+        if let Some(packages) = &self.leap_packages
+            && config.packages != *packages
+        {
+            config.packages = packages.clone();
+            refused.push("packages");
         }
         refused
     }
@@ -5807,6 +5837,63 @@ mod tests {
         assert!(!reloaded.review_follow_up_stage);
         // Non-mode fields reload as written.
         assert_eq!(reloaded.concurrency, 9);
+    }
+
+    #[test]
+    fn mode_boundary_holds_the_leap_scope() {
+        // The Leap scope is part of the startup verdict: a
+        // reload emptying packages or leap_cves (or naming
+        // others) is refused, so the bounded Leap sweep cannot
+        // become the maintained-only or watch-all Factory scope
+        // mid-run. Changing it takes a restart.
+        let leap_cve = LeapCve {
+            package: "foo".to_string(),
+            cve: "CVE-2026-12345".to_string(),
+        };
+        let startup = Config {
+            testing: true,
+            targets: vec![Target::Leap {
+                version: "16.0".to_string(),
+            }],
+            packages: vec!["foo".to_string()],
+            leap_cves: vec![leap_cve.clone()],
+            ..Config::default()
+        };
+        let mut boundary = ModeBoundary::new(&startup, None, None);
+        let mut reloaded = Config {
+            testing: true,
+            targets: vec![Target::Leap {
+                version: "16.0".to_string(),
+            }],
+            packages: Vec::new(),
+            leap_cves: Vec::new(),
+            watch_all_packages: true,
+            ..Config::default()
+        };
+        let refused = boundary.clamp_reload(&mut reloaded);
+        assert_eq!(refused, ["leap_cves", "packages"]);
+        assert_eq!(reloaded.packages, vec!["foo".to_string()]);
+        assert_eq!(reloaded.leap_cves, vec![leap_cve]);
+        // A Factory startup holds the (empty) CVE list the same
+        // way: a reload cannot arm Leap CVEs the factory target
+        // would never read, to fire on a later restart's gate.
+        let mut boundary = ModeBoundary::new(&Config::default(), None, None);
+        let mut reloaded = Config {
+            leap_cves: vec![LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+            }],
+            ..Config::default()
+        };
+        assert_eq!(boundary.clamp_reload(&mut reloaded), ["leap_cves"]);
+        assert!(reloaded.leap_cves.is_empty());
+        // Factory packages still reload as written.
+        let mut reloaded = Config {
+            packages: vec!["bar".to_string()],
+            ..Config::default()
+        };
+        assert!(boundary.clamp_reload(&mut reloaded).is_empty());
+        assert_eq!(reloaded.packages, vec!["bar".to_string()]);
     }
 
     #[test]
@@ -6277,6 +6364,8 @@ mod tests {
             "targets:\n  - leap-16.0\nleap_cves:\n  - foo:CVE-2026-12345\n",
             "targets:\n  - leap-16.0\npackages:\n  - bar\nleap_cves:\n  - foo:CVE-2026-12345\n",
             "targets:\n  - leap-15.5\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
+            // An excluded leap_cves package would never queue.
+            "targets:\n  - leap-16.0\npackages:\n  - foo\nexclusions:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
         ] {
             let cfg = load_config_text(text).unwrap();
             assert!(cfg.validate_targets(true).is_err(), "{text}");

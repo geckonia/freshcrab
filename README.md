@@ -642,7 +642,7 @@ contrib/
 docs/
   architecture.md      system design: planner, queues, observer, updater
                        pipeline, gate rules
-  leap-and-cve.md      Leap + CVE validation design (planned, scaffolded)
+  leap-and-cve.md      Leap + CVE validation (watcher in testing mode)
   review-queue.md      reviewer queue design
   runbook.md           run the container, configure the package set, pause, read the queue
 ```

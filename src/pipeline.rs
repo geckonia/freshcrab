@@ -9078,8 +9078,15 @@ pub(crate) fn discover_updates(
     for (index, entry) in entries.iter().enumerate() {
         entry_index.refresh(queue);
         let package = entry.package.as_str();
-        let declined =
-            |old: &QueueEntry| old.parks_decline(package, "", &entry.upstream_version, entry.kind);
+        let declined = |old: &QueueEntry| {
+            old.parks_decline(
+                package,
+                "",
+                &entry.upstream_version,
+                entry.kind,
+                &entry.target,
+            )
+        };
         let check = pending_by_package
             .get(package)
             .copied()
@@ -9202,19 +9209,24 @@ pub(crate) fn discover_updates(
                 has_open_sr: Some(&has_open_sr),
             }
         };
-        match queue.add(
-            QueueEntry::new(
-                package,
-                &entry.factory_version,
-                &entry.upstream_version,
-                &entry.source,
-                &entry.target,
-                entry.kind,
-            )
-            .with_cves(entry.cves.clone()),
-            dedup,
-            dry_run,
-        ) {
+        // A Leap entry is admitted marked testing: Leap filings
+        // hold for review until live Leap filing is proven, and
+        // the mark makes the hold stick whatever run files the
+        // entry — one left in the queue across a restart onto a
+        // non-testing Factory run must not file live. An exact
+        // approval or graduation releases it, as for any held
+        // filing.
+        let mut admitted = QueueEntry::new(
+            package,
+            &entry.factory_version,
+            &entry.upstream_version,
+            &entry.source,
+            &entry.target,
+            entry.kind,
+        )
+        .with_cves(entry.cves.clone());
+        admitted.testing = entry.target.is_leap();
+        match queue.add(admitted, dedup, dry_run) {
             Ok(added) => {
                 if let Some(i) = check {
                     entry_index.refresh(queue);
@@ -14627,6 +14639,7 @@ mod discovery_tests {
         );
         assert_eq!(queued.kind, UpdateKind::Security);
         assert_eq!(queued.cves, vec!["CVE-2026-12345".to_string()]);
+        assert!(queued.testing, "Leap entry admitted marked testing");
         assert_eq!(queued.factory_version, "1.9");
         assert_eq!(queued.upstream_version, "2.0");
         // No Factory dedup reads: the devel and open-SR checks
@@ -14730,26 +14743,30 @@ mod discovery_tests {
         // A terminal Factory entry is finished work, not a
         // cross-target block: the Leap entry refreshes it in
         // place (target, kind, and CVEs replaced) instead of
-        // being skipped forever. The terminal entry carries
-        // the older upstream: a same-version cancelled entry
-        // parks in `Queue::add` by design, cross-target or not.
+        // being skipped forever — at the same upstream version
+        // too: cancelling the Factory update does not park the
+        // Leap security entry. Graduation earned filing Factory
+        // does not carry across: the Leap entry starts its
+        // testing streak over, and discovery admits it marked
+        // testing so it holds even in a non-testing run (a Leap
+        // entry left across a restart onto Factory must not
+        // file live).
         for status in ["done", "cancelled"] {
             let dir = crate::test_support::test_tempdir().unwrap();
             let path = dir.path().join("queue.json");
             let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            let mut factory_entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            factory_entry.testing_graduated = true;
+            factory_entry.testing_graduation_streak = 3;
             queue
-                .add(
-                    QueueEntry::new(
-                        "foo",
-                        "1.8",
-                        "1.9",
-                        "repology",
-                        &Target::Factory,
-                        UpdateKind::Routine,
-                    ),
-                    DedupChecks::none(),
-                    &DryRun::new(false),
-                )
+                .add(factory_entry, DedupChecks::none(), &DryRun::new(false))
                 .unwrap();
             queue
                 .set_status("foo", status, &DryRun::new(false))
@@ -14827,6 +14844,13 @@ mod discovery_tests {
                 vec!["CVE-2026-12345".to_string()],
                 "status {status}"
             );
+            assert!(!queued.testing_graduated, "status {status}");
+            assert_eq!(queued.testing_graduation_streak, 0, "status {status}");
+            // Admitted marked testing, so the hold applies
+            // whatever run files it.
+            assert!(queued.testing, "status {status}");
+            assert!(queued.testing_hold_applies(true), "status {status}");
+            assert!(queued.testing_hold_applies(false), "status {status}");
         }
     }
 
@@ -15152,7 +15176,7 @@ mod discovery_tests {
                 comment: "fix".into(),
             });
             assert_eq!(
-                declined.parks_decline("foo", "", "2.0", UpdateKind::Routine),
+                declined.parks_decline("foo", "", "2.0", UpdateKind::Routine, &Target::Factory),
                 phase == CancelPhase::Retried
             );
         }

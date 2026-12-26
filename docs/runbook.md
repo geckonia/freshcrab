@@ -2016,8 +2016,8 @@ documented in `docs/report-only-feed.md`:
 }
 ```
 
-`target` is the distribution (`factory`; Leap targets are planned —
-see `docs/leap-and-cve.md`). `kind` is
+`target` is the distribution (`factory` or `leap-<version>`; see
+`docs/leap-and-cve.md`). `kind` is
 `routine` (version bump), `security` (CVE-driven), or `hotfix`
 (fix work for a FIXABLE review record); security entries dispatch
 first, then hotfix, then routine. The persistent queue

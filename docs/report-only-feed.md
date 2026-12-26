@@ -67,7 +67,7 @@ status set (`pending`, `in_progress`, `done`, `blocked`,
 | `upstream_version` | The newest upstream version the collector confirmed. |
 | `source` | The collector that confirmed the upstream version (`repology`, `anitya`, `pypi`, …). |
 | `status` | `pending` on a fresh candidate. |
-| `target` | The distribution (`factory`; Leap targets are planned — see `docs/leap-and-cve.md`). |
+| `target` | The distribution (`factory` or `leap-<version>`; see `docs/leap-and-cve.md`). |
 | `kind` | `routine` (version bump), `security` (CVE-driven), or `hotfix` (fix work for a FIXABLE review record). |
 
 ### Coverage
