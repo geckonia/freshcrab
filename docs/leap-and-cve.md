@@ -347,7 +347,8 @@ change, not in the gates:
   the startup gate, and a config reload cannot switch targets
   or change the Leap scope (the mode boundary holds the startup
   target list, the listed CVEs, and — for a Leap target — the
-  explicit package list; changing them takes a restart).
+  explicit package list, and refuses an exclusion naming a
+  listed Leap package; changing them takes a restart).
 
 ## Remaining work
 

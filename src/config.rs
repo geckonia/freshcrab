@@ -5458,9 +5458,12 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
 /// explicit `packages` list when the startup target is Leap —
 /// emptying either on reload would defeat the startup gate
 /// (`Config::validate_targets`) and turn the bounded Leap sweep
-/// into the maintained-only or watch-all Factory scope. Changing
-/// the Leap scope takes a restart. Every other field reloads as
-/// written.
+/// into the maintained-only or watch-all Factory scope. An
+/// exclusion naming a listed Leap package is refused the same
+/// way: the startup gate rejects that combination, so a reload
+/// must not smuggle it in and silently drop the package from
+/// the sweep. Changing the Leap scope takes a restart. Every
+/// other field reloads as written.
 /// The boundary moves the operating gate only: the state
 /// namespace (live or `.dry-run` shadow fork) is fixed at
 /// startup, so a dry-on reload over a live daemon stops
@@ -5625,6 +5628,15 @@ impl ModeBoundary {
         {
             config.packages = packages.clone();
             refused.push("packages");
+        }
+        if self.leap_packages.is_some() {
+            let before = config.exclusions.len();
+            config
+                .exclusions
+                .retain(|package| !self.leap_cves.iter().any(|entry| &entry.package == package));
+            if config.exclusions.len() != before {
+                refused.push("exclusions");
+            }
         }
         refused
     }
@@ -5935,13 +5947,20 @@ mod tests {
             }],
             packages: Vec::new(),
             leap_cves: Vec::new(),
+            exclusions: vec!["foo".to_string(), "bar".to_string()],
             watch_all_packages: true,
             ..Config::default()
         };
         let refused = boundary.clamp_reload(&mut reloaded);
-        assert_eq!(refused, ["leap_cves", "packages"]);
+        assert_eq!(refused, ["leap_cves", "packages", "exclusions"]);
         assert_eq!(reloaded.packages, vec!["foo".to_string()]);
         assert_eq!(reloaded.leap_cves, vec![leap_cve]);
+        // The exclusion naming the listed Leap package is
+        // refused (the startup gate rejects that combination);
+        // other exclusions reload as written, and the Leap
+        // package stays watched.
+        assert_eq!(reloaded.exclusions, vec!["bar".to_string()]);
+        assert!(reloaded.watched("foo"));
         // A Factory startup holds the (empty) CVE list the same
         // way: a reload cannot arm Leap CVEs the factory target
         // would never read, to fire on a later restart's gate.

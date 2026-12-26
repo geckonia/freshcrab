@@ -5663,10 +5663,23 @@ pub fn run_pipeline_once_with_state(
     // The grouping pass below reuses this run's devel
     // resolutions instead of re-reading them; clone the map for
     // it before the gate source takes the original, and only
-    // when grouping can run at all.
-    let batch_devel_resolutions = if config.batch_min_size > 0
-        || !queue.batches().is_empty()
-        || queue.entries().iter().any(|e| e.batch_id.is_some())
+    // when the pass will actually consume them: a gate that
+    // may not dispatch groups nothing, a dissolve-only pass
+    // (grouping disabled, standing batches only) resolves no
+    // devel projects, and a noted auth rejection skips the
+    // pass outright — none of those cycles pays the clone.
+    let grouping_may_run = crate::live_gate::LiveGate::resolve(
+        config,
+        dry_run,
+        testing.enabled() || flipped_testing(cycle_config),
+    )
+    .may_dispatch()
+        && (config.batch_min_size > 0
+            || !queue.batches().is_empty()
+            || queue.entries().iter().any(|e| e.batch_id.is_some()));
+    let batch_devel_resolutions = if grouping_may_run
+        && config.batch_min_size >= 2
+        && !crate::error::auth_rejection_noted()
     {
         devel_resolutions.clone()
     } else {
@@ -5704,16 +5717,7 @@ pub fn run_pipeline_once_with_state(
     // minimum spends a fresh read, cached per package for the
     // pass. A failed read is unknown, never known-none, so it
     // cannot dissolve a standing batch or release its members.
-    if crate::live_gate::LiveGate::resolve(
-        config,
-        dry_run,
-        testing.enabled() || flipped_testing(cycle_config),
-    )
-    .may_dispatch()
-        && (config.batch_min_size > 0
-            || !queue.batches().is_empty()
-            || queue.entries().iter().any(|e| e.batch_id.is_some()))
-    {
+    if grouping_may_run {
         if crate::error::auth_rejection_noted() {
             eprintln!("batched updates: auth rejection noted; grouping skipped this cycle");
         } else {
@@ -5738,9 +5742,9 @@ pub fn run_pipeline_once_with_state(
                         .map(move |entry| (entry.package.clone(), batch.devel_project.clone()))
                 })
                 .collect();
-            let cache: std::cell::RefCell<
-                std::collections::HashMap<String, crate::batch::DevelResolution>,
-            > = std::cell::RefCell::new(std::collections::HashMap::new());
+            // `regroup_batches` memoizes this closure per
+            // package, so each package resolves at most once
+            // in the pass and no second cache is needed here.
             let report = queue.regroup_batches(config.batch_min_size, dry_run, |entry| {
                 use crate::batch::DevelResolution;
                 if let Some(devel_project) = standing.get(&entry.package) {
@@ -5755,32 +5759,24 @@ pub fn run_pipeline_once_with_state(
                 if !candidates.contains(&entry.package) {
                     return DevelResolution::KnownNone;
                 }
-                if let Some(cached) = cache.borrow().get(&entry.package) {
-                    return cached.clone();
-                }
                 if crate::error::auth_rejection_noted() {
                     return DevelResolution::Unknown;
                 }
-                let resolution =
-                    match crate::obs_gateway::ObsGateway::devel_project(
-                        &gateway,
-                        FACTORY_PROJECT,
-                        &entry.package,
-                    ) {
-                        Ok(Some((project, _))) => DevelResolution::Resolved(project),
-                        Ok(None) => DevelResolution::KnownNone,
-                        Err(e) => {
-                            eprintln!(
-                                "batched updates: devel lookup failed for {}: {e}; resolution unknown this cycle",
-                                entry.package
-                            );
-                            DevelResolution::Unknown
-                        }
-                    };
-                cache
-                    .borrow_mut()
-                    .insert(entry.package.clone(), resolution.clone());
-                resolution
+                match crate::obs_gateway::ObsGateway::devel_project(
+                    &gateway,
+                    FACTORY_PROJECT,
+                    &entry.package,
+                ) {
+                    Ok(Some((project, _))) => DevelResolution::Resolved(project),
+                    Ok(None) => DevelResolution::KnownNone,
+                    Err(e) => {
+                        eprintln!(
+                            "batched updates: devel lookup failed for {}: {e}; resolution unknown this cycle",
+                            entry.package
+                        );
+                        DevelResolution::Unknown
+                    }
+                }
             });
             if report.changed {
                 eprintln!(
@@ -9307,7 +9303,8 @@ pub(crate) fn discover_updates(
             if sweep == Sweep::Requested
                 && entry_index.any_for_package(queue, package, |old| {
                     declined(old)
-                        || (old.matches_work_item(package, "")
+                        || (old.target == entry.target
+                            && old.matches_work_item(package, "")
                             && old.sr_id.is_some()
                             && !crate::version::is_newer(
                                 &entry.upstream_version,
@@ -15062,6 +15059,82 @@ mod discovery_tests {
             assert!(queued.testing, "status {status}");
             assert!(queued.testing_hold_applies(true), "status {status}");
             assert!(queued.testing_hold_applies(false), "status {status}");
+        }
+    }
+
+    #[test]
+    fn requested_check_ignores_foreign_target_sr() {
+        // The requested-sweep filed shortcut is target-bound:
+        // a Leap SR at the same version does not report a
+        // Factory request as filed. A live Leap entry defers
+        // the Factory entry at the cross-target guard; a
+        // terminal one lets discovery refresh it into the
+        // Factory entry.
+        for (status, expected) in [("blocked", Outcome::Deferred), ("done", Outcome::Queued)] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            let mut leap_entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Leap {
+                    version: "16.0".to_string(),
+                },
+                UpdateKind::Security,
+            )
+            .with_cves(vec!["CVE-2026-12345".to_string()]);
+            leap_entry.sr_id = Some("1400001".to_string());
+            queue
+                .add(leap_entry, DedupChecks::none(), &DryRun::new(false))
+                .unwrap();
+            queue
+                .set_status("foo", status, &DryRun::new(false))
+                .unwrap();
+            let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+            queue.check_instance = Some(instance.clone());
+            queue
+                .request_check(&instance, "foo".into(), 5, &DryRun::new(false))
+                .unwrap();
+            let fake = recovery_http(false);
+            let obs = crate::test_support::test_obs_client(&fake);
+            let factory = FactoryClient::new(&obs);
+            let live = DryRun::new(false);
+            let watcher = Watcher::new(&fake, factory, None, &live);
+            let config = Config {
+                report_only: false,
+                packages: vec!["foo".into()],
+                ..Config::default()
+            };
+            discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                None,
+                &live,
+                Sweep::Requested,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(queue.update_checks[0].outcome, expected, "status {status}");
+            let entry = &queue.entries()[0];
+            if status == "blocked" {
+                assert_eq!(
+                    entry.target,
+                    Target::Leap {
+                        version: "16.0".to_string()
+                    },
+                    "status {status}"
+                );
+            } else {
+                assert_eq!(entry.target, Target::Factory, "status {status}");
+                assert_eq!(entry.status, "pending", "status {status}");
+            }
         }
     }
 
