@@ -2645,6 +2645,9 @@ pub struct FakeObsGateway {
     /// byte-judged evidence read; absent reads the text
     /// canned answer's bytes.
     pub source_file_bytes_by_key: BTreeMap<(String, String, String), Vec<u8>>,
+    /// The cap each `source_file_bytes` read was given, in
+    /// call order.
+    pub source_file_bytes_caps: std::cell::RefCell<Vec<usize>>,
     /// Raw blob bytes by (owner, repo, sha) for the Gitea
     /// byte-judged evidence read.
     pub gitea_blob_bytes_by_key: BTreeMap<(String, String, String), Vec<u8>>,
@@ -2901,6 +2904,7 @@ impl FakeObsGateway {
             source_file_failures: std::cell::RefCell::new(0),
             source_file_by_key: BTreeMap::new(),
             source_file_bytes_by_key: BTreeMap::new(),
+            source_file_bytes_caps: std::cell::RefCell::new(Vec::new()),
             gitea_blob_bytes_by_key: BTreeMap::new(),
             source_file_err_by_key: BTreeMap::new(),
             display_listings: BTreeMap::new(),
@@ -3847,6 +3851,7 @@ impl ObsGateway for FakeObsGateway {
         file: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, GeectlError> {
+        self.source_file_bytes_caps.borrow_mut().push(max_bytes);
         let bytes = match self.source_file_bytes_by_key.get(&(
             project.to_string(),
             package.to_string(),

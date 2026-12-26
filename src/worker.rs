@@ -5147,7 +5147,7 @@ impl<'a> Worker<'a> {
                         gateway,
                         &files,
                         ByteEvidenceArm::Gitea { owner: login, repo },
-                    );
+                    )?;
                     (
                         files,
                         changelog,
@@ -5215,7 +5215,7 @@ impl<'a> Worker<'a> {
                             project: branch_project,
                             package: branch_package,
                         },
-                    );
+                    )?;
                     (
                         files,
                         changelog,
@@ -7771,17 +7771,11 @@ fn filing_for_maintenance_gitea(
 /// a byte-judged file this set misses reports skipped in the
 /// validator and the source leg reads Unknown, never Pass.
 pub(crate) fn byte_judged_name(name: &str) -> bool {
-    // Byte-tail comparison: a multibyte listing name must
-    // miss cleanly, never panic on a char boundary.
-    let name = name.as_bytes();
     [
         ".patch", ".diff", ".dif", ".zip", ".sig", ".sign", ".asc", ".minisig", ".keyring",
     ]
     .iter()
-    .any(|suffix| {
-        name.len() >= suffix.len()
-            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
-    })
+    .any(|suffix| crate::validate::has_suffix_ignore_case(name, suffix))
 }
 
 /// The arm a byte-evidence read runs on.
@@ -7795,17 +7789,25 @@ enum ByteEvidenceArm<'a> {
 /// Gitea blob SHA) so the judged bytes are the stamped
 /// tree's. Keyed by plain name (service-generated entries
 /// under their plain names, as the validator view names
-/// them). Any failed, oversized, hashless, or mismatched
-/// read returns `None`: the byte rules report skipped and
-/// the leg reads Unknown, never a partial Pass. The per-file
-/// cap matches geectl's validator bound (100 MiB); the
-/// aggregate evidence is bounded too (64 MiB total, 1024
-/// entries), past which the read is no evidence.
+/// them). Duplicate entries under one plain name carrying
+/// differing bytes are no evidence either: which copy the
+/// byte rules would judge is ambiguous, never the first
+/// copy silently. Any failed, oversized, hashless, or
+/// mismatched read returns `Ok(None)`: the byte rules
+/// report skipped and
+/// the leg reads Unknown, never a partial Pass. An
+/// authentication rejection is not missing evidence: it
+/// propagates as `Err`, as the other gate reads do, so a
+/// rejected credential aborts instead of recording an
+/// unknown leg. The aggregate evidence is bounded (64 MiB
+/// total, 1024 entries); the OBS read cap is the remaining
+/// aggregate budget, so no file is downloaded past what the
+/// evidence could still hold.
 fn read_byte_evidence(
     gateway: &dyn ObsGateway,
     listing: &BTreeMap<String, String>,
     arm: ByteEvidenceArm<'_>,
-) -> Option<BTreeMap<String, Vec<u8>>> {
+) -> Result<Option<BTreeMap<String, Vec<u8>>>, GeectlError> {
     const MAX_BYTE_FILE_BYTES: usize = 100 * 1024 * 1024;
     const MAX_BYTE_EVIDENCE_BYTES: usize = 64 * 1024 * 1024;
     const MAX_BYTE_EVIDENCE_FILES: usize = 1024;
@@ -7827,7 +7829,7 @@ fn read_byte_evidence(
         })
         .count();
     if byte_entries > MAX_BYTE_EVIDENCE_FILES {
-        return None;
+        return Ok(None);
     }
     let mut bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total = 0usize;
@@ -7846,39 +7848,68 @@ fn read_byte_evidence(
             continue;
         }
         if listed == "-" {
-            return None;
+            return Ok(None);
+        }
+        // The remaining aggregate budget bounds this read:
+        // nothing left is no evidence without a read, and
+        // the OBS cap never exceeds what could still be
+        // held. The Gitea blob read takes no cap in geectl;
+        // its bytes are judged against the same budget
+        // below before anything is retained.
+        let remaining = MAX_BYTE_EVIDENCE_BYTES.saturating_sub(total);
+        if remaining == 0 {
+            return Ok(None);
         }
         let read = match &arm {
-            ByteEvidenceArm::Obs { project, package } => {
-                gateway.source_file_bytes(project, package, name, MAX_BYTE_FILE_BYTES)
-            }
+            ByteEvidenceArm::Obs { project, package } => gateway.source_file_bytes(
+                project,
+                package,
+                name,
+                MAX_BYTE_FILE_BYTES.min(remaining),
+            ),
             ByteEvidenceArm::Gitea { owner, repo } => gateway.gitea_blob_bytes(owner, repo, listed),
         };
-        let content = read.ok()?;
+        let content = match read {
+            Ok(content) => content,
+            Err(error) if error.kind() == ErrorKind::AuthFailed => return Err(error),
+            Err(_) => return Ok(None),
+        };
         if content.len() > MAX_BYTE_FILE_BYTES {
-            return None;
+            return Ok(None);
         }
         let hash = match &arm {
             ByteEvidenceArm::Obs { .. } => format!("{:x}", md5::compute(&content)),
             ByteEvidenceArm::Gitea { .. } => gitea_blob_sha_bytes(&content),
         };
         if hash != *listed {
-            return None;
+            return Ok(None);
         }
         // Every read counts toward the aggregate, duplicates
         // of a held plain name included: they are read and
         // hash-verified before being discarded, so exempting
         // them would let duplicate entries read unbounded
         // bytes under a bounded total.
-        total = total.checked_add(content.len())?;
+        let Some(new_total) = total.checked_add(content.len()) else {
+            return Ok(None);
+        };
+        total = new_total;
         if total > MAX_BYTE_EVIDENCE_BYTES
             || (!bytes.contains_key(plain) && bytes.len() >= MAX_BYTE_EVIDENCE_FILES)
         {
-            return None;
+            return Ok(None);
         }
-        bytes.entry(plain.to_string()).or_insert(content);
+        match bytes.entry(plain.to_string()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(content);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                if entry.get() != &content {
+                    return Ok(None);
+                }
+            }
+        }
     }
-    Some(bytes)
+    Ok(Some(bytes))
 }
 
 /// The git blob SHA of raw file bytes.
@@ -7901,15 +7932,7 @@ pub(crate) fn obs_content_md5(content: &str) -> String {
 
 /// The git blob SHA of file content: the Gitea listing's per-file hash.
 pub(crate) fn gitea_blob_sha(content: &str) -> String {
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(format!("blob {}\0", content.len()).as_bytes());
-    hasher.update(content.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    gitea_blob_sha_bytes(content.as_bytes())
 }
 
 /// Whether a listing file is text the daemon grader stages:
@@ -8380,6 +8403,7 @@ mod tests {
                 package: "foo",
             },
         )
+        .expect("no auth failure")
         .expect("verified byte evidence");
         assert_eq!(bytes.get("fix.patch"), Some(&patch));
         assert_eq!(bytes.len(), 1);
@@ -8400,6 +8424,7 @@ mod tests {
                     package: "foo",
                 },
             )
+            .expect("no auth failure")
             .is_none()
         );
     }
@@ -8433,6 +8458,7 @@ mod tests {
                 repo: "foo",
             },
         )
+        .expect("no auth failure")
         .expect("gitea byte evidence");
         assert_eq!(bytes.get("fix.patch"), Some(&patch));
 
@@ -8457,6 +8483,7 @@ mod tests {
                 package: "foo",
             },
         )
+        .expect("no auth failure")
         .expect("generated byte evidence");
         assert_eq!(bytes.get("fix.patch"), Some(&patch));
 
@@ -8470,6 +8497,7 @@ mod tests {
                     package: "foo",
                 },
             )
+            .expect("no auth failure")
             .is_none()
         );
     }
@@ -8478,8 +8506,10 @@ mod tests {
     fn read_byte_evidence_bounds_and_duplicate_plain_name() {
         // Aggregate oversize and entry-count oversize are
         // no evidence; a generated duplicate keys by plain
-        // name and its bytes are the judged ones (first in
-        // listing order wins).
+        // name, and duplicates carrying differing bytes are
+        // no evidence — which copy the byte rules would
+        // judge is ambiguous, so the leg reads Unknown
+        // instead of judging the first copy.
         let big = vec![b'x'; 40 * 1024 * 1024];
         let listing = BTreeMap::from([
             ("a.patch".to_string(), format!("{:x}", md5::compute(&big))),
@@ -8501,6 +8531,7 @@ mod tests {
                     package: "foo",
                 },
             )
+            .expect("no auth failure")
             .is_none(),
             "aggregate over 64 MiB is no evidence"
         );
@@ -8531,6 +8562,7 @@ mod tests {
                     package: "foo",
                 },
             )
+            .expect("no auth failure")
             .is_none(),
             "duplicate plain-name reads over 64 MiB aggregate are no evidence"
         );
@@ -8563,6 +8595,7 @@ mod tests {
                     package: "foo",
                 },
             )
+            .expect("no auth failure")
             .is_none(),
             "entry count over the bound is refused before reads"
         );
@@ -8596,6 +8629,38 @@ mod tests {
             ),
             committed,
         );
+        assert!(
+            read_byte_evidence(
+                &gateway,
+                &listing,
+                ByteEvidenceArm::Obs {
+                    project: "devel:foo",
+                    package: "foo",
+                },
+            )
+            .expect("no auth failure")
+            .is_none(),
+            "duplicate plain-name entries with differing bytes are no evidence"
+        );
+        // The same bytes on both copies are one evidence.
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "devel:foo".to_string(),
+                "foo".to_string(),
+                "fix.patch".to_string(),
+            ),
+            generated.clone(),
+        );
+        let listing = BTreeMap::from([
+            (
+                "_service:download_files:fix.patch".to_string(),
+                format!("{:x}", md5::compute(&generated)),
+            ),
+            (
+                "fix.patch".to_string(),
+                format!("{:x}", md5::compute(&generated)),
+            ),
+        ]);
         let bytes = read_byte_evidence(
             &gateway,
             &listing,
@@ -8604,8 +8669,89 @@ mod tests {
                 package: "foo",
             },
         )
-        .expect("duplicate byte evidence");
+        .expect("no auth failure")
+        .expect("duplicate byte evidence with identical bytes");
         assert_eq!(bytes.get("fix.patch"), Some(&generated));
+    }
+
+    #[test]
+    fn read_byte_evidence_propagates_auth_failure() {
+        // A rejected byte fetch is an authentication
+        // failure, not missing evidence: it propagates
+        // instead of reading as no evidence.
+        let patch = b"--- a/x\n+++ b/x\n".to_vec();
+        let listing = BTreeMap::from([(
+            "fix.patch".to_string(),
+            format!("{:x}", md5::compute(&patch)),
+        )]);
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_file_err_by_key.insert(
+            (
+                "devel:foo".to_string(),
+                "foo".to_string(),
+                "fix.patch".to_string(),
+            ),
+            GeectlError::new(ErrorKind::AuthFailed, "unauthorized"),
+        );
+        let error = read_byte_evidence(
+            &gateway,
+            &listing,
+            ByteEvidenceArm::Obs {
+                project: "devel:foo",
+                package: "foo",
+            },
+        )
+        .expect_err("auth failure propagates");
+        assert_eq!(error.kind(), ErrorKind::AuthFailed);
+    }
+
+    #[test]
+    fn read_byte_evidence_caps_obs_read_at_remaining_budget() {
+        // The OBS read cap is the remaining aggregate
+        // budget: a first file held shrinks the second
+        // read's cap, and a full budget reads nothing more.
+        let first = vec![b'x'; 40 * 1024 * 1024];
+        let second = b"--- a/y\n+++ b/y\n".to_vec();
+        let listing = BTreeMap::from([
+            ("a.patch".to_string(), format!("{:x}", md5::compute(&first))),
+            (
+                "b.patch".to_string(),
+                format!("{:x}", md5::compute(&second)),
+            ),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "devel:foo".to_string(),
+                "foo".to_string(),
+                "a.patch".to_string(),
+            ),
+            first,
+        );
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "devel:foo".to_string(),
+                "foo".to_string(),
+                "b.patch".to_string(),
+            ),
+            second,
+        );
+        let bytes = read_byte_evidence(
+            &gateway,
+            &listing,
+            ByteEvidenceArm::Obs {
+                project: "devel:foo",
+                package: "foo",
+            },
+        )
+        .expect("no auth failure")
+        .expect("byte evidence within budget");
+        assert_eq!(bytes.len(), 2);
+        assert_eq!(
+            *gateway.source_file_bytes_caps.borrow(),
+            vec![64 * 1024 * 1024, 24 * 1024 * 1024],
+            "each OBS read is capped at the remaining evidence budget"
+        );
     }
 
     #[test]
