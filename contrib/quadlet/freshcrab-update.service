@@ -7,11 +7,14 @@ Type=oneshot
 # candidate, then restart both units on it. --pull=always refreshes
 # the rolling Tumbleweed builder when the registry has moved; the
 # digest-pinned runtime stays exact. The smokes cover both
-# binaries, offline SSH signing with a disposable key, and the
+# binaries, offline SSH signing with a disposable key, the
 # ssh-add agent probe (geectl Signature auth shells out to both
 # in this image; with no agent socket ssh-add must fail with its
 # exact connection line, matched via sort/comm because BCI
-# minimal ships no grep). A failed
+# minimal ships no grep), ssh config resolution, the git https
+# transport helper, and a local git clone/commit/push (the
+# daemon-side working-copy write shells out to git with ssh).
+# A failed
 # smoke leaves the running image tagged latest and the units
 # untouched.
 # %h/src/freshcrab is the checkout the operator keeps; the
@@ -19,6 +22,6 @@ Type=oneshot
 ExecStart=/usr/bin/podman build --pull=always -t localhost/freshcrab:candidate --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab
 ExecStart=/usr/bin/podman run --rm localhost/freshcrab:candidate --version
 ExecStart=/usr/bin/podman run --rm --entrypoint /usr/local/bin/freshcrab-ui localhost/freshcrab:candidate --version
-ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c "set -eu; rm -rf /tmp/ssh-smoke; mkdir /tmp/ssh-smoke; ssh-keygen -q -t ed25519 -N '' -f /tmp/ssh-smoke/key; printf freshcrab-smoke >/tmp/ssh-smoke/msg; ssh-keygen -q -Y sign -f /tmp/ssh-smoke/key -n freshcrab-smoke /tmp/ssh-smoke/msg; test -s /tmp/ssh-smoke/msg.sig; printf 'Could not open a connection to your authentication agent.\n' >/tmp/ssh-smoke/agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>/tmp/ssh-smoke/agent-err || true; sort /tmp/ssh-smoke/agent-expected >/tmp/ssh-smoke/agent-expected-sorted; sort /tmp/ssh-smoke/agent-err >/tmp/ssh-smoke/agent-err-sorted; comm -12 /tmp/ssh-smoke/agent-expected-sorted /tmp/ssh-smoke/agent-err-sorted >/tmp/ssh-smoke/agent-match; test -s /tmp/ssh-smoke/agent-match; rm -rf /tmp/ssh-smoke"
+ExecStart=/usr/bin/podman run --rm --entrypoint /bin/sh localhost/freshcrab:candidate -c "set -eu; rm -rf /tmp/tool-smoke; mkdir /tmp/tool-smoke; cd /tmp/tool-smoke; ssh-keygen -q -t ed25519 -N '' -f key; printf freshcrab-smoke >msg; ssh-keygen -q -Y sign -f key -n freshcrab-smoke msg; test -s msg.sig; printf 'Could not open a connection to your authentication agent.\n' >agent-expected; env -u SSH_AUTH_SOCK ssh-add -L 2>agent-err || true; sort agent-expected >agent-expected-sorted; sort agent-err >agent-err-sorted; comm -12 agent-expected-sorted agent-err-sorted >agent-match; test -s agent-match; ssh -V 2>ssh-version; test -s ssh-version; ssh -G smoke.invalid >ssh-config; test -s ssh-config; test -s /var/lib/ca-certificates/ca-bundle.pem; printf 'capabilities\n\n' | /usr/libexec/git/git-remote-https https://smoke.invalid/repo.git >https-caps; test -s https-caps; git --version >git-version; test -s git-version; git init -q --bare -b main origin.git; git clone -q file:///tmp/tool-smoke/origin.git work; git -C work config user.name smoke; git -C work config user.email smoke@example.invalid; printf smoke >work/file; git -C work add file; git -C work commit -q -m smoke; git -C work push -q origin HEAD:main; git clone -q file:///tmp/tool-smoke/origin.git verify; test -s verify/file; test -s verify/.git/hooks/pre-commit.sample; cd /tmp; rm -rf /tmp/tool-smoke"
 ExecStart=/usr/bin/podman tag localhost/freshcrab:candidate localhost/freshcrab:latest
 ExecStart=/usr/bin/systemctl --user try-restart freshcrab.service freshcrab-ui.service

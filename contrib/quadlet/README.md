@@ -215,6 +215,15 @@ or `external`) whose watcher runs outside, or a daemon
 deployment where Podman and its runtime endpoint are available
 to the daemon process.
 
+Daemon-side working-copy writes work in this deployment: the
+image ships `git` with `ssh` (plus the CA bundle the https
+transport verifies against), so an approved review-queue
+follow-up can check out and commit a scmsync/git-backed
+package, cloning over https and fetching and pushing over
+https or ssh, as in the compose deployment. `scp`, `sftp`,
+`ssh-agent` and `ssh-keyscan` are not in the image; the
+daemon never shells out to them.
+
 ## What changed from the skill shape
 
 - The `opencode serve` process, the socat relay service and the
