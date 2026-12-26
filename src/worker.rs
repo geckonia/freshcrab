@@ -4671,13 +4671,10 @@ impl<'a> Worker<'a> {
             // No known update project: the Gitea arm, which reads
             // the pool, not the OBS listing.
             MaintenanceRoute::Gitea => (None, Vec::new()),
+            // Refused above before the membership read; the
+            // route is deterministic for the entry target.
             MaintenanceRoute::NotMaintained => {
-                return Err(WorkerOutcome::NotMaintained {
-                    reason: format!(
-                        "{} is not a maintained Leap release: no update project and not git-maintained, so no maintenance update can be filed for it",
-                        entry.target
-                    ),
-                });
+                unreachable!("not-maintained release refused before membership read")
             }
         };
         // 2. Maintained instances (OBS arm only): the read that
