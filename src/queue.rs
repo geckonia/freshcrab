@@ -3272,9 +3272,9 @@ impl GateStamp {
     /// the check list covers every red-able check exactly once,
     /// the overall provenance is the weakest check's, and the
     /// evidence-bound legs carry their binding — the
-    /// adversarial audit daemon-proven with its grader evidence
-    /// digest, spec-notices attested (or proven) with its
-    /// bound-metrics digest. A stamp claiming stronger
+    /// adversarial audit daemon-proven with its grader
+    /// evidence digest, spec-notices daemon-proven with its
+    /// rpmcrab-run digest. A stamp claiming stronger
     /// provenance than its weakest check, carrying an
     /// incomplete/duplicated check list, or resting a leg on a
     /// bare attested boolean (a legacy stamp) is inconsistent
@@ -3316,7 +3316,7 @@ impl GateStamp {
                 self.checks.iter().map(|recorded| recorded.provenance),
             ) == self.provenance
             && bound("adversarial-audit", true)
-            && bound("spec-notices", false)
+            && bound("spec-notices", true)
     }
 
     /// The adversarial-audit check's evidence digest: the

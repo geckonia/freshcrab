@@ -65,9 +65,10 @@ use crate::duplicated_binaries::{
 };
 use crate::gates::{
     CheckOutcome, DaemonGateEvidence, GateCheck, GateRecord, GateVerdict, LegEvidence, PreviousAbi,
-    SpecCleanerRunner, build_gate_outcome, daemon_adversarial_outcome, daemon_gate_outcomes,
-    evaluate_gate, is_changes_file, is_text_file, soname_abi_outcome, spec_cleaner_outcome,
-    spec_notices_evidence, validate_changelog_snapshots,
+    RpmcrabRunner, SpecCleanerRunner, build_gate_outcome, daemon_adversarial_outcome,
+    daemon_gate_outcomes, daemon_spec_notices_evidence, daemon_spec_notices_outcome, evaluate_gate,
+    is_changes_file, is_rpmlintrc_file, is_spec_file, is_text_file, soname_abi_outcome,
+    spec_cleaner_outcome, validate_changelog_snapshots,
 };
 use crate::grader::{DaemonGrader, GraderRequest};
 pub use crate::live_executor::CompletionFile;
@@ -206,9 +207,9 @@ pub enum Execution {
     /// and drops as Stale for want of a verdict. The completion is
     /// a claim, not evidence: the gate recomputes every
     /// daemon-judgeable leg from the exact checked tree; the
-    /// adversarial leg is the daemon grader's bound verdict and
-    /// only the attested spec-notices leg reads a claimed step
-    /// (rpmcrab, beside its bound counters) and skill-scripts
+    /// adversarial leg is the daemon grader's bound verdict,
+    /// the spec-notices leg is the daemon's own rpmcrab run
+    /// over the built RPMs it downloaded, and skill-scripts
     /// reads the attested branch+bump steps — a bare
     /// Completed with no attested steps leaves both
     /// Unknown, so the run stays NOT-PROVEN however clean the
@@ -217,8 +218,9 @@ pub enum Execution {
     /// only a blocking signal (a NO-GO blocks): live filing
     /// rests on the daemon-run grader's verdict over the exact
     /// checked tree (see `crate::grader`), never on this claim.
-    /// The evidence carries the bound rpmcrab counters the
-    /// spec-notices leg judges.
+    /// The evidence carries the executor's reported rpmcrab
+    /// counters for the metrics ledger; the gate judges none
+    /// of them.
     Completed(CompletedSteps, OcrVerdict, CompletedEvidence),
     /// Live: the update was handed to an agent backend, which
     /// runs the steps asynchronously. The spawn record carries
@@ -271,24 +273,20 @@ pub struct GraderStagedFiles {
     pub unstaged_changes: Vec<String>,
 }
 
-/// The bound evidence an executor reports beside its steps:
-/// the rpmcrab counters and tool identity the `spec-notices`
-/// leg judges. The counters are a claim, but a bound one —
-/// the gate digests them with the tool identity over the
-/// exact tree. Missing or unverifiable evidence — no
-/// counters, no tool identity, no checks run, counts that
-/// do not reconcile with the stamped listing — reads
-/// NOT-PROVEN; reconciled counters carrying parse
-/// failures, errors or warnings read Fail (RED): the run
-/// happened and found problems, which is proven, not
-/// unproven. A bare attested boolean proves nothing.
+/// The evidence an executor reports beside its steps: the
+/// rpmcrab counters and tool identity its validate run
+/// reported, carried for the metrics ledger. The gate
+/// judges none of it — the `spec-notices` leg is the
+/// daemon's own rpmcrab run over the built RPMs it
+/// downloaded, so fabricated clean counters prove nothing
+/// and missing counters block nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompletedEvidence {
     pub rpmcrab_metrics: Option<crate::api_dto::RpmcrabMetricsDto>,
     /// The rpmcrab tool identity the counters came from
     /// (`rpmcrab <version>`, the program/version the JSON
     /// report names), or `None` when the completion carries
-    /// none: counters without a tool identity prove nothing.
+    /// none.
     pub rpmcrab_tool: Option<String>,
 }
 
@@ -319,8 +317,8 @@ impl CompletedEvidence {
 /// [`UpdateExecutor`] trait promises. The claim decides only
 /// the attested skill-scripts leg (branch+bump steps): the
 /// adversarial leg is the daemon-run grader's bound verdict
-/// and the spec-notices leg judges the bound rpmcrab
-/// counters in [`CompletedEvidence`]; every other leg is
+/// and the spec-notices leg is the daemon's own rpmcrab run
+/// over the built RPMs; every other leg is
 /// daemon-computed from the exact tree, so an unattested or
 /// forged step neither proves nor blocks them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1692,8 +1690,8 @@ fn ocr_no_go_evidence(verdict: &OcrVerdict) -> String {
 /// Completed, it errors instead. The completion is a claim: the
 /// gate recomputes every daemon-judgeable leg from the exact
 /// tree; the adversarial leg is the daemon grader's bound
-/// verdict, only the attested spec-notices leg reads a
-/// claimed step (rpmcrab, beside its bound counters), and
+/// verdict, the spec-notices leg is the daemon's own
+/// rpmcrab run over the built RPMs it downloaded, and
 /// skill-scripts reads the attested branch+bump steps. A plan
 /// alone files nothing.
 pub trait UpdateExecutor {
@@ -3131,6 +3129,12 @@ pub struct Worker<'a> {
     /// under test support, an injected runner in forged-claim
     /// probes. Never the worker's attested step.
     spec_cleaner: &'a dyn SpecCleanerRunner,
+    /// The daemon rpmcrab runner for the spec-notices leg:
+    /// the pinned system tool in production, a clean test
+    /// double under test support, an injected runner in
+    /// forged-claim probes. Never the worker's attested step
+    /// or its reported counters.
+    rpmcrab: &'a dyn RpmcrabRunner,
     /// The operator-configured intentional build cycles the
     /// `build-cycle` gate leg allows to close
     /// (`build_cycle_allowlist:` in config.yaml). Empty by
@@ -3253,6 +3257,10 @@ impl<'a> Worker<'a> {
             spec_cleaner: &crate::test_support::CLEAN_SPEC_CLEANER,
             #[cfg(not(any(test, feature = "test-support")))]
             spec_cleaner: &crate::gates::SYSTEM_SPEC_CLEANER,
+            #[cfg(any(test, feature = "test-support"))]
+            rpmcrab: &crate::test_support::CLEAN_RPMCRAB,
+            #[cfg(not(any(test, feature = "test-support")))]
+            rpmcrab: &crate::gates::SYSTEM_RPMCRAB,
             build_cycle_allowlist: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             grader: &crate::test_support::CLEAN_GRADER,
@@ -3291,6 +3299,13 @@ impl<'a> Worker<'a> {
     /// existing `Worker::new` call sites don't change.
     pub fn with_spec_cleaner_runner(mut self, runner: &'a dyn SpecCleanerRunner) -> Self {
         self.spec_cleaner = runner;
+        self
+    }
+
+    /// Attach the daemon rpmcrab runner: a builder, so the
+    /// existing `Worker::new` call sites don't change.
+    pub fn with_rpmcrab_runner(mut self, runner: &'a dyn RpmcrabRunner) -> Self {
+        self.rpmcrab = runner;
         self
     }
 
@@ -5001,8 +5016,9 @@ impl<'a> Worker<'a> {
     /// OBS build-state read. The adversarial leg is the
     /// daemon-run grader's bound verdict over the exact tree
     /// (unavailable reads Unknown, never an attested fallback);
-    /// spec-notices judges the bound rpmcrab counters and stays
-    /// attested, and skill-scripts rests on the executor's
+    /// spec-notices is the daemon's own rpmcrab run over the
+    /// built RPMs it downloaded, and skill-scripts rests on
+    /// the executor's
     /// attested branch+bump steps. A check with no daemon
     /// evidence reads Unknown, never Pass.
     #[allow(clippy::too_many_arguments)]
@@ -5011,7 +5027,9 @@ impl<'a> Worker<'a> {
         queue: &mut Queue,
         plan: &UpdatePlan,
         steps: &CompletedSteps,
-        evidence: &CompletedEvidence,
+        // The executor's reported rpmcrab counters ride the
+        // metrics ledger only; the gate judges none of them.
+        _evidence: &CompletedEvidence,
         claimed_verdict: &OcrVerdict,
         changelog_target: Option<(&str, &str)>,
         maintenance_target: Option<&MaintenanceTarget>,
@@ -5242,11 +5260,11 @@ impl<'a> Worker<'a> {
         // repository only for a maintenance incident — the
         // spec legs run the pinned spec-cleaner over the
         // verified snapshot, and the typed validators judge
-        // the exact listing. Only the attested spec-notices
-        // leg reads a claimed step (rpmcrab, beside its bound
-        // counters) and skill-scripts reads the attested
-        // branch+bump steps; the adversarial leg is the daemon
-        // grader's. An auth failure on the
+        // the exact listing. The spec-notices leg is the
+        // daemon's own rpmcrab run over the built RPMs it
+        // downloads (below) and skill-scripts reads the
+        // attested branch+bump steps; the adversarial leg is
+        // the daemon grader's. An auth failure on the
         // build read propagates: it aborts the run, it does
         // not escalate one package.
         // The package both evidence reads judge, derived
@@ -5258,16 +5276,20 @@ impl<'a> Worker<'a> {
             Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
             _ => branch_package,
         };
-        let (build, candidate_matrix, specified_repo) = match plan.branch_project.as_deref() {
+        // The judged-cell discipline every candidate read
+        // shares — build state, soname-abi, duplicated
+        // binaries, and the daemon rpmcrab leg's RPM
+        // download — derived once.
+        let (validation_context, specified_repo) = match maintenance_target {
+            Some(_) => (
+                ValidationContext::Maintenance,
+                maintenance_release_project(&plan.target)
+                    .map(|release| specified_repository(&release)),
+            ),
+            None => (ValidationContext::Devel, None),
+        };
+        let (build, candidate_matrix) = match plan.branch_project.as_deref() {
             Some(candidate_project) => {
-                let (context, specified) = match maintenance_target {
-                    Some(_) => (
-                        ValidationContext::Maintenance,
-                        maintenance_release_project(&plan.target)
-                            .map(|release| specified_repository(&release)),
-                    ),
-                    None => (ValidationContext::Devel, None),
-                };
                 match gateway.build_results(candidate_project, build_package) {
                     Ok(results) => {
                         // One matrix, judged by reference by
@@ -5279,10 +5301,10 @@ impl<'a> Worker<'a> {
                         let outcome = build_gate_outcome(
                             &matrix,
                             build_package,
-                            context,
-                            specified.as_deref(),
+                            validation_context,
+                            specified_repo.as_deref(),
                         );
-                        (outcome, Some(matrix), specified)
+                        (outcome, Some(matrix))
                     }
                     Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e.into()),
                     Err(e) => (
@@ -5293,7 +5315,6 @@ impl<'a> Worker<'a> {
                             ),
                         },
                         None,
-                        specified,
                     ),
                 }
             }
@@ -5304,7 +5325,6 @@ impl<'a> Worker<'a> {
                         plan.package
                     ),
                 },
-                None,
                 None,
             ),
         };
@@ -5340,14 +5360,12 @@ impl<'a> Worker<'a> {
             .map(|(name, hash)| (name.clone(), hash.clone()))
             .collect();
         let tree = QueueEntry::gate_tree_key(&stamped_files);
-        let spec_notices = spec_notices_evidence(
-            steps.rpmcrab,
-            evidence.rpmcrab_metrics.as_ref(),
-            evidence.rpmcrab_tool.as_deref(),
-            &tree,
-            &identity,
-            &stamped_files,
-        );
+        // The daemon rpmcrab leg downloads the built RPMs:
+        // it runs only when every other non-grader leg passes
+        // (below), so a gate that cannot stamp GREEN spends
+        // no download. The placeholder entry is replaced by
+        // the decided leg, like the grader's.
+        let spec_notices = LegEvidence::rpmcrab_unavailable("daemon rpmcrab pending".to_string());
         let spec_cleaner = spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref());
         // The build-cycle and rdeps legs judge one candidate
         // graph evidence read; an unread graph or candidate
@@ -5528,6 +5546,52 @@ impl<'a> Worker<'a> {
             &LegEvidence::grader_unavailable("daemon grader pending".to_string()),
             &spec_notices,
         );
+        // The daemon rpmcrab leg over the built RPMs: the
+        // daemon downloads them from the judged build cells
+        // and runs the pinned rpmcrab itself, so the leg is
+        // proven, never the executor's reported counters.
+        // The download is real spend, so it runs only when
+        // every other non-grader leg passes: a gate that
+        // cannot stamp GREEN downloads no RPMs, and the leg
+        // reads NOT-PROVEN naming why. The decided leg
+        // replaces the placeholder entry above; no leg is
+        // recomputed for the final verdict. An auth failure
+        // on the download propagates like the build read.
+        let legs_before_rpmcrab_green = outcomes
+            .iter()
+            .filter(|result| {
+                result.check.is_red_able()
+                    && result.check != GateCheck::AdversarialAudit
+                    && result.check != GateCheck::SpecNotices
+            })
+            .all(|result| result.outcome == CheckOutcome::Pass);
+        let spec_notices = if legs_before_rpmcrab_green {
+            self.daemon_spec_notices_leg(
+                gateway,
+                plan,
+                maintenance_target,
+                branch_package,
+                build_package,
+                validation_context,
+                specified_repo.as_deref(),
+                local_snapshot.as_ref(),
+                &tree,
+                &identity,
+                &stamped_files,
+            )?
+        } else {
+            LegEvidence::rpmcrab_unavailable(
+                "daemon rpmcrab not run: other gate legs are not green".to_string(),
+            )
+        };
+        let spec_notices_outcome = daemon_spec_notices_outcome(&spec_notices, &sibling_packages);
+        match outcomes
+            .iter_mut()
+            .find(|result| result.check == GateCheck::SpecNotices)
+        {
+            Some(slot) => *slot = spec_notices_outcome,
+            None => outcomes.push(spec_notices_outcome),
+        }
         // The daemon grader over the exact checked tree: extra
         // text files (patches and the like) are read by the
         // daemon and verified against the listing before
@@ -5815,6 +5879,151 @@ impl<'a> Worker<'a> {
                 ),
             ))),
         }
+    }
+
+    /// The daemon `spec-notices` leg: download the built
+    /// RPMs from the candidate project's judged build cells
+    /// (the build leg's cell discipline) into a fresh temp
+    /// dir and run the pinned rpmcrab over them plus the
+    /// branch specs from the verified snapshot, with the
+    /// listing's rpmlintrc filter files read from the branch
+    /// and hash-verified against the stamped listing staged
+    /// beside the specs. An
+    /// incomplete RPM set, no candidate project, or no
+    /// verified snapshot reads NOT-PROVEN naming why — never
+    /// the executor's reported counters. An auth failure on
+    /// the download propagates: it aborts the run, it does
+    /// not escalate one package.
+    #[allow(clippy::too_many_arguments)]
+    fn daemon_spec_notices_leg(
+        &self,
+        gateway: &dyn ObsGateway,
+        plan: &UpdatePlan,
+        maintenance_target: Option<&MaintenanceTarget>,
+        branch_package: &str,
+        build_package: &str,
+        context: ValidationContext,
+        specified_repository: Option<&str>,
+        local_snapshot: Option<&PackageSnapshot>,
+        tree: &str,
+        identity: &StampIdentity,
+        stamped_files: &BTreeMap<String, String>,
+    ) -> Result<LegEvidence, GeectlError> {
+        let Some(candidate_project) = plan.branch_project.as_deref() else {
+            return Ok(LegEvidence::rpmcrab_unavailable(format!(
+                "no candidate project names built RPMs for {}",
+                plan.package
+            )));
+        };
+        let Some(snapshot) = local_snapshot else {
+            return Ok(LegEvidence::rpmcrab_unavailable(
+                "no verified branch snapshot to judge beside the built RPMs".to_string(),
+            ));
+        };
+        let specs: Vec<(String, String)> = snapshot
+            .files
+            .iter()
+            .filter(|(name, _)| is_spec_file(name))
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect();
+        // The listing's rpmlintrc filters, read from the
+        // branch source and verified against the stamped
+        // listing hashes before any download spend: a filter
+        // the daemon cannot read or verify leaves the leg
+        // NOT-PROVEN instead of judging unfiltered.
+        let mut filters: Vec<(String, String)> = Vec::new();
+        let mut filter_bytes = 0usize;
+        for (name, listed) in stamped_files
+            .iter()
+            .filter(|(name, _)| is_rpmlintrc_file(name))
+        {
+            if listed == "-" {
+                return Ok(LegEvidence::rpmcrab_unavailable(format!(
+                    "daemon rpmcrab cannot verify rpmlintrc {name:?}: the listing carries no hash"
+                )));
+            }
+            let read = match maintenance_target {
+                Some(MaintenanceTarget::Gitea { options, repo, .. }) => {
+                    let Some((login, branch)) = options.head.split_once(':') else {
+                        return Ok(LegEvidence::rpmcrab_unavailable(format!(
+                            "daemon rpmcrab cannot read rpmlintrc {name:?}: malformed Gitea head {:?}",
+                            options.head
+                        )));
+                    };
+                    gateway
+                        .gitea_file(login, repo, branch, name)
+                        .map(|text| (text, gitea_blob_sha as fn(&str) -> String))
+                }
+                _ => gateway
+                    .source_file(candidate_project, branch_package, name, None)
+                    .map(|text| (text, obs_content_md5 as fn(&str) -> String)),
+            };
+            let (text, hash) = match read {
+                Ok(read) => read,
+                Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                Err(e) => {
+                    return Ok(LegEvidence::rpmcrab_unavailable(format!(
+                        "daemon rpmcrab cannot read rpmlintrc {name:?}: {e}"
+                    )));
+                }
+            };
+            if hash(&text) != *listed {
+                return Ok(LegEvidence::rpmcrab_unavailable(format!(
+                    "rpmlintrc {name:?} moved between the tree read and the rpmcrab staging read"
+                )));
+            }
+            filter_bytes += text.len();
+            if filter_bytes > 2 * 1024 * 1024 {
+                return Ok(LegEvidence::rpmcrab_unavailable(
+                    "daemon rpmcrab cannot stage rpmlintrc files over 2097152 bytes".to_string(),
+                ));
+            }
+            filters.push((name.clone(), text));
+        }
+        let dir = match tempfile::tempdir().map_err(|e| {
+            LegEvidence::rpmcrab_unavailable(format!(
+                "cannot stage built RPMs for {}: {e}",
+                plan.package
+            ))
+        }) {
+            Ok(dir) => dir,
+            Err(leg) => return Ok(leg),
+        };
+        let rpms = match gateway.candidate_rpms(
+            candidate_project,
+            build_package,
+            context,
+            specified_repository,
+            dir.path(),
+        ) {
+            Ok(rpms) => rpms,
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(e) => {
+                return Ok(LegEvidence::rpmcrab_unavailable(format!(
+                    "daemon built-RPM download failed for {}: {e}",
+                    plan.package
+                )));
+            }
+        };
+        if !rpms.complete {
+            return Ok(LegEvidence::rpmcrab_unavailable(
+                rpms.incomplete_reason.unwrap_or_else(|| {
+                    format!(
+                        "built RPM set for {} in {candidate_project} is incomplete",
+                        plan.package
+                    )
+                }),
+            ));
+        }
+        Ok(daemon_spec_notices_evidence(
+            self.rpmcrab,
+            &rpms.files,
+            &specs,
+            &filters,
+            tree,
+            identity,
+            stamped_files,
+        ))
     }
 
     /// The extra evidence the daemon grader stages beyond
@@ -14043,9 +14252,10 @@ mod tests {
     #[test]
     fn grader_is_not_spent_when_another_leg_is_not_green() {
         // The daemon grader is an agent run: it grades only
-        // when every other leg passes. Missing rpmcrab metrics
-        // leave spec-notices NOT-PROVEN, so no grader spend and
-        // no stamp.
+        // when every other leg passes. An incomplete built-RPM
+        // set leaves spec-notices NOT-PROVEN — the executor's
+        // clean reported counters prove nothing — so no grader
+        // spend and no stamp.
         struct CountingGrader {
             calls: std::cell::Cell<usize>,
         }
@@ -14072,7 +14282,7 @@ mod tests {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
                     test_verdict(),
-                    CompletedEvidence::default(),
+                    CompletedEvidence::clean(),
                 ))
             }
             fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
@@ -14085,6 +14295,11 @@ mod tests {
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_foo();
         can_leap_branch_files(&mut gateway);
+        gateway.candidate_rpms = Some(Ok(crate::gates::CandidateRpms {
+            files: Vec::new(),
+            complete: false,
+            incomplete_reason: Some("judged build cells are not all settled".to_string()),
+        }));
         let grader = CountingGrader {
             calls: std::cell::Cell::new(0),
         };

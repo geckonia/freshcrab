@@ -86,18 +86,15 @@
 //! over the exact checked tree, its verdict bound to the tree,
 //! pin identity, listing and staged snapshots by an evidence
 //! digest — a worker-attested GO never proves it, and an
-//! unavailable grader leaves the leg NOT-PROVEN. The residual leg
-//! attested on bound evidence is `spec-notices` (rpmcrab over built RPMs the
-//! daemon does not hold), and only on bound evidence — the
-//! rpmcrab counters, clean and plausibly bounded, digested
-//! over the exact tree; a bare attested boolean stays
-//! NOT-PROVEN and stamps nothing, however clean the daemon
-//! legs read. Attested is not fabrication-proof: a worker
-//! could fabricate clean counters and a tool identity within
-//! the plausible bounds, and the digest binds that claim to
-//! the tree without proving rpmcrab ran — the residual is
-//! named, with `attested` provenance, until the daemon holds
-//! the built RPMs and runs rpmcrab itself.
+//! unavailable grader leaves the leg NOT-PROVEN. The
+//! `spec-notices` leg is likewise daemon-proven: the daemon
+//! downloads the built RPMs from the judged build cells and
+//! runs the pinned rpmcrab itself over them plus the branch
+//! specs from the verified snapshot, digested over the exact
+//! tree and the RPM bytes. The executor's reported counters
+//! prove nothing here — a fabricated clean claim stamps
+//! nothing — and an unavailable download or tool leaves the
+//! leg NOT-PROVEN, never an attested fallback.
 //! Legs the daemon does not judge itself are attested, never
 //! proven: `target` (the caller's resolved filing target),
 //! `skill-scripts` (the executor's attested skill-driven
@@ -513,6 +510,19 @@ impl LegEvidence {
         }
     }
 
+    /// No daemon rpmcrab run: NOT-PROVEN, never an attested
+    /// fallback. The executor's reported counters prove
+    /// nothing here; only the daemon's own run over the
+    /// built RPMs it downloaded proves the leg.
+    pub fn rpmcrab_unavailable(reason: String) -> Self {
+        Self {
+            outcome: CheckOutcome::Unknown { reason },
+            provenance: EvidenceProvenance::Proven,
+            evidence_digest: None,
+            deferred: false,
+        }
+    }
+
     /// No daemon grader verdict: NOT-PROVEN, never an attested
     /// fallback.
     pub fn grader_unavailable(reason: String) -> Self {
@@ -558,106 +568,428 @@ impl LegEvidence {
     }
 }
 
-/// The `spec-notices` leg on bound evidence: the executor's
-/// rpmcrab counters over the built RPMs, judged clean
-/// (0 errors, 0 warnings, no parse failures, checks actually
-/// run, parsed counts reconciled against the stamped
-/// listing's spec files and bounded above plausibly) with
-/// the rpmcrab tool/version identity, digested over the
-/// exact tree, pin identity and listing. Missing or
-/// unverifiable evidence — a bare attested boolean, missing
-/// counters or tool identity, no checks run, unreconciled
-/// or implausible counters — reads Unknown (NOT-PROVEN);
-/// reconciled counters carrying parse failures, errors or
-/// warnings read Fail (RED): the run happened and found
-/// problems, which is proven, not unproven. Never an
-/// attested Pass on a claim alone,
-/// and never a Pass on counters that describe no run over
-/// this tree. Provenance stays `attested`, and attested is
-/// not fabrication-proof: the daemon did not run rpmcrab
-/// over RPMs it does not hold, a worker could fabricate
-/// clean counters within the bounds, and the digest binds
-/// the claim to this tree without pretending otherwise.
-pub fn spec_notices_evidence(
-    attested: bool,
-    metrics: Option<&crate::api_dto::RpmcrabMetricsDto>,
-    tool: Option<&str>,
-    tree: &str,
-    identity: &crate::queue::StampIdentity,
-    files: &BTreeMap<String, String>,
-) -> LegEvidence {
-    let unknown = |reason: &str| LegEvidence {
-        outcome: CheckOutcome::Unknown {
-            reason: reason.to_string(),
-        },
-        provenance: EvidenceProvenance::Attested,
-        evidence_digest: None,
-        deferred: false,
-    };
-    if !attested {
-        return unknown("no rpmcrab step attested by the executor");
+/// One built RPM the daemon downloaded from a judged build
+/// cell for the `spec-notices` leg: the cell coordinates, the
+/// file name, the staged path, and the sha256/size of the
+/// bytes the gateway verified against the cell listing. The
+/// leg re-verifies the staged bytes against this digest
+/// before running rpmcrab, so a swapped file reads
+/// NOT-PROVEN instead of judging other bytes under this
+/// evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateRpm {
+    /// The repository of the judged cell the RPM came from.
+    pub repository: String,
+    /// The architecture of the judged cell.
+    pub arch: String,
+    /// The cell package (a multibuild flavor names its own).
+    pub package: String,
+    /// The RPM file name as listed in the cell.
+    pub name: String,
+    /// The staged path the daemon downloaded it to.
+    pub path: std::path::PathBuf,
+    /// The sha256 of the downloaded bytes, hex.
+    pub sha256: String,
+    /// The downloaded size in bytes, verified against the
+    /// cell listing.
+    pub size: u64,
+}
+
+/// The built RPMs one candidate read downloaded: the files,
+/// and whether the set is complete — every judged cell
+/// settled succeeded and listed, every listed RPM downloaded
+/// and verified within bounds. An incomplete set proves
+/// nothing: the leg reads NOT-PROVEN naming why, and rpmcrab
+/// never runs over a partial set under a proven label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateRpms {
+    /// The downloaded RPMs, per judged cell.
+    pub files: Vec<CandidateRpm>,
+    /// True only when every judged cell's RPMs are present.
+    pub complete: bool,
+    /// Why the set is incomplete, when it is.
+    pub incomplete_reason: Option<String>,
+}
+
+/// One daemon rpmcrab run's report: the tool identity
+/// (`rpmcrab <version>`) and the `summary.metrics` counters
+/// the run reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmcrabRun {
+    /// The tool identity, `rpmcrab <version>`.
+    pub tool: String,
+    /// The run's nine counters, verbatim.
+    pub metrics: crate::api_dto::RpmcrabMetricsDto,
+}
+
+/// Runs the pinned rpmcrab over the staged inputs (built
+/// RPMs plus the branch specs) and reports its counters.
+/// The daemon image carries the pinned tool beside the
+/// worker tooling; a host without it reads Unknown, never
+/// an attested fallback.
+pub trait RpmcrabRunner {
+    /// The run's report, or the reason the leg is not
+    /// proven on this host.
+    fn run(&self, inputs: &[std::path::PathBuf]) -> Result<RpmcrabRun, String>;
+}
+
+/// The system rpmcrab: `rpmcrab --format json` over the
+/// staged inputs. The exec is pinned and scrubbed like the
+/// spec-cleaner leg's: only the daemon image's
+/// `/usr/local/bin/rpmcrab` (the pinned version, verified in
+/// the image build) ever runs — off-image, with the binary
+/// absent, the leg reads Unknown, never an unpinned tool
+/// resolved through PATH stamping proven. The environment
+/// is cleared except a fixed PATH and a HOME inside a fresh
+/// temp dir, the working directory is that dir, and stdin
+/// and stderr are null, so no credential-bearing variable,
+/// user config (`~/.rpmlintrc`, rpmcrab config), or daemon
+/// working directory reaches the tool. Stdout is the JSON
+/// report, read under a bound; stderr is discarded, never
+/// piped unread.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+pub struct SystemRpmcrab;
+
+/// The shared system rpmcrab runner.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+pub static SYSTEM_RPMCRAB: SystemRpmcrab = SystemRpmcrab;
+
+/// The pinned rpmcrab program: the daemon image's binary by
+/// absolute path, or `None` off-image. There is no PATH
+/// fallback: an unpinned tool's verdict must never stamp
+/// proven.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn rpmcrab_program() -> Option<std::path::PathBuf> {
+    let pinned = std::path::Path::new("/usr/local/bin/rpmcrab");
+    pinned.is_file().then(|| pinned.to_path_buf())
+}
+
+impl RpmcrabRunner for SystemRpmcrab {
+    fn run(&self, inputs: &[std::path::PathBuf]) -> Result<RpmcrabRun, String> {
+        match rpmcrab_program() {
+            Some(program) => run_rpmcrab(&program, inputs),
+            None => Err(
+                "pinned rpmcrab (/usr/local/bin/rpmcrab) is absent on this host; off-image the leg is not proven, never judged by an unpinned tool"
+                    .to_string(),
+            ),
+        }
     }
-    let Some(metrics) = metrics else {
-        return unknown(
-            "rpmcrab step attested without rpmcrab metrics evidence: an unbound claim is not proven",
-        );
+}
+
+/// The largest rpmcrab JSON report the daemon reads. A
+/// report carries one entry per finding; 64 MiB is generous
+/// headroom and bounds what a runaway tool can make the
+/// daemon allocate.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+const MAX_RPMCRAB_REPORT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One rpmcrab run over `inputs`, judged by its JSON
+/// report. Split from [`SystemRpmcrab`] so tests drive the
+/// exec shape with a scripted tool. A nonzero exit carrying
+/// a well-formed report is the tool's findings verdict
+/// (exit 64 on errors, exit 3 on parse failures), judged
+/// by the counters; any other exit, a malformed report, or
+/// a report whose summary contradicts its counters is not
+/// proven.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn run_rpmcrab(
+    program: &std::path::Path,
+    inputs: &[std::path::PathBuf],
+) -> Result<RpmcrabRun, String> {
+    use std::io::Read;
+    let dir = tempfile::tempdir().map_err(|e| format!("cannot stage rpmcrab run: {e}"))?;
+    let mut child = std::process::Command::new(program)
+        .args(["--format", "json"])
+        .args(inputs)
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", SPEC_CLEANER_PATH)
+        .env("HOME", dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| format!("pinned rpmcrab cannot run on this host: {err}"))?;
+    // Read stdout on a thread under the report bound: a
+    // tool filling an unread pipe would block until the
+    // wait bound kills it.
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "pinned rpmcrab stdout is not piped".to_string())?;
+    let reader = std::thread::spawn(move || {
+        let mut report = Vec::new();
+        let read = stdout
+            .by_ref()
+            .take(MAX_RPMCRAB_REPORT_BYTES + 1)
+            .read_to_end(&mut report);
+        // An oversized report is refused below, but the rest
+        // of stdout still drains: stopping at the bound
+        // leaves the tool blocked on a full pipe until the
+        // wait bound kills it.
+        let read = match read {
+            Ok(_) if report.len() as u64 > MAX_RPMCRAB_REPORT_BYTES => {
+                std::io::copy(&mut stdout, &mut std::io::sink()).map(|_| report.len())
+            }
+            other => other,
+        };
+        (read, report)
+    });
+    // Bounded wait: a hung tool is Unknown, never a wedged
+    // gate. The bound covers a large package's full judged
+    // cell set; the download bound caps the input size.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("pinned rpmcrab did not finish within 600s".to_string());
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("pinned rpmcrab wait failed: {err}"));
+            }
+        }
     };
-    // The tool identity names the run the counters claim:
-    // `rpmcrab <version>`, one version token, no free text.
-    let Some(tool) = tool.filter(|tool| {
-        tool.strip_prefix("rpmcrab ").is_some_and(|version| {
+    let (read, report) = reader
+        .join()
+        .map_err(|_| "pinned rpmcrab report reader failed".to_string())?;
+    read.map_err(|err| format!("cannot read pinned rpmcrab report: {err}"))?;
+    if report.len() as u64 > MAX_RPMCRAB_REPORT_BYTES {
+        return Err(format!(
+            "pinned rpmcrab report exceeds the {MAX_RPMCRAB_REPORT_BYTES}-byte bound"
+        ));
+    }
+    parse_rpmcrab_report(&report, status.code())
+}
+
+/// Judge one rpmcrab JSON report against the process exit
+/// code: the program/version identity, the summary counters
+/// cross-checked against the summary totals, and the exit
+/// code the summary itself records. Anything malformed or
+/// contradictory is not proven, never a clean run.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn parse_rpmcrab_report(report: &[u8], exit_code: Option<i32>) -> Result<RpmcrabRun, String> {
+    let value: serde_json::Value = serde_json::from_slice(report)
+        .map_err(|err| format!("pinned rpmcrab report is not JSON: {err}"))?;
+    let program = value
+        .get("program")
+        .and_then(serde_json::Value::as_str)
+        .filter(|program| *program == "rpmcrab")
+        .ok_or_else(|| "pinned rpmcrab report names no rpmcrab program".to_string())?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .filter(|version| {
             !version.is_empty()
                 && version
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
         })
-    }) else {
-        return unknown(
-            "rpmcrab step attested without rpmcrab tool/version evidence: an unbound claim is not proven",
-        );
-    };
-    if metrics.checks_run == 0 {
-        return unknown("rpmcrab metrics evidence ran no checks");
-    }
-    // Reconcile against the stamped listing: the run parsed
-    // at least every spec file this tree carries, and no
-    // implausible multiple of it. Counters below the listing
-    // describe some other tree, or none; counters orders of
-    // magnitude above it describe no run over this package's
-    // built RPMs either. The ceiling is generous — thousands
-    // of subpackages per spec file, across architectures —
-    // because it bounds fabrication shape, not the exact
-    // subpackage count the daemon cannot see.
-    let spec_count = files.keys().filter(|name| is_spec_file(name)).count() as u64;
-    let parsed_ceiling = spec_count.saturating_mul(4096);
-    if spec_count == 0
-        || metrics.specfiles_parsed < spec_count
-        || metrics.packages_parsed < spec_count
-        || metrics.specfiles_parsed > parsed_ceiling
-        || metrics.packages_parsed > parsed_ceiling
+        .ok_or_else(|| "pinned rpmcrab report names no rpmcrab version".to_string())?;
+    let summary = value
+        .get("summary")
+        .ok_or_else(|| "pinned rpmcrab report carries no summary".to_string())?;
+    let metrics: crate::api_dto::RpmcrabMetricsDto = serde_json::from_value(
+        summary
+            .get("metrics")
+            .cloned()
+            .ok_or_else(|| "pinned rpmcrab report carries no summary metrics".to_string())?,
+    )
+    .map_err(|err| format!("pinned rpmcrab summary metrics are malformed: {err}"))?;
+    let total = |field: &str| summary.get(field).and_then(serde_json::Value::as_u64);
+    if total("errors") != Some(metrics.findings_error)
+        || total("warnings") != Some(metrics.findings_warning)
+        || total("filtered") != Some(metrics.findings_filtered)
     {
+        return Err("pinned rpmcrab summary totals contradict its metrics counters".to_string());
+    }
+    let recorded = summary
+        .get("exit_code")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| "pinned rpmcrab report records no exit code".to_string())?;
+    // The tool exits 3 on a fatal per-package error (an
+    // input that failed to open, counted in parse_failures),
+    // dominating the findings exit; else 64 on errors; else
+    // 0, warning-only included. The summary records the
+    // same code. A recorded code contradicting the counters
+    // is not proven, and any other exit is a tool failure,
+    // not a findings verdict.
+    let expected = if metrics.parse_failures > 0 {
+        3
+    } else if metrics.findings_error > 0 {
+        64
+    } else {
+        0
+    };
+    if exit_code != Some(recorded as i32) || recorded != expected {
+        return Err(format!(
+            "pinned rpmcrab exited {exit_code:?} with recorded exit code {recorded}, contradicting its counters ({} parse failure(s), {} error(s))",
+            metrics.parse_failures, metrics.findings_error
+        ));
+    }
+    Ok(RpmcrabRun {
+        tool: format!("{program} {version}"),
+        metrics,
+    })
+}
+
+/// The `spec-notices` leg on daemon evidence: the daemon
+/// downloaded the built RPMs from the judged build cells
+/// and runs the pinned rpmcrab itself over them plus the
+/// branch specs from the verified snapshot — the input set
+/// whose counters reconcile exactly (`packages_parsed` the
+/// RPM count, `specfiles_parsed` the spec count). Clean
+/// counters (0 errors, 0 warnings, no parse failures,
+/// checks actually run) Pass proven, digested over the
+/// exact tree, pin identity, listing, tool identity,
+/// counters and RPM bytes. Counters carrying parse
+/// failures, errors or warnings read Fail (RED): the
+/// daemon's own run found problems. No RPMs, no spec, a
+/// staged RPM whose bytes moved, a runner failure, no
+/// checks run, or counters that do not reconcile with the
+/// inputs read Unknown (NOT-PROVEN) — never an attested
+/// fallback on the executor's reported counters.
+pub fn daemon_spec_notices_evidence(
+    runner: &dyn RpmcrabRunner,
+    rpms: &[CandidateRpm],
+    specs: &[(String, String)],
+    filters: &[(String, String)],
+    tree: &str,
+    identity: &crate::queue::StampIdentity,
+    files: &BTreeMap<String, String>,
+) -> LegEvidence {
+    let unknown = |reason: String| LegEvidence::rpmcrab_unavailable(reason);
+    if rpms.is_empty() {
+        return unknown("daemon holds no built RPMs from the judged build cells".to_string());
+    }
+    // The staged specs are exactly the listing's spec files:
+    // a snapshot missing a listed spec, or carrying one the
+    // listing does not name, judges a different tree.
+    let listed_specs: std::collections::BTreeSet<&str> = files
+        .keys()
+        .map(String::as_str)
+        .filter(|name| is_spec_file(name))
+        .collect();
+    let staged_specs: std::collections::BTreeSet<&str> =
+        specs.iter().map(|(name, _)| name.as_str()).collect();
+    if listed_specs.is_empty() || listed_specs != staged_specs {
         return unknown(
-            "rpmcrab metrics evidence does not reconcile with the stamped listing spec files",
+            "branch snapshot specs do not match the stamped listing spec files".to_string(),
         );
     }
+    // The staged filters are exactly the listing's rpmlintrc
+    // files, the same discipline: a filter the listing
+    // carries but the leg did not stage false-reds the run,
+    // and a staged filter the listing does not name judges
+    // a different tree.
+    let listed_filters: std::collections::BTreeSet<&str> = files
+        .keys()
+        .map(String::as_str)
+        .filter(|name| is_rpmlintrc_file(name))
+        .collect();
+    let staged_filters: std::collections::BTreeSet<&str> =
+        filters.iter().map(|(name, _)| name.as_str()).collect();
+    if listed_filters != staged_filters {
+        return unknown(
+            "staged rpmlintrc files do not match the stamped listing rpmlintrc files".to_string(),
+        );
+    }
+    // Re-verify every staged RPM against the digest the
+    // gateway recorded at download: the bytes judged are
+    // the bytes the evidence names.
+    for rpm in rpms {
+        match sha256_file(&rpm.path) {
+            Ok((digest, size)) if digest == rpm.sha256 && size == rpm.size => {}
+            Ok(_) => {
+                return unknown(format!(
+                    "staged RPM {} changed after download; refusing to judge other bytes",
+                    rpm.name
+                ));
+            }
+            Err(err) => {
+                return unknown(format!("cannot read staged RPM {}: {err}", rpm.name));
+            }
+        }
+    }
+    // Stage the specs beside the RPMs under their file
+    // names; a crafted name cannot escape the temp dir.
+    let dir = match tempfile::tempdir().map_err(|e| format!("cannot stage specs for rpmcrab: {e}"))
+    {
+        Ok(dir) => dir,
+        Err(reason) => return unknown(reason),
+    };
+    let mut inputs: Vec<std::path::PathBuf> = rpms.iter().map(|rpm| rpm.path.clone()).collect();
+    for (name, text) in specs {
+        let Some(file_name) = std::path::Path::new(name)
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .filter(|file_name| *file_name == name && is_spec_file(file_name))
+        else {
+            return unknown(format!("spec name {name:?} names no spec file"));
+        };
+        let path = dir.path().join(file_name);
+        if let Err(err) = std::fs::write(&path, text) {
+            return unknown(format!("cannot stage spec for rpmcrab: {err}"));
+        }
+        inputs.push(path);
+    }
+    for (name, text) in filters {
+        let Some(file_name) = std::path::Path::new(name)
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .filter(|file_name| *file_name == name && is_rpmlintrc_file(file_name))
+        else {
+            return unknown(format!("rpmlintrc name {name:?} names no rpmlintrc file"));
+        };
+        if let Err(err) = std::fs::write(dir.path().join(file_name), text) {
+            return unknown(format!("cannot stage rpmlintrc for rpmcrab: {err}"));
+        }
+    }
+    let run = match runner.run(&inputs) {
+        Ok(run) => run,
+        Err(reason) => return unknown(reason),
+    };
+    let metrics = &run.metrics;
     if metrics.parse_failures > 0 || metrics.findings_error > 0 || metrics.findings_warning > 0 {
         return LegEvidence {
             outcome: CheckOutcome::Fail {
                 reason: format!(
-                    "rpmcrab metrics evidence is not clean: {} parse failure(s), {} error(s), {} warning(s)",
+                    "daemon-run rpmcrab over the built RPMs is not clean: {} parse failure(s), {} error(s), {} warning(s)",
                     metrics.parse_failures, metrics.findings_error, metrics.findings_warning
                 ),
             },
-            provenance: EvidenceProvenance::Attested,
+            provenance: EvidenceProvenance::Proven,
             evidence_digest: None,
             deferred: false,
         };
     }
+    if metrics.checks_run == 0
+        || metrics.packages_parsed != rpms.len() as u64
+        || metrics.specfiles_parsed != specs.len() as u64
+    {
+        return unknown(format!(
+            "daemon-run rpmcrab counters do not reconcile with its inputs: {} checks run, {} packages parsed for {} RPMs, {} specfiles parsed for {} specs",
+            metrics.checks_run,
+            metrics.packages_parsed,
+            rpms.len(),
+            metrics.specfiles_parsed,
+            specs.len()
+        ));
+    }
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(b"freshcrab-spec-notices-evidence\0");
+    hasher.update(b"freshcrab-daemon-spec-notices-evidence\0");
     hasher.update(crate::grader::evidence_tree_digest(tree, identity, files).as_bytes());
-    hasher.update(format!("\0tool:{tool}").as_bytes());
+    hasher.update(format!("\0tool:{}", run.tool).as_bytes());
     hasher.update(
         format!(
             "\0rpmcrab:{}:{}:{}:{}:{}:{}:{}:{}:{}",
@@ -673,6 +1005,34 @@ pub fn spec_notices_evidence(
         )
         .as_bytes(),
     );
+    let mut bound: Vec<&CandidateRpm> = rpms.iter().collect();
+    bound.sort_by(|a, b| {
+        (&a.repository, &a.arch, &a.package, &a.name).cmp(&(
+            &b.repository,
+            &b.arch,
+            &b.package,
+            &b.name,
+        ))
+    });
+    let mut bound_filters: Vec<&(String, String)> = filters.iter().collect();
+    bound_filters.sort();
+    for (name, text) in bound_filters {
+        use sha2::Digest as _;
+        let digest: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        hasher.update(format!("\0rpmlintrc:{name}:{digest}").as_bytes());
+    }
+    for rpm in bound {
+        hasher.update(
+            format!(
+                "\0rpm:{}/{}/{}/{}:{}:{}",
+                rpm.repository, rpm.arch, rpm.package, rpm.name, rpm.sha256, rpm.size
+            )
+            .as_bytes(),
+        );
+    }
     let digest = hasher
         .finalize()
         .iter()
@@ -680,10 +1040,37 @@ pub fn spec_notices_evidence(
         .collect();
     LegEvidence {
         outcome: CheckOutcome::Pass,
-        provenance: EvidenceProvenance::Attested,
+        provenance: EvidenceProvenance::Proven,
         evidence_digest: Some(digest),
         deferred: false,
     }
+}
+
+/// The sha256 (hex) and size of one staged file, streamed
+/// so a large RPM never loads whole.
+pub(crate) fn sha256_file(path: &std::path::Path) -> std::io::Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        size,
+    ))
 }
 
 /// The verdict of a gate run.
@@ -1251,7 +1638,7 @@ fn local_spec_version(local: &PackageSnapshot, spec_name: &str) -> Option<String
 /// pinned spec-cleaner run). The worker's claimed steps are not
 /// evidence here: the adversarial leg reads the daemon
 /// grader's bound verdict and the spec-notices leg reads
-/// bound rpmcrab metrics evidence, both passed as
+/// the daemon rpmcrab run's evidence, both passed as
 /// [`LegEvidence`]; only the claim-decided skill-scripts leg
 /// reads a claim, as a plain boolean in the evidence; the
 /// remaining attested legs are inferred from daemon
@@ -1390,6 +1777,16 @@ pub struct DaemonGateEvidence<'a> {
 /// reading Unknown for its spelling.
 pub(crate) fn is_spec_file(name: &str) -> bool {
     has_suffix_ignore_case(name, ".spec")
+}
+
+/// Whether `name` is a package rpmlintrc the daemon rpmcrab
+/// leg stages beside the branch specs: rpmcrab discovers
+/// `<stem>-rpmlintrc` / `<stem>.rpmlintrc` beside a spec it
+/// judges, so a listing filter file the leg did not stage
+/// would false-red findings the package filters. The one
+/// predicate the leg's staging and reconciliation read.
+pub(crate) fn is_rpmlintrc_file(name: &str) -> bool {
+    has_suffix_ignore_case(name, "-rpmlintrc") || has_suffix_ignore_case(name, ".rpmlintrc")
 }
 
 /// Whether a name is a `.changes` file, matched
@@ -2904,7 +3301,8 @@ fn source_binaries_outcome(listing: &BTreeMap<String, String>, allow: &[String])
 /// grader's bound verdict (proven on GO, red on NO-GO,
 /// Unknown when the grader is unavailable — never a
 /// worker-attested fallback); `spec-notices` reads Pass only
-/// on bound rpmcrab metrics evidence and carries `attested`.
+/// on the daemon's own rpmcrab run over the built RPMs it
+/// downloaded and carries `proven`.
 /// `branch-attestation` is proven only when the listing the
 /// daemon read is non-empty. `parse-surface` records a note,
 /// never proof, with unknown provenance, because no daemon
@@ -3191,6 +3589,21 @@ pub fn daemon_adversarial_outcome(
     sibling_packages: &[String],
 ) -> GateOutcome {
     guarded_leg_outcome(adversarial, GateCheck::AdversarialAudit, sibling_packages)
+}
+
+/// The `spec-notices` outcome for a daemon rpmcrab leg
+/// decided after the other gate outcomes were computed:
+/// the caller computes the non-rpmcrab outcomes exactly
+/// once, runs the daemon rpmcrab leg only when they pass
+/// (a gate that cannot stamp GREEN downloads no RPMs), then
+/// replaces the placeholder spec-notices entry with this
+/// outcome — the same sibling-guarded conversion
+/// [`daemon_gate_outcomes`] applies.
+pub fn daemon_spec_notices_outcome(
+    spec_notices: &LegEvidence,
+    sibling_packages: &[String],
+) -> GateOutcome {
+    guarded_leg_outcome(spec_notices, GateCheck::SpecNotices, sibling_packages)
 }
 
 /// Why a pool PR may not open: the skill's refusal set, plus the
@@ -3534,7 +3947,7 @@ mod tests {
     fn spec_notices_leg() -> LegEvidence {
         LegEvidence {
             outcome: CheckOutcome::Pass,
-            provenance: EvidenceProvenance::Attested,
+            provenance: EvidenceProvenance::Proven,
             evidence_digest: Some("f".repeat(64)),
             deferred: false,
         }
@@ -3573,13 +3986,13 @@ mod tests {
     #[test]
     fn daemon_gate_agreement_is_green_with_only_residual_attested() {
         // Daemon evidence clean, the daemon grader GO bound,
-        // spec-notices on bound metrics evidence, and the
+        // spec-notices on the daemon rpmcrab run, and the
         // claim-decided skill-scripts leg claimed: GREEN. The
         // attested checks are exactly the legs the daemon does
         // not judge itself — target, skill-scripts, the
         // inferred rpmspec/prep/build-summary and
-        // spec-header/comments/patch-tags passes, and
-        // spec-notices. The adversarial leg is daemon-proven
+        // spec-header/comments/patch-tags passes. The
+        // adversarial and spec-notices legs are daemon-proven
         // and tracked is proven from the scope read.
         // No hardcoded proven Pass.
         let (listing, local) = clean_listing_and_snapshot();
@@ -3602,7 +4015,6 @@ mod tests {
                 "rpmspec",
                 "prep",
                 "build-summary",
-                "spec-notices",
                 "spec-header",
                 "spec-comments",
                 "patch-tags",
@@ -3914,8 +4326,8 @@ mod tests {
 
     #[test]
     fn daemon_gate_unattested_residuals_stay_not_proven() {
-        // Daemon legs clean but no grader verdict and no bound
-        // rpmcrab evidence: NOT-PROVEN naming only the
+        // Daemon legs clean but no grader verdict and no
+        // daemon rpmcrab run: NOT-PROVEN naming only the
         // residuals; daemon-judged legs Pass proven, unjudged
         // legs Pass attested.
         let (listing, local) = clean_listing_and_snapshot();
@@ -3927,14 +4339,7 @@ mod tests {
                 CheckOutcome::Pass,
             ),
             &LegEvidence::grader_unavailable("no daemon grader".to_string()),
-            &spec_notices_evidence(
-                false,
-                None,
-                None,
-                &"a".repeat(64),
-                &crate::queue::StampIdentity::default(),
-                &listing,
-            ),
+            &LegEvidence::rpmcrab_unavailable("no daemon rpmcrab run".to_string()),
         );
         for result in &outcomes {
             if matches!(
@@ -3942,17 +4347,10 @@ mod tests {
                 GateCheck::AdversarialAudit | GateCheck::SpecNotices
             ) {
                 assert!(matches!(result.outcome, CheckOutcome::Unknown { .. }));
-                // The unavailable daemon grader is a daemon
-                // read: proven provenance on an Unknown outcome.
-                // The bare spec-notices claim carries attested
-                // provenance on an Unknown outcome: no bound
-                // evidence, so it never reads Pass.
-                let expected = if result.check == GateCheck::AdversarialAudit {
-                    EvidenceProvenance::Proven
-                } else {
-                    EvidenceProvenance::Attested
-                };
-                assert_eq!(result.provenance, expected);
+                // Both unavailable daemon legs are daemon
+                // reads: proven provenance on an Unknown
+                // outcome, never an attested fallback.
+                assert_eq!(result.provenance, EvidenceProvenance::Proven);
                 assert!(result.evidence_digest.is_none());
             } else if result.check.is_red_able() {
                 assert_eq!(result.outcome, CheckOutcome::Pass, "{:?}", result.check);
@@ -4308,33 +4706,121 @@ mod tests {
         assert!(matches!(run.verdict, GateVerdict::Red { .. }), "{run:?}");
     }
 
+    /// A scripted daemon rpmcrab runner: returns the pinned
+    /// run, or the pinned failure, and records its inputs.
+    struct ScriptedRpmcrab {
+        run: Result<RpmcrabRun, String>,
+        inputs: std::cell::RefCell<Vec<std::path::PathBuf>>,
+    }
+
+    impl RpmcrabRunner for ScriptedRpmcrab {
+        fn run(&self, inputs: &[std::path::PathBuf]) -> Result<RpmcrabRun, String> {
+            self.inputs.borrow_mut().extend(inputs.iter().cloned());
+            self.run.clone()
+        }
+    }
+
+    fn scripted_rpmcrab(metrics: crate::api_dto::RpmcrabMetricsDto) -> ScriptedRpmcrab {
+        ScriptedRpmcrab {
+            run: Ok(RpmcrabRun {
+                tool: "rpmcrab 0.4.8".to_string(),
+                metrics,
+            }),
+            inputs: Default::default(),
+        }
+    }
+
+    fn candidate_rpm(dir: &std::path::Path, name: &str, bytes: &[u8]) -> CandidateRpm {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("stage candidate rpm");
+        use sha2::{Digest, Sha256};
+        CandidateRpm {
+            repository: "openSUSE_Factory".to_string(),
+            arch: "x86_64".to_string(),
+            package: "foo".to_string(),
+            name: name.to_string(),
+            path,
+            sha256: Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            size: bytes.len() as u64,
+        }
+    }
+
     #[test]
-    fn spec_notices_bare_attestation_without_metrics_is_not_proven() {
-        // The attested boolean alone never Passes this leg:
-        // only bound, clean, reconciled rpmcrab counters with
-        // the tool identity do. Missing or unverifiable
-        // evidence reads Unknown (NOT-PROVEN); reconciled
-        // counters with warnings read Fail (RED). Never Pass
-        // on either.
-        let (listing, _local) = clean_listing_and_snapshot();
+    fn daemon_spec_notices_proves_only_on_the_daemon_rpmcrab_run() {
+        // The leg is proven by the daemon's own rpmcrab run
+        // over the built RPMs it downloaded plus the branch
+        // spec from the verified snapshot: clean counters
+        // reconciling exactly with the inputs Pass proven
+        // with a digest binding tree, tool, counters and RPM
+        // bytes. Dirty counters read Fail (RED); a runner
+        // failure, no RPMs, a swapped RPM, or counters that
+        // do not reconcile with the inputs read Unknown
+        // (NOT-PROVEN), never Pass.
+        let (listing, local) = clean_listing_and_snapshot();
         let identity = crate::queue::StampIdentity::default();
         let tree = "a".repeat(64);
-        let missing = spec_notices_evidence(
-            true,
-            None,
-            Some("rpmcrab 0.4.7"),
+        let specs: Vec<(String, String)> = local
+            .files
+            .iter()
+            .filter(|(name, _)| is_spec_file(name))
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect();
+        let dir = crate::test_support::test_tempdir().expect("tempdir");
+        let rpms = vec![
+            candidate_rpm(dir.path(), "foo-2.0-0.x86_64.rpm", b"binary-rpm"),
+            candidate_rpm(dir.path(), "foo-2.0-0.src.rpm", b"source-rpm"),
+        ];
+        let mut metrics = clean_metrics();
+        metrics.packages_parsed = 2;
+        let runner = scripted_rpmcrab(metrics.clone());
+        let clean =
+            daemon_spec_notices_evidence(&runner, &rpms, &specs, &[], &tree, &identity, &listing);
+        assert_eq!(clean.outcome, CheckOutcome::Pass, "{clean:?}");
+        assert_eq!(clean.provenance, EvidenceProvenance::Proven);
+        assert!(clean.evidence_digest.is_some());
+        // The runner judged the RPMs and the staged spec.
+        let inputs = runner.inputs.borrow();
+        assert_eq!(inputs.len(), 3, "{inputs:?}");
+        assert!(inputs.iter().any(|path| path.ends_with("foo.spec")));
+        drop(inputs);
+        // The digest binds the tree and the RPM bytes:
+        // another tree, or other RPM bytes, another digest.
+        let other_tree = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(metrics.clone()),
+            &rpms,
+            &specs,
+            &[],
+            &"b".repeat(64),
+            &identity,
+            &listing,
+        );
+        assert_ne!(clean.evidence_digest, other_tree.evidence_digest);
+        let other_dir = crate::test_support::test_tempdir().expect("tempdir");
+        let other_rpms = vec![
+            candidate_rpm(other_dir.path(), "foo-2.0-0.x86_64.rpm", b"other-binary"),
+            candidate_rpm(other_dir.path(), "foo-2.0-0.src.rpm", b"source-rpm"),
+        ];
+        let other_bytes = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(metrics.clone()),
+            &other_rpms,
+            &specs,
+            &[],
             &tree,
             &identity,
             &listing,
         );
-        assert!(matches!(missing.outcome, CheckOutcome::Unknown { .. }));
-        assert!(missing.evidence_digest.is_none());
-        let mut dirty = clean_metrics();
+        assert_ne!(clean.evidence_digest, other_bytes.evidence_digest);
+        // Dirty counters: Fail, proven.
+        let mut dirty = metrics.clone();
         dirty.findings_warning = 2;
-        let dirty = spec_notices_evidence(
-            true,
-            Some(&dirty),
-            Some("rpmcrab 0.4.7"),
+        let dirty = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(dirty),
+            &rpms,
+            &specs,
+            &[],
             &tree,
             &identity,
             &listing,
@@ -4343,142 +4829,99 @@ mod tests {
             matches!(dirty.outcome, CheckOutcome::Fail { .. }),
             "{dirty:?}"
         );
-        let mut empty = clean_metrics();
-        empty.packages_parsed = 0;
-        let empty = spec_notices_evidence(
-            true,
-            Some(&empty),
-            Some("rpmcrab 0.4.7"),
+        assert_eq!(dirty.provenance, EvidenceProvenance::Proven);
+        // Runner failure, no RPMs, unreconciled counters, no
+        // checks, and a swapped RPM file: Unknown, never Pass.
+        let failed = daemon_spec_notices_evidence(
+            &ScriptedRpmcrab {
+                run: Err("pinned rpmcrab is absent".to_string()),
+                inputs: Default::default(),
+            },
+            &rpms,
+            &specs,
+            &[],
             &tree,
             &identity,
             &listing,
         );
-        assert!(matches!(empty.outcome, CheckOutcome::Unknown { .. }));
-        let clean = spec_notices_evidence(
-            true,
-            Some(&clean_metrics()),
-            Some("rpmcrab 0.4.7"),
+        assert!(matches!(failed.outcome, CheckOutcome::Unknown { .. }));
+        let none = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(metrics.clone()),
+            &[],
+            &specs,
+            &[],
             &tree,
             &identity,
             &listing,
         );
-        assert_eq!(clean.outcome, CheckOutcome::Pass);
-        assert_eq!(clean.provenance, EvidenceProvenance::Attested);
-        assert!(clean.evidence_digest.is_some());
-        // The digest binds the tree: another tree, another digest.
-        let other = spec_notices_evidence(
-            true,
-            Some(&clean_metrics()),
-            Some("rpmcrab 0.4.7"),
-            &"b".repeat(64),
-            &identity,
-            &listing,
-        );
-        assert_ne!(clean.evidence_digest, other.evidence_digest);
-        // No checks run, no tool identity, a free-text tool
-        // claim, and counters below the listing's spec count
-        // are fabricable shapes: Unknown, never Pass.
-        let mut no_checks = clean_metrics();
-        no_checks.checks_run = 0;
-        let no_checks = spec_notices_evidence(
-            true,
-            Some(&no_checks),
-            Some("rpmcrab 0.4.7"),
-            &tree,
-            &identity,
-            &listing,
-        );
-        assert!(matches!(no_checks.outcome, CheckOutcome::Unknown { .. }));
-        for tool in [None, Some("rpmcrab"), Some("rpmcrab latest build")] {
-            let unbound = spec_notices_evidence(
-                true,
-                Some(&clean_metrics()),
-                tool,
+        assert!(matches!(none.outcome, CheckOutcome::Unknown { .. }));
+        for (packages, specfiles, checks) in [(1, 1, 10), (2, 0, 10), (2, 1, 0), (3, 1, 10)] {
+            let mut off = metrics.clone();
+            off.packages_parsed = packages;
+            off.specfiles_parsed = specfiles;
+            off.checks_run = checks;
+            let off = daemon_spec_notices_evidence(
+                &scripted_rpmcrab(off),
+                &rpms,
+                &specs,
+                &[],
                 &tree,
                 &identity,
                 &listing,
             );
             assert!(
-                matches!(unbound.outcome, CheckOutcome::Unknown { .. }),
-                "{tool:?}: {unbound:?}"
+                matches!(off.outcome, CheckOutcome::Unknown { .. }),
+                "packages={packages} specfiles={specfiles} checks={checks}: {off:?}"
             );
         }
-        let mut two_specs = listing.clone();
-        two_specs.insert("foo-sub.spec".to_string(), "b".repeat(64));
-        let short = spec_notices_evidence(
-            true,
-            Some(&clean_metrics()),
-            Some("rpmcrab 0.4.7"),
+        // A listing rpmlintrc stages beside the spec (rpmcrab
+        // discovers it there) and rides the digest; the same
+        // listing without the staged filter is NOT-PROVEN,
+        // never a run that false-reds filtered findings.
+        let mut filtered_listing = listing.clone();
+        filtered_listing.insert("foo-rpmlintrc".to_string(), "d".repeat(32));
+        let filters = vec![(
+            "foo-rpmlintrc".to_string(),
+            "addFilter(\"no-copyright-comment\")\n".to_string(),
+        )];
+        let filtered = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(metrics.clone()),
+            &rpms,
+            &specs,
+            &filters,
             &tree,
             &identity,
-            &two_specs,
+            &filtered_listing,
         );
-        assert!(matches!(short.outcome, CheckOutcome::Unknown { .. }));
-        // Implausible parsed counts describe no run over this
-        // tree: bounded above, never a Pass on fabricated
-        // counters however clean.
-        for (packages, specfiles) in [(u64::MAX, 1), (1, u64::MAX), (100_000, 100_000)] {
-            let mut huge = clean_metrics();
-            huge.packages_parsed = packages;
-            huge.specfiles_parsed = specfiles;
-            let huge = spec_notices_evidence(
-                true,
-                Some(&huge),
-                Some("rpmcrab 0.4.7"),
-                &tree,
-                &identity,
-                &listing,
-            );
-            assert!(
-                matches!(huge.outcome, CheckOutcome::Unknown { .. }),
-                "packages={packages} specfiles={specfiles}: {huge:?}"
-            );
-        }
-        // A case-variant spec spelling counts like `.spec`:
-        // the one predicate every consumer uses reads `Foo.SPEC`
-        // as a spec file, so the reconciliation counts it too —
-        // a listing whose only spec is case-variant reconciles
-        // with one parsed specfile, and a second case-variant
-        // spec beside counters for one does not.
-        let case_variant = BTreeMap::from([
-            ("Foo.SPEC".to_string(), "a".repeat(32)),
-            ("foo.changes".to_string(), "b".repeat(32)),
-        ]);
-        let reconciled = spec_notices_evidence(
-            true,
-            Some(&clean_metrics()),
-            Some("rpmcrab 0.4.7"),
+        assert_eq!(filtered.outcome, CheckOutcome::Pass, "{filtered:?}");
+        assert_ne!(clean.evidence_digest, filtered.evidence_digest);
+        let unstaged = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(metrics.clone()),
+            &rpms,
+            &specs,
+            &[],
             &tree,
             &identity,
-            &case_variant,
-        );
-        assert_eq!(reconciled.outcome, CheckOutcome::Pass, "{reconciled:?}");
-        let mut two_case_variant = case_variant.clone();
-        two_case_variant.insert("foo-sub.Spec".to_string(), "c".repeat(32));
-        let short = spec_notices_evidence(
-            true,
-            Some(&clean_metrics()),
-            Some("rpmcrab 0.4.7"),
-            &tree,
-            &identity,
-            &two_case_variant,
+            &filtered_listing,
         );
         assert!(
-            matches!(short.outcome, CheckOutcome::Unknown { .. }),
-            "{short:?}"
+            matches!(unstaged.outcome, CheckOutcome::Unknown { .. }),
+            "{unstaged:?}"
         );
-        // The tool/version rides the digest: another version,
-        // another digest.
-        let other_tool = spec_notices_evidence(
-            true,
-            Some(&clean_metrics()),
-            Some("rpmcrab 0.4.6"),
+        std::fs::write(&rpms[0].path, b"swapped-rpm!").expect("swap rpm");
+        let swapped = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(metrics),
+            &rpms,
+            &specs,
+            &[],
             &tree,
             &identity,
             &listing,
         );
-        assert_eq!(other_tool.outcome, CheckOutcome::Pass);
-        assert_ne!(clean.evidence_digest, other_tool.evidence_digest);
+        assert!(
+            matches!(swapped.outcome, CheckOutcome::Unknown { .. }),
+            "{swapped:?}"
+        );
     }
 
     #[test]
@@ -5376,6 +5819,90 @@ mod tests {
                 "daemon HOME reached spec-cleaner: {dumped}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
+        // A scripted tool emitting the pinned report shape:
+        // the run reads its tool identity and counters, the
+        // findings exit (64) is a verdict not a failure, and
+        // the environment is cleared except the fixed PATH
+        // and a temp-dir HOME. A malformed report, a summary
+        // contradicting its counters, and an unrecorded exit
+        // are not proven.
+        let report = |errors: u64, parse_failures: u64, exit: i64| {
+            format!(
+                "{{\"program\":\"rpmcrab\",\"version\":\"0.4.8\",\"summary\":{{\"errors\":{errors},\"warnings\":0,\"filtered\":0,\"exit_code\":{exit},\"metrics\":{{\"checks_run\":10,\"checks_skipped\":0,\"packages_parsed\":2,\"specfiles_parsed\":1,\"parse_failures\":{parse_failures},\"findings_error\":{errors},\"findings_warning\":0,\"findings_info\":0,\"findings_filtered\":0}}}}}}"
+            )
+        };
+        let dir = crate::test_support::test_tempdir().expect("tempdir");
+        let dump = dir.path().join("env-dump");
+        let (_script_dir, program) = scripted_spec_cleaner(&format!(
+            "env > {}\nprintf '%s' '{}'\nexit 0",
+            dump.display(),
+            report(0, 0, 0)
+        ));
+        let run = run_rpmcrab(&program, &[]).expect("clean report");
+        assert_eq!(run.tool, "rpmcrab 0.4.8");
+        assert_eq!(run.metrics.packages_parsed, 2);
+        let dumped = std::fs::read_to_string(&dump).expect("env dump");
+        assert!(
+            dumped.contains(&format!("PATH={SPEC_CLEANER_PATH}")),
+            "fixed PATH: {dumped}"
+        );
+        for line in dumped.lines() {
+            let key = line.split('=').next().unwrap_or_default();
+            assert!(
+                matches!(key, "PATH" | "HOME" | "PWD" | "SHLVL" | "_"),
+                "inherited variable {key} reached rpmcrab: {dumped}"
+            );
+        }
+        let (_script_dir, program) =
+            scripted_spec_cleaner(&format!("printf '%s' '{}'\nexit 64", report(1, 0, 64)));
+        let run = run_rpmcrab(&program, &[]).expect("findings report");
+        assert_eq!(run.metrics.findings_error, 1);
+        // A fatal per-package error exits 3, dominating the
+        // findings exit: parse failures are the leg's Fail
+        // verdict, not a tool failure reading Unknown.
+        for (errors, parse_failures) in [(0, 1), (2, 1)] {
+            let (_script_dir, program) = scripted_spec_cleaner(&format!(
+                "printf '%s' '{}'\nexit 3",
+                report(errors, parse_failures, 3)
+            ));
+            let run = run_rpmcrab(&program, &[]).expect("parse-failure report");
+            assert_eq!(run.metrics.parse_failures, parse_failures);
+            assert_eq!(run.metrics.findings_error, errors);
+        }
+        // The recorded exit code cross-checks the counters:
+        // 3 exactly on parse failures, else 64 exactly on
+        // errors, else 0. A report contradicting its own
+        // counters is not proven.
+        for body in [
+            "printf 'not json'\nexit 0".to_string(),
+            format!("printf '%s' '{}'\nexit 0", report(1, 0, 64)),
+            format!("printf '%s' '{}'\nexit 2", report(0, 0, 2)),
+            format!("printf '%s' '{}'\nexit 0", report(1, 0, 0)),
+            format!("printf '%s' '{}'\nexit 64", report(0, 0, 64)),
+            format!("printf '%s' '{}'\nexit 3", report(0, 0, 3)),
+            format!("printf '%s' '{}'\nexit 0", report(0, 1, 0)),
+            format!("printf '%s' '{}'\nexit 64", report(1, 1, 64)),
+        ] {
+            let (_script_dir, program) = scripted_spec_cleaner(&body);
+            assert!(run_rpmcrab(&program, &[]).is_err(), "{body}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpmcrab_exec_drains_an_oversized_report() {
+        // A report past the bound is refused, but the reader
+        // drains the rest of stdout: stopping at the bound
+        // leaves the tool blocked on a full pipe until the
+        // wait bound kills it.
+        let (_script_dir, program) = scripted_spec_cleaner("head -c 70000000 /dev/zero\nexit 0");
+        let err = run_rpmcrab(&program, &[]).expect_err("oversized report");
+        assert!(err.contains("exceeds"), "{err}");
     }
 
     #[test]

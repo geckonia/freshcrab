@@ -221,13 +221,13 @@ pub struct CompletionFile {
     pub model: Option<String>,
     /// The rpmcrab `summary.metrics` object from the validate
     /// run, verbatim, or `null` when rpmcrab reported none.
+    /// Metrics only: the daemon re-runs rpmcrab itself over
+    /// the built RPMs for the spec-notices gate leg.
     #[serde(default)]
     pub rpmcrab_metrics: Option<RpmcrabMetricsDto>,
     /// The rpmcrab tool identity from the validate run's JSON
     /// report (`rpmcrab <version>`, from its `program` and
-    /// `version` fields), or `null` when unreported. The
-    /// spec-notices digest binds it: counters without the
-    /// tool that produced them prove nothing.
+    /// `version` fields), or `null` when unreported.
     #[serde(default)]
     pub rpmcrab_tool: Option<String>,
     /// The last 100 lines of the agent's log, as an array of

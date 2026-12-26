@@ -6,7 +6,8 @@ spec, build it in OBS, validate it, and hand the filing to the
 submitter agent run — you never file in this run. Your completion
 is a claim, not evidence: the daemon recomputes the gate from the
 exact branch tree through its typed surfaces (validators,
-spec-cleaner, build state) and a claim that disagrees escalates.
+spec-cleaner, build state, rpmcrab) and a claim that disagrees
+escalates.
 A human reviews only on exception (see "Escalate").
 
 ## Tools in the container
@@ -30,7 +31,7 @@ environment fail to connect.
 - `rpmcrab` — the linter. Run it over the built RPMs with
   `--format json`: `rpmcrab --format json <rpm>`; keep its
   `summary.metrics` object for the completion file. Target:
-  0 errors / 0 warnings.
+  0 errors / 0 warnings. The daemon re-runs it for the gate.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final
   step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
 - `freshcrab worker-obs` — the daemon-mediated OBS surface.
@@ -294,7 +295,7 @@ contract; the daemon validates them, it does not guess:
 - `rpmcrab_metrics`/`rpmcrab_tool` — the validate run's
   `summary.metrics` (all nine counters, verbatim) and
   `rpmcrab <version>` from its `program`/`version`; `null`
-  when unreported, never invented (null/dirty blocks filing).
+  when unreported, never invented (metrics only).
 - `log_tail` — the last 100 lines of your log, as an array of
   strings.
 
@@ -486,7 +487,7 @@ them into the Muse brief.
 
 You work in a fresh clone on the configured worker host; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
 
-- `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings.
+- `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings. The daemon re-runs it for the gate.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). The steps name `freshcrab worker-obs` operations (the container broker surface); on this trusted host run the geectl equivalents for the same coordinates: `branch` = `geectl branch branch-package --project <devel> --package <package> --target-project <branch> --add-repositories --live`, `maintenance-branch` = `geectl maintenance maintenance-branch --package <package> --target-project <branch> --live` (OBS arm only), `prjconf-show/set` = `geectl prjconf show/set <branch>`, `checkout`/`commit` = the geectl working copy (edit the directory the checkout prints; its project segment is percent-encoded), `build-display` = `geectl build display <branch> <package> --revision <srcmd5>`, `source-files` = `geectl remote list-files <project> <package>`, `build-log`/`download-rpms`/`list-repositories`/`ensure-specified-repository` = the matching geectl build/remote leaves. You never file a submit request in this run — a separate submitter agent run files (step 7).
 - Bugzilla access is not on the host or in the worker image: bugwarden runs as an independent container and the daemon polls its API. For bug-involved items, escalate the bug-reading/posting part instead of improvising it.
@@ -522,7 +523,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 - `tokens_input`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — always `null`. A Muse worker cannot meter its own Hatch usage; the daemon commits the observer's estimate instead. Never invent numbers.
 - `started_at`, `finished_at` — when this run started and finished, as epoch seconds, for duration accounting.
 - `model` — always `null`. The Muse worker's model is not metered or priced.
-- `rpmcrab_metrics`/`rpmcrab_tool` — the validate run's `summary.metrics` (all nine counters, verbatim) and `rpmcrab <version>` from its `program`/`version`; `null` when unreported, never invented (null/dirty blocks filing).
+- `rpmcrab_metrics`/`rpmcrab_tool` — the validate run's `summary.metrics` (all nine counters, verbatim) and `rpmcrab <version>` from its `program`/`version`; `null` when unreported, never invented (metrics only).
 - `log_tail` — the last 100 lines of your log, as an array of strings.
 
 ## External variant (external backend only)
@@ -538,7 +539,7 @@ them into the external brief.
 
 You work inside the watcher container; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` there. No SSH and no worktree host are involved: the tools are on PATH in the container, and the daemon's data dir, config, and queue are mounted at the daemon's paths (see the handover file). Work in a fresh checkout inside the container — clone fresh once into a temp dir and work there.
 
-- `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings.
+- `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings. The daemon re-runs it for the gate.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). The steps name `freshcrab worker-obs` operations (the opencode container broker surface); in this watcher container run the geectl equivalents for the same coordinates (`branch` = `geectl branch branch-package --project <devel> --package <package> --target-project <branch> --add-repositories --live`, `maintenance-branch` = `geectl maintenance maintenance-branch --package <package> --target-project <branch> --live` on the OBS arm only, `prjconf-show/set` = `geectl prjconf show/set <branch>`, `checkout`/`commit` = the geectl working copy in the directory the checkout prints, `build-display` = `geectl build display <branch> <package> --revision <srcmd5>`, `source-files` = `geectl remote list-files <project> <package>`, `build-log`/`download-rpms`/`list-repositories`/`ensure-specified-repository` = the matching geectl build/remote leaves). You never file a submit request in this run — a separate submitter agent run files (step 7).
 - Bugzilla access is not in this container: bugwarden runs as an independent container and the daemon polls its API. For bug-involved items, escalate the bug-reading/posting part instead of improvising it.
@@ -573,5 +574,5 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 - `tokens_input`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — your metered token counts for this run, or `null` when your backend does not report them. Uncached means NOT including cached tokens: providers disagree on whether input includes cached tokens, so the uncached meaning is pinned here — never fold cache reads or writes into this number. Never invent numbers: report what your backend metered, nothing else.
 - `started_at`, `finished_at` — when this run started and finished, as epoch seconds, for duration accounting.
 - `model` — your own model (the agent model, not the grading model), or `null` when your backend does not report one.
-- `rpmcrab_metrics`/`rpmcrab_tool` — the validate run's `summary.metrics` (all nine counters, verbatim) and `rpmcrab <version>` from its `program`/`version`; `null` when unreported, never invented (null/dirty blocks filing).
+- `rpmcrab_metrics`/`rpmcrab_tool` — the validate run's `summary.metrics` (all nine counters, verbatim) and `rpmcrab <version>` from its `program`/`version`; `null` when unreported, never invented (metrics only).
 - `log_tail` — the last 100 lines of your log, as an array of strings.
