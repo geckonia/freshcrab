@@ -248,6 +248,13 @@ jobs:
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'geckonia/freshcrab'
     needs: [validate, build]
+    # Serialize same-tag publishes: a recreated tag gets its own
+    # workflow run, and two runs must not race to push the same
+    # image tag. Main builds stay independent (per-run group).
+    concurrency:
+      group: docker-image-publish-${{ needs.validate.outputs.tag }}
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
