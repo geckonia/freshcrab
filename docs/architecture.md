@@ -2394,6 +2394,8 @@ crates/
                        (`cat` for the spec, `list_packages` for the list)
   hygiene.rs           project-hygiene sweeps (report-only): obsolete
                        repositories + long-broken packages
+  rebuild_plan.rs      dry-run leaf rebuild planner (dirty succeeded
+                       leaves, capped, fail-closed; triggers nothing)
   rdeps.rs             delete + dropped-name reverse-dependency
                        judge over every repository cell on a judged
                        arch (shared by hygiene delete, gateway and

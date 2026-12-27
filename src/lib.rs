@@ -68,6 +68,7 @@ pub mod pipeline;
 pub mod provenance;
 pub mod queue;
 pub(crate) mod rdeps;
+pub mod rebuild_plan;
 pub mod review_queue;
 pub(crate) mod scope;
 pub(crate) mod signing_delta;
