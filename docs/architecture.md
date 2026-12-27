@@ -1618,7 +1618,19 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   the false-positive / false-negative / unproven rates
   live beside the judge (`replay_candidate_set` and the
   on-demand `factory_snapshot_candidate_replay` test,
-  fed a pinned primary+filelists dump); the live grader
+  fed a pinned primary+filelists dump). The widened
+  replay (439 whole-source cases against the pinned
+  52,997-binary snapshot) reads no false positives and
+  an unproven rate just under half, dominated by rich
+  boolean dependencies the judge does not solve;
+  capability names parse in the recorded distro shapes
+  (`locale(pkg:lang)`, `font(:lang=aa)`,
+  `mimehandler(image/jpeg)`, `application()`, nested
+  `bundled(...)` groups, `name:/path` file provides),
+  an unversioned provide satisfies a versioned
+  requirement by name, and an intra-source sibling
+  requirement resolves on the sibling provider. The
+  live grader
   container proof is the on-demand
   `live_container_grader_proof` test in `src/grader.rs`,
   which spawns the production grader against a real tree
