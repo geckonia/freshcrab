@@ -7,19 +7,22 @@
 //! default, dry-run records a would-do line, and live mode
 //! refuses at config load and again in [`execute`]. There is
 //! no OBS client in this module, so a decision cannot reach a
-//! forge from here. Decisions are auditable before execution
-//! exists: [`record_decision`] pairs a decision with the gate
-//! verdicts it was judged under and the outcome, and the
-//! append-only audit store persists that record. Execution
-//! and the gate checks themselves are unproven seams, tracked
-//! from the releaser issue; nothing here claims them.
+//! forge from here. The audit record shape exists before
+//! execution does: [`record_decision`] pairs a decision with
+//! the gate verdicts it was judged under and the outcome,
+//! and the append-only audit store is the shape that record
+//! persists in. Nothing writes the store yet — no decision
+//! path records through it, and wiring a caller lands with
+//! execution. Execution and the gate checks themselves are
+//! unproven seams, tracked from the releaser issue; nothing
+//! here claims them.
 //! Deserializing a mode or a decision authorizes nothing:
 //! config load still refuses live, and [`execute`] still
 //! refuses live and invalid data, however the values were
 //! constructed.
 
 use std::fmt;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 /// A freshcrab role. The updater files updates, the
@@ -161,6 +164,25 @@ pub enum ReleaserDecision {
     },
 }
 
+/// Shape bounds for decision and gate fields: generous for
+/// forge ids, gate names, and a decline reason or gate
+/// detail, finite so no persisted field is unbounded.
+const MAX_ID_CHARS: usize = 256;
+const MAX_TEXT_CHARS: usize = 4096;
+/// The most gate verdicts one audit record carries.
+const MAX_GATE_VERDICTS: usize = 64;
+
+/// Control or Unicode format (Cf — bidi overrides,
+/// zero-width) characters, which can forge lines in a log
+/// or visually spoof a target or an auditor's rendering.
+fn has_control_or_format(value: &str) -> bool {
+    let categories =
+        icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
+    value.chars().any(|c| {
+        c.is_control() || categories.get(c) == icu_properties::props::GeneralCategory::Format
+    })
+}
+
 impl ReleaserDecision {
     /// The stable kind label status and logs use.
     pub fn kind(&self) -> &'static str {
@@ -183,14 +205,6 @@ impl ReleaserDecision {
     /// judges shape only; whether the request exists is a
     /// forge read execution does not have yet.
     pub fn validate(&self) -> Result<(), ReleaserRefusal> {
-        // Shape bounds: generous for forge ids and a decline
-        // reason, finite so no field is unbounded.
-        const MAX_ID_CHARS: usize = 256;
-        const MAX_REASON_CHARS: usize = 4096;
-        let categories =
-            icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
-        let is_format =
-            |c: char| categories.get(c) == icu_properties::props::GeneralCategory::Format;
         let invalid = |detail: String| Err(ReleaserRefusal::Invalid(detail));
         let id = |name: &str, value: &str| -> Result<(), ReleaserRefusal> {
             if value.is_empty() {
@@ -199,10 +213,7 @@ impl ReleaserDecision {
             if value.chars().count() > MAX_ID_CHARS {
                 return invalid(format!("{name} must be at most {MAX_ID_CHARS} characters"));
             }
-            if value
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || is_format(c))
-            {
+            if value.chars().any(|c| c.is_whitespace()) || has_control_or_format(value) {
                 return invalid(format!(
                     "{name} must not contain whitespace, control, or format characters"
                 ));
@@ -216,12 +227,12 @@ impl ReleaserDecision {
                 if reason.trim().is_empty() {
                     return invalid("decline reason must not be empty".to_string());
                 }
-                if reason.chars().count() > MAX_REASON_CHARS {
+                if reason.chars().count() > MAX_TEXT_CHARS {
                     return invalid(format!(
-                        "decline reason must be at most {MAX_REASON_CHARS} characters"
+                        "decline reason must be at most {MAX_TEXT_CHARS} characters"
                     ));
                 }
-                if reason.chars().any(|c| c.is_control() || is_format(c)) {
+                if has_control_or_format(reason) {
                     return invalid(
                         "decline reason must not contain control or format characters".to_string(),
                     );
@@ -351,6 +362,7 @@ pub enum GateVerdictKind {
 
 /// A named gate verdict with the detail an auditor reads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateVerdict {
     /// The gate name, as the gate spells it.
     pub gate: String,
@@ -362,14 +374,19 @@ pub struct GateVerdict {
 
 impl GateVerdict {
     fn validate(&self) -> Result<(), ReleaserRefusal> {
+        // The same shape bound the decision fields carry:
+        // a persisted gate name or detail must not spoof an
+        // auditor's rendering or bloat the store unbounded.
         let invalid = |detail: String| Err(ReleaserRefusal::Invalid(detail));
         if self.gate.is_empty()
-            || self
-                .gate
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
+            || self.gate.chars().count() > MAX_ID_CHARS
+            || self.gate.chars().any(|c| c.is_whitespace())
+            || has_control_or_format(&self.gate)
         {
-            return invalid("gate name must be one non-empty token".to_string());
+            return invalid(format!(
+                "gate name must be one non-empty token of at most {MAX_ID_CHARS} characters, \
+                 without whitespace, control, or format characters"
+            ));
         }
         if self.detail.trim().is_empty() {
             return invalid(format!(
@@ -377,9 +394,15 @@ impl GateVerdict {
                 self.gate
             ));
         }
-        if self.detail.chars().any(|c| c.is_control()) {
+        if self.detail.chars().count() > MAX_TEXT_CHARS {
             return invalid(format!(
-                "gate {} verdict detail must not contain control characters",
+                "gate {} verdict detail must be at most {MAX_TEXT_CHARS} characters",
+                self.gate
+            ));
+        }
+        if has_control_or_format(&self.detail) {
+            return invalid(format!(
+                "gate {} verdict detail must not contain control or format characters",
                 self.gate
             ));
         }
@@ -392,7 +415,7 @@ impl GateVerdict {
 /// would-does in dry-run or refuses, and the audit trail
 /// says exactly that.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case", tag = "kind")]
+#[serde(rename_all = "kebab-case", tag = "kind", deny_unknown_fields)]
 pub enum DecisionOutcome {
     /// Dry-run: the would-do line, nothing written to a forge.
     WouldDo {
@@ -412,6 +435,7 @@ pub enum DecisionOutcome {
 /// line by [`append_audit_record`]; read back fail-closed by
 /// [`load_audit_records`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditRecord {
     /// Unix seconds when the decision was recorded.
     pub recorded_at: u64,
@@ -428,6 +452,19 @@ pub struct AuditRecord {
 impl AuditRecord {
     fn validate(&self) -> Result<(), ReleaserRefusal> {
         self.decision.validate()?;
+        // A record with no gate verdicts reads as judged
+        // when nothing judged it; the trail records verdicts
+        // or it does not record.
+        if self.gates.is_empty() {
+            return Err(ReleaserRefusal::Invalid(
+                "audit record must carry at least one gate verdict".to_string(),
+            ));
+        }
+        if self.gates.len() > MAX_GATE_VERDICTS {
+            return Err(ReleaserRefusal::Invalid(format!(
+                "audit record must carry at most {MAX_GATE_VERDICTS} gate verdicts"
+            )));
+        }
         let mut seen = std::collections::HashSet::new();
         for gate in &self.gates {
             gate.validate()?;
@@ -460,8 +497,9 @@ impl AuditRecord {
 /// Judge `decision` under `mode` with its `gates` verdicts
 /// and return the audit record. Pure: persisting is
 /// [`append_audit_record`]'s step, so a caller records
-/// exactly what it judged. Invalid decision or gate data
-/// refuses and records nothing.
+/// exactly what it judged. At least one gate verdict is
+/// required; invalid decision or gate data refuses and
+/// records nothing.
 pub fn record_decision(
     recorded_at: u64,
     mode: ReleaserMode,
@@ -491,11 +529,47 @@ pub fn record_decision(
 /// Append one audit record as a JSON line, fsynced before
 /// returning: an audit trail that loses its last record to a
 /// crash is worse than none. The file is created `0600` on
-/// Unix; existing content is never rewritten.
+/// Unix and its parent directory fsynced on creation;
+/// existing content is never rewritten. The existing store
+/// is validated first — a torn, malformed, forged, or
+/// oversized trail refuses the append loud, never an `Ok`
+/// into a store [`load_audit_records`] would refuse whole,
+/// and a record older than the trail's last refuses so the
+/// trail stays in recorded order. Appends are the single
+/// writer's step: a caller serializes them, as the daemon
+/// will when a decision path records.
 pub fn append_audit_record(path: &Path, record: &AuditRecord) -> Result<(), String> {
     record.validate().map_err(|refusal| refusal.to_string())?;
     let mut line = serde_json::to_string(record).map_err(|err| err.to_string())?;
     line.push('\n');
+    let existing = load_audit_records(path)?;
+    if let Some(last) = existing.last()
+        && record.recorded_at < last.recorded_at
+    {
+        return Err(format!(
+            "releaser audit {}: record at {} predates the trail's last record at {}",
+            path.display(),
+            record.recorded_at,
+            last.recorded_at
+        ));
+    }
+    let existing_len = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => {
+            return Err(format!("stat releaser audit {}: {err}", path.display()));
+        }
+    };
+    if existing_len + line.len() as u64 > MAX_AUDIT_BYTES {
+        return Err(format!(
+            "releaser audit {} would exceed {MAX_AUDIT_BYTES} bytes; refusing to append",
+            path.display()
+        ));
+    }
+    // An empty pre-existing file needs the parent fsync
+    // as much as a created one: its first record is the
+    // one a crash could lose with the directory entry.
+    let first_record = existing_len == 0;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -506,37 +580,83 @@ pub fn append_audit_record(path: &Path, record: &AuditRecord) -> Result<(), Stri
     let mut file = options
         .open(path)
         .map_err(|err| format!("open releaser audit {}: {err}", path.display()))?;
+    // A pre-existing store with looser permissions is
+    // tightened to the creation mode, never left readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("chmod releaser audit {}: {err}", path.display()))?;
+    }
     file.write_all(line.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|err| format!("append releaser audit {}: {err}", path.display()))
+        .map_err(|err| format!("append releaser audit {}: {err}", path.display()))?;
+    if first_record && !crate::atomic::sync_parent(path) {
+        return Err(format!(
+            "append releaser audit {}: parent directory fsync failed; \
+             record written, durability unconfirmed",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
-/// The largest audit store [`load_audit_records`] reads.
-/// Past it the load refuses rather than serving a partial
-/// history as the whole trail.
+/// The largest audit store [`load_audit_records`] reads and
+/// [`append_audit_record`] grows. Past it both refuse
+/// rather than serving or extending a partial history as
+/// the whole trail.
 const MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Read the audit store back, oldest first. A missing file
-/// is an empty trail; anything else unreadable — oversized,
-/// a malformed line, a record whose outcome does not match
-/// its mode and decision — refuses whole, never a partial
-/// history presented as complete.
+/// is an empty trail; anything else unreadable — oversized
+/// (judged from metadata before any read, so the cap bounds
+/// memory), not a regular file, a torn last line with no
+/// trailing newline, a malformed line, an unknown field, a
+/// record whose outcome does not match its mode and
+/// decision, or records out of recorded order — refuses
+/// whole, never a partial history presented as complete.
+/// The outcome check is consistency, not authentication: a
+/// hand-written consistent record or deleted lines are not
+/// detectable, and the trail does not claim otherwise.
 pub fn load_audit_records(path: &Path) -> Result<Vec<AuditRecord>, String> {
-    let text = match std::fs::read(path) {
-        Ok(bytes) => {
-            if bytes.len() as u64 > MAX_AUDIT_BYTES {
-                return Err(format!(
-                    "releaser audit {} exceeds {MAX_AUDIT_BYTES} bytes",
-                    path.display()
-                ));
-            }
-            String::from_utf8(bytes)
-                .map_err(|_| format!("releaser audit {} is not UTF-8", path.display()))?
-        }
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("read releaser audit {}: {err}", path.display())),
+        Err(err) => return Err(format!("stat releaser audit {}: {err}", path.display())),
     };
-    let mut records = Vec::new();
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "releaser audit {} is not a regular file",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_AUDIT_BYTES {
+        return Err(format!(
+            "releaser audit {} exceeds {MAX_AUDIT_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("open releaser audit {}: {err}", path.display()))?;
+    let mut bytes = Vec::new();
+    std::io::Read::take(file, MAX_AUDIT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read releaser audit {}: {err}", path.display()))?;
+    if bytes.len() as u64 > MAX_AUDIT_BYTES {
+        return Err(format!(
+            "releaser audit {} exceeds {MAX_AUDIT_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("releaser audit {} is not UTF-8", path.display()))?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err(format!(
+            "releaser audit {} ends in a torn line with no trailing newline",
+            path.display()
+        ));
+    }
+    let mut records: Vec<AuditRecord> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let record: AuditRecord = serde_json::from_str(line).map_err(|err| {
             format!(
@@ -552,6 +672,17 @@ pub fn load_audit_records(path: &Path) -> Result<Vec<AuditRecord>, String> {
                 index + 1
             )
         })?;
+        if let Some(previous) = records.last()
+            && record.recorded_at < previous.recorded_at
+        {
+            return Err(format!(
+                "releaser audit {} line {}: recorded_at {} predates the previous record at {}",
+                path.display(),
+                index + 1,
+                record.recorded_at,
+                previous.recorded_at
+            ));
+        }
         records.push(record);
     }
     Ok(records)
@@ -901,11 +1032,16 @@ mod tests {
         let path = dir.path().join("releaser-audit.jsonl");
         // A would-do claimed while disabled is forged: the
         // append refuses it and writes nothing.
+        let gate = GateVerdict {
+            gate: "installcheck".to_string(),
+            verdict: GateVerdictKind::Pass,
+            detail: "clean".to_string(),
+        };
         let forged = AuditRecord {
             recorded_at: 1,
             mode: ReleaserMode::Disabled,
             decision: sample_decisions().remove(0),
-            gates: Vec::new(),
+            gates: vec![gate.clone()],
             outcome: DecisionOutcome::WouldDo {
                 line: "releaser would accept request 123".to_string(),
             },
@@ -916,11 +1052,6 @@ mod tests {
         std::fs::write(&path, "{not json}\n").unwrap();
         assert!(load_audit_records(&path).is_err());
         // Duplicate gate verdicts refuse at record time.
-        let gate = GateVerdict {
-            gate: "installcheck".to_string(),
-            verdict: GateVerdictKind::Pass,
-            detail: "clean".to_string(),
-        };
         assert!(
             record_decision(
                 1,
@@ -930,6 +1061,139 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn audit_append_refuses_a_torn_malformed_or_oversized_store() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        let gates = vec![GateVerdict {
+            gate: "installcheck".to_string(),
+            verdict: GateVerdictKind::Pass,
+            detail: "clean".to_string(),
+        }];
+        let record = record_decision(
+            100,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(0),
+            gates,
+        )
+        .unwrap();
+        append_audit_record(&path, &record).unwrap();
+        let good = std::fs::read_to_string(&path).unwrap();
+        // A torn last line (crash mid-append) refuses both
+        // the load and the next append, byte-identical: the
+        // append never concatenates onto the torn line and
+        // reports success into an unreadable trail.
+        std::fs::write(&path, good.trim_end_matches('\n')).unwrap();
+        assert!(load_audit_records(&path).is_err());
+        let torn = std::fs::read(&path).unwrap();
+        assert!(append_audit_record(&path, &record).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), torn);
+        // A malformed existing store refuses the append too.
+        std::fs::write(&path, "{not json}\n").unwrap();
+        assert!(append_audit_record(&path, &record).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json}\n");
+        // An oversized store refuses from metadata, before
+        // any read: a sparse file past the cap is enough.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_AUDIT_BYTES + 1).unwrap();
+        drop(file);
+        let err = load_audit_records(&path).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(append_audit_record(&path, &record).is_err());
+        // A record older than the trail's last refuses, so
+        // the trail stays in recorded order.
+        std::fs::write(&path, &good).unwrap();
+        let older = AuditRecord {
+            recorded_at: 99,
+            ..record.clone()
+        };
+        assert!(append_audit_record(&path, &older).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+    }
+
+    #[test]
+    fn audit_records_refuse_unknown_fields_and_unjudged_shapes() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        let gate = GateVerdict {
+            gate: "installcheck".to_string(),
+            verdict: GateVerdictKind::Pass,
+            detail: "clean".to_string(),
+        };
+        // No gate verdicts: judged by nothing, records
+        // nothing.
+        assert!(
+            record_decision(
+                1,
+                ReleaserMode::DryRun,
+                sample_decisions().remove(0),
+                Vec::new()
+            )
+            .is_err()
+        );
+        // Format characters and overlong text refuse in a
+        // gate name and detail, the decision-field bound.
+        for bad_gate in [
+            GateVerdict {
+                gate: "install\u{202e}check".to_string(),
+                ..gate.clone()
+            },
+            GateVerdict {
+                detail: "bad\u{200b}detail".to_string(),
+                ..gate.clone()
+            },
+            GateVerdict {
+                detail: "x".repeat(MAX_TEXT_CHARS + 1),
+                ..gate.clone()
+            },
+        ] {
+            assert!(
+                record_decision(
+                    1,
+                    ReleaserMode::DryRun,
+                    sample_decisions().remove(0),
+                    vec![bad_gate],
+                )
+                .is_err()
+            );
+        }
+        // Unknown fields refuse at every level of a stored
+        // record: a stray executed flag never loads dropped.
+        let record = record_decision(
+            1,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(0),
+            vec![gate],
+        )
+        .unwrap();
+        let value = serde_json::to_value(&record).unwrap();
+        for mutate in [
+            |v: &mut serde_json::Value| v["executed"] = serde_json::json!(true),
+            |v: &mut serde_json::Value| v["gates"][0]["executed"] = serde_json::json!(true),
+            |v: &mut serde_json::Value| v["outcome"]["executed"] = serde_json::json!(true),
+        ] {
+            let mut forged = value.clone();
+            mutate(&mut forged);
+            std::fs::write(&path, format!("{forged}\n")).unwrap();
+            assert!(load_audit_records(&path).is_err(), "{forged}");
+        }
+        // Out-of-order recorded_at refuses the whole load.
+        let later = AuditRecord {
+            recorded_at: 2,
+            ..record.clone()
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&later).unwrap(),
+                serde_json::to_string(&record).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(load_audit_records(&path).is_err());
     }
 
     #[test]

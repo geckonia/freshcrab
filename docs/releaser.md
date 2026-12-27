@@ -47,17 +47,28 @@ proven.
 
 ## Audit
 
-Every judged decision is an audit record: when it was
-recorded, the mode it was judged under, the typed decision,
-the gate verdicts it was judged with (pass, fail, or
-not-proven per gate), and the outcome — a dry-run would-do
-line or the refusal reason. There is no executed outcome to
-record until live execution is proven. Records persist
-append-only, one JSON object per line, fsynced on append;
-reading the store back refuses whole on a malformed line or
-a record whose outcome does not match its mode and
-decision, so forged or partial history never reads as the
-trail.
+The audit record shape exists; nothing writes it yet. No
+decision path records through the store, and wiring a
+caller lands with execution — until then the trail is a
+typed shape with a store, not a history of decisions.
+
+A record carries when it was recorded, the mode it was
+judged under, the typed decision, the gate verdicts it was
+judged with (pass, fail, or not-proven per gate, at least
+one), and the outcome — a dry-run would-do line or the
+refusal reason. There is no executed outcome to record
+until live execution is proven. Records persist append-only,
+one JSON object per line, fsynced on append with the parent
+directory fsynced on creation. Appending validates the
+existing store first and refuses loud on a torn, malformed,
+forged, or oversized trail, or a record older than the
+trail's last; reading the store back refuses whole on the
+same shapes, unknown fields included, so malformed or
+outcome-inconsistent history never reads as the trail,
+and no append reports
+success into a store that cannot be read back. That check
+is consistency, not authentication: a hand-written
+consistent record or deleted lines are not detectable.
 
 ## Status and UI
 
@@ -71,7 +82,9 @@ refuse.
 
 ## Not proven
 
-Execution against a forge and the gate checks a decision
-needs before it may act do not exist yet. Each lands as its
-own change with its own proof; until then the refusals
-above are the behaviour, and the audit trail records them.
+Execution against a forge, the gate checks a decision
+needs before it may act, and a caller recording judged
+decisions into the audit store do not exist yet. Each lands
+as its own change with its own proof; until then the
+refusals above are the behaviour, and no audit history
+accumulates.

@@ -192,6 +192,7 @@ mod tests {
                 report_only: true,
                 testing: false,
                 mode: OperatingMode::DryRun,
+                releaser_mode: freshcrab::releaser::ReleaserMode::Disabled,
             },
             instances: InstancesDto {
                 present: Some(BTreeSet::from([
