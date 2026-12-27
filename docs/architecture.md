@@ -284,7 +284,10 @@ flowchart TD
   fingerprint, head) — except when Factory already holds the
   package with older files, where DUE files on gate ELIGIBLE
   alone. WRONG-DEVEL (the project is not Factory's devel project
-  for the package) files nothing. FOREIGN-DECLINED means ask, never
+  for the package, or no devel is recorded and the project is no
+  known Factory devel project by strict membership — whitelist or
+  devel-packages mapping value, never plausible shape alone)
+  files nothing. FOREIGN-DECLINED means ask, never
   supersede. The MINE-DECLINED second case stays human-triggered:
   the decision folds a fixed decline into DUE only when the package
   is otherwise DUE, and what proves the decline is fixed is the

@@ -96,6 +96,7 @@ pub fn factory_plan_with_instance(instance: &str) -> crate::worker::UpdatePlan {
         cve_regression_test: None,
         dispatch_run_id: None,
         mode: None,
+        maintenance_release_project: None,
     }
 }
 
@@ -2799,6 +2800,15 @@ pub struct FakeObsGateway {
     /// was called with, in call order (test pin: the guard
     /// consults the entry target, before any listing lookup).
     pub sle_membership_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// The canned strict Factory devel-project membership
+    /// verdict. Default: `true`, so a no-recorded-devel
+    /// forward takes the route it took before the strict
+    /// guard; a test that judges the guard pins `false` (or
+    /// the read failure) here.
+    pub factory_devel_membership: Result<bool, GeectlError>,
+    /// Projects `factory_devel_membership_allows` was called
+    /// for, in call order.
+    pub factory_devel_membership_calls: std::cell::RefCell<Vec<String>>,
     /// Packages `maintained_instances` was called for, in call order
     /// (test pin: routing must refuse a not-maintained release before
     /// any listing lookup, so no round-trip is spent on it).
@@ -2997,6 +3007,8 @@ impl FakeObsGateway {
             workflow_reviewers_calls: std::cell::RefCell::new(Vec::new()),
             sle_membership: Ok(SleMembershipKind::NotSle),
             sle_membership_calls: std::cell::RefCell::new(Vec::new()),
+            factory_devel_membership: Ok(true),
+            factory_devel_membership_calls: std::cell::RefCell::new(Vec::new()),
             maintained_instances_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
@@ -4021,6 +4033,13 @@ impl ObsGateway for FakeObsGateway {
             .borrow_mut()
             .push((target_project.to_string(), package.to_string()));
         self.sle_membership.clone()
+    }
+
+    fn factory_devel_membership_allows(&self, source_project: &str) -> Result<bool, GeectlError> {
+        self.factory_devel_membership_calls
+            .borrow_mut()
+            .push(source_project.to_string());
+        self.factory_devel_membership.clone()
     }
 
     fn maintained_instances(
