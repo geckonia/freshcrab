@@ -1753,6 +1753,31 @@ fn main() -> ExitCode {
             review_event_id,
             snapshot_hash,
         );
+        // A batch decision answers a batched coordinated
+        // release (package = the batch id, fingerprint
+        // `batch:<batch-id>`): hold, retry, file-partial or
+        // approve-testing on the batch record.
+        if fingerprint == format!("batch:{package}") {
+            match run_queue_action(
+                &queue_path,
+                &dry_run,
+                Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+                |queue| {
+                    queue
+                        .record_batch_decision(&package, &decision, &decided_by, &dry_run)
+                        .map(|()| ((), true))
+                },
+            ) {
+                Ok(value) => value,
+                Err(code) => return code,
+            }
+            if dry_run.enabled() {
+                eprintln!("recorded in dry-run shadow: batch decision {decision} for {package}");
+            } else {
+                eprintln!("recorded batch decision {decision} for {package}");
+            }
+            return ExitCode::from(0);
+        }
         // A graduation decision answers the graduation
         // question for the package (fingerprint
         // `testing-graduation:<package>`): it graduates an

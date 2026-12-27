@@ -12163,6 +12163,51 @@ impl Queue {
         }
     }
 
+    /// Mark or clear the batch testing hold.
+    pub fn set_batch_testing(&mut self, batch_id: &str, testing: bool, dry_run: &DryRun) {
+        if !self.state_allowed(dry_run, &format!("set batch testing {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.testing = testing;
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Replace the batch pending filing (the submitter's
+    /// retry backoff and validator-refusal streak ride it,
+    /// like a solo filing).
+    pub fn record_batch_filing_retry(
+        &mut self,
+        batch_id: &str,
+        filing: PendingFiling,
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(dry_run, &format!("record batch filing retry {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.pending_filing = Some(filing);
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Drop the batch pending filing, stamp and combined
+    /// verdict (a member proof cleared or the filing proved
+    /// stale): member filings stand, dispatch rebuilds.
+    pub fn clear_batch_pending_filing(&mut self, batch_id: &str, dry_run: &DryRun) {
+        if !self.state_allowed(dry_run, &format!("clear batch pending filing {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.pending_filing = None;
+            batch.batch_stamp = None;
+            batch.ocr_verdict = None;
+            batch.testing_approved_stamp = None;
+            batch.updated_at = now_iso();
+        }
+    }
+
     /// Reserve the batch's one daily-SR-cap slot, keyed by the
     /// batch identity so it can never collide with a member
     /// reservation. False when the cap is spent.
@@ -15281,6 +15326,26 @@ impl Queue {
                 entry.testing = true;
                 entry.testing_graduated = false;
                 entry.updated_at = now_iso();
+                direct += 1;
+            }
+        }
+        // A batched coordinated release with a pending filing
+        // or a parked member spawn drain-holds whole: the
+        // batch testing mark holds it after flip-back, and
+        // its one reserved cap slot releases.
+        let held_batches: Vec<String> = self
+            .batches
+            .iter()
+            .filter(|b| b.pending_filing.is_some() || b.spawn_record.is_some())
+            .map(|b| b.id.clone())
+            .collect();
+        for batch_id in held_batches {
+            self.release_sr_slot_batch(&batch_id);
+            if let Some(batch) = self.batch_mut(&batch_id)
+                && !batch.testing
+            {
+                batch.testing = true;
+                batch.updated_at = now_iso();
                 direct += 1;
             }
         }

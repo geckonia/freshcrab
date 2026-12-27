@@ -28,10 +28,10 @@ use geectl::gitea::{
 };
 use geectl::maintainership::Maintainership;
 use geectl::obs::{
-    AddRepositoryOutcome, BuildResults, ChangeDevelPayload, DeletePayload, FiledRequest,
-    HistoryEntry, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole,
-    Owner, PackageDeps, Person, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec,
-    SleMembershipKind, SrFiling, SrPayload,
+    AddRepositoryOutcome, BuildResults, ChangeDevelPayload, CreateRequestPayload, DeletePayload,
+    FiledRequest, HistoryEntry, MaintainedInstance, MaintenanceBranchOptions,
+    MaintenanceBranchResult, NamedRole, Owner, PackageDeps, Person, Repository, Request,
+    RequestSearch, ResultsQuery, RevisionSpec, SleMembershipKind, SrFiling, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1154,6 +1154,19 @@ pub trait ObsGateway {
     fn file_forward(
         &self,
         payload: &SrPayload,
+        dry_run: &DryRun,
+    ) -> Result<Option<FiledRequest>, FilingError>;
+    /// File one multi-action create request through geectl's
+    /// `SrFiling::file_create_request`: the batched
+    /// coordinated release's one submission, one submit action
+    /// per member under the one description. Unforced only:
+    /// the downgrade waiver's registry-wide force cannot scope
+    /// to one action of many, so a validator refusal stands
+    /// and the batch escalates on its refusal streak instead
+    /// of filing demoted findings for sibling members.
+    fn file_create_request(
+        &self,
+        payload: &CreateRequestPayload,
         dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, FilingError>;
     /// File one maintenance update through geectl's unified
@@ -4147,6 +4160,40 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // and dry-run handling are the same.
         self.file_with_scoped_downgrade_waiver(payload, dry_run, |filing| {
             filing.file_forward(payload)
+        })
+    }
+
+    fn file_create_request(
+        &self,
+        payload: &CreateRequestPayload,
+        dry_run: &DryRun,
+    ) -> Result<Option<FiledRequest>, FilingError> {
+        guarded_filing(|| {
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let filing = SrFiling::new(
+                self.obs.as_obs(),
+                &geectl_dry,
+                geectl::validators::ValidatorRegistry::new(),
+            );
+            let result = filing.file_create_request(payload);
+            let findings = filing.validator_report().findings;
+            dry_run.merge_plan(&geectl_dry.plan());
+            match result {
+                Ok(outcome) => Ok(outcome.id.map(|id| FiledRequest {
+                    id,
+                    superseded: outcome.superseded,
+                    no_recorded_devel: outcome.no_recorded_devel.into_iter().next(),
+                    freshness: outcome
+                        .freshness
+                        .into_iter()
+                        .next()
+                        .unwrap_or(geectl::obs::FreshnessOutcome::SkippedNoClient),
+                })),
+                Err(error) => Err(FilingError::refusal(
+                    error.clone(),
+                    filing_refusal_rule_for(&error, &findings),
+                )),
+            }
         })
     }
 

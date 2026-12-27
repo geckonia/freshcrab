@@ -4769,15 +4769,19 @@ fn handle_decide(
             // the recorder's no-entry 400. A Hotfix entry still
             // counts as present here so it reaches the recorder's
             // 400, not 404.
-            let decidable = locked.entries().iter().any(|entry| {
-                entry.package == act_package
-                    && act_instance
-                        .as_deref()
-                        .is_none_or(|instance| entry.instance == instance)
-            }) || locked.reviews().iter().any(|record| {
-                record.matches_instance_selector(act_instance.as_deref())
-                    && record.answers_forward_decision(&act_package, &fingerprint)
-            });
+            let batch_decide = fingerprint == format!("batch:{act_package}")
+                && locked.batch(&act_package).is_some();
+            let decidable = batch_decide
+                || locked.entries().iter().any(|entry| {
+                    entry.package == act_package
+                        && act_instance
+                            .as_deref()
+                            .is_none_or(|instance| entry.instance == instance)
+                })
+                || locked.reviews().iter().any(|record| {
+                    record.matches_instance_selector(act_instance.as_deref())
+                        && record.answers_forward_decision(&act_package, &fingerprint)
+                });
             if !decidable {
                 return Err(Response::not_found(true));
             }
@@ -4786,7 +4790,33 @@ fn handle_decide(
             // else the handoff branch — including the forward
             // fallback inside the recorder, whose outcome names
             // the target.
-            let outcome = if decision_revision.is_none()
+            let outcome = if decision_revision.is_none() && batch_decide {
+                // A batched coordinated release: hold, retry,
+                // file-partial or approve-testing on the batch
+                // record, the CLI batch decide verbatim.
+                match locked.record_batch_decision(
+                    &act_package,
+                    &act_decision,
+                    &record.decided_by,
+                    &dry_run,
+                ) {
+                    Ok(()) => {
+                        if dry_run.enabled() {
+                            "batch-recorded-shadow"
+                        } else {
+                            "batch-recorded"
+                        }
+                    }
+                    Err(e) => {
+                        audit_detail(format!(
+                            "decide failed for {}: {}",
+                            sanitize_for_log(&act_package),
+                            sanitize_for_log(&e.to_string())
+                        ));
+                        return Err(Response::bad_request(true));
+                    }
+                }
+            } else if decision_revision.is_none()
                 && fingerprint == testing_graduation_fingerprint_for(&act_package)
             {
                 match locked.record_graduation_decision_for(
