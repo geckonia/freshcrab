@@ -7,10 +7,14 @@
 //! candidate version (see `crate::collectors::confirmed_candidate`),
 //! compares it against the shipped version with proper RPM version
 //! comparison, and emits a queue entry when the target policy needs
-//! an update: Factory on a newer upstream, Leap on a newer upstream
-//! whose listed CVEs the Leap changelog does not name yet (the
-//! backport has not landed). Report-only by default: it queues and
-//! reports, and files nothing.
+//! an update: Factory on a newer upstream, Leap on a listed public
+//! CVE the Leap changelog does not name yet (the backport has not
+//! landed) — with a newer upstream when one exists, and at the
+//! shipped version when none does: a Leap-only CVE needs no Factory
+//! presence and no public CVE source. A listed embargoed CVE the
+//! changelog does not name queues held, before any collector runs,
+//! and files nothing until disclosure. Report-only by default: it
+//! queues and reports, and files nothing.
 //!
 //! The authoritative upstream comes from the spec itself
 //! (`URL:` / `Source0:`, the `_service` obs_scm URL as fallback —
@@ -72,7 +76,9 @@ pub enum WatchError {
     LeapNotMaintained,
     /// A listed Leap CVE does not parse: the check refuses
     /// rather than queueing a security entry naming no CVE.
-    InvalidLeapCve(String),
+    /// The id is not carried: it may be embargoed detail, and
+    /// the error reaches logs.
+    InvalidLeapCve,
 }
 
 impl fmt::Display for WatchError {
@@ -84,8 +90,8 @@ impl fmt::Display for WatchError {
                 f,
                 "Leap target is not a maintained release (see docs/leap-and-cve.md)"
             ),
-            WatchError::InvalidLeapCve(cve) => {
-                write!(f, "invalid leap_cves CVE id {cve:?}")
+            WatchError::InvalidLeapCve => {
+                write!(f, "invalid leap_cves CVE id (redacted)")
             }
         }
     }
@@ -112,9 +118,14 @@ pub struct QueueEntry {
     pub target: Target,
     /// Routine version bump or security (CVE-driven) update.
     pub kind: UpdateKind,
-    /// The unfixed CVE ids a security entry carries (Leap
-    /// entries; empty for routine Factory entries).
+    /// The unfixed public CVE ids a security entry carries
+    /// (Leap entries; empty for routine Factory entries and
+    /// for embargoed entries, which carry no embargoed detail).
     pub cves: Vec<String>,
+    /// True for an embargoed Leap security entry: queued held,
+    /// never dispatched or filed until the operator removes
+    /// the embargo marking after disclosure.
+    pub embargoed: bool,
 }
 
 impl QueueEntry {
@@ -128,6 +139,7 @@ impl QueueEntry {
             target: Target::Factory,
             kind: UpdateKind::Routine,
             cves: Vec::new(),
+            embargoed: false,
         }
     }
 }
@@ -497,6 +509,15 @@ impl<'a> Watcher<'a> {
         self
     }
 
+    /// True when the operator marked a CVE for this package
+    /// embargoed: the package holds whole until disclosure,
+    /// whatever admission path a sweep takes.
+    fn embargoed_listing(&self, package: &str) -> bool {
+        self.leap_cves
+            .iter()
+            .any(|entry| entry.package == package && entry.embargoed)
+    }
+
     /// Replace the per-target update policy (tests).
     pub fn with_policy(mut self, policy: Box<dyn UpdatePolicy + 'a>) -> Self {
         self.policy = Some(policy);
@@ -614,18 +635,57 @@ impl<'a> Watcher<'a> {
             Target::Factory => "Factory".to_string(),
             Target::Leap { version } => format!("Leap {version}"),
         };
+        // An embargoed listing holds the package on every
+        // target: a Factory routine bump for the same package
+        // could carry the embargoed fix or its changelog text
+        // to a public surface, so the Factory check queues
+        // nothing while the marking stands. The Leap check
+        // queues the held entry; removing the marking after
+        // disclosure releases both.
+        if !target.is_leap()
+            && self
+                .leap_cves
+                .iter()
+                .any(|entry| entry.package == package && entry.embargoed)
+        {
+            let note = WatcherNote {
+                package: package.to_string(),
+                override_applied: OverrideKind::Leap,
+                reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+            };
+            // Redacted: the dry-run log names no package
+            // carrying an undisclosed CVE.
+            self.dry_run.note(&format!(
+                "would-skip: {}",
+                crate::queue::EMBARGO_HOLD_REASON
+            ));
+            return Ok(PackageCheck {
+                entry: None,
+                outcomes: Vec::new(),
+                probed: false,
+                confirm_error: None,
+                confirm_auth_rejected: false,
+                notes: vec![note],
+                held_notes: Vec::new(),
+                authoritative_lost: false,
+                authoritative_no_stable: false,
+            });
+        }
         let mut listed_cves: Vec<CveId> = Vec::new();
+        let mut listed_embargoed_cves: Vec<CveId> = Vec::new();
         if target.is_leap() {
             if !target.is_implemented() {
                 return Err(WatchError::LeapNotMaintained);
             }
             for entry in self.leap_cves.iter().filter(|e| e.package == package) {
-                listed_cves.push(
-                    CveId::parse(&entry.cve)
-                        .map_err(|_| WatchError::InvalidLeapCve(entry.cve.clone()))?,
-                );
+                let cve = CveId::parse(&entry.cve).map_err(|_| WatchError::InvalidLeapCve)?;
+                if entry.embargoed {
+                    listed_embargoed_cves.push(cve);
+                } else {
+                    listed_cves.push(cve);
+                }
             }
-            if listed_cves.is_empty() {
+            if listed_cves.is_empty() && listed_embargoed_cves.is_empty() {
                 let note = WatcherNote {
                     package: package.to_string(),
                     override_applied: OverrideKind::Leap,
@@ -679,7 +739,79 @@ impl<'a> Watcher<'a> {
         // a policy set through `with_policy` replaces it.
         let leap_policy = if target.is_leap() {
             let changelog = self.factory.get_changes_from(&project, package)?;
-            Some(LeapPolicy::new(listed_cves, changelog))
+            Some(LeapPolicy::new(
+                listed_cves,
+                listed_embargoed_cves,
+                changelog,
+            ))
+        } else {
+            None
+        };
+        // An embargoed CVE the changelog does not name holds
+        // the package's whole Leap work, public CVEs included:
+        // it is not disclosed, every filing surface (OBS
+        // incident, Gitea pull request, `.changes` naming the
+        // CVE) is public, and no private surface is proven —
+        // so the entry queues held and files nothing, before
+        // any collector probes a public source for it. The
+        // entry carries no CVE id: embargoed detail stays in
+        // the operator config, never on a queue, log, or
+        // notification surface. Removing the marking after
+        // disclosure (a restart: the reload boundary holds
+        // `leap_cves`) lets the public path queue it.
+        if let Some(leap_policy) = &leap_policy
+            && leap_policy.embargoed_unfixed()
+        {
+            let mut entry =
+                QueueEntry::new(package, &factory_version, &factory_version, "leap-cves");
+            entry.target = target.clone();
+            entry.kind = UpdateKind::Security;
+            entry.embargoed = true;
+            let note = WatcherNote {
+                package: package.to_string(),
+                override_applied: OverrideKind::Leap,
+                reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+            };
+            self.dry_run.note(&would_queue_note(&entry));
+            return Ok(PackageCheck {
+                entry: Some(entry),
+                outcomes: Vec::new(),
+                probed: false,
+                confirm_error: None,
+                confirm_auth_rejected: false,
+                notes: vec![note],
+                held_notes: Vec::new(),
+                authoritative_lost: false,
+                authoritative_no_stable: false,
+            });
+        }
+        // The Leap-only entry: a listed public CVE absent from
+        // the changelog is Leap work at the shipped version
+        // even when no newer upstream exists and Factory has
+        // no entry for it (the fix is a backport, or an SLE /
+        // Leap-only fix Factory does not know yet). It queues
+        // wherever the candidate path below would queue
+        // nothing; a confirmed newer candidate still queues
+        // the candidate entry instead, unchanged. A custom
+        // policy replaces the Leap decision whole, this entry
+        // included.
+        let leap_only_entry: Option<QueueEntry> = if self.policy.is_none() {
+            leap_policy.as_ref().and_then(|leap_policy| {
+                if leap_policy.unfixed().is_empty() {
+                    None
+                } else {
+                    let mut entry =
+                        QueueEntry::new(package, &factory_version, &factory_version, "leap-cves");
+                    entry.target = target.clone();
+                    entry.kind = UpdateKind::Security;
+                    entry.cves = leap_policy
+                        .unfixed()
+                        .iter()
+                        .map(|cve| cve.as_str().to_string())
+                        .collect();
+                    Some(entry)
+                }
+            })
         } else {
             None
         };
@@ -774,6 +906,24 @@ impl<'a> Watcher<'a> {
         let dry_note = |note: &WatcherNote| {
             self.dry_run
                 .note(&format!("would-skip {package}: {}", note.reason));
+        };
+        // A candidate-path suppression (lost registry, no stable
+        // release, unconfirmed, date veto, pin, no newer
+        // candidate) queues the Leap-only entry instead when one
+        // stands: the listed public CVE is the work, and none of
+        // those public-source verdicts unlists it. The
+        // suppression notes then ride held, like the candidate
+        // entry's, and print only if a later filter drops the
+        // entry; with no Leap-only entry they print and ride
+        // `notes` exactly as before.
+        let fallback = |notes: Vec<WatcherNote>| match &leap_only_entry {
+            Some(entry) => (Some(entry.clone()), Vec::new(), notes),
+            None => {
+                for note in &notes {
+                    dry_note(note);
+                }
+                (None, notes, Vec::new())
+            }
         };
 
         // The registry collector that runs: a track naming pypi,
@@ -921,17 +1071,15 @@ impl<'a> Watcher<'a> {
                 })
             {
                 let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
-                for note in &notes {
-                    dry_note(note);
-                }
+                let (entry, notes, held_notes) = fallback(notes);
                 return Ok(PackageCheck {
-                    entry: None,
+                    entry,
                     outcomes,
                     probed: true,
                     confirm_error: None,
                     confirm_auth_rejected: false,
                     notes,
-                    held_notes: Vec::new(),
+                    held_notes,
                     authoritative_lost: true,
                     authoritative_no_stable: false,
                 });
@@ -974,17 +1122,15 @@ impl<'a> Watcher<'a> {
                         ),
                     });
                 }
-                for note in &notes {
-                    dry_note(note);
-                }
+                let (entry, notes, held_notes) = fallback(notes);
                 return Ok(PackageCheck {
-                    entry: None,
+                    entry,
                     outcomes,
                     probed: true,
                     confirm_error: None,
                     confirm_auth_rejected: false,
                     notes,
-                    held_notes: Vec::new(),
+                    held_notes,
                     authoritative_lost: false,
                     authoritative_no_stable: true,
                 });
@@ -1091,17 +1237,15 @@ impl<'a> Watcher<'a> {
                     if let Some(note) = registry_note {
                         notes.push(note);
                     }
-                    for note in &notes {
-                        dry_note(note);
-                    }
+                    let (entry, notes, held_notes) = fallback(notes);
                     return Ok(PackageCheck {
-                        entry: None,
+                        entry,
                         outcomes,
                         probed: true,
                         confirm_error,
                         confirm_auth_rejected,
                         notes,
-                        held_notes: Vec::new(),
+                        held_notes,
                         authoritative_lost: false,
                         authoritative_no_stable: false,
                     });
@@ -1140,22 +1284,22 @@ impl<'a> Watcher<'a> {
                 };
                 match dated {
                     Ok(Some(false)) => {
-                        self.dry_run.note(&format!(
+                        if leap_only_entry.is_none() {
+                            self.dry_run.note(&format!(
                                 "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
                             ));
+                        }
                         let notes: Vec<WatcherNote> =
                             tag_note.into_iter().chain(registry_note).collect();
-                        for note in &notes {
-                            dry_note(note);
-                        }
+                        let (entry, notes, held_notes) = fallback(notes);
                         return Ok(PackageCheck {
-                            entry: None,
+                            entry,
                             outcomes,
                             probed: true,
                             confirm_error: confirm_error.clone(),
                             confirm_auth_rejected,
                             notes,
-                            held_notes: Vec::new(),
+                            held_notes,
                             authoritative_lost: false,
                             authoritative_no_stable: false,
                         });
@@ -1179,7 +1323,9 @@ impl<'a> Watcher<'a> {
                 }
             }
             // A pin caps the version that may queue: a candidate
-            // newer than the pin yields a note, not an entry. A
+            // newer than the pin yields a note, not a candidate
+            // entry (a Leap-only backport at the shipped version
+            // takes no upstream version and still queues). A
             // candidate at or below the pin queues normally.
             // The pin is an operator spelling of the upstream
             // version, so it normalizes like the candidate:
@@ -1194,27 +1340,34 @@ impl<'a> Watcher<'a> {
                     override_applied: OverrideKind::Pin,
                     reason: format!("pinned at {pin}; candidate {upstream_version} not queued"),
                 };
-                dry_note(&note);
                 // The registry note rides the feed in `notes`
                 // below; it prints here too, so the dry-run plan
                 // names both suppressions — a pin that ate the
                 // tracked candidate must not hide that the track
                 // also passed over a newer candidate. The tag
-                // note rides the same way.
+                // note rides the same way. The pin line prints
+                // first, as before; with a Leap-only entry
+                // queueing, all three ride held instead.
                 let mut notes: Vec<WatcherNote> =
                     tag_note.into_iter().chain(registry_note).collect();
-                for note in &notes {
-                    dry_note(note);
+                let (entry, mut notes, held_notes) = if leap_only_entry.is_none() {
+                    dry_note(&note);
+                    fallback(notes)
+                } else {
+                    notes.push(note.clone());
+                    fallback(notes)
+                };
+                if entry.is_none() {
+                    notes.push(note);
                 }
-                notes.push(note);
                 return Ok(PackageCheck {
-                    entry: None,
+                    entry,
                     outcomes,
                     probed: true,
                     confirm_error: confirm_error.clone(),
                     confirm_auth_rejected,
                     notes,
-                    held_notes: Vec::new(),
+                    held_notes,
                     authoritative_lost: false,
                     authoritative_no_stable: false,
                 });
@@ -1273,21 +1426,19 @@ impl<'a> Watcher<'a> {
                     package: package.to_string(),
                     override_applied: OverrideKind::Leap,
                     reason: format!(
-                        "{shipped_label} changelog already names every listed CVE; the backport landed"
+                        "{shipped_label} changelog already names every listed public CVE; the backport landed"
                     ),
                 });
             }
-            for note in &notes {
-                dry_note(note);
-            }
+            let (entry, notes, held_notes) = fallback(notes);
             Ok(PackageCheck {
-                entry: None,
+                entry,
                 outcomes,
                 probed: true,
                 confirm_error,
                 confirm_auth_rejected,
                 notes,
-                held_notes: Vec::new(),
+                held_notes,
                 authoritative_lost: false,
                 authoritative_no_stable: false,
             })
@@ -1362,8 +1513,12 @@ impl<'a> Watcher<'a> {
             // A skipped package is not counted in `checked`, and it
             // is not failed or undetermined either: the sweep did
             // not fail to check it, it was told not to.
+            // A skip never suppresses an embargoed listing:
+            // the held entry must land (and the Factory check
+            // must hold) while the marking stands, skip or not.
             if let Some(reason) =
                 override_for(overrides, package).and_then(|entry| entry.skip.as_ref())
+                && !self.embargoed_listing(package)
             {
                 let note = WatcherNote {
                     package: package.to_string(),
@@ -1504,9 +1659,26 @@ impl<'a> Watcher<'a> {
                             }
                             WatchError::Http(_)
                             | WatchError::LeapNotMaintained
-                            | WatchError::InvalidLeapCve(_) => {}
+                            | WatchError::InvalidLeapCve => {}
                         }
-                        eprintln!("warning: check failed for {package}: {e}; skipping");
+                        if self.embargoed_listing(package) {
+                            // Fail closed on unread embargo
+                            // state: the held entry lands even
+                            // when the Leap check errored, and
+                            // the warning names no package.
+                            eprintln!(
+                                "warning: embargoed check failed (redacted); held entry queued"
+                            );
+                            if target.is_leap() {
+                                let mut entry = QueueEntry::new(package, "", "", "leap-cves");
+                                entry.target = target.clone();
+                                entry.kind = UpdateKind::Security;
+                                entry.embargoed = true;
+                                entries.push(entry);
+                            }
+                        } else {
+                            eprintln!("warning: check failed for {package}: {e}; skipping");
+                        }
                         failed.push(package.to_string());
                     }
                 }
@@ -1554,6 +1726,12 @@ impl<'a> Watcher<'a> {
             let mut dropped = false;
             let mut dropped_packages: Vec<(Target, String)> = Vec::new();
             entries.retain(|entry| {
+                // An embargoed held entry never drops for a
+                // missing lockstep partner: the hold stands
+                // until disclosure, partner or not.
+                if entry.embargoed {
+                    return true;
+                }
                 let Some(partner) = override_for(overrides, &entry.package)
                     .and_then(|entry| entry.lockstep_with.as_ref())
                 else {
@@ -1648,6 +1826,15 @@ impl<'a> Watcher<'a> {
 /// — the single-package check and the sweep, which reports its
 /// decisions only after its filters have run.
 fn would_queue_note(entry: &QueueEntry) -> String {
+    // An embargoed entry's dry-run line names no package,
+    // version, or CVE: the log is not an operator-only surface
+    // by construction, and embargoed detail must not reach it.
+    if entry.embargoed {
+        return format!(
+            "would queue: embargoed security update held until disclosure ({})",
+            entry.target
+        );
+    }
     let kind_suffix = match entry.kind {
         UpdateKind::Security => " (security)",
         UpdateKind::Hotfix => " (hotfix)",
@@ -2793,6 +2980,7 @@ mod tests {
             .with_leap_cves(vec![crate::config::LeapCve {
                 package: "foo".to_string(),
                 cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
             }]);
         let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(
@@ -2837,6 +3025,7 @@ mod tests {
             .with_leap_cves(vec![crate::config::LeapCve {
                 package: "foo".to_string(),
                 cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
             }]);
         let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
         assert_eq!(entries.len(), 3, "{entries:?}");
@@ -2907,7 +3096,187 @@ mod tests {
             .with_leap_cves(vec![crate::config::LeapCve {
                 package: "foo".to_string(),
                 cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
             }])
+    }
+
+    #[test]
+    fn leap_only_cve_queues_without_newer_upstream() {
+        // A Leap-only CVE: no newer upstream release exists (the
+        // collectors agree the shipped version is current), and
+        // Factory has no entry for it. The operator-listed CVE
+        // absent from the Leap changelog is the work: a security
+        // entry at the shipped version, for a backport.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "1.9", "status": "newest"}, {"repo": "debian_12", "version": "1.9", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let entry = leap_watcher(http)
+            .check_package("foo")
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(entry.kind, UpdateKind::Security);
+        assert_eq!(entry.factory_version, "1.9");
+        assert_eq!(entry.upstream_version, "1.9");
+        assert_eq!(entry.source, "leap-cves");
+        assert_eq!(entry.cves, vec!["CVE-2026-12345".to_string()]);
+        assert!(!entry.embargoed);
+    }
+
+    fn leap_watcher_embargoed(http: &'static FakeHttpClient) -> Watcher<'static> {
+        watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(vec![crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+                embargoed: true,
+            }])
+    }
+
+    #[test]
+    fn leap_embargoed_cve_queues_held_without_public_probe() {
+        // An embargoed CVE absent from the changelog queues a
+        // held entry at the shipped version, carrying no CVE
+        // id, before any collector probes a public source: the
+        // only reads are the Leap spec and changelog.
+        let http: &'static FakeHttpClient =
+            Box::leak(Box::new(leap_http(Some("- Update to 1.9.\n"))));
+        let check = leap_watcher_embargoed(http).check_package("foo").unwrap();
+        let entry = check.entry.unwrap();
+        assert!(entry.embargoed);
+        assert_eq!(entry.kind, UpdateKind::Security);
+        assert_eq!(entry.factory_version, "1.9");
+        assert_eq!(entry.upstream_version, "1.9");
+        assert!(entry.cves.is_empty(), "{:?}", entry.cves);
+        assert!(!check.probed);
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| url.contains("api.opensuse.org")),
+            "{:?}",
+            http.gets()
+        );
+        assert!(
+            check
+                .notes
+                .iter()
+                .all(|note| !note.reason.contains("CVE-2026-12345")),
+            "{:?}",
+            check.notes
+        );
+        assert!(!would_queue_note(&entry).contains("foo"));
+        assert!(!would_queue_note(&entry).contains("CVE-2026-12345"));
+    }
+
+    #[test]
+    fn leap_embargoed_cve_holds_public_cve_too() {
+        // A public CVE beside an embargoed one does not file
+        // around the embargo: the package holds whole, and the
+        // held entry names neither CVE.
+        let http: &'static FakeHttpClient =
+            Box::leak(Box::new(leap_http(Some("- Update to 1.9.\n"))));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: true,
+                },
+            ]);
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
+        assert!(entry.embargoed);
+        assert!(entry.cves.is_empty(), "{:?}", entry.cves);
+    }
+
+    #[test]
+    fn leap_embargoed_cve_named_in_changelog_does_not_hold() {
+        // The changelog naming the CVE is disclosure in the
+        // package record: the public path proceeds and the
+        // entry carries only the public CVE.
+        let http: &'static FakeHttpClient = Box::leak(Box::new(leap_http(Some(
+            "- Backport the fix for CVE-2026-12345.\n",
+        ))));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: true,
+                },
+            ]);
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
+        assert!(!entry.embargoed);
+        assert_eq!(entry.cves, vec!["CVE-2026-99999".to_string()]);
+        assert_eq!(entry.upstream_version, "2.0");
+    }
+
+    #[test]
+    fn leap_embargoed_cve_holds_factory_target_too() {
+        // Factory beside Leap: the embargoed package queues
+        // only the held Leap entry, never a Factory entry.
+        let http = leap_http(Some("- Update to 1.9.\n")).with(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+            "Name: foo\nVersion: 1.9\n",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_targets(vec![
+                Target::Factory,
+                Target::Leap {
+                    version: "16.0".to_string(),
+                },
+            ])
+            .with_leap_cves(vec![crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+                embargoed: true,
+            }]);
+        let (entries, _coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].embargoed);
+        assert_eq!(
+            entries[0].target,
+            Target::Leap {
+                version: "16.0".to_string()
+            }
+        );
     }
 
     #[test]
@@ -2988,9 +3357,10 @@ mod tests {
             .with_leap_cves(vec![crate::config::LeapCve {
                 package: "foo".to_string(),
                 cve: "not-a-cve".to_string(),
+                embargoed: false,
             }]);
         let err = watcher.check_package("foo").unwrap_err();
-        assert!(matches!(err, WatchError::InvalidLeapCve(_)));
+        assert!(matches!(err, WatchError::InvalidLeapCve));
     }
 
     #[test]

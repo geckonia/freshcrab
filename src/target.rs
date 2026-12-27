@@ -359,33 +359,53 @@ impl UpdatePolicy for FactoryPolicy {
     }
 }
 
-/// The Leap policy: an update is needed exactly when the
-/// candidate is newer than the Leap version AND at least one
-/// listed CVE is absent from the Leap package's changelog. A
-/// changelog naming every listed CVE is the backport already
-/// landed — the version staying put is the stable-release
-/// shape, not a missing update — so a newer upstream alone
-/// queues nothing. With no listed CVE there is no Leap work:
-/// routine version bumps are not Leap maintenance.
+/// The Leap policy: a candidate update is needed exactly when
+/// the candidate is newer than the Leap version AND at least
+/// one listed public CVE is absent from the Leap package's
+/// changelog. A changelog naming every listed public CVE is
+/// the backport already landed — the version staying put is
+/// the stable-release shape, not a missing update — so a newer
+/// upstream alone queues nothing. With no listed CVE there is
+/// no Leap work: routine version bumps are not Leap
+/// maintenance. The candidate test is only the version-bump
+/// arm: a listed public CVE absent from the changelog is Leap
+/// work even with no newer upstream and no Factory presence
+/// (a Leap-only CVE, fixed by backport at the shipped
+/// version), and the watcher queues it when no candidate
+/// does. A listed embargoed CVE absent from the changelog
+/// holds the package instead: it is not disclosed, so it
+/// queues held and files nothing (see docs/leap-and-cve.md).
 pub struct LeapPolicy {
-    /// The listed CVEs the changelog does not name, computed
-    /// once at construction: every candidate the watcher
-    /// judges reuses this set instead of re-scanning (and
-    /// re-lowercasing) the changelog per candidate.
+    /// The listed public CVEs the changelog does not name,
+    /// computed once at construction: every candidate the
+    /// watcher judges reuses this set instead of re-scanning
+    /// (and re-lowercasing) the changelog per candidate.
     unfixed: Vec<CveId>,
+    /// True when a listed embargoed CVE is absent from the
+    /// changelog. The ids are not stored: a held entry must
+    /// not carry embargoed detail onto any surface.
+    embargoed_unfixed: bool,
 }
 
 impl LeapPolicy {
-    pub fn new(cves: Vec<CveId>, changelog: String) -> Self {
+    pub fn new(cves: Vec<CveId>, embargoed_cves: Vec<CveId>, changelog: String) -> Self {
         LeapPolicy {
+            embargoed_unfixed: !unfixed_cves(&changelog, &embargoed_cves).is_empty(),
             unfixed: unfixed_cves(&changelog, &cves),
         }
     }
 
-    /// The listed CVEs the changelog does not name: the set a
-    /// queued Leap entry carries.
+    /// The listed public CVEs the changelog does not name: the
+    /// set a queued Leap entry carries.
     pub fn unfixed(&self) -> &[CveId] {
         &self.unfixed
+    }
+
+    /// True when a listed embargoed CVE is absent from the
+    /// changelog: the package's Leap work holds until
+    /// disclosure, whatever public CVEs it also carries.
+    pub fn embargoed_unfixed(&self) -> bool {
+        self.embargoed_unfixed
     }
 }
 
@@ -706,23 +726,52 @@ mod tests {
     fn leap_policy_is_backport_aware() {
         let cve = CveId::parse("CVE-2026-12345").unwrap();
         // Unfixed CVE and a newer upstream: queue the backport.
-        let policy = LeapPolicy::new(vec![cve.clone()], "- Update to 1.9.\n".to_string());
+        let policy = LeapPolicy::new(
+            vec![cve.clone()],
+            Vec::new(),
+            "- Update to 1.9.\n".to_string(),
+        );
         assert!(policy.needs_update("1.9", "2.0"));
         assert_eq!(policy.unfixed(), [cve.clone()].as_slice());
         // The changelog names the CVE: the backport landed, a
         // newer upstream queues nothing.
         let policy = LeapPolicy::new(
             vec![cve.clone()],
+            Vec::new(),
             "- Backport the fix for CVE-2026-12345.\n".to_string(),
         );
         assert!(!policy.needs_update("1.9", "2.0"));
         assert!(policy.unfixed().is_empty());
-        // No newer upstream: no fixed version to backport from.
-        let policy = LeapPolicy::new(vec![cve], "- Update to 1.9.\n".to_string());
+        // No newer upstream: the candidate arm queues nothing,
+        // but the unfixed set still names Leap-only work the
+        // watcher queues at the shipped version.
+        let policy = LeapPolicy::new(
+            vec![cve.clone()],
+            Vec::new(),
+            "- Update to 1.9.\n".to_string(),
+        );
         assert!(!policy.needs_update("1.9", "1.9"));
         assert!(!policy.needs_update("1.9", "1.8"));
+        assert_eq!(policy.unfixed(), [cve.clone()].as_slice());
+        assert!(!policy.embargoed_unfixed());
+        // An embargoed CVE absent from the changelog holds,
+        // and its id is not carried; named in the changelog, it
+        // no longer holds.
+        let policy = LeapPolicy::new(
+            Vec::new(),
+            vec![cve.clone()],
+            "- Update to 1.9.\n".to_string(),
+        );
+        assert!(policy.embargoed_unfixed());
+        assert!(policy.unfixed().is_empty());
+        let policy = LeapPolicy::new(
+            Vec::new(),
+            vec![cve],
+            "- Backport the fix for CVE-2026-12345.\n".to_string(),
+        );
+        assert!(!policy.embargoed_unfixed());
         // No listed CVE: routine bumps are not Leap work.
-        let policy = LeapPolicy::new(Vec::new(), String::new());
+        let policy = LeapPolicy::new(Vec::new(), Vec::new(), String::new());
         assert!(!policy.needs_update("1.9", "2.0"));
     }
 

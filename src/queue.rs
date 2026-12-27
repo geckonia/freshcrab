@@ -209,6 +209,13 @@ pub const EVENT_OPTIONS_CAP: usize = 10;
 /// (see `docs/leap-and-cve.md`). The Factory path is routine-only; the
 /// kind is carried so the ordering rule is in place when CVE-driven
 /// entries arrive.
+/// The one redacted reason an embargoed entry is held or
+/// refused with, on every surface: it names no CVE, package
+/// detail, or fix, so logs and notifications carrying it leak
+/// nothing embargoed.
+pub const EMBARGO_HOLD_REASON: &str =
+    "embargoed security update held until disclosure; no public filing surface may carry it";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateKind {
@@ -2782,10 +2789,21 @@ pub struct QueueEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declined_filing: Option<DeclinedFiling>,
     /// CVE ids this entry fixes (security entries). Empty for routine
-    /// bumps. Stored as strings; the worker parses them with
-    /// `CveId::parse`. Queue files without a `cves` field load with an empty list.
+    /// bumps and for embargoed entries, which carry no embargoed
+    /// detail on any surface. Stored as strings; the worker parses
+    /// them with `CveId::parse`. Queue files without a `cves` field
+    /// load with an empty list.
     #[serde(default)]
     pub cves: Vec<String>,
+    /// True for an embargoed Leap security entry: queued held,
+    /// excluded from dispatch, and refused by the worker and
+    /// submitter, until the operator removes the embargo marking
+    /// after disclosure and a sweep refreshes it public. Queue
+    /// files without an `embargoed` field load with `false`
+    /// (entries written before the field existed are public by
+    /// construction); a non-boolean value fails the load closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embargoed: bool,
     /// Why this entry was escalated to a human, if it was. Persisted
     /// with the entry, so triage reads it from the entry, and so a
     /// re-run skips re-escalating the same update: an escalated entry stays
@@ -3633,6 +3651,7 @@ impl QueueEntry {
             filed_filing: None,
             declined_filing: None,
             cves: Vec::new(),
+            embargoed: false,
             escalation_reason: None,
             escalated_at: None,
             handoff: None,
@@ -4082,6 +4101,15 @@ impl QueueEntry {
     /// Attach the CVE ids this entry fixes (security entries).
     pub fn with_cves(mut self, cves: Vec<String>) -> Self {
         self.cves = cves;
+        self
+    }
+
+    /// Mark this entry embargoed (or clear the mark): the
+    /// watcher-to-queue admission carries the watcher's verdict
+    /// explicitly, so an embargoed entry can never silently
+    /// become public by reconstruction.
+    pub fn with_embargoed(mut self, embargoed: bool) -> Self {
+        self.embargoed = embargoed;
         self
     }
 
@@ -10717,12 +10745,23 @@ impl Queue {
         // refresh must not swallow it; once escalated, the set
         // refreshes here like any parked entry. Terminal entries
         // keep their paths: done refreshes as new work below,
-        // cancelled parks. An empty incoming set never
+        // cancelled parks. An empty incoming public set never
         // refreshes: the watcher produces no entry when every
         // listed CVE is named in the changelog, so an empty set
         // here is not a judged CVE state.
+        //
+        // An embargo transition refreshes the same way, at any
+        // upstream version: marking a queued public entry
+        // embargoed pulls it back from every public surface
+        // (CVE set cleared, pending filing dropped, an
+        // in-progress run escalated held), and removing the
+        // marking after disclosure refreshes the held entry
+        // public and dispatchable. The decline exclusion does
+        // not bind a transition: holding for embargo must not
+        // wait on decline triage. Dry-run text for a transition
+        // is redacted: it names no CVE set.
         if entry.kind == UpdateKind::Security
-            && !entry.cves.is_empty()
+            && (entry.embargoed || !entry.cves.is_empty())
             && let Some(at) = self
                 .entries
                 .iter()
@@ -10730,14 +10769,16 @@ impl Queue {
                 .filter(|(_, e)| {
                     e.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
                         && e.kind == UpdateKind::Security
-                        && compare_evr(&e.upstream_version, &entry.upstream_version)
-                            == Ordering::Equal
+                        && (e.cves != entry.cves || e.embargoed != entry.embargoed)
+                        && (e.embargoed != entry.embargoed
+                            || compare_evr(&e.upstream_version, &entry.upstream_version)
+                                == Ordering::Equal)
                         && matches!(
                             e.status.as_str(),
                             "pending" | "in_progress" | "blocked" | "escalated"
                         )
-                        && e.cves != entry.cves
-                        && !(e.status != "escalated"
+                        && !(e.embargoed == entry.embargoed
+                            && e.status != "escalated"
                             && e.declined_filing.as_ref().is_some_and(|declined| {
                                 compare_evr(&declined.upstream_version, &entry.upstream_version)
                                     == Ordering::Equal
@@ -10748,21 +10789,76 @@ impl Queue {
                 })
                 .map(|(at, _)| at)
         {
-            if !self.state_allowed(
-                dry_run,
-                &format!(
+            let transition = self.entries[at].embargoed != entry.embargoed;
+            let note = if transition || entry.embargoed {
+                "refresh embargoed security state (redacted)".to_string()
+            } else {
+                format!(
                     "refresh {} CVE set to {}",
                     entry.package,
                     entry.cves.join(", ")
-                ),
-            ) {
+                )
+            };
+            if !self.state_allowed(dry_run, &note) {
                 return Ok(None);
             }
             let existing = &mut self.entries[at];
-            existing.cves = entry.cves.clone();
+            let was_embargoed = existing.embargoed;
+            existing.embargoed = entry.embargoed;
+            existing.cves = if entry.embargoed {
+                Vec::new()
+            } else {
+                entry.cves.clone()
+            };
             existing.factory_version = entry.factory_version.clone();
+            if transition {
+                existing.upstream_version = entry.upstream_version.clone();
+                existing.source = entry.source.clone();
+            }
+            if entry.embargoed {
+                existing.pending_filing = None;
+                if existing.status == "in_progress" {
+                    existing.status = "escalated".to_string();
+                    existing.escalation_reason = Some(EMBARGO_HOLD_REASON.to_string());
+                    existing.escalated_at = Some(now_iso());
+                }
+            } else if was_embargoed
+                && existing.status == "escalated"
+                && existing.escalation_reason.as_deref() == Some(EMBARGO_HOLD_REASON)
+            {
+                existing.status = "pending".to_string();
+                existing.escalation_reason = None;
+                existing.escalated_at = None;
+            }
             existing.updated_at = now_iso();
             return Ok(Some(existing.clone()));
+        }
+        // An embargoed admission that no transition above
+        // claimed still lands a held entry: the early returns
+        // below (in-flight, cancellation park, escalated park,
+        // decline gate, dedup) would otherwise swallow it, no
+        // embargoed entry would exist, and every sibling hold
+        // keying on one would leave an already-queued Factory
+        // sibling dispatchable while the marking stands. A
+        // standing held entry for the same work item is the
+        // admission already landed: return it, never duplicate
+        // it per sweep. Disclosure refreshes the held entry
+        // public through the transition above.
+        if entry.embargoed {
+            if let Some(existing) = self.entries.iter().find(|e| {
+                e.embargoed
+                    && e.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
+            }) {
+                return Ok(Some(existing.clone()));
+            }
+            if !self.state_allowed(
+                dry_run,
+                "enqueue embargoed security update held until disclosure (redacted)",
+            ) {
+                return Ok(None);
+            }
+            self.entries.push(entry.clone());
+            return Ok(Some(entry.clone()));
         }
         if self.in_flight_for_target(&entry.target, &entry.package, &entry.instance) {
             dry_run.note(&format!(
@@ -11118,13 +11214,15 @@ impl Queue {
             })
             .map(|(at, _)| at)
         {
-            if !self.state_allowed(
-                dry_run,
-                &format!(
+            let update_note = if entry.embargoed || self.entries[at].embargoed {
+                "update embargoed security state (redacted)".to_string()
+            } else {
+                format!(
                     "update {} {} -> {} (source: {}){kind_suffix}",
                     entry.package, entry.factory_version, entry.upstream_version, entry.source
-                ),
-            ) {
+                )
+            };
+            if !self.state_allowed(dry_run, &update_note) {
                 return Ok(None);
             }
             // An unreconciled action intent parks the refresh:
@@ -11551,6 +11649,7 @@ impl Queue {
                 existing.graduation_decision = None;
             }
             existing.cves = entry.cves.clone();
+            existing.embargoed = entry.embargoed;
             existing.escalation_reason = None;
             existing.escalated_at = None;
             // The one-per-decision markers belong to the old
@@ -11586,13 +11685,15 @@ impl Queue {
             existing.updated_at = now_iso();
             return Ok(Some(existing.clone()));
         }
-        if !self.state_allowed(
-            dry_run,
-            &format!(
+        let enqueue_note = if entry.embargoed {
+            "enqueue embargoed security update held until disclosure (redacted)".to_string()
+        } else {
+            format!(
                 "enqueue {} {} -> {} (source: {}){kind_suffix}",
                 entry.package, entry.factory_version, entry.upstream_version, entry.source
-            ),
-        ) {
+            )
+        };
+        if !self.state_allowed(dry_run, &enqueue_note) {
             return Ok(None);
         }
         self.entries.push(entry.clone());
@@ -11637,12 +11738,33 @@ impl Queue {
         // retried-cancellation check asks per pending entry,
         // never re-scanning every entry per retried entry.
         let entry_index = EntryIndex::prepare(self);
+        // Packages with an embargoed entry: held whole, every
+        // target. A Factory routine entry for the same package
+        // could carry the embargoed fix to a public surface.
+        // The config marking holds too, entry or no entry:
+        // an admission path that dropped the held entry must
+        // not leave the sibling dispatchable.
+        let mut embargoed_packages: std::collections::HashSet<&str> = self
+            .entries
+            .iter()
+            .filter(|e| e.embargoed)
+            .map(|e| e.package.as_str())
+            .collect();
+        embargoed_packages.extend(config.embargoed_packages());
         let mut pending: Vec<&QueueEntry> = self
             .entries
             .iter()
             // A batched member is not independently
             // dispatchable: the batch dispatches as one unit.
             .filter(|e| e.batch_id.is_none())
+            // An embargoed entry is held until disclosure: it
+            // never dispatches, so no agent brief, branch, or
+            // filing can carry embargoed detail to a public
+            // surface. It stays pending and visible to the
+            // operator; a post-disclosure sweep refreshes it
+            // public and dispatchable. Sibling entries for the
+            // package hold with it.
+            .filter(|e| !embargoed_packages.contains(e.package.as_str()))
             .filter(|e| e.status == "pending" && !e.cancelling() && !e.needs_cancel_collection())
             .filter(|e| {
                 e.cancellation
@@ -11707,8 +11829,19 @@ impl Queue {
         &mut self,
         min_size: u32,
         dry_run: &DryRun,
+        config_embargoed: &std::collections::BTreeSet<&str>,
         devel_of: impl Fn(&QueueEntry) -> DevelResolution,
     ) -> BatchRegroupReport {
+        // Entry-held and config-marked packages alike never
+        // group: a marked member departs its batch here, so
+        // mates are not starved behind the dispatcher hold.
+        let mut embargoed_packages: std::collections::HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.embargoed)
+            .map(|e| e.package.clone())
+            .collect();
+        embargoed_packages.extend(config_embargoed.iter().map(|p| p.to_string()));
         let unchanged = |queue: &Self| BatchRegroupReport {
             members: queue.batches.iter().map(|b| b.members.len()).sum(),
             ..BatchRegroupReport::default()
@@ -11725,11 +11858,10 @@ impl Queue {
         let mut resolutions: std::collections::HashMap<String, DevelResolution> =
             std::collections::HashMap::new();
         if min_size >= 2 {
-            for entry in self
-                .entries
-                .iter()
-                .filter(|e| crate::batch::eligible_inner(e, true))
-            {
+            for entry in self.entries.iter().filter(|e| {
+                crate::batch::eligible_inner(e, true)
+                    && !embargoed_packages.contains(e.package.as_str())
+            }) {
                 // A rejection noted by an earlier lookup stops
                 // the pass presenting credentials for the rest.
                 if crate::error::auth_rejection_noted() {
@@ -11783,6 +11915,7 @@ impl Queue {
                         e.batch_id.as_deref() == Some(batch.id.as_str())
                             && batch.members.contains(&e.package)
                             && crate::batch::eligible_inner(e, true)
+                            && !embargoed_packages.contains(e.package.as_str())
                             && e.factory_version == batch.factory_version
                             && e.upstream_version == batch.upstream_version
                     })
@@ -11802,6 +11935,7 @@ impl Queue {
                     && self.entries.iter().any(|e| {
                         e.batch_id.is_none()
                             && crate::batch::eligible_inner(e, true)
+                            && !embargoed_packages.contains(e.package.as_str())
                             && e.factory_version == batch.factory_version
                             && e.upstream_version == batch.upstream_version
                             && resolutions
@@ -11849,6 +11983,7 @@ impl Queue {
             crate::batch::group_batches(
                 &self.entries,
                 min_size as usize,
+                config_embargoed,
                 |entry| {
                     resolutions
                         .get(&entry.package)
@@ -11922,7 +12057,9 @@ impl Queue {
             // same-package sibling that stayed out (an instance
             // row, an ineligible row) never takes the stamp by
             // package name alone.
-            let want = if crate::batch::eligible(entry) {
+            let want = if crate::batch::eligible(entry)
+                && !embargoed_packages.contains(entry.package.as_str())
+            {
                 member_batch.get(entry.package.as_str()).copied()
             } else {
                 None
@@ -29650,6 +29787,261 @@ mod tests {
         );
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    fn leap_embargoed_entry() -> QueueEntry {
+        QueueEntry::new(
+            "foo",
+            "1.9",
+            "1.9",
+            "leap-cves",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Security,
+        )
+        .with_embargoed(true)
+    }
+
+    #[test]
+    fn embargo_transition_pulls_back_and_disclosure_releases() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            leap_security_entry(vec!["CVE-2026-12345"]),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        // Marking the queued public entry embargoed pulls it
+        // back at any upstream version: CVE set cleared, held
+        // at the shipped version, never dispatchable.
+        let held = q
+            .add(leap_embargoed_entry(), DedupChecks::none(), &live())
+            .unwrap()
+            .unwrap();
+        assert!(held.embargoed);
+        assert!(held.cves.is_empty());
+        assert_eq!(held.upstream_version, "1.9");
+        assert_eq!(held.status, "pending");
+        assert!(
+            q.pending_prioritized(&crate::config::Config::default(), now_unix())
+                .is_empty(),
+            "an embargoed entry never dispatches"
+        );
+        assert_eq!(q.pending().len(), 1, "but stays visible as pending");
+        // A sibling Factory entry for the package holds too.
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        assert!(
+            q.pending_prioritized(&crate::config::Config::default(), now_unix())
+                .is_empty(),
+            "the Factory sibling holds with the embargoed entry"
+        );
+        // Removing the marking after disclosure refreshes it
+        // public and dispatchable again.
+        let released = q
+            .add(
+                leap_security_entry(vec!["CVE-2026-12345"]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!released.embargoed);
+        assert_eq!(released.cves, vec!["CVE-2026-12345"]);
+        assert_eq!(
+            q.pending_prioritized(&crate::config::Config::default(), now_unix())
+                .len(),
+            2
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn embargo_transition_escalates_in_progress_and_drops_filing() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            leap_security_entry(vec!["CVE-2026-12345"]),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        let held = q
+            .add(leap_embargoed_entry(), DedupChecks::none(), &live())
+            .unwrap()
+            .unwrap();
+        assert!(held.embargoed);
+        assert_eq!(held.status, "escalated");
+        assert_eq!(held.escalation_reason.as_deref(), Some(EMBARGO_HOLD_REASON));
+        assert!(held.pending_filing.is_none());
+        // Disclosure unparks exactly the embargo escalation.
+        let released = q
+            .add(
+                leap_security_entry(vec!["CVE-2026-12345"]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(released.status, "pending");
+        assert!(released.escalation_reason.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn embargoed_admission_lands_held_past_swallowed_states() {
+        // Each prior state with an early return: a cancelled Leap
+        // entry, a done declined Leap entry, an escalated
+        // Routine Leap entry, an in-flight non-Security Leap
+        // entry. In every case a held entry must land and the
+        // already-queued Factory sibling must hold.
+        for state in [
+            "cancelled",
+            "declined",
+            "escalated-routine",
+            "in-flight-routine",
+        ] {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            let mut existing = match state {
+                "escalated-routine" | "in-flight-routine" => QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "1.9",
+                    "repology",
+                    &Target::Leap {
+                        version: "15.6".to_string(),
+                    },
+                    UpdateKind::Routine,
+                ),
+                _ => leap_security_entry(vec!["CVE-2026-12345"]),
+            };
+            match state {
+                "cancelled" => existing.status = "cancelled".to_string(),
+                "declined" => {
+                    existing.status = "done".to_string();
+                    existing.declined_filing = Some(DeclinedFiling {
+                        sr_id: "1400001".to_string(),
+                        decliner: "reviewer".to_string(),
+                        comment: "no".to_string(),
+                        upstream_version: existing.upstream_version.clone(),
+                    });
+                }
+                "escalated-routine" => {
+                    existing.status = "escalated".to_string();
+                    existing.escalation_reason = Some("needs a human".to_string());
+                }
+                _ => existing.status = "in_progress".to_string(),
+            }
+            q.entries.push(existing);
+            q.add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+            let held = q
+                .add(leap_embargoed_entry(), DedupChecks::none(), &live())
+                .unwrap()
+                .unwrap_or_else(|| panic!("{state}: embargoed admission swallowed"));
+            assert!(held.embargoed, "{state}");
+            assert!(
+                q.pending_prioritized(&crate::config::Config::default(), now_unix())
+                    .is_empty(),
+                "{state}: Factory sibling must hold"
+            );
+            // A repeat sweep returns the standing held entry,
+            // never a duplicate.
+            let again = q
+                .add(leap_embargoed_entry(), DedupChecks::none(), &live())
+                .unwrap()
+                .unwrap();
+            assert!(again.embargoed, "{state}");
+            assert_eq!(
+                q.entries.iter().filter(|e| e.embargoed).count(),
+                1,
+                "{state}: one held entry"
+            );
+            drop(q);
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn config_embargo_marking_holds_sibling_without_held_entry() {
+        // The marking alone holds: no held entry landed (an
+        // admission path dropped it), the pre-queued Factory
+        // sibling still never dispatches.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let mut config = crate::config::Config::default();
+        config.leap_cves = vec![crate::config::LeapCve {
+            package: "foo".to_string(),
+            cve: "CVE-2026-12345".to_string(),
+            embargoed: true,
+        }];
+        assert!(
+            q.pending_prioritized(&config, now_unix()).is_empty(),
+            "config marking holds the sibling"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn embargoed_field_serde_and_unread_state_fails_closed() {
+        // A queue file without the field loads public (entries
+        // written before it existed); a non-boolean value is an
+        // unread embargo state and fails the load, never
+        // defaults to public.
+        let old = r#"[{"package": "foo", "factory_version": "1.9", "upstream_version": "2.0", "source": "repology", "status": "pending", "target": "leap-15.6", "kind": "security", "created_at": "1", "updated_at": "1"}]"#;
+        let entries: Vec<QueueEntry> = serde_json::from_str(old).unwrap();
+        assert!(!entries[0].embargoed);
+        let unread = old.replace(
+            r#""kind": "security""#,
+            r#""kind": "security", "embargoed": "yes""#,
+        );
+        assert!(serde_json::from_str::<Vec<QueueEntry>>(&unread).is_err());
+        let held = leap_embargoed_entry();
+        let json = serde_json::to_string(&held).unwrap();
+        assert!(json.contains(r#""embargoed":true"#), "{json}");
+        assert!(serde_json::from_str::<QueueEntry>(&json).unwrap().embargoed);
     }
 
     #[test]

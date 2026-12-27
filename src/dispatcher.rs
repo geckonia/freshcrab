@@ -2315,6 +2315,21 @@ impl<'a> Dispatcher<'a> {
             {
                 continue;
             }
+            // A member package with an embargoed entry holds
+            // whole: the batch waits until disclosure, a
+            // Factory bump could carry the embargoed fix to
+            // a public surface.
+            if queue
+                .entries()
+                .iter()
+                .any(|e| e.embargoed && batch.members.contains(&e.package))
+                || batch
+                    .members
+                    .iter()
+                    .any(|m| self.config.embargoed_packages().contains(m.as_str()))
+            {
+                continue;
+            }
             let members = queue.batch_member_entries(batch);
             if members.len() != batch.members.len()
                 || members.iter().any(|e| {
@@ -2342,9 +2357,24 @@ impl<'a> Dispatcher<'a> {
         // workers drain toward exclusivity; guard residue and
         // a declared LLM outage keep the solo path. The batch
         // waits whole in every case.
+        // Held embargo work never blocks an unrelated batch:
+        // an embargoed entry (and held sibling security work
+        // for its package) waits until disclosure by design,
+        // so counting it here would starve every coordinated
+        // batch for the whole embargo. The member-embargo
+        // candidate hold above covers affected batches.
+        let embargoed_packages = self.config.embargoed_packages();
         let blocked = queue.llm_backend_outage().is_some()
             || queue.entries().iter().any(|e| {
-                e.batch_id.is_none() && e.status == "pending" && e.kind != UpdateKind::Routine
+                e.batch_id.is_none()
+                    && e.status == "pending"
+                    && e.kind != UpdateKind::Routine
+                    && !e.embargoed
+                    && !embargoed_packages.contains(e.package.as_str())
+                    && !queue
+                        .entries()
+                        .iter()
+                        .any(|o| o.embargoed && o.package == e.package)
             })
             || queue.entries().iter().any(|e| {
                 e.unfinished_spawn().is_some()
@@ -17851,7 +17881,7 @@ pub(crate) mod tests {
             });
             queue.add(e, DedupChecks::none(), &live).unwrap();
         }
-        queue.regroup_batches(3, &live, |_| {
+        queue.regroup_batches(3, &live, &std::collections::BTreeSet::new(), |_| {
             crate::batch::DevelResolution::Resolved("KDE:Gear".into())
         });
         queue.save(&live).unwrap();

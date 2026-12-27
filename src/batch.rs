@@ -740,6 +740,7 @@ pub(crate) fn eligible(entry: &QueueEntry) -> bool {
 
 pub(crate) fn eligible_inner(entry: &QueueEntry, ignore_batch: bool) -> bool {
     entry.status == "pending"
+        && !entry.embargoed
         && entry.kind == UpdateKind::Routine
         && entry.target == Target::Factory
         && entry.instance.is_empty()
@@ -767,12 +768,35 @@ pub(crate) fn eligible_inner(entry: &QueueEntry, ignore_batch: bool) -> bool {
 /// Grouping splits by devel project afterwards, so a pair that
 /// cannot reach the minimum never spends an OBS read, and a
 /// pair that splits below the minimum forms no batch.
-pub(crate) fn candidate_packages(entries: &[QueueEntry], min_size: usize) -> BTreeSet<String> {
+/// Packages with an embargoed entry: held whole, every
+/// target. A batched Factory routine entry for the same
+/// package could carry the embargoed fix to a public
+/// surface, so it never groups or dispatches in a batch.
+pub(crate) fn embargoed_packages(entries: &[QueueEntry]) -> BTreeSet<&str> {
+    entries
+        .iter()
+        .filter(|e| e.embargoed)
+        .map(|e| e.package.as_str())
+        .collect()
+}
+
+pub(crate) fn candidate_packages(
+    entries: &[QueueEntry],
+    min_size: usize,
+    config_embargoed: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    // Entry-held and config-marked packages alike never
+    // group: the marking holds before any held entry lands.
+    let mut embargoed = embargoed_packages(entries);
+    embargoed.extend(config_embargoed.iter().copied());
     let mut pairs: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
     // A standing member counts toward its pair: regroup clears
     // regroupable batch ids before grouping, so the prefilter
     // must see the set as regroup will.
-    for entry in entries.iter().filter(|e| eligible_inner(e, true)) {
+    for entry in entries
+        .iter()
+        .filter(|e| eligible_inner(e, true) && !embargoed.contains(e.package.as_str()))
+    {
         pairs
             .entry((&entry.factory_version, &entry.upstream_version))
             .or_default()
@@ -818,6 +842,7 @@ fn batch_id(
 pub fn group_batches(
     entries: &[QueueEntry],
     min_size: usize,
+    config_embargoed: &BTreeSet<&str>,
     devel_of: impl Fn(&QueueEntry) -> DevelResolution,
     now: &str,
 ) -> Vec<BatchRecord> {
@@ -827,9 +852,14 @@ pub fn group_batches(
     // Members per release key, with each member's devel
     // (branch) package name where the resolution carried
     // it: the residue seed occupancy reads at filing.
+    let mut embargoed = embargoed_packages(entries);
+    embargoed.extend(config_embargoed.iter().copied());
     let mut groups: BTreeMap<(String, String, String), BTreeMap<String, Option<String>>> =
         BTreeMap::new();
-    for entry in entries.iter().filter(|e| eligible(e)) {
+    for entry in entries
+        .iter()
+        .filter(|e| eligible(e) && !embargoed.contains(e.package.as_str()))
+    {
         let resolution = devel_of(entry);
         let Some(devel_project) = resolution.project() else {
             continue;
@@ -1012,6 +1042,7 @@ mod tests {
         let batches = group_batches(
             &entries(8),
             8,
+            &BTreeSet::new(),
             |_| DevelResolution::Resolved("KDE:Gear".into()),
             "100",
         );
@@ -1027,6 +1058,7 @@ mod tests {
             group_batches(
                 &entries(7),
                 8,
+                &BTreeSet::new(),
                 |_| DevelResolution::Resolved("KDE:Gear".into()),
                 "100"
             )
@@ -1039,6 +1071,7 @@ mod tests {
         let batches = group_batches(
             &entries(8),
             4,
+            &BTreeSet::new(),
             |e| {
                 DevelResolution::Resolved(if e.package.as_str() < "pkg4" {
                     "KDE:Gear".into()
@@ -1065,6 +1098,7 @@ mod tests {
         let batches = group_batches(
             &set,
             3,
+            &BTreeSet::new(),
             |_| DevelResolution::Resolved("KDE:Gear".into()),
             "100",
         );
@@ -1077,6 +1111,7 @@ mod tests {
         let batches = group_batches(
             &entries(8),
             4,
+            &BTreeSet::new(),
             |e| {
                 if e.package.as_str() < "pkg4" {
                     DevelResolution::Resolved("KDE:Gear".into())
@@ -1097,12 +1132,14 @@ mod tests {
         let a = group_batches(
             &entries(8),
             8,
+            &BTreeSet::new(),
             |_| DevelResolution::Resolved("KDE:Gear".into()),
             "100",
         );
         let b = group_batches(
             &entries(8),
             8,
+            &BTreeSet::new(),
             |_| DevelResolution::Resolved("KDE:Gear".into()),
             "200",
         );
@@ -1110,6 +1147,7 @@ mod tests {
         let c = group_batches(
             &entries(9),
             8,
+            &BTreeSet::new(),
             |_| DevelResolution::Resolved("KDE:Gear".into()),
             "100",
         );
@@ -1120,9 +1158,43 @@ mod tests {
     fn candidate_packages_prefilter_by_version_pair() {
         let mut set = entries(8);
         set.push(entry("solo", "1.0", "2.0"));
-        let candidates = candidate_packages(&set, 8);
+        let candidates = candidate_packages(&set, 8, &BTreeSet::new());
         assert_eq!(candidates.len(), 8);
         assert!(!candidates.contains("solo"));
+    }
+
+    #[test]
+    fn embargoed_sibling_package_never_groups() {
+        let mut set = entries(8);
+        // An embargoed entry for pkg0 holds the package whole:
+        // its Factory routine sibling must not group, or a
+        // batched bump could carry the embargoed fix public.
+        set.push(entry("pkg0", "24.08", "24.12").with_embargoed(true));
+        let batches = group_batches(
+            &set,
+            2,
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+            "100",
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].members.len(), 7);
+        assert!(!batches[0].members.iter().any(|m| m == "pkg0"));
+        assert!(!candidate_packages(&set, 2, &BTreeSet::new()).contains("pkg0"));
+        // Config marking alone, no held entry landed: the
+        // sibling never groups either.
+        let plain = entries(8);
+        let marked: BTreeSet<&str> = ["pkg0"].into_iter().collect();
+        let batches = group_batches(
+            &plain,
+            2,
+            &marked,
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+            "100",
+        );
+        assert_eq!(batches[0].members.len(), 7);
+        assert!(!batches[0].members.iter().any(|m| m == "pkg0"));
+        assert!(!candidate_packages(&plain, 2, &marked).contains("pkg0"));
     }
 
     fn tmp_queue() -> (Queue, crate::test_support::TestTempDir) {
@@ -1139,9 +1211,12 @@ mod tests {
                 .add(e, DedupChecks::none(), &crate::dry_run::DryRun::new(false))
                 .unwrap();
         }
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         assert_eq!(report.formed, 1);
         assert_eq!(report.members, 8);
         assert!(report.changed);
@@ -1153,15 +1228,21 @@ mod tests {
         );
         // Re-grouping the same set is a no-op: same id, no change.
         let id = queue.batches()[0].id.clone();
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         assert!(!report.changed);
         assert_eq!(queue.batches()[0].id, id);
         // Dissolve below the minimum: members return to solo dispatch.
-        let report = queue.regroup_batches(9, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        let report = queue.regroup_batches(
+            9,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         assert_eq!(report.dissolved, 1);
         assert!(queue.batches().is_empty());
         assert!(queue.entries().iter().all(|e| e.batch_id.is_none()));
@@ -1183,9 +1264,12 @@ mod tests {
                 .add(e, DedupChecks::none(), &crate::dry_run::DryRun::new(false))
                 .unwrap();
         }
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         assert_eq!(queue.batches()[0].members.len(), 9);
         // One member escalates: it leaves, the rest stay batched
         // under a new id (the member set changed).
@@ -1193,9 +1277,12 @@ mod tests {
         queue
             .escalate_for("pkg0", "", "broken", &crate::dry_run::DryRun::new(false))
             .unwrap();
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         assert_eq!(report.members, 8);
         assert_ne!(queue.batches()[0].id, old_id);
         // The departed member's name carries into the
@@ -1231,9 +1318,12 @@ mod tests {
                 .add(e, DedupChecks::none(), &crate::dry_run::DryRun::new(false))
                 .unwrap();
         }
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         queue.save(&crate::dry_run::DryRun::new(false)).unwrap();
         let path = dir.path().join("queue.json");
         drop(queue);
@@ -1264,9 +1354,12 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         assert!(report.changed);
         assert_eq!(queue.batches().len(), 1);
         assert_eq!(queue.batches()[0].members.len(), 7);
@@ -1286,9 +1379,12 @@ mod tests {
                 .add(e, DedupChecks::none(), &crate::dry_run::DryRun::new(false))
                 .unwrap();
         }
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         queue.save(&crate::dry_run::DryRun::new(false)).unwrap();
         let path = dir.path().join("queue.json");
         drop(queue);
@@ -1313,20 +1409,28 @@ mod tests {
     #[test]
     fn regroup_unknown_devel_keeps_standing_batch() {
         let (mut queue, dir) = queued(8);
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         let id = queue.batches()[0].id.clone();
         // One member's devel lookup fails (unknown, not known-none):
         // the standing batch must not dissolve or shrink, and no
         // member becomes solo-dispatchable this cycle.
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |e| {
-            if e.package == "pkg0" {
-                DevelResolution::Unknown
-            } else {
-                DevelResolution::Resolved("KDE:Gear".into())
-            }
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |e| {
+                if e.package == "pkg0" {
+                    DevelResolution::Unknown
+                } else {
+                    DevelResolution::Resolved("KDE:Gear".into())
+                }
+            },
+        );
         assert_eq!(report.dissolved, 0);
         assert_eq!(report.frozen, 1);
         assert!(!report.changed);
@@ -1345,16 +1449,22 @@ mod tests {
     #[test]
     fn regroup_auth_rejection_skips_mutation() {
         let (mut queue, dir) = queued(8);
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         let id = queue.batches()[0].id.clone();
         crate::error::note_auth_rejection("probe".into());
         // Even a regroup that would dissolve (minimum raised) is
         // skipped whole while an auth rejection stands.
-        let report = queue.regroup_batches(9, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        let report = queue.regroup_batches(
+            9,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         let _ = crate::error::take_auth_rejection();
         assert!(!report.changed);
         assert_eq!(queue.batches().len(), 1);
@@ -1395,20 +1505,28 @@ mod tests {
     #[test]
     fn regroup_unknown_member_of_large_batch_releases_nobody() {
         let (mut queue, dir) = queued(100);
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         let id = queue.batches()[0].id.clone();
         // One failed read in a hundred: the other 99 must not
         // re-form under a new id and the failed member must not
         // become solo-dispatchable ahead of the release.
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |e| {
-            if e.package == "pkg0" {
-                DevelResolution::Unknown
-            } else {
-                DevelResolution::Resolved("KDE:Gear".into())
-            }
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |e| {
+                if e.package == "pkg0" {
+                    DevelResolution::Unknown
+                } else {
+                    DevelResolution::Resolved("KDE:Gear".into())
+                }
+            },
+        );
         assert_eq!(report.frozen, 1);
         assert!(!report.changed);
         assert_eq!(queue.batches()[0].id, id);
@@ -1425,22 +1543,30 @@ mod tests {
     #[test]
     fn regroup_known_departure_prunes_but_unknown_keeps_rest_held() {
         let (mut queue, dir) = queued(8);
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         // pkg0 escalates (a known departure) while pkg1's lookup
         // fails: pkg0 leaves, the remaining seven stay held even
         // though they are now below the minimum.
         queue
             .escalate_for("pkg0", "", "broken", &crate::dry_run::DryRun::new(false))
             .unwrap();
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |e| {
-            if e.package == "pkg1" {
-                DevelResolution::Unknown
-            } else {
-                DevelResolution::Resolved("KDE:Gear".into())
-            }
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |e| {
+                if e.package == "pkg1" {
+                    DevelResolution::Unknown
+                } else {
+                    DevelResolution::Resolved("KDE:Gear".into())
+                }
+            },
+        );
         assert_eq!(report.frozen, 1);
         assert_eq!(queue.batches().len(), 1);
         assert_eq!(queue.batches()[0].members.len(), 7);
@@ -1473,18 +1599,26 @@ mod tests {
     #[test]
     fn regroup_known_none_member_leaves_and_rest_reforms() {
         let (mut queue, dir) = queued(9);
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         // A proven absence is not unknown: that member leaves to
         // solo dispatch and the rest re-form without it.
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |e| {
-            if e.package == "pkg0" {
-                DevelResolution::KnownNone
-            } else {
-                DevelResolution::Resolved("KDE:Gear".into())
-            }
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |e| {
+                if e.package == "pkg0" {
+                    DevelResolution::KnownNone
+                } else {
+                    DevelResolution::Resolved("KDE:Gear".into())
+                }
+            },
+        );
         assert_eq!(report.frozen, 0);
         assert_eq!(queue.batches()[0].members.len(), 8);
         let pending = queue.pending_prioritized(&crate::config::Config::default(), u64::MAX);
@@ -1499,10 +1633,15 @@ mod tests {
         let (mut queue, dir) = queued(8);
         // The first lookup is rejected and notes the auth failure;
         // the regroup must not mutate or form anything this cycle.
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            crate::error::note_auth_rejection("probe".into());
-            DevelResolution::Unknown
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| {
+                crate::error::note_auth_rejection("probe".into());
+                DevelResolution::Unknown
+            },
+        );
         let _ = crate::error::take_auth_rejection();
         assert!(!report.changed);
         assert!(queue.batches().is_empty());
@@ -1515,10 +1654,15 @@ mod tests {
     fn regroup_resolves_each_package_once() {
         let (mut queue, dir) = queued(8);
         let calls = std::cell::Cell::new(0usize);
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            calls.set(calls.get() + 1);
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| {
+                calls.set(calls.get() + 1);
+                DevelResolution::Resolved("KDE:Gear".into())
+            },
+        );
         assert_eq!(calls.get(), 8);
         drop(queue);
         drop(dir);
@@ -1527,9 +1671,12 @@ mod tests {
     #[test]
     fn inconsistent_batch_records_are_repaired_on_load() {
         let (mut queue, dir) = queued(8);
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         queue.save(&crate::dry_run::DryRun::new(false)).unwrap();
         let path = dir.path().join("queue.json");
         drop(queue);
@@ -1562,9 +1709,12 @@ mod tests {
     #[test]
     fn regroup_below_minimum_batch_freezes_on_unknown_joiner() {
         let (mut queue, dir) = queued(8);
-        queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |_| {
-            DevelResolution::Resolved("KDE:Gear".into())
-        });
+        queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+        );
         // One member departs (seven held, below the minimum) and
         // a same-pair candidate's lookup fails: the seven stay
         // held instead of dissolving on the unanswered lookup.
@@ -1578,13 +1728,18 @@ mod tests {
                 &crate::dry_run::DryRun::new(false),
             )
             .unwrap();
-        let report = queue.regroup_batches(8, &crate::dry_run::DryRun::new(false), |e| {
-            if e.package == "pkg8" {
-                DevelResolution::Unknown
-            } else {
-                DevelResolution::Resolved("KDE:Gear".into())
-            }
-        });
+        let report = queue.regroup_batches(
+            8,
+            &crate::dry_run::DryRun::new(false),
+            &BTreeSet::new(),
+            |e| {
+                if e.package == "pkg8" {
+                    DevelResolution::Unknown
+                } else {
+                    DevelResolution::Resolved("KDE:Gear".into())
+                }
+            },
+        );
         assert_eq!(report.frozen, 1);
         assert_eq!(report.dissolved, 0);
         assert_eq!(queue.batches()[0].members.len(), 7);
@@ -1697,6 +1852,7 @@ mod tests {
         let batches = group_batches(
             &entries(3),
             2,
+            &BTreeSet::new(),
             |_| DevelResolution::Resolved("KDE:Gear".into()),
             "100",
         );
@@ -1776,7 +1932,9 @@ mod tests {
             });
             queue.add(e, DedupChecks::none(), &live()).unwrap();
         }
-        queue.regroup_batches(3, &live(), |_| DevelResolution::Resolved("KDE:Gear".into()));
+        queue.regroup_batches(3, &live(), &BTreeSet::new(), |_| {
+            DevelResolution::Resolved("KDE:Gear".into())
+        });
         let batch_id = queue.batches()[0].id.clone();
         queue.set_batch_branch_project(&batch_id, "home:alice:branches:kde-gear-24.12", &live());
         for member in ["pkg0", "pkg1", "pkg2"] {
@@ -2224,6 +2382,7 @@ mod tests {
         let batches = group_batches(
             &entries(3),
             3,
+            &BTreeSet::new(),
             |e| {
                 if e.package == "pkg1" {
                     DevelResolution::ResolvedNamed {
@@ -2675,6 +2834,7 @@ mod tests {
         let batches = group_batches(
             &entries(40),
             2,
+            &BTreeSet::new(),
             |_| DevelResolution::Resolved("KDE:Gear".into()),
             "100",
         );

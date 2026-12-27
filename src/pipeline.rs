@@ -4203,6 +4203,13 @@ fn collect_only(
     let worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry)
         .with_metrics(metrics)
         .with_build_cycle_allowlist(config.build_cycle_allowlist.clone())
+        .with_embargoed_packages(
+            config
+                .embargoed_packages()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        )
         .with_watch_scope(config.prepare_scope(ForgeKind::Obs))
         .with_daemon_grader(grader.as_ref())
         .with_daemon_grader_enabled(
@@ -4588,6 +4595,13 @@ pub fn run_pipeline_once_with_state(
     let collect_worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run)
         .with_metrics(metrics)
         .with_build_cycle_allowlist(config.build_cycle_allowlist.clone())
+        .with_embargoed_packages(
+            config
+                .embargoed_packages()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        )
         .with_watch_scope(config.prepare_scope(ForgeKind::Obs))
         .with_daemon_grader(grader.as_ref())
         .with_daemon_grader_enabled(
@@ -5941,6 +5955,13 @@ pub fn run_pipeline_once_with_state(
     let worker = Worker::new(&gateway, executor.as_ref(), &config.home_project, dry_run)
         .with_metrics(metrics)
         .with_build_cycle_allowlist(config.build_cycle_allowlist.clone())
+        .with_embargoed_packages(
+            config
+                .embargoed_packages()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        )
         .with_watch_scope(config.prepare_scope(ForgeKind::Obs))
         .with_daemon_grader(grader.as_ref())
         .with_daemon_grader_enabled(
@@ -6035,8 +6056,11 @@ pub fn run_pipeline_once_with_state(
         if crate::error::auth_rejection_noted() {
             eprintln!("batched updates: auth rejection noted; grouping skipped this cycle");
         } else {
-            let candidates =
-                crate::batch::candidate_packages(queue.entries(), config.batch_min_size as usize);
+            let candidates = crate::batch::candidate_packages(
+                queue.entries(),
+                config.batch_min_size as usize,
+                &config.embargoed_packages(),
+            );
             // Standing members resolve from their batch record:
             // the release key is already proven for the set, so
             // a steady batch costs no devel reads at all.
@@ -6059,7 +6083,11 @@ pub fn run_pipeline_once_with_state(
             // `regroup_batches` memoizes this closure per
             // package, so each package resolves at most once
             // in the pass and no second cache is needed here.
-            let report = queue.regroup_batches(config.batch_min_size, dry_run, |entry| {
+            let report = queue.regroup_batches(
+                config.batch_min_size,
+                dry_run,
+                &config.embargoed_packages(),
+                |entry| {
                 use crate::batch::DevelResolution;
                 if let Some(devel_project) = standing.get(&entry.package) {
                     return DevelResolution::Resolved(devel_project.clone());
@@ -9682,7 +9710,13 @@ pub(crate) fn discover_updates(
             .get(package)
             .copied()
             .filter(|_| requested_set.contains(package));
-        if let Some(i) = check {
+        // An embargoed entry always reaches Queue::add: the
+        // in-flight and requested-sweep continues below would
+        // swallow the held entry and leave a pre-queued
+        // sibling dispatchable while the marking stands.
+        if let Some(i) = check
+            && !entry.embargoed
+        {
             if !handled.insert((i, entry.target.clone())) || results[i].1 == Outcome::InFlight {
                 continue;
             }
@@ -9797,7 +9831,11 @@ pub(crate) fn discover_updates(
             &entry.target,
             entry.kind,
         )
-        .with_cves(entry.cves.clone());
+        .with_cves(entry.cves.clone())
+        // The embargo verdict carries explicitly: reconstructing
+        // the admitted entry without it would silently make an
+        // embargoed entry public and dispatchable.
+        .with_embargoed(entry.embargoed);
         admitted.testing = entry.target.is_leap();
         match queue.add(admitted, dedup, dry_run) {
             Ok(added) => {
@@ -9886,10 +9924,21 @@ fn log_discovery_coverage(coverage: &WatchCoverage) {
     // the report-only feed: a dispatcher run prints no feed, so
     // without this a skip would be silent there.
     for note in &coverage.notes {
-        eprintln!(
-            "updater discovery: override {} for {}: {}",
-            note.override_applied, note.package, note.reason
-        );
+        // An embargo hold note names no package on stderr:
+        // the log is not an operator-only surface, and which
+        // package carries an undisclosed CVE is embargoed
+        // detail. The operator feed keeps the package.
+        if note.reason == crate::queue::EMBARGO_HOLD_REASON {
+            eprintln!(
+                "updater discovery: override {}: {}",
+                note.override_applied, note.reason
+            );
+        } else {
+            eprintln!(
+                "updater discovery: override {} for {}: {}",
+                note.override_applied, note.package, note.reason
+            );
+        }
     }
     match &coverage.verdict {
         crate::discovery::CoverageVerdict::Complete => {
@@ -15222,6 +15271,80 @@ mod discovery_tests {
     }
 
     #[test]
+    fn leap_discovery_queues_embargoed_entry_held() {
+        // Admission carries the embargo verdict: the queued
+        // entry is held, carries no CVE id, and no Factory
+        // entry is created for it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let fake = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            );
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let leap_cves = vec![crate::config::LeapCve {
+            package: "foo".to_string(),
+            cve: "CVE-2026-12345".to_string(),
+            embargoed: true,
+        }];
+        let watcher = Watcher::new(&fake, factory, None, &live)
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(leap_cves.clone());
+        let config = Config {
+            report_only: false,
+            packages: vec!["foo".into()],
+            targets: vec![Target::Leap {
+                version: "16.0".to_string(),
+            }],
+            leap_cves,
+            testing: true,
+            ..Config::default()
+        };
+        let discovery = discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &live,
+            Sweep::OneShot,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(discovery.entries.len(), 1);
+        assert_eq!(queue.entries().len(), 1);
+        let queued = &queue.entries()[0];
+        assert!(queued.embargoed);
+        assert!(queued.cves.is_empty());
+        assert_eq!(queued.kind, UpdateKind::Security);
+        assert!(queued.testing);
+        assert!(
+            !queue
+                .entries()
+                .iter()
+                .any(|entry| entry.target == Target::Factory)
+        );
+        assert!(
+            queue
+                .pending_prioritized(&config, crate::queue::now_unix())
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn leap_discovery_queues_security_entry_with_cves() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
@@ -15253,6 +15376,7 @@ mod discovery_tests {
         let leap_cves = vec![crate::config::LeapCve {
             package: "foo".to_string(),
             cve: "CVE-2026-12345".to_string(),
+            embargoed: false,
         }];
         let watcher = Watcher::new(&fake, factory, None, &live)
             .with_target(Target::Leap {
@@ -15358,6 +15482,7 @@ mod discovery_tests {
         let leap_cves = vec![crate::config::LeapCve {
             package: "foo".to_string(),
             cve: "CVE-2026-12345".to_string(),
+            embargoed: false,
         }];
         let watcher = Watcher::new(&fake, factory, None, &live)
             .with_target(Target::Leap {
@@ -15465,6 +15590,7 @@ mod discovery_tests {
             let leap_cves = vec![crate::config::LeapCve {
                 package: "foo".to_string(),
                 cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
             }];
             let watcher = Watcher::new(&fake, factory, None, &live)
                 .with_target(Target::Leap {

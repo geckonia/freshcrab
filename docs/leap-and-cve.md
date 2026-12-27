@@ -10,6 +10,24 @@ Leap watcher produces security entries for the configured
 `leap_cves` on a maintained Leap release, in testing mode; the
 CVE data-source integration (fetching the CVE list from the
 SUSE CVE database) is the remaining producer work.
+Leap has its own CVEs: a listed public CVE absent from the
+Leap changelog queues a Leap security entry even when no newer
+upstream release exists and Factory has no entry for it (a
+Leap-only CVE, fixed by backport at the shipped version; SLE
+and Leap can carry fixes Factory does not know yet). A listed
+embargoed CVE (`package:CVE-YYYY-NNNN:embargoed` in
+`leap_cves:`) absent from the changelog queues a held entry
+instead and files nothing: every filing surface (OBS
+incident, Gitea pull request, a `.changes` entry naming the
+CVE) is public and no private surface is proven, so embargoed
+work waits for disclosure. The held entry carries no CVE id,
+never dispatches, creates no Factory entry, and holds any
+sibling entry for the package (a Factory bump could carry
+the embargoed fix public), including another Factory alias
+of the same devel package, whose bump or forward carries
+the same source tree under the devel name; removing the
+marking after disclosure (a restart — the reload boundary
+holds `leap_cves`) lets the public path queue and file it.
 Leap maintenance filing is implemented in the worker
 (see "Worker brief changes for Leap" below): the forge routes by
 release (`Target::maintenance_route`, one helper shared by the
@@ -20,8 +38,12 @@ else (15.5/15.4 are end-of-life; an unknown version has no
 maintenance to file to), refused before any listing lookup —
 through geectl's unified maintenance submission. The watcher
 reads the Leap spec and changelog from the Leap project and
-queues a security entry when a newer upstream release exists
-and a listed CVE is absent from the changelog. The pieces are:
+queues a security entry when a listed public CVE is absent
+from the changelog — at the newer upstream version when one
+is confirmed, at the shipped version when none is. An
+embargoed CVE absent from the changelog queues held before
+any collector probes a public source, and holds the package's
+public CVEs with it. The pieces are:
 `src/target.rs` (distribution targets + the per-target update
 policy), `src/cve.rs` (the CVE validation rule), the target/kind
 on queue entries with security-first ordering, and the config
@@ -45,8 +67,11 @@ agents get exploited:
   changelog names no CVE.
 - **(c) The system itself must stay secure.** Credentials live outside
   the repo, the image, and the fixtures — OBS and GitHub credentials come
-  only via environment variables / mounted secrets. The CVE
-  sources are public reads and add no new credential surface. Every
+  only via environment variables / mounted secrets. Public CVE
+  sources are public reads and add no new credential surface;
+  an embargoed CVE is operator input only, is never looked up
+  in a public source, and its id is carried on no queue, log,
+  notification, changelog, or filing surface. Every
   submit request still goes through the review gate (branch
   protection, required review, green CI), and the agent keeps the dedup
   and review checks in the path — CVE validation is an *additional*
@@ -111,7 +136,11 @@ skips a changelog naming `CVE-2026-1234`).
 This also gives the worker a checkable rule: **a Leap backport
 submission's `.changes` entry must name the CVE.** A submission
 whose changelog names no CVE it claims to fix is rejected by the
-validator — the fix is unverifiable, so it stays out.
+validator — the fix is unverifiable, so it stays out. The rule
+is for public CVEs: an embargoed CVE must not be named in a
+`.changes` entry, SR/PR text, comment, log, or notification
+before disclosure, so embargoed work is held, never filed
+with the name redacted.
 
 ## %check CVE regression tests: the proof, not just the claim
 
@@ -157,7 +186,15 @@ CVE validation needs two inputs per (Leap release, package):
 
 - **The CVE list: which CVEs affect this package on this release.**
   The operator lists them in the config `leap_cves:` entries
-  (`package:CVE-YYYY-NNNN`). The data-source integration reads
+  (`package:CVE-YYYY-NNNN`, or
+  `package:CVE-YYYY-NNNN:embargoed` for an undisclosed CVE).
+  The operator list needs no Factory presence and no public
+  disclosure: Leap-only and embargoed CVEs enter here, and an
+  embargoed entry is never checked against a public source.
+  The same CVE listed with both markings, or with an unknown
+  suffix, refuses config load — an unread embargo state never
+  defaults to public, and the error names neither package nor
+  CVE. The data-source integration reads
   the **SUSE CVE database**
   (`suse.com/security/cve/CVE-YYYY-NNNN`): each CVE page carries the
   "Status of this issue by product and package" table (e.g. Already
@@ -227,21 +264,31 @@ Where it sits: the watcher, per target.
 ```
 watcher (each configured target, per package)
   Factory: collectors -> confirm -> version compare -> queue entry
-  Leap:    listed CVEs -> Leap spec + changelog -> collectors ->
-           confirm -> backport-aware policy -> security entry
+  Leap:    listed CVEs -> Leap spec + changelog ->
+           embargoed unfixed -> held entry (no collector probe)
+           public unfixed -> collectors -> confirm ->
+           candidate entry, or Leap-only entry at the shipped
+           version when no candidate queues
 queue (Factory dedup: devel already fixed? open SR? in flight?)
 dispatcher (security first, then routine; SR cap consumed security-first)
 worker (backport patch + .changes naming the CVE, or version bump)
 ```
 
 For Factory, the version comparison alone decides. For Leap, the
-backport-aware policy decides: a newer upstream release queues
-only while a listed CVE is absent from the Leap changelog; a
-changelog naming every listed CVE is the backport already
-landed and queues nothing, however new upstream is. The entry
-carries the unfixed CVEs. A package with no listed CVE is not
-Leap work and is not probed; an unread changelog fails the
-check closed. The rule is `changelog_names_cve` /
+backport-aware policy decides: a listed public CVE absent from
+the Leap changelog queues — at a confirmed newer upstream
+version when one exists, otherwise at the shipped version as
+Leap-only work, whatever the collectors, registry, date, or
+pin verdicts on a candidate say (those verdicts judge the
+candidate, not the listed CVE). A changelog naming every
+listed public CVE is the backport already landed and queues
+nothing, however new upstream is. The entry carries the
+unfixed public CVEs. A listed embargoed CVE absent from the
+changelog queues a held entry carrying no CVE id and holds
+the package's public CVEs with it; a changelog naming the
+embargoed CVE is disclosure in the package record and does
+not hold. A package with no listed CVE is not Leap work and
+is not probed; an unread changelog fails the check closed. The rule is `changelog_names_cve` /
 `unfixed_cves` in `src/cve.rs`. Leap entries skip the Factory
 devel/open-SR dedup: their dedup is the changelog policy plus
 geectl's open-incident check at filing time. The
@@ -308,6 +355,16 @@ change, not in the gates:
   dedup identity carries no fix/CVE identity, so the open incident
   may be another maintainer's or for a different CVE), and there is
   no worker-side open-incident check.
+  - **Embargoed entries never reach the worker.** Dispatch
+  excludes them, the worker and submitter refuse them with a
+  redacted hold reason, and a package with an embargoed entry
+  never forwards to Factory. Marking a queued public entry
+  embargoed pulls it back (CVE set cleared, pending filing
+  dropped, an in-progress run escalated held); removing the
+  marking after disclosure refreshes it public. An embargoed
+  SLE-base update therefore holds like any embargoed Leap
+  update: it is not filed to the community route, and the SLE
+  incident itself stays unproven and unfiled (#1168).
   - **SLE/SLFO routing.** Before either maintenance arm (and
   again in the submitter before any direct filing, submit or
   maintenance), the package's SLE/SLFO membership in the entry
@@ -375,7 +432,8 @@ change, not in the gates:
 - `src/target.rs` — `Target` (Factory / Leap), `obs_project()`,
   the `is_implemented()` gate, and the `UpdatePolicy` trait with
   `FactoryPolicy` (plain version comparison) and `LeapPolicy`
-  (backport-aware: newer upstream plus an unfixed listed CVE).
+  (backport-aware: an unfixed listed public CVE set, plus the
+  embargoed-unfixed verdict, which carries no CVE id).
 - `src/cve.rs` — `CveId` (re-exported from geectl), the
   `changelog_names_cve` check, and `unfixed_cves`. No validator
   trait seam: the Leap integration builds on the rule directly.
@@ -389,7 +447,9 @@ change, not in the gates:
   `list_packages_from`) the Leap watcher reads the Leap project
   through; the Factory forms wrap them.
 - `src/queue.rs` — entries carry `target`, `kind`
-  (`UpdateKind::Routine` / `UpdateKind::Security`), and `cves`,
+  (`UpdateKind::Routine` / `UpdateKind::Security`), `cves`, and
+  `embargoed` (held entries carry no CVE id and are excluded
+  from `pending_prioritized`, the dispatch view),
   keyed by (target, package, instance); the `*_for_target`
   mutators name the target, and the package-only forms act
   only when the pair is unambiguous. `pending()` orders
@@ -409,11 +469,14 @@ change, not in the gates:
 
 ## Remaining work
 
-- The CVE data-source integration (fetching the CVE list from
-  the SUSE CVE database; the changelog read and the rule are in
-  place), including a CVE fixed only in an unreleased commit or
-  a same-version patch, which the newer-upstream policy does
-  not produce. The CSAF/VEX tree is verified machine-readable
+- The CVE data-source integration for public CVEs (fetching
+  the CVE list from the SUSE CVE database; the changelog read
+  and the rule are in place). A CVE fixed only in an
+  unreleased commit or a same-version patch queues as
+  Leap-only work from the operator list today. Embargoed
+  discovery is not integrated and must not be: embargoed CVEs
+  are operator input, and a private filing surface for them
+  is unproven, so they hold until disclosure. The CSAF/VEX tree is verified machine-readable
   per CVE but carries no proven Leap product mapping and no
   package-addressable discovery (see "CVE sources"), so the
   operator `leap_cves:` list stays the input until that is
