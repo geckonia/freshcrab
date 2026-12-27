@@ -357,11 +357,14 @@ incomplete instead of reporting nothing pending.
   so a filing never proceeds on state the gate never read.
   Re-adding the instance re-binds by URL under the rebind rule
   and the record resumes its re-check cycle.
-- Discovery still reads only a multi-action OBS request's first
-  action's endpoints (geectl `PullRequest::from_obs`): a request
-  whose first action targets an excluded or maintenance package
-  but a later action targets a watched package is missed, and
-  the recorded binding covers only the first action. The signal
+- Discovery binds every action endpoint of a multi-action OBS
+  request: the summary and unified `show` views carry only the
+  first action's endpoints (geectl `PullRequest::from_obs`), so
+  when those are out of scope discovery and the re-check read
+  the raw request and judge exclusion and maintenance per
+  action — watched if any action is watched, the recorded
+  binding naming the watched action, a failed raw read
+  unresolved rather than a silent scope drop. The signal
   read does not act on that view: it reads the raw request,
   fails closed unless every action is a submit, and for a
   multi-action all-submit request binds every action to its
