@@ -2591,6 +2591,14 @@ impl<'a> Dispatcher<'a> {
             .filter(|m| batch.members.contains(m))
             .cloned()
             .collect();
+        // The portion offset counts every charge the batch
+        // already committed, a split-out member's included:
+        // the first charged member committed the base, so
+        // counting only standing charged members re-applies
+        // the base when that member splits out before any
+        // standing member charges. The exclusion above stays
+        // standing-only — a split-out name excludes nobody.
+        let charged_count = batch.budget_charged.len();
         let uncharged: Vec<String> = unproven
             .iter()
             .filter(|m| !charged_before.contains(m))
@@ -2600,7 +2608,7 @@ impl<'a> Dispatcher<'a> {
         if !uncharged.is_empty()
             && let Some(obs) = observer.as_deref_mut()
         {
-            match obs.check_batch_remaining(charged_before.len(), uncharged.len()) {
+            match obs.check_batch_remaining(charged_count, uncharged.len()) {
                 Ok(BudgetDecision::Proceed(res)) => reservation = Some(res),
                 Ok(
                     BudgetDecision::Throttled { reason }
@@ -2827,7 +2835,7 @@ impl<'a> Dispatcher<'a> {
                             .zip(reservation.as_ref())
                             .map(|(obs, res)| {
                                 let portion =
-                                    obs.batch_estimate_portion(charged_before.len(), ran_uncharged);
+                                    obs.batch_estimate_portion(charged_count, ran_uncharged);
                                 obs.dispatch_charge_estimate(res, portion)
                             })
                             .transpose()
@@ -2959,7 +2967,7 @@ impl<'a> Dispatcher<'a> {
                 obs.release(res.id);
                 Ok(())
             } else {
-                let portion = obs.batch_estimate_portion(charged_before.len(), ran_uncharged.len());
+                let portion = obs.batch_estimate_portion(charged_count, ran_uncharged.len());
                 obs.commit(res.id, portion, self.dry_run)
                     .map(|_| ())
                     .map_err(|e| QueueError(e.to_string()))
@@ -17914,6 +17922,55 @@ pub(crate) mod tests {
         );
         // The one reserved cap slot is the batch's.
         assert!(queue.no_sr_slot_left(Some(1)));
+    }
+
+    #[test]
+    fn batch_dispatch_after_first_charged_split_out_charges_increments() {
+        // The first-charged member committed the base estimate
+        // before splitting out: the remaining members commit
+        // only their increments, never the base a second time.
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let batch_id = queue.batches()[0].id.clone();
+        queue.mark_batch_budget_charged(&batch_id, &["pkg0".to_string()], &live);
+        assert!(!queue.split_batch_member(&batch_id, "pkg0", &live));
+        queue.save(&live).unwrap();
+        let dir = observer_dir();
+        let mut prices = std::collections::BTreeMap::new();
+        prices.insert(
+            "test-model".to_string(),
+            crate::config::ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        let settings = crate::config::ObserverSettings {
+            token_cap: Some(300_000),
+            money_cap_micros: Some(3_000_000_000),
+            model_prices: prices,
+            budget_file: String::new(),
+            action_unit_model: "test-model".to_string(),
+            action_unit_estimate_input_tokens: 1000,
+            action_unit_estimate_output_tokens: 500,
+            batch_per_package_estimate_input_tokens: 100,
+            batch_per_package_estimate_output_tokens: 50,
+        };
+        let ledger_queue = dir.path().join("queue.json");
+        let mut observer =
+            Observer::initialize(&settings, ledger_queue.to_str().unwrap(), &live).unwrap();
+        let worker = BatchStubWorker::new();
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        // Two increments of 100/50 commit: 300 tokens total,
+        // not the base-plus-increment 1100/550.
+        assert_eq!(observer.spent_today().0, 300);
+        assert_eq!(
+            queue.batches()[0].budget_charged,
+            vec!["pkg0".to_string(), "pkg1".to_string(), "pkg2".to_string()]
+        );
     }
 
     #[test]
