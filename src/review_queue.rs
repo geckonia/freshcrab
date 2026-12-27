@@ -2336,9 +2336,21 @@ fn check_validator_content_count(
 /// compares both copies' bytes. The target side's
 /// `_service` and `baselibs.conf` feed no rule and are not
 /// read.
+/// The plain name a listing entry carries in the validator
+/// view: service-generated output under its plain name
+/// (`_service:obs_scm:foo.tar.gz` is `foo.tar.gz`), a plain
+/// entry under its own. Every payload derivation, membership
+/// test, and view name goes through here, so a signature and
+/// the payload it signs pair up whichever side of the pair
+/// is generated; the raw entry name is retained only for
+/// the pinned read that fetches the bytes.
+fn plain_name(name: &str) -> &str {
+    crate::validate::generated_plain_name(name).unwrap_or(name)
+}
+
 fn validator_content_name(side: &str, name: &str) -> bool {
-    let plain = crate::validate::generated_plain_name(name).unwrap_or(name);
-    is_text_file(name) || (side == "source" && (name == "_service" || plain == "baselibs.conf"))
+    let plain = plain_name(name);
+    is_text_file(plain) || (side == "source" && (name == "_service" || plain == "baselibs.conf"))
 }
 
 /// Whether one entry's raw bytes ride the validator view:
@@ -2348,10 +2360,14 @@ fn validator_content_name(side: &str, name: &str) -> bool {
 /// compares keyring material; the target feeds no byte
 /// rule itself).
 fn byte_read_wanted(side: &str, name: &str, payloads: &std::collections::HashSet<String>) -> bool {
+    // Membership is by plain name on both sides of the
+    // test: `payloads` derives from plain names, so a
+    // generated payload (or a payload a generated signature
+    // signs) is wanted exactly as its plain namesake is.
+    let plain = plain_name(name);
     if side == "source" {
-        crate::worker::byte_judged_name(name) || payloads.contains(name)
+        crate::worker::byte_judged_name(plain) || payloads.contains(plain)
     } else {
-        let plain = crate::validate::generated_plain_name(name).unwrap_or(name);
         crate::validate::has_suffix_ignore_case(plain, ".keyring")
     }
 }
@@ -2361,7 +2377,43 @@ fn byte_read_wanted(side: &str, name: &str, payloads: &std::collections::HashSet
 /// right: payloads read under the payload budget, byte-
 /// judged files under the validator cap.
 fn is_signed_payload(name: &str, payloads: &std::collections::HashSet<String>) -> bool {
-    payloads.contains(name) && !crate::worker::byte_judged_name(name)
+    // The same plain name `byte_read_wanted` selected by, so
+    // a generated payload rides the payload budget it was
+    // selected for, never the validator cap.
+    let plain = plain_name(name);
+    payloads.contains(plain) && !crate::worker::byte_judged_name(plain)
+}
+
+/// One side's effective read: the validator view, whose
+/// file and byte names are plain (generated output under
+/// its plain name, duplicates kept as separate entries so
+/// the validator still counts two keyrings), beside the
+/// raw listing files the source-policy judge reads —
+/// generated entries under their raw names, so stray or
+/// undefined generated output stays visible to it. Reads
+/// fetch by raw name at the pinned revision; only the
+/// view's names normalize.
+struct EffectiveRead {
+    view: EffectivePackage,
+    raw_files: Vec<(String, String)>,
+}
+
+fn effective_read(
+    raw_files: Vec<(String, String)>,
+    byte_files: Vec<(String, Vec<u8>)>,
+) -> EffectiveRead {
+    let view = EffectivePackage::new(
+        raw_files
+            .iter()
+            .map(|(name, text)| (plain_name(name).to_string(), text.clone()))
+            .collect(),
+    )
+    .with_file_bytes(
+        byte_files
+            .into_iter()
+            .map(|(name, bytes)| (plain_name(&name).to_string(), bytes)),
+    );
+    EffectiveRead { view, raw_files }
 }
 
 /// The effective package of one side of a submission: the
@@ -2406,7 +2458,7 @@ fn read_effective_package(
     read_errors: &mut Vec<String>,
     content_bytes: &mut u64,
     payload_bytes: &mut u64,
-) -> Result<EffectivePackage, String> {
+) -> Result<EffectiveRead, String> {
     if crate::error::auth_rejection_noted() {
         let reason = format!("validator: {}", crate::error::auth_guard_error());
         read_errors.push(reason.clone());
@@ -2453,12 +2505,13 @@ fn read_effective_package(
                     || crate::worker::byte_judged_name(&entry.name)
             })
         {
-            return Ok(EffectivePackage::new(
+            return Ok(effective_read(
                 expanded
                     .files
                     .iter()
                     .map(|entry| (entry.name.clone(), String::new()))
                     .collect(),
+                Vec::new(),
             ));
         }
         // The signed payloads among the expanded names,
@@ -2466,7 +2519,7 @@ fn read_effective_package(
         // is the payload verification judges.
         let payloads = if side == "source" {
             opensuse_source_validator::validators::signed_payload_names(
-                expanded.files.iter().map(|entry| entry.name.as_str()),
+                expanded.files.iter().map(|entry| plain_name(&entry.name)),
             )
         } else {
             std::collections::HashSet::new()
@@ -2588,17 +2641,18 @@ fn read_effective_package(
                     || crate::worker::byte_judged_name(&entry.name)
             })
         {
-            return Ok(EffectivePackage::new(
+            return Ok(effective_read(
                 listing
                     .entries
                     .iter()
                     .map(|entry| (entry.name.clone(), String::new()))
                     .collect(),
+                Vec::new(),
             ));
         }
         let payloads = if side == "source" {
             opensuse_source_validator::validators::signed_payload_names(
-                listing.entries.iter().map(|entry| entry.name.as_str()),
+                listing.entries.iter().map(|entry| plain_name(&entry.name)),
             )
         } else {
             std::collections::HashSet::new()
@@ -2670,7 +2724,7 @@ fn read_effective_package(
     // judging valid alone. Identical copies keep their
     // bytes and judge once per entry name.
     drop_differing_duplicate_byte_files(&mut byte_files);
-    Ok(EffectivePackage::new(files).with_file_bytes(byte_files))
+    Ok(effective_read(files, byte_files))
 }
 
 /// Remove every byte-judged copy whose plain name carries
@@ -2680,11 +2734,7 @@ fn read_effective_package(
 /// still names every entry, so the byte validator
 /// reports each one skipped.
 fn drop_differing_duplicate_byte_files(byte_files: &mut Vec<(String, Vec<u8>)>) {
-    let plain = |name: &str| {
-        crate::validate::generated_plain_name(name)
-            .unwrap_or(name)
-            .to_string()
-    };
+    let plain = |name: &str| plain_name(name).to_string();
     let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
         std::collections::BTreeMap::new();
     for (index, (name, _bytes)) in byte_files.iter().enumerate() {
@@ -2791,13 +2841,20 @@ fn unjudged_validator_skip(skip: &str) -> bool {
 /// unknown, never assumed unchanged.
 fn signing_state_of(view: &EffectivePackage) -> SigningState {
     let names = view.names();
-    fn plain(name: &str) -> &str {
-        crate::validate::generated_plain_name(name).unwrap_or(name)
+    // Index plain -> view name once: a scan from the start
+    // per distinct keyring is quadratic over a listing with
+    // many keyrings. Duplicate plain names keep the first
+    // entry; differing duplicate byte copies were dropped
+    // before the view was built, so the indexed copy's
+    // bytes are the identical copies' bytes or no bytes.
+    let mut by_plain: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(names.len());
+    for name in &names {
+        by_plain.entry(plain_name(name)).or_insert(name);
     }
-    SigningState::from_names(names.iter().map(|name| plain(name)), |plain_name| {
-        names
-            .iter()
-            .find(|name| plain(name) == plain_name)
+    SigningState::from_names(names.iter().map(|name| plain_name(name)), |plain| {
+        by_plain
+            .get(plain)
             .and_then(|name| view.file_bytes(name))
             .map(<[u8]>::to_vec)
     })
@@ -2892,7 +2949,10 @@ fn read_validator_signal(
     // bounds only the reads.
     let mut validator_content_bytes = 0u64;
     let mut validator_payload_bytes = 0u64;
-    let source_view = match read_effective_package(
+    let EffectiveRead {
+        view: source_view,
+        raw_files: source_raw_files,
+    } = match read_effective_package(
         source,
         source_project,
         source_package,
@@ -2917,13 +2977,11 @@ fn read_validator_signal(
         // never clean-with-skip.
         let policy = match guarded_source_policy(
             Some(target_package),
-            &source_view
-                .names()
-                .into_iter()
-                .map(str::to_string)
+            &source_raw_files
+                .iter()
+                .map(|(name, _)| name.clone())
                 .collect(),
-            &source_view
-                .files()
+            &source_raw_files
                 .iter()
                 .cloned()
                 .collect::<std::collections::BTreeMap<_, _>>(),
@@ -3084,7 +3142,7 @@ fn read_validator_signal(
                 &mut validator_content_bytes,
                 &mut validator_payload_bytes,
             ) {
-                Ok(view) => (Some(view), srcmd5),
+                Ok(read) => (Some(read.view), srcmd5),
                 Err(reason) => {
                     return ValidatorSignal::unknown_with_stamps(
                         Some(reason),
@@ -3199,7 +3257,9 @@ fn read_validator_signal(
     };
     // The source-policy judge beside the registry: `_service`
     // modes, stray generated files, and the Name/spec/target
-    // match, over the same source view. The registry's
+    // match, over the raw listing files (the validator view
+    // names generated output plain, which would hide the
+    // generated entries from the policy rules). The registry's
     // byte-content rules judge the source view's byte files
     // read above; a byte read that failed already returned
     // unknown, and a byte-content skip (corrupt zip,
@@ -3214,13 +3274,11 @@ fn read_validator_signal(
     // judge the download.
     let policy = match guarded_source_policy(
         Some(target_package),
-        &source_view
-            .names()
-            .into_iter()
-            .map(str::to_string)
+        &source_raw_files
+            .iter()
+            .map(|(name, _)| name.clone())
             .collect(),
-        &source_view
-            .files()
+        &source_raw_files
             .iter()
             .cloned()
             .collect::<std::collections::BTreeMap<_, _>>(),
@@ -21846,7 +21904,8 @@ mod tests {
             &mut content_bytes,
             &mut payload_bytes,
         )
-        .expect("effective package");
+        .expect("effective package")
+        .view;
         assert_eq!(view.file_bytes("fix.patch"), Some(&[][..]));
         let registry = ValidatorRegistry::new();
         let ctx = ValidationCtx::default();
@@ -40917,6 +40976,297 @@ mod tests {
                 .any(|rule| rule == "signing-keyring-changed"),
             "rules: {:?}",
             snapshot.validator.rules
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_mixed_generated_signed_pair_verifies() {
+        // A plain signature beside a service-generated
+        // payload (and the reverse pair) verifies: payload
+        // derivation, read selection, budget, and the
+        // validator view all name the pair plain, while the
+        // pinned reads fetch the raw generated names. Both
+        // listing paths — plain and link-expanded — pair
+        // the same way. Real signature vectors, as the
+        // signing-delta test pins.
+        const PAYLOAD: &[u8] = b"payload bytes for signature tests\n";
+        const KEYRING: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEay+T/BYJKwYBBAHaRw8BAQdArbqowzxxrqzTQ3qn6qRSH/FV5s1KfSyd1Ove\niqWVgxi0IlRlc3QgU2lnbmVyIDx0ZXN0QGV4YW1wbGUuaW52YWxpZD6IrwQTFgoA\nVxYhBAMw8XtJolzgyqyQ5QV/D9uJChQjBQJrL5P8GxSAAAAAAAQADm1hbnUyLDIu\nNSsxLjEyLDAsMwIbIwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRAFfw/b\niQoUIxL2AQDTfgQJFAFEdW/cUbPV/IF6hMrMHIp1oZwPL6yOLAdbrQEAkVX69dK4\nby9uc0zojKE8/vY5wgmW55CQxrWsrEXM7AM=\n=3e4j\n-----END PGP PUBLIC KEY BLOCK-----\n";
+        const SIG: &[u8] = b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQQDMPF7SaJc4MqskOUFfw/biQoUIwUCay+T/BsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwwLDMACgkQBX8P24kKFCNr6AEAxunXbtZ9GMM0d4ye89PX\n75zpF5deReuCPPkdbcxuD+QBAKjTH7QJqNuOqkXLHtyD3VVwMD2KRxpkBGnvqtme\nsIMI\n=Rs19\n-----END PGP SIGNATURE-----\n";
+        let signed_spec = validator_spec("1.2", "foo-1.2.tar.gz", false).replace(
+            "%changelog\n",
+            "Source1:        foo-1.2.tar.gz.asc\nSource2:        foo.keyring\n%changelog\n",
+        );
+        let (b, c, e, f, g, k, s, tar) = (
+            "b".repeat(32),
+            "c".repeat(32),
+            "e".repeat(32),
+            "f".repeat(32),
+            "g".repeat(32),
+            "k".repeat(32),
+            "s".repeat(32),
+            "t".repeat(32),
+        );
+        let target_files: &[(&str, &str)] = &[
+            ("foo.spec", &e),
+            ("foo.changes", &f),
+            ("foo-1.1.tar.gz", &g),
+        ];
+        let service = "<services><service name=\"obs_scm\" mode=\"manual\"/></services>";
+        // Plain listing: generated payload, plain signature
+        // and keyring.
+        let source = validator_both_sides_files(
+            &signed_spec,
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("_service", &"s".repeat(32)),
+                ("_service:obs_scm:foo-1.2.tar.gz", &"t".repeat(32)),
+                ("foo-1.2.tar.gz.asc", &"s".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            target_files,
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok(service.to_string()),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "_service:obs_scm:foo-1.2.tar.gz",
+            Some(&"a".repeat(32)),
+            PAYLOAD.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz.asc",
+            Some(&"a".repeat(32)),
+            SIG.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo.keyring",
+            Some(&"a".repeat(32)),
+            KEYRING.to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "clean",
+            "plain listing mixed pair: {:?}",
+            snapshot.validator
+        );
+
+        // Reverse pair: plain payload, generated signature
+        // and keyring.
+        let source = validator_both_sides_files(
+            &signed_spec,
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("_service", &"s".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("_service:obs_scm:foo-1.2.tar.gz.asc", &"s".repeat(32)),
+                ("_service:obs_scm:foo.keyring", &"k".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            target_files,
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok(service.to_string()),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz",
+            Some(&"a".repeat(32)),
+            PAYLOAD.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "_service:obs_scm:foo-1.2.tar.gz.asc",
+            Some(&"a".repeat(32)),
+            SIG.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "_service:obs_scm:foo.keyring",
+            Some(&"a".repeat(32)),
+            KEYRING.to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "clean",
+            "reverse mixed pair: {:?}",
+            snapshot.validator
+        );
+
+        // The generated payload rides the payload budget,
+        // not the 1 MiB validator cap: a payload past the
+        // cap is read and judged (here: signature-invalid
+        // over the padded bytes), never refused unread as
+        // unknown.
+        let mut padded = PAYLOAD.to_vec();
+        padded.resize(MAX_VALIDATOR_FILE_BYTES + 1, b'x');
+        let source = validator_both_sides_files(
+            &signed_spec,
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("_service", &"s".repeat(32)),
+                ("_service:obs_scm:foo-1.2.tar.gz", &"t".repeat(32)),
+                ("foo-1.2.tar.gz.asc", &"s".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            target_files,
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok(service.to_string()),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "_service:obs_scm:foo-1.2.tar.gz",
+            Some(&"a".repeat(32)),
+            padded,
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz.asc",
+            Some(&"a".repeat(32)),
+            SIG.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo.keyring",
+            Some(&"a".repeat(32)),
+            KEYRING.to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "errors",
+            "padded generated payload judged: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "signature-invalid"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+
+        // Link-expanded listing: the same mixed pair in the
+        // expanded tree verifies the same way.
+        let expanded_files: Vec<(&str, &str)> = vec![
+            ("foo.spec", &b),
+            ("foo.changes", &c),
+            ("_service", &s),
+            ("_service:obs_scm:foo-1.2.tar.gz", &tar),
+            ("foo-1.2.tar.gz.asc", &s),
+            ("foo.keyring", &k),
+        ];
+        let source = validator_contents(
+            capture_source(
+                Ok(test_listing(
+                    Some(&"a".repeat(32)),
+                    &[("_link", &"f".repeat(32)), ("foo.spec", &"b".repeat(32))],
+                    Some(("home:alice", "base")),
+                )),
+                Ok(test_listing(Some(&"d".repeat(32)), target_files, None)),
+            ),
+            &signed_spec,
+            &validator_changes_history("1.2", "1.1"),
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+        )
+        .with_expand_link(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(ExpandedLink {
+                files: expanded_files
+                    .iter()
+                    .map(|(name, md5)| SourceFile {
+                        name: (*name).to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some((*md5).to_string()),
+                    })
+                    .collect(),
+                target: Some(("home:alice".to_string(), "base".to_string())),
+                baserev: None,
+                branch: false,
+                levels: vec![ExpandedLinkLevel {
+                    project: "home:alice".to_string(),
+                    package: "foo".to_string(),
+                    rev: Some(RevisionSpec::Md5("a".repeat(32))),
+                    files: expanded_files
+                        .iter()
+                        .map(|(name, md5)| ((*name).to_string(), Some((*md5).to_string())))
+                        .collect(),
+                }],
+            }),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "_service",
+            Some(&"a".repeat(32)),
+            Ok(service.to_string()),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "_service:obs_scm:foo-1.2.tar.gz",
+            Some(&"a".repeat(32)),
+            PAYLOAD.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo-1.2.tar.gz.asc",
+            Some(&"a".repeat(32)),
+            SIG.to_vec(),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo.keyring",
+            Some(&"a".repeat(32)),
+            KEYRING.to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "clean",
+            "expanded listing mixed pair: {:?}",
+            snapshot.validator
         );
     }
 

@@ -2546,51 +2546,6 @@ impl geectl::http::HttpClient for FakeHttpClient {
         Ok(body)
     }
 
-    fn get_to_file_capped(
-        &self,
-        url: &str,
-        credentials: &geectl::auth::Credentials,
-        path: &std::path::Path,
-        max_bytes: u64,
-    ) -> Result<u64, geectl::error::GeectlError> {
-        // The streamed capped download, net effect over the
-        // canned body: geectl's working-copy checkout reads
-        // source files through it in 0.5.3. The fake knows the
-        // body length up front, so an over-cap body fails
-        // before the file is created, like a declared
-        // Content-Length over the cap in production; the
-        // create is exclusive, like the transport's.
-        let body = <Self as geectl::http::HttpClient>::get_bytes(self, url, credentials)?;
-        if body.len() as u64 > max_bytes {
-            return Err(geectl::error::GeectlError::new(
-                geectl::error::ErrorKind::ContentTooLarge,
-                format!("response body exceeds the {max_bytes}-byte cap"),
-            ));
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| {
-                let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    geectl::error::ErrorKind::AlreadyExists
-                } else {
-                    geectl::error::ErrorKind::InternalError
-                };
-                geectl::error::GeectlError::new(
-                    kind,
-                    format!("cannot create {}: {e}", path.display()),
-                )
-            })?;
-        std::io::Write::write_all(&mut file, &body).map_err(|e| {
-            geectl::error::GeectlError::new(
-                geectl::error::ErrorKind::InternalError,
-                format!("cannot write {}: {e}", path.display()),
-            )
-        })?;
-        Ok(body.len() as u64)
-    }
-
     fn post(
         &self,
         url: &str,
@@ -2735,8 +2690,17 @@ impl geectl::http::HttpClient for FakeHttpClient {
             .create_new(true)
             .open(path)
             .map_err(|e| {
+                // An existing destination is `AlreadyExists`,
+                // like the real transport's exclusive create —
+                // capped and uncapped alike, since both ride
+                // this path.
+                let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    geectl::error::ErrorKind::AlreadyExists
+                } else {
+                    geectl::error::ErrorKind::InternalError
+                };
                 geectl::error::GeectlError::new(
-                    geectl::error::ErrorKind::InternalError,
+                    kind,
                     format!("cannot create {}: {e}", path.display()),
                 )
             })?;
@@ -4626,11 +4590,20 @@ mod tests {
             GeectlHttpClient::get_to_file(&http, url, &Credentials::None, &uncapped).unwrap();
         assert_eq!(written, 10);
         assert_eq!(std::fs::read_to_string(&uncapped).unwrap(), "0123456789");
-        assert!(
-            GeectlHttpClient::get_to_file(&http, url, &Credentials::None, &uncapped).is_err(),
-            "uncapped download overwrote an existing file"
-        );
-        assert_eq!(std::fs::read_to_string(&uncapped).unwrap(), "0123456789");
+        // A pre-existing destination refuses on both routes
+        // with `AlreadyExists`, like the real transport, and
+        // its bytes stand: the shared write path cannot drift
+        // into one route overwriting or misnaming the refusal.
+        for dest in [&capped, &uncapped] {
+            for err in [
+                GeectlHttpClient::get_to_file_capped(&http, url, &Credentials::None, dest, 10)
+                    .unwrap_err(),
+                GeectlHttpClient::get_to_file(&http, url, &Credentials::None, dest).unwrap_err(),
+            ] {
+                assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+            }
+            assert_eq!(std::fs::read_to_string(dest).unwrap(), "0123456789");
+        }
     }
 
     #[test]
