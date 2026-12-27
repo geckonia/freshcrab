@@ -628,6 +628,7 @@ fn route_handoff(
     queue: &mut Queue,
     config: &Config,
     dry_run: &DryRun,
+    target: &crate::target::Target,
     package: &str,
     instance: &str,
     reason: &str,
@@ -637,7 +638,7 @@ fn route_handoff(
 ) -> Result<(), QueueError> {
     let respawn = handoff.can_respawn(config.handoff_max_respawns);
     if respawn {
-        queue.record_stuck_handoff_for(package, instance, handoff, dry_run)?;
+        queue.record_stuck_handoff_for_target(target, package, instance, handoff, dry_run)?;
         report.stuck += 1;
         report.outcomes.push(DispatchEntryOutcome {
             package: package.to_string(),
@@ -649,7 +650,14 @@ fn route_handoff(
             forward: false,
         });
     } else {
-        queue.escalate_with_handoff_for(package, instance, reason, Some(handoff), dry_run)?;
+        queue.escalate_with_handoff_for_target(
+            target,
+            package,
+            instance,
+            reason,
+            Some(handoff),
+            dry_run,
+        )?;
         report.escalated += 1;
         report.outcomes.push(DispatchEntryOutcome {
             package: package.to_string(),
@@ -693,6 +701,7 @@ fn stamp_and_route_handoff(
     observer: &Option<&mut Observer>,
     config: &Config,
     dry_run: &DryRun,
+    target: &crate::target::Target,
     package: &str,
     instance: &str,
     reason: &str,
@@ -725,6 +734,7 @@ fn stamp_and_route_handoff(
         queue,
         config,
         dry_run,
+        target,
         package,
         instance,
         reason,
@@ -789,7 +799,13 @@ fn route_ready_to_file(
             ocr_verdict.tree(),
             filing.tree
         );
-        queue.escalate_for(&entry.package, &entry.instance, &reason, dry_run)?;
+        queue.escalate_for_target(
+            &entry.target,
+            &entry.package,
+            &entry.instance,
+            &reason,
+            dry_run,
+        )?;
         *restore_dispatch_intent = false;
         report.escalated += 1;
         report.outcomes.push(DispatchEntryOutcome {
@@ -816,7 +832,7 @@ fn route_ready_to_file(
     // stamp carrying no adversarial digest, still cannot file
     // live or count toward graduation.
     let stamp_bound = queue
-        .find_for(&entry.package, &entry.instance)
+        .find_for_target(&entry.target, &entry.package, &entry.instance)
         .is_some_and(|stored| {
             stored
                 .gate_stamp
@@ -824,7 +840,8 @@ fn route_ready_to_file(
                 .is_some_and(|stamp| stamp.verdict_evidence_bound(&ocr_verdict))
         });
     if stamp_bound {
-        queue.record_daemon_ocr_verdict(
+        queue.record_daemon_ocr_verdict_target(
+            &entry.target,
             &entry.package,
             &entry.instance,
             ocr_verdict,
@@ -832,7 +849,8 @@ fn route_ready_to_file(
             dry_run,
         )?;
     } else {
-        queue.record_ocr_verdict(
+        queue.record_ocr_verdict_target(
+            &entry.target,
             &entry.package,
             &entry.instance,
             ocr_verdict,
@@ -882,13 +900,24 @@ fn route_ready_to_file(
     // released by the caller's cleanup when a later step fails,
     // so it is reported at once, not only on the success path.
     *slot_reserved = reserved;
-    queue.record_pending_filing_for(&entry.package, &entry.instance, filing, dry_run)?;
+    queue.record_pending_filing_for_target(
+        &entry.target,
+        &entry.package,
+        &entry.instance,
+        filing,
+        dry_run,
+    )?;
     *restore_dispatch_intent = false;
     queue.finish_run(entry, crate::outcomes::Run::Ready, dry_run);
     if drain {
-        queue.mark_drain_held_for(&entry.package, &entry.instance, dry_run)?;
+        queue.mark_drain_held_for_target(
+            &entry.target,
+            &entry.package,
+            &entry.instance,
+            dry_run,
+        )?;
     } else if testing {
-        queue.mark_testing_for(&entry.package, &entry.instance, dry_run)?;
+        queue.mark_testing_for_target(&entry.target, &entry.package, &entry.instance, dry_run)?;
     }
     let reason = if plan.target.is_leap() {
         "maintenance update ready to file".to_string()
@@ -976,7 +1005,13 @@ impl<'a> CollectRouter<'a> {
                 // Already handled (devel already new, or an open SR
                 // targets it): nothing to file, mark done. The cap
                 // is not consumed — no SR was filed.
-                queue.set_status_for(&entry.package, &entry.instance, "done", self.dry_run)?;
+                queue.set_status_for_target(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    "done",
+                    self.dry_run,
+                )?;
                 report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -994,7 +1029,8 @@ impl<'a> CollectRouter<'a> {
                 )?;
             }
             WorkerOutcome::NoDevelProject => {
-                queue.escalate_for(
+                queue.escalate_for_target(
+                    &entry.target,
                     &entry.package,
                     &entry.instance,
                     "no devel project for this package",
@@ -1017,7 +1053,13 @@ impl<'a> CollectRouter<'a> {
                 )?;
             }
             WorkerOutcome::NotMaintained { reason } => {
-                queue.escalate_for(&entry.package, &entry.instance, &reason, self.dry_run)?;
+                queue.escalate_for_target(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    &reason,
+                    self.dry_run,
+                )?;
                 report.escalated += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -1056,6 +1098,7 @@ impl<'a> CollectRouter<'a> {
                     observer,
                     self.config,
                     self.dry_run,
+                    &entry.target,
                     &entry.package,
                     &entry.instance,
                     &reason,
@@ -1073,6 +1116,7 @@ impl<'a> CollectRouter<'a> {
                         observer,
                         self.config,
                         self.dry_run,
+                        &entry.target,
                         &entry.package,
                         &entry.instance,
                         &reason,
@@ -1086,7 +1130,13 @@ impl<'a> CollectRouter<'a> {
                 None => {
                     // No handoff record, but still an escalation,
                     // not a clean completion.
-                    queue.escalate_for(&entry.package, &entry.instance, &reason, self.dry_run)?;
+                    queue.escalate_for_target(
+                        &entry.target,
+                        &entry.package,
+                        &entry.instance,
+                        &reason,
+                        self.dry_run,
+                    )?;
                     report.escalated += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -1169,6 +1219,7 @@ impl<'a> CollectRouter<'a> {
 /// the entry it stands on, its run id, and the recorded
 /// container/handover identity when known.
 struct OrphanRun<'a> {
+    target: &'a crate::target::Target,
     package: &'a str,
     instance: &'a str,
     run_id: &'a str,
@@ -1398,6 +1449,7 @@ impl<'a> Dispatcher<'a> {
         &self,
         queue: &mut Queue,
         observer: &Option<&mut Observer>,
+        target: &crate::target::Target,
         package: &str,
         instance: &str,
         reason: &str,
@@ -1412,6 +1464,7 @@ impl<'a> Dispatcher<'a> {
             observer,
             self.config,
             self.dry_run,
+            target,
             package,
             instance,
             reason,
@@ -1510,6 +1563,7 @@ impl<'a> Dispatcher<'a> {
     /// still signals the watcher.
     fn resolve_orphan_run(&self, queue: &Queue, orphan: OrphanRun<'_>, reason: &str) -> bool {
         let OrphanRun {
+            target,
             package,
             instance,
             run_id,
@@ -1541,7 +1595,7 @@ impl<'a> Dispatcher<'a> {
         stop_record.extra_container_targets = extra_container_targets.to_vec();
         stop_record.extra_handover_paths = extra_handover_paths.to_vec();
         let mut record_bearing = false;
-        if let Some(entry) = queue.find_for(package, instance) {
+        if let Some(entry) = queue.find_for_target(target, package, instance) {
             if let Some(spawn) = &entry.spawn_record
                 && spawn.run_id == run_id
             {
@@ -1576,8 +1630,13 @@ impl<'a> Dispatcher<'a> {
         // set reclaim, takeover, and refresh resolve. A
         // recorded path standing alone resolves on it even
         // when the derived path is underivable.
-        let mut paths =
-            queue.orphan_handover_paths_for(package, instance, run_id, recorded_handover_path);
+        let mut paths = queue.orphan_handover_paths_for_target(
+            target,
+            package,
+            instance,
+            run_id,
+            recorded_handover_path,
+        );
         for path in extra_handover_paths {
             if !path.is_empty() && !paths.iter().any(|value| value == path) {
                 paths.push(path.clone());
@@ -1625,6 +1684,7 @@ impl<'a> Dispatcher<'a> {
         if !self.resolve_orphan_run(
             queue,
             OrphanRun {
+                target: &entry.target,
                 package: &entry.package,
                 instance: &entry.instance,
                 run_id: &spawn.run_id,
@@ -1642,13 +1702,28 @@ impl<'a> Dispatcher<'a> {
                 entry.package, spawn.run_id
             );
             if let Some(intent) = dispatch_intent {
-                queue.restore_dispatch_intent_for(&entry.package, &entry.instance, intent.clone());
+                queue.restore_dispatch_intent_for(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    intent.clone(),
+                );
             }
             return false;
         }
-        match queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run) {
+        match queue.clear_spawn_for_target(
+            &entry.target,
+            &entry.package,
+            &entry.instance,
+            self.dry_run,
+        ) {
             Ok(_) => {
-                queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, &spawn.run_id);
+                queue.clear_dispatch_intent_run_for(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    &spawn.run_id,
+                );
                 true
             }
             Err(e) => {
@@ -1707,7 +1782,7 @@ impl<'a> Dispatcher<'a> {
         // so sibling arms cannot clear it). The submitter
         // judges the standing intent before filing.
         let preserve = queue
-            .find_for(&entry.package, &entry.instance)
+            .find_for_target(&entry.target, &entry.package, &entry.instance)
             .is_some_and(|standing| {
                 standing.action_intent.is_some()
                     || standing
@@ -1717,7 +1792,12 @@ impl<'a> Dispatcher<'a> {
                     || standing.has_dispatch_intent()
             });
         if !preserve {
-            queue.clear_pending_filing_for(&entry.package, &entry.instance, self.dry_run);
+            queue.clear_pending_filing_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                self.dry_run,
+            );
         }
         report.count_skipped(skip.forge, skip.instance);
         report.outcomes.push(DispatchEntryOutcome {
@@ -1799,6 +1879,7 @@ impl<'a> Dispatcher<'a> {
                 if self.resolve_orphan_run(
                     queue,
                     OrphanRun {
+                        target: &entry.target,
                         package: &entry.package,
                         instance: &entry.instance,
                         run_id: &run.run_id,
@@ -1815,7 +1896,12 @@ impl<'a> Dispatcher<'a> {
                 }
             }
             for run_id in &resolved {
-                queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, run_id);
+                queue.clear_dispatch_intent_run_for(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    run_id,
+                );
                 changed = true;
             }
             if let Some(run_id) = &spawn_run
@@ -1826,7 +1912,12 @@ impl<'a> Dispatcher<'a> {
                 // standing for the next pass instead of
                 // aborting the whole dispatch (and the
                 // submitter behind it) on one entry.
-                match queue.clear_spawn_deferrable(&entry.package, &entry.instance, self.dry_run) {
+                match queue.clear_spawn_deferrable(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    self.dry_run,
+                ) {
                     Ok(crate::queue::SpawnClear::Cleared(_)) => changed = true,
                     Ok(crate::queue::SpawnClear::BrokerBusy(run_id)) => {
                         eprintln!(
@@ -2357,6 +2448,7 @@ impl<'a> Dispatcher<'a> {
                         self.stamp_and_route_handoff(
                             queue,
                             &observer,
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             &reason,
@@ -2376,7 +2468,8 @@ impl<'a> Dispatcher<'a> {
                         // The escalation parks the entry, so it is
                         // not re-skipped next cycle.
                         let reason = "hotfix entry without a handoff record: the fix work has no instruction to route";
-                        queue.escalate_for(
+                        queue.escalate_for_target(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             reason,
@@ -2736,7 +2829,7 @@ impl<'a> Dispatcher<'a> {
                     // in the preview, never over the intent.
                     if kind == GateKind::LandedStop {
                         let (intent, live_lock) = queue
-                            .find_for(&entry.package, &entry.instance)
+                            .find_for_target(&entry.target, &entry.package, &entry.instance)
                             .map(|e| {
                                 (
                                     e.action_intent.clone(),
@@ -2748,7 +2841,8 @@ impl<'a> Dispatcher<'a> {
                             .unwrap_or_default();
                         if intent.is_none()
                             && !live_lock
-                            && queue.retire_landed_for(
+                            && queue.retire_landed_for_target(
+                                &entry.target,
                                 &entry.package,
                                 &entry.instance,
                                 self.dry_run,
@@ -2790,7 +2884,8 @@ impl<'a> Dispatcher<'a> {
                             if let Some(intent) = intent {
                                 let reason =
                                     format!("{reason}; unreconciled action intent: {intent}");
-                                queue.escalate_for(
+                                queue.escalate_for_target(
+                                    &entry.target,
                                     &entry.package,
                                     &entry.instance,
                                     &reason,
@@ -2946,7 +3041,8 @@ impl<'a> Dispatcher<'a> {
             match verdict {
                 BuildWaitVerdict::Green => {
                     if wait_state.is_some()
-                        && let Err(e) = queue.clear_wait_state_for(
+                        && let Err(e) = queue.clear_wait_state_for_target(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             self.dry_run,
@@ -2964,7 +3060,8 @@ impl<'a> Dispatcher<'a> {
                     // of lingering for a later scheduled-only read
                     // to escalate off its stale window.
                     if wait_state.is_some()
-                        && let Err(e) = queue.clear_wait_state_for(
+                        && let Err(e) = queue.clear_wait_state_for_target(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             self.dry_run,
@@ -2991,7 +3088,8 @@ impl<'a> Dispatcher<'a> {
                         reason: reason.clone(),
                         recorded_at: entry_now,
                     };
-                    if let Err(e) = queue.set_wait_state_for(
+                    if let Err(e) = queue.set_wait_state_for_target(
+                        &entry.target,
                         &entry.package,
                         &entry.instance,
                         state,
@@ -3094,7 +3192,8 @@ impl<'a> Dispatcher<'a> {
             // late locks go stale (30 minutes without progress) and
             // reclaimable (1 hour) early by up to the batch duration.
             let dispatched_at = now_unix();
-            if let Err(e) = queue.lock_entry_for(
+            if let Err(e) = queue.lock_entry_for_target(
+                &entry.target,
                 &entry.package,
                 &entry.instance,
                 DISPATCHER_EXECUTOR,
@@ -3151,7 +3250,9 @@ impl<'a> Dispatcher<'a> {
                 // records a fresh intent, and a record failure
                 // there is a real error that aborts with the
                 // lock released, never residue handling.
-                let standing = queue.find_for(&entry.package, &entry.instance).cloned();
+                let standing = queue
+                    .find_for_target(&entry.target, &entry.package, &entry.instance)
+                    .cloned();
                 let cancelling = standing
                     .as_ref()
                     .is_some_and(|e| e.cancelling() || e.cancelled());
@@ -3160,7 +3261,12 @@ impl<'a> Dispatcher<'a> {
                     .is_some_and(|e| e.has_dispatch_intent() || e.spawn_record.is_some());
                 if cancelling {
                     release_reservation(&mut observer, reservation);
-                    let _ = queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run);
+                    let _ = queue.unlock_entry_for_target(
+                        &entry.target,
+                        &entry.package,
+                        &entry.instance,
+                        self.dry_run,
+                    );
                     self.skip_entry(
                         queue,
                         &mut report,
@@ -3220,6 +3326,7 @@ impl<'a> Dispatcher<'a> {
                         if self.resolve_orphan_run(
                             queue,
                             OrphanRun {
+                                target: &entry.target,
                                 package: &entry.package,
                                 instance: &entry.instance,
                                 run_id: &run.run_id,
@@ -3240,7 +3347,8 @@ impl<'a> Dispatcher<'a> {
                     // escalate (its unresolved records stand for
                     // the refresh park), and any escalate failure
                     // unlocks and skips instead of propagating.
-                    let escalated = match queue.escalate_for(
+                    let escalated = match queue.escalate_for_target(
+                        &entry.target,
                         &entry.package,
                         &entry.instance,
                         &reason,
@@ -3252,7 +3360,8 @@ impl<'a> Dispatcher<'a> {
                                 "dispatch: cannot escalate residue entry {} ({e}); skipping it with its records standing",
                                 entry.package
                             );
-                            let _ = queue.unlock_entry_for(
+                            let _ = queue.unlock_entry_for_target(
+                                &entry.target,
                                 &entry.package,
                                 &entry.instance,
                                 self.dry_run,
@@ -3262,6 +3371,7 @@ impl<'a> Dispatcher<'a> {
                     };
                     for run_id in &resolved {
                         queue.clear_dispatch_intent_run_for(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             run_id,
@@ -3270,8 +3380,12 @@ impl<'a> Dispatcher<'a> {
                     if let Some(spawn) = &standing.spawn_record
                         && resolved.contains(&spawn.run_id)
                     {
-                        let _ =
-                            queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run);
+                        let _ = queue.clear_spawn_for_target(
+                            &entry.target,
+                            &entry.package,
+                            &entry.instance,
+                            self.dry_run,
+                        );
                     }
                     if escalated {
                         report.escalated += 1;
@@ -3296,7 +3410,8 @@ impl<'a> Dispatcher<'a> {
                     continue;
                 }
                 let run_id = crate::handover::new_run_id();
-                if let Err(e) = queue.record_dispatch_intent_with_backend_and_mode_for(
+                if let Err(e) = queue.record_dispatch_intent_with_backend_and_mode_for_target(
+                    &entry.target,
                     &entry.package,
                     &entry.instance,
                     &run_id,
@@ -3306,7 +3421,12 @@ impl<'a> Dispatcher<'a> {
                     self.dry_run,
                 ) {
                     release_reservation(&mut observer, reservation);
-                    let _ = queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run);
+                    let _ = queue.unlock_entry_for_target(
+                        &entry.target,
+                        &entry.package,
+                        &entry.instance,
+                        self.dry_run,
+                    );
                     queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
@@ -3315,8 +3435,18 @@ impl<'a> Dispatcher<'a> {
                     )));
                 }
                 if let Err(e) = queue.save(self.dry_run) {
-                    queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, &run_id);
-                    let _ = queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run);
+                    queue.clear_dispatch_intent_run_for(
+                        &entry.target,
+                        &entry.package,
+                        &entry.instance,
+                        &run_id,
+                    );
+                    let _ = queue.unlock_entry_for_target(
+                        &entry.target,
+                        &entry.package,
+                        &entry.instance,
+                        self.dry_run,
+                    );
                     release_reservation(&mut observer, reservation);
                     queue.set_scan_cursor(prev_cursor.clone(), self.dry_run);
                     self.flush_on_abort(queue);
@@ -3326,7 +3456,7 @@ impl<'a> Dispatcher<'a> {
                     )));
                 }
                 dispatch_intent = queue
-                    .find_for(&entry.package, &entry.instance)
+                    .find_for_target(&entry.target, &entry.package, &entry.instance)
                     .and_then(|e| e.dispatch_intent.clone());
             }
             // The batch clone predates the lock: refresh the entry
@@ -3337,7 +3467,7 @@ impl<'a> Dispatcher<'a> {
             // refresh reads back the same unlocked entry; on the
             // shadow store it lands in the preview.
             let entry = queue
-                .find_for(&entry.package, &entry.instance)
+                .find_for_target(&entry.target, &entry.package, &entry.instance)
                 .cloned()
                 .unwrap_or_else(|| entry.clone());
             report.count_dispatched(ForgeKind::Obs.as_str(), &entry.instance);
@@ -3419,6 +3549,7 @@ impl<'a> Dispatcher<'a> {
                     if self.resolve_orphan_run(
                         queue,
                         OrphanRun {
+                            target: &entry.target,
                             package: &entry.package,
                             instance: &entry.instance,
                             run_id: &intent.run_id,
@@ -3432,12 +3563,14 @@ impl<'a> Dispatcher<'a> {
                         &reason,
                     ) {
                         queue.clear_dispatch_intent_run_for(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             &intent.run_id,
                         );
                     } else {
                         queue.restore_dispatch_intent_for(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             intent.clone(),
@@ -3470,7 +3603,8 @@ impl<'a> Dispatcher<'a> {
                         // Already handled (devel already new, or an open SR
                         // targets it): nothing to file, mark done. The cap
                         // is not consumed — no SR was filed.
-                        queue.set_status_for(
+                        queue.set_status_for_target(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             "done",
@@ -3493,7 +3627,8 @@ impl<'a> Dispatcher<'a> {
                         )?;
                     }
                     WorkerOutcome::NoDevelProject => {
-                        queue.escalate_for(
+                        queue.escalate_for_target(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             "no devel project for this package",
@@ -3516,7 +3651,8 @@ impl<'a> Dispatcher<'a> {
                         )?;
                     }
                     WorkerOutcome::NotMaintained { reason } => {
-                        queue.escalate_for(
+                        queue.escalate_for_target(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             &reason,
@@ -3606,7 +3742,8 @@ impl<'a> Dispatcher<'a> {
                                 .map_err(QueueError)?
                                 .map(Box::new);
                         }
-                        queue.record_spawn_for(
+                        queue.record_spawn_for_target(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             spawn.clone(),
@@ -3616,7 +3753,8 @@ impl<'a> Dispatcher<'a> {
                             // The entry mark rides beside the
                             // spawn stamp: collect and submitter
                             // hold even if the stamp is lost.
-                            queue.mark_testing_for(
+                            queue.mark_testing_for_target(
+                                &entry.target,
                                 &entry.package,
                                 &entry.instance,
                                 self.dry_run,
@@ -3634,7 +3772,8 @@ impl<'a> Dispatcher<'a> {
                         // reset skips entries with a live spawn
                         // record, so the parked entry is not
                         // reset back to pending.
-                        if let Err(e) = queue.set_status_for(
+                        if let Err(e) = queue.set_status_for_target(
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             "in_progress",
@@ -3718,6 +3857,7 @@ impl<'a> Dispatcher<'a> {
                         self.stamp_and_route_handoff(
                             queue,
                             &observer,
+                            &entry.target,
                             &entry.package,
                             &entry.instance,
                             &reason,
@@ -3738,6 +3878,7 @@ impl<'a> Dispatcher<'a> {
                                 self.stamp_and_route_handoff(
                                     queue,
                                     &observer,
+                                    &entry.target,
                                     &entry.package,
                                     &entry.instance,
                                     &reason,
@@ -3753,7 +3894,8 @@ impl<'a> Dispatcher<'a> {
                                 // escalation, not a clean completion:
                                 // the probe keeps the outage declared.
                                 keeps_outage = true;
-                                queue.escalate_for(
+                                queue.escalate_for_target(
+                                    &entry.target,
                                     &entry.package,
                                     &entry.instance,
                                     &reason,
@@ -3878,6 +4020,7 @@ impl<'a> Dispatcher<'a> {
                         if self.resolve_orphan_run(
                             queue,
                             OrphanRun {
+                                target: &entry.target,
                                 package: &entry.package,
                                 instance: &entry.instance,
                                 run_id: &spawn.run_id,
@@ -3892,12 +4035,14 @@ impl<'a> Dispatcher<'a> {
                         ) {
                             resolved_runs.push(spawn.run_id.clone());
                             queue.clear_dispatch_intent_run_for(
+                                &entry.target,
                                 &entry.package,
                                 &entry.instance,
                                 &spawn.run_id,
                             );
                         } else {
                             queue.add_dispatch_intent_for(
+                                &entry.target,
                                 &entry.package,
                                 &entry.instance,
                                 crate::queue::DispatchIntent::from_spawn(spawn),
@@ -3917,6 +4062,7 @@ impl<'a> Dispatcher<'a> {
                         if self.resolve_orphan_run(
                             queue,
                             OrphanRun {
+                                target: &entry.target,
                                 package: &entry.package,
                                 instance: &entry.instance,
                                 run_id: &intent.run_id,
@@ -3930,12 +4076,14 @@ impl<'a> Dispatcher<'a> {
                             &reason,
                         ) {
                             queue.clear_dispatch_intent_run_for(
+                                &entry.target,
                                 &entry.package,
                                 &entry.instance,
                                 &intent.run_id,
                             );
                         } else {
                             queue.restore_dispatch_intent_for(
+                                &entry.target,
                                 &entry.package,
                                 &entry.instance,
                                 intent.clone(),
@@ -3945,8 +4093,12 @@ impl<'a> Dispatcher<'a> {
                 }
                 // Never unlock a spawn whose rollback failed.
                 if !keep_lock
-                    && let Err(unlock_err) =
-                        queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)
+                    && let Err(unlock_err) = queue.unlock_entry_for_target(
+                        &entry.target,
+                        &entry.package,
+                        &entry.instance,
+                        self.dry_run,
+                    )
                 {
                     eprintln!(
                         "failed to unlock {} after dispatch error ({e}): {unlock_err}",
@@ -3992,7 +4144,12 @@ impl<'a> Dispatcher<'a> {
                     // The ledger owns the hold until commit; a later sync or
                     // acknowledgement failure still leaves the spawn parked.
                     if !keep_lock {
-                        queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
+                        queue.unlock_entry_for_target(
+                            &entry.target,
+                            &entry.package,
+                            &entry.instance,
+                            self.dry_run,
+                        )?;
                     }
                     scan_completed = false;
                     break;
@@ -4005,7 +4162,12 @@ impl<'a> Dispatcher<'a> {
             // the entry stays parked with its lock held until the
             // collect step finishes it, so the lock is kept here.
             if !keep_lock {
-                queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
+                queue.unlock_entry_for_target(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    self.dry_run,
+                )?;
                 queue.report_progress();
             }
             // LLM-backend outage guard (see `outage_check`): the
@@ -11445,7 +11607,7 @@ pub(crate) mod tests {
         fs::write(&handover, "{}").unwrap();
         let mut intent = crate::queue::DispatchIntent::new("run-a", "1000");
         intent.handover_path = Some(handover.to_string_lossy().to_string());
-        queue.add_dispatch_intent_for("foo", "", intent);
+        queue.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         queue.unlock_entry_for("foo", "", &live).unwrap();
         queue.save(&live).unwrap();
         let report = Dispatcher::new(&OkStopWorker, &config(1, None), &live, false, &allow_gate())
@@ -11816,6 +11978,7 @@ pub(crate) mod tests {
             // it so the rollback sees the pair the status-move
             // arm holds.
             queue.add_dispatch_intent_for(
+                &crate::target::Target::Factory,
                 "foo",
                 "",
                 crate::queue::DispatchIntent::new("run-a", "1000"),
@@ -11886,7 +12049,7 @@ pub(crate) mod tests {
             let mut intent = crate::queue::DispatchIntent::new("run-a", "1000");
             intent.container_id = Some("cid-a".to_string());
             intent.container_name = Some("renamed-a".to_string());
-            queue.add_dispatch_intent_for("foo", "", intent);
+            queue.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         };
         // Guard.
         let dir = crate::test_support::test_tempdir().unwrap();
@@ -11936,7 +12099,7 @@ pub(crate) mod tests {
         let mut intent = crate::queue::DispatchIntent::new("run-a", "1000");
         intent.container_id = Some("cid-intent".to_string());
         intent.container_name = Some("renamed-intent".to_string());
-        queue.add_dispatch_intent_for("foo", "", intent.clone());
+        queue.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent.clone());
         let queued = queue.find("foo").unwrap().clone();
         let stopped = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let worker = RecordingWorker {
@@ -13244,6 +13407,7 @@ pub(crate) mod tests {
             &mut queue,
             &cfg,
             &live,
+            &crate::target::Target::Factory,
             "park",
             "",
             "is this build failure mechanical?",
@@ -13256,6 +13420,7 @@ pub(crate) mod tests {
             &mut queue,
             &cfg,
             &live,
+            &crate::target::Target::Factory,
             "capped",
             "",
             "is this build failure mechanical?",
@@ -13268,6 +13433,7 @@ pub(crate) mod tests {
             &mut queue,
             &cfg,
             &live,
+            &crate::target::Target::Factory,
             "no-time",
             "",
             "is this build failure mechanical?",
@@ -13280,6 +13446,7 @@ pub(crate) mod tests {
             &mut queue,
             &cfg,
             &live,
+            &crate::target::Target::Factory,
             "no-tokens",
             "",
             "is this build failure mechanical?",
@@ -13292,6 +13459,7 @@ pub(crate) mod tests {
             &mut queue,
             &cfg,
             &live,
+            &crate::target::Target::Factory,
             "no-money",
             "",
             "is this build failure mechanical?",
@@ -13306,6 +13474,7 @@ pub(crate) mod tests {
             &mut queue,
             &cfg,
             &live,
+            &crate::target::Target::Factory,
             "human",
             "",
             "is this build failure mechanical?",
@@ -15747,6 +15916,7 @@ pub(crate) mod tests {
         extra_paths: &'a [String],
     ) -> OrphanRun<'a> {
         OrphanRun {
+            target: &crate::target::Target::Factory,
             package: "foo",
             instance,
             run_id: "run-1",

@@ -681,10 +681,10 @@ pub struct Config {
     /// through a group); see
     /// `crate::pipeline::resolve_poll_maintained_packages_for_obs`.
     pub watch_all_packages: bool,
-    /// Distributions to watch. Exactly one target runs: the
-    /// queue entry identity is the package, so two targets
-    /// would collide on one entry. A maintained Leap target
-    /// runs in testing mode only (see
+    /// Distributions to watch. Several targets run together
+    /// (Factory beside Leap, two Leap releases): queue
+    /// entries are keyed by (target, package, instance). A
+    /// maintained Leap target runs in testing mode only (see
     /// `Config::validate_targets` and `docs/leap-and-cve.md`).
     /// Default: `[Factory]`.
     pub targets: Vec<Target>,
@@ -1285,82 +1285,94 @@ impl Config {
             .label()
     }
 
-    /// The configured target: the first entry, Factory when
-    /// the list is empty (a loaded config never is — the
-    /// loader refuses an empty list — so the fallback only
-    /// covers a hand-built config).
+    /// The first configured target, Factory when the list is
+    /// empty (a loaded config never is — the loader refuses
+    /// an empty list — so the fallback only covers a
+    /// hand-built config). Surfaces that sweep use the whole
+    /// `targets` list; this is for single-target readings.
     pub fn target(&self) -> Target {
         self.targets.first().cloned().unwrap_or_default()
     }
 
-    /// Validate the configured target for a pipeline run and
-    /// return it. `testing` is the effective testing mode
+    /// Validate the configured targets for a pipeline run and
+    /// return them. `testing` is the effective testing mode
     /// (CLI > env > config, resolved by the caller): a Leap
     /// target runs in testing mode only, so its filings hold
-    /// for review until live Leap filing is proven. Exactly
-    /// one target runs — the queue entry identity is the
-    /// package, so a Factory and a Leap entry for one package
-    /// would collide on one entry. A Leap target also needs
-    /// an explicit package list naming every `leap_cves`
-    /// package: the maintained-only scope is Factory-derived
-    /// and never bounds a Leap sweep.
-    pub fn validate_targets(&self, testing: bool) -> Result<Target, String> {
-        if self.targets.len() != 1 {
-            return Err(format!(
-                "targets: exactly one target runs, got {} (queue entries are keyed by package, so targets would collide)",
-                self.targets.len()
-            ));
+    /// for review until live Leap filing is proven. Several
+    /// targets run together — Factory beside a Leap release,
+    /// or two Leap releases — because queue entries are keyed
+    /// by (target, package, instance); a duplicated target is
+    /// refused, it would sweep the same work twice. A Leap
+    /// target also needs an explicit package list naming
+    /// every `leap_cves` package: the maintained-only scope
+    /// is Factory-derived and never bounds a Leap sweep, and
+    /// the explicit list bounds every target's sweep while a
+    /// Leap target runs. `leap_cves` without a Leap target is
+    /// refused: nothing would read the list.
+    pub fn validate_targets(&self, testing: bool) -> Result<Vec<Target>, String> {
+        if self.targets.is_empty() {
+            return Err("targets: must list at least one target".to_string());
         }
-        let target = self.target();
-        match &target {
-            Target::Factory => {
-                if !self.leap_cves.is_empty() {
-                    return Err(
-                        "leap_cves: listed CVEs need a Leap target; the factory target never reads them"
-                            .to_string(),
-                    );
-                }
-            }
-            Target::Leap { .. } => {
-                if !target.is_implemented() {
-                    return Err(format!(
-                        "target {target} is not a maintained Leap release: no maintenance update can be filed for it (see docs/leap-and-cve.md)"
-                    ));
-                }
-                if !testing {
-                    return Err(format!(
-                        "target {target} runs in testing mode only: pass --testing (or testing: true) so Leap filings hold for review"
-                    ));
-                }
-                if self.leap_cves.is_empty() {
-                    return Err(
-                        "leap_cves: a Leap target needs at least one listed CVE (package:CVE-YYYY-NNNN)"
-                            .to_string(),
-                    );
-                }
-                if self.packages.is_empty() {
-                    return Err(
-                        "packages: a Leap target needs an explicit package list naming the leap_cves packages"
-                            .to_string(),
-                    );
-                }
-                for entry in &self.leap_cves {
-                    if !self.packages.iter().any(|p| p == &entry.package) {
-                        return Err(format!(
-                            "leap_cves: package {} is not in the packages list",
-                            entry.package
-                        ));
-                    }
-                    if self.exclusions.iter().any(|p| p == &entry.package) {
-                        return Err(format!(
-                            "leap_cves: package {} is excluded; its Leap entry would never queue",
-                            entry.package
-                        ));
-                    }
-                }
+        for (index, target) in self.targets.iter().enumerate() {
+            if self.targets[..index].contains(target) {
+                return Err(format!(
+                    "targets: {target} is listed twice; each target runs once"
+                ));
             }
         }
-        Ok(target)
+        let leap_targets: Vec<&Target> = self
+            .targets
+            .iter()
+            .filter(|target| target.is_leap())
+            .collect();
+        if leap_targets.is_empty() {
+            if !self.leap_cves.is_empty() {
+                return Err(
+                    "leap_cves: listed CVEs need a Leap target; the factory target never reads them"
+                        .to_string(),
+                );
+            }
+            return Ok(self.targets.clone());
+        }
+        for target in &leap_targets {
+            if !target.is_implemented() {
+                return Err(format!(
+                    "target {target} is not a maintained Leap release: no maintenance update can be filed for it (see docs/leap-and-cve.md)"
+                ));
+            }
+            if !testing {
+                return Err(format!(
+                    "target {target} runs in testing mode only: pass --testing (or testing: true) so Leap filings hold for review"
+                ));
+            }
+        }
+        if self.leap_cves.is_empty() {
+            return Err(
+                "leap_cves: a Leap target needs at least one listed CVE (package:CVE-YYYY-NNNN)"
+                    .to_string(),
+            );
+        }
+        if self.packages.is_empty() {
+            return Err(
+                "packages: a Leap target needs an explicit package list naming the leap_cves packages"
+                    .to_string(),
+            );
+        }
+        for entry in &self.leap_cves {
+            if !self.packages.iter().any(|p| p == &entry.package) {
+                return Err(format!(
+                    "leap_cves: package {} is not in the packages list",
+                    entry.package
+                ));
+            }
+            if self.exclusions.iter().any(|p| p == &entry.package) {
+                return Err(format!(
+                    "leap_cves: package {} is excluded; its Leap entry would never queue",
+                    entry.package
+                ));
+            }
+        }
+        Ok(self.targets.clone())
     }
 
     /// The one startup warning for explicitly configured legacy
@@ -5451,11 +5463,11 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
 /// and the explicit flag/env overrides are the operator's
 /// deliberate choice; a config file edit alone never flips a
 /// running daemon live. The target list is held the same way:
-/// switching the filing target mid-run would collide queue
-/// entries keyed by package, so a reload naming other targets
+/// switching the filing targets mid-run would strand queue
+/// entries keyed by target, so a reload naming other targets
 /// is refused and the startup targets stand. The Leap scope is
 /// held with it: the listed `leap_cves` always, and the
-/// explicit `packages` list when the startup target is Leap —
+/// explicit `packages` list when a startup target is Leap —
 /// emptying either on reload would defeat the startup gate
 /// (`Config::validate_targets`) and turn the bounded Leap sweep
 /// into the maintained-only or watch-all Factory scope. An
@@ -5487,7 +5499,7 @@ pub struct ModeBoundary {
     /// The startup Leap CVE list: a reload naming other CVEs is
     /// refused (see the boundary doc).
     leap_cves: Vec<LeapCve>,
-    /// The startup package list, held only when the startup
+    /// The startup package list, held only when a startup
     /// target is Leap (see the boundary doc).
     leap_packages: Option<Vec<String>>,
     /// The refused set last logged, shared by every holder:
@@ -5521,7 +5533,11 @@ impl ModeBoundary {
             review_follow_up_stage: startup.review_follow_up_stage,
             targets: startup.targets.clone(),
             leap_cves: startup.leap_cves.clone(),
-            leap_packages: startup.target().is_leap().then(|| startup.packages.clone()),
+            leap_packages: startup
+                .targets
+                .iter()
+                .any(Target::is_leap)
+                .then(|| startup.packages.clone()),
             refused_logged: Vec::new(),
         };
         // A startup override that disagrees with the file is
@@ -6377,8 +6393,9 @@ mod tests {
         assert_eq!(cfg.targets, vec![Target::Factory]);
 
         // A Leap target parses beside Factory; the startup
-        // gate refuses the pair (one target runs), and a
-        // maintained Leap release is implemented.
+        // gate refuses this pair only because no leap_cves
+        // or packages bound the Leap sweep, and a maintained
+        // Leap release is implemented.
         let cfg = load_config_text("targets:\n  - factory\n  - leap-16.0\n").unwrap();
         assert_eq!(
             cfg.targets,
@@ -6419,7 +6436,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(cfg.validate_targets(true).unwrap(), cfg.target());
+        assert_eq!(cfg.validate_targets(true).unwrap(), cfg.targets);
         // Testing mode is the gate: without it the Leap
         // target refuses.
         let err = cfg.validate_targets(false).unwrap_err();
@@ -6459,7 +6476,31 @@ mod tests {
         }
         // Plain Factory validates with no testing.
         let cfg = load_config_text("").unwrap();
-        assert_eq!(cfg.validate_targets(false).unwrap(), Target::Factory);
+        assert_eq!(cfg.validate_targets(false).unwrap(), vec![Target::Factory]);
+    }
+
+    #[test]
+    fn validate_targets_allows_several_targets_in_testing() {
+        // Factory beside Leap, and two Leap releases, run
+        // together in testing mode with the bounded scope.
+        for text in [
+            "targets:\n  - factory\n  - leap-16.0\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
+            "targets:\n  - leap-15.6\n  - leap-16.0\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
+        ] {
+            let cfg = load_config_text(text).unwrap();
+            assert_eq!(cfg.validate_targets(true).unwrap(), cfg.targets, "{text}");
+            // Any Leap target keeps the whole run in testing.
+            assert!(cfg.validate_targets(false).is_err(), "{text}");
+        }
+        // A duplicated target sweeps the same work twice.
+        let cfg = load_config_text("targets:\n  - factory\n  - factory\n").unwrap();
+        let err = cfg.validate_targets(true).unwrap_err();
+        assert!(err.contains("listed twice"), "{err}");
+        let cfg = load_config_text(
+            "targets:\n  - leap-16.0\n  - leap-16.0\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
+        )
+        .unwrap();
+        assert!(cfg.validate_targets(true).is_err());
     }
 
     #[test]

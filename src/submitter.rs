@@ -467,8 +467,8 @@ pub(crate) fn run_submitter_with_state(
 /// absent and the sweep holds it fail-closed.
 #[derive(Default)]
 struct ExitDecisions {
-    /// Direct filings skipped as ineligible: (package, instance).
-    direct_ineligible: std::collections::HashSet<(String, String)>,
+    /// Direct filings skipped as ineligible: (target, package, instance).
+    direct_ineligible: std::collections::HashSet<(crate::target::Target, String, String)>,
     /// Forwards resolved to an excluded destination:
     /// (instance, reference).
     forward_ineligible: std::collections::HashSet<(String, String)>,
@@ -497,7 +497,7 @@ fn exit_testing_hold(
     if !dry_run.live() {
         return Ok(());
     }
-    let direct: Vec<(String, String)> = queue
+    let direct: Vec<(crate::target::Target, String, String)> = queue
         .entries()
         .iter()
         .filter(|entry| {
@@ -506,20 +506,28 @@ fn exit_testing_hold(
                 && entry.pending_filing.is_some()
                 && !entry.testing
                 && entry.testing_hold_applies(true)
-                && !decisions
-                    .direct_ineligible
-                    .contains(&(entry.package.clone(), entry.instance.clone()))
+                && !decisions.direct_ineligible.contains(&(
+                    entry.target.clone(),
+                    entry.package.clone(),
+                    entry.instance.clone(),
+                ))
         })
-        .map(|entry| (entry.package.clone(), entry.instance.clone()))
+        .map(|entry| {
+            (
+                entry.target.clone(),
+                entry.package.clone(),
+                entry.instance.clone(),
+            )
+        })
         .collect();
-    for (package, instance) in &direct {
+    for (target, package, instance) in &direct {
         // A held filing spends none of the daily cap: release
         // its reserved slot like the direct loop's hold does,
         // or an early exit leaves the slot reserved and the
         // reported remaining cap shrinks for the run.
-        queue.release_sr_slot_for(package, instance);
+        queue.release_sr_slot_for(target, package, instance);
         queue
-            .mark_testing_for(package, instance, dry_run)
+            .mark_testing_for_target(target, package, instance, dry_run)
             .map_err(|err| {
                 store_error(&format!("cannot mark {package} as a testing entry: {err}"))
             })?;
@@ -732,6 +740,7 @@ fn record_direct_filed(
     queue: &mut Queue,
     entries: &mut EntryIndex,
     gateway: &dyn ObsGateway,
+    target: &crate::target::Target,
     package: &str,
     instance: &str,
     filing: &PendingFiling,
@@ -753,7 +762,8 @@ fn record_direct_filed(
         .unwrap_or(package);
     match escalate_reason {
         Some(reason) => queue
-            .mark_filed_escalated_for(
+            .mark_filed_escalated_for_target(
+                target,
                 package,
                 instance,
                 id,
@@ -768,7 +778,8 @@ fn record_direct_filed(
                 ))
             })?,
         None => queue
-            .mark_filed_for(
+            .mark_filed_for_target(
+                target,
                 package,
                 instance,
                 id,
@@ -791,7 +802,7 @@ fn record_direct_filed(
             .map_or(instance, |r| r.alias.as_str());
         entries.refresh(queue);
         if let Some(at) = entries
-            .get(queue, package, instance)
+            .get(queue, target, package, instance)
             .and_then(|e| e.filed_at.as_deref())
             .and_then(|s| s.parse().ok())
         {
@@ -883,15 +894,19 @@ fn run_direct_filings(
     // itself (see `Queue::set_status`), and this filter is the
     // second half — a stale filing on a non-pending entry is never
     // filed past human triage.
-    let pending: Vec<(String, String, PendingFiling)> = queue
+    let pending: Vec<(crate::target::Target, String, String, PendingFiling)> = queue
         .entries()
         .iter()
         .filter(|entry| entry.status == "pending" && !entry.cancelling())
         .filter_map(|entry| {
-            entry
-                .pending_filing
-                .clone()
-                .map(|filing| (entry.package.clone(), entry.instance.clone(), filing))
+            entry.pending_filing.clone().map(|filing| {
+                (
+                    entry.target.clone(),
+                    entry.package.clone(),
+                    entry.instance.clone(),
+                    filing,
+                )
+            })
         })
         .collect();
     // Entry scope and the entry index prepared once: the
@@ -900,7 +915,7 @@ fn run_direct_filings(
     // appended mid-loop index instead of scanning.
     let entry_scope = crate::queue::PreparedEntryScope::new(config).with_queue(queue);
     let mut entries = EntryIndex::prepare(queue);
-    for (package, instance, filing) in pending {
+    for (target, package, instance, filing) in pending {
         // Per-filing boundary recheck: an auth latch or a
         // mode flip landing during this loop binds the next
         // filing. The flip binds first: a drain/dry flip
@@ -947,7 +962,7 @@ fn run_direct_filings(
             break;
         }
         entries.refresh(queue);
-        let Some(entry) = entries.get(queue, &package, &instance).cloned() else {
+        let Some(entry) = entries.get(queue, &target, &package, &instance).cloned() else {
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             continue;
         };
@@ -955,7 +970,7 @@ fn run_direct_filings(
         if !entry_scope.watches(queue, &entry, membership, Some(gateway)) {
             decisions
                 .direct_ineligible
-                .insert((package.clone(), instance.clone()));
+                .insert((target.clone(), package.clone(), instance.clone()));
             queue.release_sr_slot(&entry);
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
@@ -994,7 +1009,7 @@ fn run_direct_filings(
             // slot, never the wait.
             decisions
                 .direct_ineligible
-                .insert((package.clone(), instance.clone()));
+                .insert((target.clone(), package.clone(), instance.clone()));
             queue.release_sr_slot(&entry);
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
@@ -1024,9 +1039,11 @@ fn run_direct_filings(
                 .submission_baseline()
                 .is_some_and(|baseline| baseline.filing_unresolved(&filed.instance, &filed.sr_id));
             if unresolved {
-                decisions
-                    .direct_ineligible
-                    .insert((package.clone(), instance.clone()));
+                decisions.direct_ineligible.insert((
+                    target.clone(),
+                    package.clone(),
+                    instance.clone(),
+                ));
                 queue.release_sr_slot(&entry);
                 report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
                 report.outcomes.push(SubmitterEntryOutcome {
@@ -1068,7 +1085,7 @@ fn run_direct_filings(
         // substitute: a clean-GO declined tree passes it.
         if dry_run.live() && entry.testing_hold_applies(effective_testing) {
             queue
-                .mark_testing_for(&package, &instance, dry_run)
+                .mark_testing_for_target(&target, &package, &instance, dry_run)
                 .map_err(|err| {
                     store_error(&format!("cannot mark {package} as a testing entry: {err}"))
                 })?;
@@ -1133,6 +1150,7 @@ fn run_direct_filings(
                     queue,
                     &mut entries,
                     gateway,
+                    &target,
                     &package,
                     &instance,
                     &filing,
@@ -1155,7 +1173,7 @@ fn run_direct_filings(
                 });
             }
             FileOutcome::Stale(reason) => {
-                queue.clear_pending_filing_for(&package, &instance, dry_run);
+                queue.clear_pending_filing_for_target(&target, &package, &instance, dry_run);
                 // The leg-specific reason rides through as the
                 // message; the fixed message is the fallback for
                 // an empty reason.
@@ -1188,12 +1206,13 @@ fn run_direct_filings(
                 // the arm) the escalation alone records it, with
                 // the filing error in the reason, likewise saved
                 // immediately.
-                queue.clear_pending_filing_for(&package, &instance, dry_run);
+                queue.clear_pending_filing_for_target(&target, &package, &instance, dry_run);
                 if let Some(id) = &filed_id {
                     record_direct_filed(
                         queue,
                         &mut entries,
                         gateway,
+                        &target,
                         &package,
                         &instance,
                         &filing,
@@ -1205,7 +1224,7 @@ fn run_direct_filings(
                     report.direct_filed += 1;
                 } else {
                     queue
-                        .escalate_for(&package, &instance, &reason, dry_run)
+                        .escalate_for_target(&target, &package, &instance, &reason, dry_run)
                         .map_err(|err| store_error(&format!("cannot escalate {package}: {err}")))?;
                     queue.save(dry_run).map_err(|err| {
                         store_error(&format!(
@@ -1225,9 +1244,9 @@ fn run_direct_filings(
                 });
             }
             FileOutcome::Duplicate { reason } | FileOutcome::Fatal { reason } => {
-                queue.clear_pending_filing_for(&package, &instance, dry_run);
+                queue.clear_pending_filing_for_target(&target, &package, &instance, dry_run);
                 queue
-                    .escalate_for(&package, &instance, &reason, dry_run)
+                    .escalate_for_target(&target, &package, &instance, &reason, dry_run)
                     .map_err(|err| store_error(&format!("cannot escalate {package}: {err}")))?;
                 // An escalation is not a skip: the outcome row reads
                 // "escalated", so counting it in `direct_skipped`
@@ -1316,9 +1335,9 @@ fn run_direct_filings(
                     }
                 };
                 if let Some(reason) = escalate_reason {
-                    queue.clear_pending_filing_for(&package, &instance, dry_run);
+                    queue.clear_pending_filing_for_target(&target, &package, &instance, dry_run);
                     queue
-                        .escalate_for(&package, &instance, &reason, dry_run)
+                        .escalate_for_target(&target, &package, &instance, &reason, dry_run)
                         .map_err(|err| store_error(&format!("cannot escalate {package}: {err}")))?;
                     report.escalated += 1;
                     report.outcomes.push(SubmitterEntryOutcome {
@@ -1341,7 +1360,9 @@ fn run_direct_filings(
                     let until = (now_unix() + RETRY_DELAY_SECS).to_string();
                     filing.retry_after = Some(until);
                     queue
-                        .record_pending_filing_for(&package, &instance, filing, dry_run)
+                        .record_pending_filing_for_target(
+                            &target, &package, &instance, filing, dry_run,
+                        )
                         .map_err(|err| {
                             store_error(&format!(
                                 "cannot record the retry backoff for {package}: {err}"
@@ -1373,7 +1394,7 @@ fn run_direct_filings(
                 // the fix loop for an hour per nit round.
                 entries.refresh(queue);
                 let entry = entries
-                    .get(queue, &package, &instance)
+                    .get(queue, &target, &package, &instance)
                     .cloned()
                     .unwrap_or(entry);
                 let evidence = entry
@@ -1396,7 +1417,9 @@ fn run_direct_filings(
                     && handoff.micros_remaining != Some(0);
                 if respawn {
                     queue
-                        .record_stuck_handoff_for(&package, &instance, handoff, dry_run)
+                        .record_stuck_handoff_for_target(
+                            &target, &package, &instance, handoff, dry_run,
+                        )
                         .map_err(|err| {
                             store_error(&format!(
                                 "cannot park the OCR fix-loop handoff for {package}: {err}"
@@ -1414,7 +1437,8 @@ fn run_direct_filings(
                     });
                 } else {
                     queue
-                        .escalate_with_handoff_for(
+                        .escalate_with_handoff_for_target(
+                            &target,
                             &package,
                             &instance,
                             &reason,
@@ -1578,7 +1602,8 @@ fn record_filing_intent(
     filing: &PendingFiling,
     dry_run: &DryRun,
 ) -> Result<(), String> {
-    if let Err(err) = queue.record_action_intent_for(
+    if let Err(err) = queue.record_action_intent_for_target(
+        &entry.target,
         &entry.package,
         &entry.instance,
         &filing_intent(&entry.package, filing),
@@ -1594,7 +1619,12 @@ fn record_filing_intent(
             "warning: cannot persist the filing intent for {}; skipping (no write without a durable intent)",
             entry.package
         );
-        queue.clear_action_intent_for(&entry.package, &entry.instance, dry_run);
+        queue.clear_action_intent_for_target(
+            &entry.target,
+            &entry.package,
+            &entry.instance,
+            dry_run,
+        );
         return Err(format!(
             "cannot persist the filing intent for {}: {err}",
             entry.package
@@ -1668,7 +1698,8 @@ fn file_pending_filing(
     // arms below and in the `file_*` functions), or the schedule
     // prioritises the entry as if it had been attempted.
     let lock_fresh = !matches!(&entry.lock, Some(lock) if lock.locked_by == SUBMITTER_LOCK_OWNER);
-    if let Err(err) = queue.lock_entry_for(
+    if let Err(err) = queue.lock_entry_for_target(
+        &entry.target,
         &entry.package,
         &entry.instance,
         SUBMITTER_LOCK_OWNER,
@@ -1726,11 +1757,21 @@ fn file_pending_filing(
     match sle_routing_refusal(gateway, entry) {
         Ok(None) => {}
         Ok(Some(reason)) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             return FileOutcome::Fatal { reason };
         }
         Err(err) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             if is_auth_error(&err) {
                 return FileOutcome::AuthFailed {
                     forge: "OBS",
@@ -1757,25 +1798,50 @@ fn file_pending_filing(
     match stamp_proves_tree(gateway, entry, filing) {
         Ok(StampProof::Proved) => {}
         Ok(StampProof::Unproved(reason)) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             return FileOutcome::Stale(reason);
         }
         Ok(StampProof::WaitNits(reason)) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::WaitNits { reason };
         }
         Ok(StampProof::NoGo(reason)) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             return FileOutcome::Fatal { reason };
         }
         Ok(StampProof::AttestedGo { reason, nits }) => {
             if dry_run.live() {
-                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+                let _ = queue.unlock_entry_for_target(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    dry_run,
+                );
                 return FileOutcome::Fatal { reason };
             }
             if nits {
-                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+                let _ = queue.unlock_entry_for_target(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    dry_run,
+                );
                 restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
                 return FileOutcome::WaitNits { reason };
             }
@@ -1803,18 +1869,33 @@ fn file_pending_filing(
     ) {
         Ok(None) => {}
         Ok(Some(reason)) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             return FileOutcome::Stale(reason);
         }
         Err(err) => {
             if is_auth_error(&err) {
-                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+                let _ = queue.unlock_entry_for_target(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    dry_run,
+                );
                 return FileOutcome::AuthFailed {
                     forge: "OBS",
                     unresolved: false,
                 };
             }
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason: format!(
@@ -1842,7 +1923,12 @@ fn file_pending_filing(
     match candidate_parity(gateway, entry, filing) {
         Ok(CandidateParity::Pass) => {}
         Ok(CandidateParity::Defer(reason)) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason,
@@ -1852,19 +1938,34 @@ fn file_pending_filing(
             };
         }
         Ok(CandidateParity::Escalate(reason)) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Fatal { reason };
         }
         Err(err) => {
             if is_auth_error(&err) {
-                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+                let _ = queue.unlock_entry_for_target(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    dry_run,
+                );
                 return FileOutcome::AuthFailed {
                     forge: "OBS",
                     unresolved: false,
                 };
             }
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason: format!(
@@ -1887,7 +1988,12 @@ fn file_pending_filing(
     match checked_pin_live_files(gateway, entry, filing) {
         Ok(Ok(_files)) => {}
         Ok(Err(reason)) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             return FileOutcome::Stale(reason);
         }
         Err(err) => {
@@ -1950,7 +2056,12 @@ fn file_pending_filing(
             unresolved: true, ..
         }
         | FileOutcome::FiledForeign { .. } => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             if let Err(err) = queue.save(dry_run) {
                 eprintln!(
                     "warning: cannot persist the unresolved filing intent for {}; the durable intent may park the entry on the next run: {err}",
@@ -1971,8 +2082,18 @@ fn file_pending_filing(
         // stands, and the end-of-phase save retries the same
         // write (and fails the run loudly if it fails too).
         _ => {
-            queue.clear_action_intent_for(&entry.package, &entry.instance, dry_run);
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            queue.clear_action_intent_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             if let Err(err) = queue.save(dry_run) {
                 eprintln!(
                     "warning: cannot persist the cleared filing intent for {}; the durable intent may park the entry on the next run: {err}",
@@ -2412,7 +2533,12 @@ fn reconcile_residue_intent(
             // No search: the answer is refused adoption
             // whatever stands, so a login, search, or
             // truncation error must not gate the escalation.
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             return FileOutcome::Duplicate {
                 reason: format!(
                     "unreconciled action intent: {intent} ({MAINTENANCE_UNADOPTABLE}; a human must check whether it landed)"
@@ -2420,7 +2546,12 @@ fn reconcile_residue_intent(
             };
         }
         _ => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             return FileOutcome::Duplicate {
                 reason: format!("unreconciled action intent: {intent}"),
             };
@@ -2432,7 +2563,12 @@ fn reconcile_residue_intent(
             // condition: adoption records the exact id and
             // escalates for the duplicate beside it instead of
             // filing clean.
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             FileOutcome::FiledForeign {
                 reason: format!(
                     "filed for {} as {id} but a foreign duplicate stands next to it; unreconciled action intent: {intent}",
@@ -2448,7 +2584,12 @@ fn reconcile_residue_intent(
             // evidence) and escalate naming the intent and every
             // exact id, instead of consuming the intent with no
             // filed record.
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             let recorded = recorded_exact_id(&ids);
             FileOutcome::FiledForeign {
                 reason: format!(
@@ -2460,7 +2601,12 @@ fn reconcile_residue_intent(
             }
         }
         Ok(ExactOpenSr::None) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             FileOutcome::Duplicate {
                 reason: format!(
                     "unreconciled action intent: {intent} (no exact open request stands; a landed-then-closed request cannot be ruled out)"
@@ -2468,7 +2614,12 @@ fn reconcile_residue_intent(
             }
         }
         Err(err) => {
-            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
             if is_auth_error(&err) {
                 return FileOutcome::AuthFailed {
                     forge: "OBS",
@@ -2590,7 +2741,8 @@ fn filed_foreign_outcome(
         Ok(ExactOpenSr::None) => {
             // The duplicate condition rides the retained intent
             // until adoption records the id and escalates.
-            queue.note_foreign_duplicate_intent_with_reason_for(
+            queue.note_foreign_duplicate_intent_with_reason_for_target(
+                &entry.target,
                 &entry.package,
                 &entry.instance,
                 unwaived_reason,
@@ -2606,7 +2758,8 @@ fn filed_foreign_outcome(
             }
         }
         Err(lookup_err) => {
-            queue.note_foreign_duplicate_intent_with_reason_for(
+            queue.note_foreign_duplicate_intent_with_reason_for_target(
+                &entry.target,
                 &entry.package,
                 &entry.instance,
                 unwaived_reason,
@@ -3585,7 +3738,7 @@ fn tree_reread_failure(
     lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
-    let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+    let _ = queue.unlock_entry_for_target(&entry.target, &entry.package, &entry.instance, dry_run);
     if is_auth_error(&err) {
         let forge = if filing.kind.as_str() == "maintenance-gitea" {
             "Gitea"
@@ -3624,7 +3777,12 @@ fn restore_attempt_on_pre_failure(
     dry_run: &DryRun,
 ) {
     if lock_fresh {
-        let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
+        let _ = queue.unspend_attempt_for_target(
+            &entry.target,
+            &entry.package,
+            &entry.instance,
+            dry_run,
+        );
     }
 }
 
@@ -4396,13 +4554,23 @@ fn forward_released_by_graduation(
     // another instance's graduation must not release it. With
     // no filing instance known, `default` is the fallback, as
     // before: the literal was the filing instance then.
-    let entry = entries.get(queue, package, &record.instance).or_else(|| {
-        if record.instance == filing_instance.unwrap_or("default") {
-            entries.get(queue, package, "")
-        } else {
-            None
-        }
-    });
+    // Forwards file to Factory, so the graduation consulted is
+    // the Factory entry's; a Leap entry for the same package
+    // never releases a forward.
+    let entry = entries
+        .get(
+            queue,
+            &crate::target::Target::Factory,
+            package,
+            &record.instance,
+        )
+        .or_else(|| {
+            if record.instance == filing_instance.unwrap_or("default") {
+                entries.get(queue, &crate::target::Target::Factory, package, "")
+            } else {
+                None
+            }
+        });
     let Some(entry) = entry else {
         return false;
     };

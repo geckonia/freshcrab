@@ -2665,7 +2665,7 @@ pub struct QueueEntry {
     pub package: String,
     /// The review instance this entry's work belongs to (the forge
     /// instance the graded record came from, e.g. `default`): the
-    /// entry identity is (package, instance), so two fix-work
+    /// entry identity is (target, package, instance), so two fix-work
     /// entries for the same package on different instances are
     /// different work items and never collapse onto one entry (see
     /// `matches_work_item`). Empty for entries the fix-work router
@@ -3705,6 +3705,23 @@ impl QueueEntry {
     /// only entries with no instance.
     pub fn matches_identity(&self, package: &str, instance: &str) -> bool {
         self.package == package && self.instance == instance
+    }
+
+    /// Whether this entry is exactly the (target, package,
+    /// instance) identity: the queue entry identity. A Factory
+    /// entry and a Leap entry for one package are different
+    /// work, as are entries for two Leap releases; a lookup
+    /// naming a target never acts on another target's entry.
+    pub fn matches_identity_target(&self, target: &Target, package: &str, instance: &str) -> bool {
+        self.target == *target && self.matches_identity(package, instance)
+    }
+
+    /// `matches_work_item` bound to one target: the enqueue /
+    /// pre-check rule within a target. Another target's entry
+    /// for the package is different work and never parks,
+    /// refreshes, or counts in flight for this target.
+    pub fn matches_work_item_target(&self, target: &Target, package: &str, instance: &str) -> bool {
+        self.target == *target && self.matches_work_item(package, instance)
     }
 
     fn settlement_deferred(&self) -> bool {
@@ -4833,12 +4850,18 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
         let at = candidates
             .iter()
             .copied()
-            .find(|&i| kept[i].matches_identity(&entry.package, &entry.instance))
+            .find(|&i| {
+                kept[i].matches_identity_target(&entry.target, &entry.package, &entry.instance)
+            })
             .or_else(|| {
                 candidates.iter().copied().find(|&i| {
                     legacy(&entry)
                         && legacy(&kept[i])
-                        && kept[i].matches_work_item(&entry.package, &entry.instance)
+                        && kept[i].matches_work_item_target(
+                            &entry.target,
+                            &entry.package,
+                            &entry.instance,
+                        )
                 })
             });
         match at {
@@ -5757,7 +5780,7 @@ pub struct Queue {
     /// identity (package, instance). Populated by `load`
     /// and refreshed after a successful save; never touched by a
     /// failed save or a `Changed` guarded save.
-    loaded_entries: std::collections::HashMap<(String, String), QueueEntry>,
+    loaded_entries: std::collections::HashMap<(Target, String, String), QueueEntry>,
     // Both merge and reclaim can lose a run record provisionally —
     // a spawn, or a dispatch-intent/orphan run beside it. Retire its
     // log receiver and stop its worker broker only when a successful
@@ -5793,8 +5816,8 @@ pub struct Queue {
     /// adopts a CLI takeover or clear. In-memory only, never
     /// persisted; cleared on load, and pruned on snapshot refresh
     /// to entries that still hold a lock.
-    entry_locks_taken: std::collections::HashSet<(String, String)>,
-    merge_baselines: std::collections::HashMap<(String, String), EntryMergeBaseline>,
+    entry_locks_taken: std::collections::HashSet<(Target, String, String)>,
+    merge_baselines: std::collections::HashMap<(Target, String, String), EntryMergeBaseline>,
     /// The same, for review records, keyed by (instance, reference).
     record_locks_taken: std::collections::HashSet<(String, String)>,
     entries: Vec<QueueEntry>,
@@ -5877,7 +5900,7 @@ pub struct Queue {
     /// `QueueStoreFile`): a restart starts with none reserved, and
     /// the submitter releases each reservation as it decides the
     /// filing — a run's reservations never outlive the run.
-    reserved_sr_slots: std::collections::HashMap<(String, String), u32>,
+    reserved_sr_slots: std::collections::HashMap<(Target, String, String), u32>,
     // Maintained-only membership is proven by the current poll, never by a stored row.
     pub(crate) retry_scope: std::collections::HashSet<String>,
     /// The lock file, held open for the Queue's lifetime. It is never
@@ -6830,8 +6853,8 @@ impl ReviewIndex {
 }
 
 /// The queue entries prepared for per-candidate questions:
-/// keyed by the strict (package, instance) identity
-/// `Queue::find_for` reads (first entry wins) and by package
+/// keyed by the strict (target, package, instance) identity
+/// `Queue::find_for_target` reads (first entry wins) and by package
 /// for the work-item questions that scan every entry for a
 /// package. Prepared at a loop boundary and refreshed as
 /// the loop appends: the queue's entries shape generation
@@ -6843,7 +6866,7 @@ impl ReviewIndex {
 /// filing state read live on the indexed entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntryIndex {
-    by_identity: std::collections::HashMap<(String, String), usize>,
+    by_identity: std::collections::HashMap<(Target, String, String), usize>,
     by_package: std::collections::HashMap<String, Vec<usize>>,
     prepared_len: usize,
     /// The entries shape generation the positions were
@@ -6879,7 +6902,11 @@ impl EntryIndex {
         for (offset, entry) in entries.iter().skip(self.prepared_len).enumerate() {
             let position = self.prepared_len + offset;
             self.by_identity
-                .entry((entry.package.clone(), entry.instance.clone()))
+                .entry((
+                    entry.target.clone(),
+                    entry.package.clone(),
+                    entry.instance.clone(),
+                ))
                 .or_insert(position);
             self.by_package
                 .entry(entry.package.clone())
@@ -6930,19 +6957,20 @@ impl EntryIndex {
     pub(crate) fn get<'q>(
         &self,
         queue: &'q Queue,
+        target: &Target,
         package: &str,
         instance: &str,
     ) -> Option<&'q QueueEntry> {
         if self.shape == queue.entries_shape()
-            && let Some(&position) = self
-                .by_identity
-                .get(&(package.to_string(), instance.to_string()))
+            && let Some(&position) =
+                self.by_identity
+                    .get(&(target.clone(), package.to_string(), instance.to_string()))
             && let Some(entry) = queue.entries().get(position)
-            && entry.matches_identity(package, instance)
+            && entry.matches_identity_target(target, package, instance)
         {
             return Some(entry);
         }
-        queue.find_for(package, instance)
+        queue.find_for_target(target, package, instance)
     }
 }
 
@@ -7583,7 +7611,12 @@ impl Queue {
         self.loaded_entries = self
             .entries
             .iter()
-            .map(|e| ((e.package.clone(), e.instance.clone()), e.clone()))
+            .map(|e| {
+                (
+                    (e.target.clone(), e.package.clone(), e.instance.clone()),
+                    e.clone(),
+                )
+            })
             .collect();
         self.loaded_reviews = self
             .reviews
@@ -7600,11 +7633,11 @@ impl Queue {
         // or record still holds a lock: releasing it (or dropping
         // the entry) releases the claim, so a later disk lock for
         // the same work item is adopted like any other CLI change.
-        let live_entry_locks: std::collections::HashSet<(String, String)> = self
+        let live_entry_locks: std::collections::HashSet<(Target, String, String)> = self
             .entries
             .iter()
             .filter(|e| e.lock.is_some())
-            .map(|e| (e.package.clone(), e.instance.clone()))
+            .map(|e| (e.target.clone(), e.package.clone(), e.instance.clone()))
             .collect();
         self.entry_locks_taken
             .retain(|key| live_entry_locks.contains(key));
@@ -7708,7 +7741,12 @@ impl Queue {
                 view.loaded_entries = disk
                     .entries
                     .iter()
-                    .map(|e| ((e.package.clone(), e.instance.clone()), e.clone()))
+                    .map(|e| {
+                        (
+                            (e.target.clone(), e.package.clone(), e.instance.clone()),
+                            e.clone(),
+                        )
+                    })
                     .collect();
                 view.loaded_reviews = disk
                     .reviews
@@ -7894,19 +7932,18 @@ impl Queue {
             candidates
                 .iter()
                 .copied()
-                .find(|e| e.matches_identity(&entry.package, &entry.instance))
+                .find(|e| e.matches_identity_target(&entry.target, &entry.package, &entry.instance))
                 .or_else(|| {
-                    candidates
-                        .iter()
-                        .copied()
-                        .find(|e| e.matches_work_item(&entry.package, &entry.instance))
+                    candidates.iter().copied().find(|e| {
+                        e.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
+                    })
                 })
         }
         // Disk-only entries and records are adopted wholesale: the
         // daemon never saw them, so nothing in memory conflicts.
         let mut memory = by_package(&self.entries);
         let mut additions = Vec::new();
-        let mut suppressed_creations: Vec<(String, String)> = Vec::new();
+        let mut suppressed_creations: Vec<(Target, String, String)> = Vec::new();
         for disk_entry in &disk.entries {
             // Work-item identity, not strict identity: an
             // empty instance is a wildcard (see
@@ -7924,19 +7961,33 @@ impl Queue {
             // disk row whose identity the load snapshot carries
             // is a shared row or a restamp, never a creation.
             if let Some(sibling) = matching_row(candidates, disk_entry)
-                && !self
-                    .loaded_entries
-                    .contains_key(&(disk_entry.package.clone(), disk_entry.instance.clone()))
-                && !sibling.matches_identity(&disk_entry.package, &disk_entry.instance)
+                && !self.loaded_entries.contains_key(&(
+                    disk_entry.target.clone(),
+                    disk_entry.package.clone(),
+                    disk_entry.instance.clone(),
+                ))
+                && !sibling.matches_identity_target(
+                    &disk_entry.target,
+                    &disk_entry.package,
+                    &disk_entry.instance,
+                )
                 && (sibling.status == "pending" || sibling.status == "in_progress")
             {
-                suppressed_creations.push((sibling.package.clone(), sibling.instance.clone()));
+                suppressed_creations.push((
+                    sibling.target.clone(),
+                    sibling.package.clone(),
+                    sibling.instance.clone(),
+                ));
             }
             if matching_row(candidates, disk_entry).is_none() {
                 candidates.push(disk_entry);
                 additions.push(disk_entry.clone());
                 self.merge_baselines.insert(
-                    (disk_entry.package.clone(), disk_entry.instance.clone()),
+                    (
+                        disk_entry.target.clone(),
+                        disk_entry.package.clone(),
+                        disk_entry.instance.clone(),
+                    ),
                     EntryMergeBaseline::Adopted {
                         prior: Box::new(disk_entry.clone()),
                         reclaimed_spawn: false,
@@ -7948,7 +7999,7 @@ impl Queue {
         drop(memory);
         self.entries.extend(additions);
         if trace_suppression {
-            for (package, instance) in suppressed_creations {
+            for (target, package, instance) in suppressed_creations {
                 // Dedup against the load-time oracle, not any
                 // historical trace: a second distinct suppressed
                 // creation in a later cycle traces again, while
@@ -7956,7 +8007,7 @@ impl Queue {
                 // added past the oracle) does not.
                 let oracle_traces = self
                     .loaded_entries
-                    .get(&(package.clone(), instance.clone()))
+                    .get(&(target.clone(), package.clone(), instance.clone()))
                     .map_or(0, |loaded| {
                         loaded
                             .events
@@ -7967,7 +8018,7 @@ impl Queue {
                 if let Some(sibling) = self
                     .entries
                     .iter_mut()
-                    .find(|e| e.matches_identity(&package, &instance))
+                    .find(|e| e.matches_identity_target(&target, &package, &instance))
                     && sibling
                         .events
                         .iter()
@@ -8049,7 +8100,11 @@ impl Queue {
             .map(|(at, entry)| {
                 self.entries.iter().enumerate().any(|(other_at, other)| {
                     other_at != at
-                        && other.matches_work_item(&entry.package, &entry.instance)
+                        && other.matches_work_item_target(
+                            &entry.target,
+                            &entry.package,
+                            &entry.instance,
+                        )
                         && (other.status == "pending" || other.status == "in_progress")
                 })
             })
@@ -8074,10 +8129,16 @@ impl Queue {
             // `Queue::add`), so the memory key misses the snapshot
             // and the CLI mutation is lost. The disk entry is the
             // one being merged, so its key is the oracle's key.
-            let snapshot = self
-                .loaded_entries
-                .get(&(disk_entry.package.clone(), disk_entry.instance.clone()));
-            let key = (entry.package.clone(), entry.instance.clone());
+            let snapshot = self.loaded_entries.get(&(
+                disk_entry.target.clone(),
+                disk_entry.package.clone(),
+                disk_entry.instance.clone(),
+            ));
+            let key = (
+                entry.target.clone(),
+                entry.package.clone(),
+                entry.instance.clone(),
+            );
             let daemon_took = self.entry_locks_taken.contains(&key);
             // Capture every run this entry records before the
             // merge — spawn and dispatch-intent/orphan runs
@@ -9380,6 +9441,39 @@ impl Queue {
         }
     }
 
+    /// True when entries for the (package, instance) pair span
+    /// several targets: a lookup naming no target cannot say
+    /// which entry it means, so it acts on none of them.
+    pub(crate) fn ambiguous_identity(&self, package: &str, instance: &str) -> bool {
+        let mut targets = self
+            .entries
+            .iter()
+            .filter(|e| e.matches_identity(package, instance))
+            .map(|e| &e.target);
+        match targets.next() {
+            None => false,
+            Some(first) => targets.any(|target| target != first),
+        }
+    }
+
+    /// The one target every entry for the (package, instance)
+    /// pair shares, or Factory when no entry matches (the
+    /// target-named lookup then reports the missing entry).
+    /// Callers check `ambiguous_identity` first.
+    pub(crate) fn unambiguous_target(&self, package: &str, instance: &str) -> Target {
+        self.entries
+            .iter()
+            .find(|e| e.matches_identity(package, instance))
+            .map(|e| e.target.clone())
+            .unwrap_or_default()
+    }
+
+    fn ambiguous_identity_error(package: &str, instance: &str) -> QueueError {
+        QueueError(format!(
+            "queue entry for package {package:?} (instance {instance:?}) exists for several targets; name the target"
+        ))
+    }
+
     /// The error for a lookup that found no entry for the
     /// (package, instance) pair. The instance is named only when
     /// one was given, so the legacy package-only callers keep
@@ -9405,10 +9499,28 @@ impl Queue {
     /// Return the entry for the (package, instance) pair, or None.
     /// Matches strictly (see `QueueEntry::matches_identity`): an
     /// empty instance matches only entries with no instance.
+    /// `find_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn find_for(&self, package: &str, instance: &str) -> Option<&QueueEntry> {
+        if self.ambiguous_identity(package, instance) {
+            return None;
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.find_for_target(&target, package, instance)
+    }
+
+    pub fn find_for_target(
+        &self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+    ) -> Option<&QueueEntry> {
         self.entries
             .iter()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
     }
 
     /// True when a task for `package` is already pending or running.
@@ -9424,9 +9536,28 @@ impl Queue {
     /// (see `QueueEntry::matches_work_item`): a pending Hotfix
     /// entry for another instance does not count, and a pending
     /// Routine entry (no instance) counts for every instance.
+    /// `in_flight_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn in_flight_for(&self, package: &str, instance: &str) -> bool {
+        if self.ambiguous_identity(package, instance) {
+            // A query, not an act: work in flight on any target
+            // is in flight, and answering false would admit a
+            // duplicate beside it.
+            return self.entries.iter().any(|e| {
+                e.matches_work_item(package, instance)
+                    && (e.status == "pending" || e.status == "in_progress")
+            });
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.in_flight_for_target(&target, package, instance)
+    }
+
+    pub fn in_flight_for_target(&self, target: &Target, package: &str, instance: &str) -> bool {
         self.entries.iter().any(|e| {
-            e.matches_work_item(package, instance)
+            e.matches_work_item_target(target, package, instance)
                 && (e.status == "pending" || e.status == "in_progress")
         })
     }
@@ -9449,21 +9580,27 @@ impl Queue {
         if !instance.is_empty() {
             return Ok(Some(instance.to_string()));
         }
-        let mut instances: Vec<&str> = self
+        let mut identities: Vec<(&Target, &str)> = self
             .entries
             .iter()
             .filter(|e| e.package == package)
-            .map(|e| e.instance.as_str())
+            .map(|e| (&e.target, e.instance.as_str()))
             .collect();
-        instances.sort_unstable();
-        instances.dedup();
-        match instances.as_slice() {
+        identities.sort();
+        identities.dedup();
+        match identities.as_slice() {
             [] => Ok(None),
-            [one] => Ok(Some((*one).to_string())),
-            several => Err(QueueError(format!(
-                "cannot {action} {package}: the package exists on several instances ({}); name the instance",
-                several.join(", ")
-            ))),
+            [(_, one)] => Ok(Some((*one).to_string())),
+            several => {
+                let named = several
+                    .iter()
+                    .map(|(target, instance)| format!("{target} instance {instance:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(QueueError(format!(
+                    "cannot {action} {package}: the package exists for several targets/instances ({named}); name the instance"
+                )))
+            }
         }
     }
 
@@ -9532,8 +9669,10 @@ impl Queue {
     /// the live revoke stays the enforcement point. Returns
     /// `true` when a stale lock is present and may be taken
     /// over, `false` when no stale lock is present.
+    #[allow(clippy::too_many_arguments)]
     fn stale_takeover_eligible(
         &self,
+        target: &Target,
         package: &str,
         instance: &str,
         worker: &str,
@@ -9544,7 +9683,7 @@ impl Queue {
         let (stale, finished, intent, dispatch_run, spawn) = match self
             .entries
             .iter()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
         {
             Some(entry) if entry.cancelling() || entry.needs_cancel_collection() => {
                 return Err(QueueError("cancellation pending".into()));
@@ -9614,11 +9753,17 @@ impl Queue {
         }
         // The continuing run's own handover is never inspected
         // for revoke: it is the claimant's live request.
-        let continuing_own = continuing
-            .is_some_and(|run| self.spawn_run_id_for(package, instance).as_deref() == Some(run));
+        let continuing_own = continuing.is_some_and(|run| {
+            self.spawn_run_id_for_target(target, package, instance)
+                .as_deref()
+                == Some(run)
+        });
         if !continuing_own {
-            let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
-            let paths = self.orphan_handover_paths_for(package, instance, &run_id, None);
+            let run_id = self
+                .spawn_run_id_for_target(target, package, instance)
+                .unwrap_or_default();
+            let paths =
+                self.orphan_handover_paths_for_target(target, package, instance, &run_id, None);
             // A distinct handover spawn with no derivable or
             // recorded path cannot be revoked here: clearing
             // it would drop the only record of a possible
@@ -9648,7 +9793,7 @@ impl Queue {
                     ) {
                         Ok(crate::handover::RevokeOutcome::Revoked) if !self.shadow => {
                             let elapsed = self
-                                .revoked_at_for(package, instance, &run_id)
+                                .revoked_at_for(target, package, instance, &run_id)
                                 .is_some_and(|revoked_at| {
                                     now.saturating_sub(revoked_at)
                                         > crate::handover::ATTESTATION_WINDOW_SECS
@@ -9704,6 +9849,11 @@ impl Queue {
     /// The eligibility runs in dry-run too
     /// (see `stale_takeover_eligible`); the gate below guards
     /// only the revoke, the spawn clear, and the lock drop.
+    /// `reconcile_stale_lock_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn reconcile_stale_lock_for(
         &mut self,
         package: &str,
@@ -9712,11 +9862,29 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.reconcile_stale_assignment(package, instance, worker, None, now, dry_run)
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.reconcile_stale_lock_for_target(&target, package, instance, worker, now, dry_run)
     }
 
+    pub fn reconcile_stale_lock_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        worker: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.reconcile_stale_assignment(target, package, instance, worker, None, now, dry_run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_stale_assignment(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         worker: &str,
@@ -9724,7 +9892,9 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !self.stale_takeover_eligible(package, instance, worker, continuing, now, dry_run)? {
+        if !self
+            .stale_takeover_eligible(target, package, instance, worker, continuing, now, dry_run)?
+        {
             return Ok(());
         }
         if !self.state_allowed(dry_run, &format!("reconcile stale lock for {package}")) {
@@ -9742,11 +9912,16 @@ impl Queue {
             // it is the claimant's live request, and only the
             // stale lock drops below.
             let continuing_own = continuing.is_some_and(|run| {
-                self.spawn_run_id_for(package, instance).as_deref() == Some(run)
+                self.spawn_run_id_for_target(target, package, instance)
+                    .as_deref()
+                    == Some(run)
             });
             if !continuing_own {
-                let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
-                let paths = self.orphan_handover_paths_for(package, instance, &run_id, None);
+                let run_id = self
+                    .spawn_run_id_for_target(target, package, instance)
+                    .unwrap_or_default();
+                let paths =
+                    self.orphan_handover_paths_for_target(target, package, instance, &run_id, None);
                 let mut revoked = false;
                 for path in &paths {
                     let outcome = crate::handover::preview_revoke_outcome(
@@ -9777,22 +9952,23 @@ impl Queue {
                     }
                 }
                 if revoked
-                    && self
-                        .park_revoked_for_attestation(package, instance, &run_id, now, dry_run)?
+                    && self.park_revoked_for_attestation(
+                        target, package, instance, &run_id, now, dry_run,
+                    )?
                 {
                     return Err(QueueError(format!(
                         "cannot take over {package}: its handover would be revoked and awaits watcher attestation for the attestation window; run reclaim first"
                     )));
                 }
             }
-            self.cancel_run_except(package, instance, continuing);
+            self.cancel_run_except(target, package, instance, continuing);
             if !continuing_own {
-                self.clear_spawn_for(package, instance, dry_run)?;
+                self.clear_spawn_for_target(target, package, instance, dry_run)?;
             }
             let entry = self
                 .entries
                 .iter_mut()
-                .find(|e| e.matches_identity(package, instance))
+                .find(|e| e.matches_identity_target(target, package, instance))
                 .ok_or_else(|| Self::no_entry_error(package, instance))?;
             entry.lock = None;
             entry.updated_at = now_iso();
@@ -9801,20 +9977,24 @@ impl Queue {
         // The continuing run claims its own spawn/intent: drop
         // only the stale lock, never revoke its handover or
         // clear its record.
-        if continuing
-            .is_some_and(|run| self.spawn_run_id_for(package, instance).as_deref() == Some(run))
-        {
+        if continuing.is_some_and(|run| {
+            self.spawn_run_id_for_target(target, package, instance)
+                .as_deref()
+                == Some(run)
+        }) {
             let entry = self
                 .entries
                 .iter_mut()
-                .find(|e| e.matches_identity(package, instance))
+                .find(|e| e.matches_identity_target(target, package, instance))
                 .ok_or_else(|| Self::no_entry_error(package, instance))?;
             entry.lock = None;
             entry.updated_at = now_iso();
             return Ok(());
         }
-        let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
-        let paths = self.orphan_handover_paths_for(package, instance, &run_id, None);
+        let run_id = self
+            .spawn_run_id_for_target(target, package, instance)
+            .unwrap_or_default();
+        let paths = self.orphan_handover_paths_for_target(target, package, instance, &run_id, None);
         if !paths.is_empty() {
             // CLI claims bypass the cycle lock. Serialize removal through the guarded save.
             if self.lock_file.is_none() && self.takeover_guard.is_none() {
@@ -9858,7 +10038,9 @@ impl Queue {
                 return Err(e);
             }
             if revoked
-                && self.park_revoked_for_attestation(package, instance, &run_id, now, dry_run)?
+                && self.park_revoked_for_attestation(
+                    target, package, instance, &run_id, now, dry_run,
+                )?
             {
                 // A revoked handover with no sidecar at the
                 // probe is the same race reclaim guards: a
@@ -9877,12 +10059,12 @@ impl Queue {
         // The spawn record clears with the lock, like the reclaim
         // arms: a lingering record would refuse the next spawn
         // when the entry is re-queued.
-        self.cancel_run_except(package, instance, continuing);
-        self.clear_spawn_for(package, instance, dry_run)?;
+        self.cancel_run_except(target, package, instance, continuing);
+        self.clear_spawn_for_target(target, package, instance, dry_run)?;
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.lock = None;
         entry.updated_at = now_iso();
@@ -9898,8 +10080,10 @@ impl Queue {
     /// transition enforces, checked before the dry-run gate so
     /// a dry-run claim or event reports them, sidecar and
     /// attestation-window refusals included.
+    #[allow(clippy::too_many_arguments)]
     fn working_transition_eligible(
         &self,
+        target: &Target,
         package: &str,
         instance: &str,
         executor: &str,
@@ -9910,7 +10094,7 @@ impl Queue {
         let entry = self
             .entries
             .iter()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.status != "pending" && entry.status != "in_progress" {
             return Err(QueueError(format!(
@@ -9961,7 +10145,7 @@ impl Queue {
                 spawn.run_id
             )));
         }
-        self.stale_takeover_eligible(package, instance, executor, run, now, dry_run)?;
+        self.stale_takeover_eligible(target, package, instance, executor, run, now, dry_run)?;
         if let Some(lock) = &entry.lock
             && lock.locked_by != executor
             && !lock.reclaimable(now)
@@ -9988,6 +10172,11 @@ impl Queue {
     /// eligibility runs in dry-run too (see
     /// `working_transition_eligible`); the gate below guards
     /// only the lock take and the status flip.
+    /// `transition_to_working_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn transition_to_working_for(
         &mut self,
         package: &str,
@@ -9997,7 +10186,28 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if let Some(entry) = self.start_work_for(package, instance, executor, None, now, dry_run)?
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.transition_to_working_for_target(
+            &target, package, instance, executor, step, now, dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_to_working_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        executor: &str,
+        step: Option<&str>,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if let Some(entry) =
+            self.start_work_for(target, package, instance, executor, None, now, dry_run)?
             && let Some(step) = step
         {
             entry.lock.as_mut().expect("lock taken above").step = Some(step.to_string());
@@ -10005,8 +10215,10 @@ impl Queue {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_work_for(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         executor: &str,
@@ -10014,16 +10226,16 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<Option<&mut QueueEntry>, QueueError> {
-        self.working_transition_eligible(package, instance, executor, run, now, dry_run)?;
+        self.working_transition_eligible(target, package, instance, executor, run, now, dry_run)?;
         if !self.state_allowed(dry_run, &format!("start work on {package} for {executor}")) {
             return Ok(None);
         }
-        self.reconcile_stale_assignment(package, instance, executor, run, now, dry_run)?;
-        self.lock_entry_for(package, instance, executor, now, dry_run)?;
+        self.reconcile_stale_assignment(target, package, instance, executor, run, now, dry_run)?;
+        self.lock_entry_for_target(target, package, instance, executor, now, dry_run)?;
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         let lock = entry.lock.as_mut().expect("lock taken above");
         if run.is_none()
@@ -10064,8 +10276,28 @@ impl Queue {
     /// so the dispatcher acting on the entry it holds never marks
     /// another instance's entry done. In dry-run the change lands
     /// in the shadow preview.
+    /// `set_status_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn set_status_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        status: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.set_status_for_target(&target, package, instance, status, dry_run)
+    }
+
+    pub fn set_status_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         status: &str,
@@ -10084,7 +10316,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.cancelling() && status != entry.status {
             return Err(QueueError("cancellation pending".into()));
@@ -10186,8 +10418,7 @@ impl Queue {
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| {
-                    e.matches_work_item(&entry.package, &entry.instance)
-                        && e.target == entry.target
+                    e.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
                         && e.kind == UpdateKind::Security
                         && compare_evr(&e.upstream_version, &entry.upstream_version)
                             == Ordering::Equal
@@ -10202,7 +10433,9 @@ impl Queue {
                                     == Ordering::Equal
                             }))
                 })
-                .min_by_key(|(_, e)| !e.matches_identity(&entry.package, &entry.instance))
+                .min_by_key(|(_, e)| {
+                    !e.matches_identity_target(&entry.target, &entry.package, &entry.instance)
+                })
                 .map(|(at, _)| at)
         {
             if !self.state_allowed(
@@ -10221,7 +10454,7 @@ impl Queue {
             existing.updated_at = now_iso();
             return Ok(Some(existing.clone()));
         }
-        if self.in_flight_for(&entry.package, &entry.instance) {
+        if self.in_flight_for_target(&entry.target, &entry.package, &entry.instance) {
             dry_run.note(&format!(
                 "would-skip {}: task already in flight",
                 entry.package
@@ -10234,11 +10467,9 @@ impl Queue {
         // the reverse). A cancelling entry is live work still
         // stopping, so it parks any target.
         let cancellation_park = self.entries.iter().any(|e| {
-            e.matches_work_item(&entry.package, &entry.instance)
+            e.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
                 && (e.cancelling()
-                    || (e.cancelled()
-                        && e.target == entry.target
-                        && !is_newer(&entry.upstream_version, &e.upstream_version)))
+                    || (e.cancelled() && !is_newer(&entry.upstream_version, &e.upstream_version)))
         });
         // An escalated entry is parked: the same update (same upstream
         // version) skips the dedup API calls and the re-escalation on
@@ -10267,7 +10498,7 @@ impl Queue {
         // the old one, so the same-version skip would park
         // the package forever.
         let parked = self.entries.iter().find(|e| {
-            e.matches_work_item(&entry.package, &entry.instance)
+            e.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
                 && e.status == "escalated"
                 && compare_evr(&e.upstream_version, &entry.upstream_version) == Ordering::Equal
                 && !(e.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
@@ -10569,8 +10800,12 @@ impl Queue {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.matches_work_item(&entry.package, &entry.instance))
-            .min_by_key(|(_, e)| !e.matches_identity(&entry.package, &entry.instance))
+            .filter(|(_, e)| {
+                e.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
+            })
+            .min_by_key(|(_, e)| {
+                !e.matches_identity_target(&entry.target, &entry.package, &entry.instance)
+            })
             .map(|(at, _)| at)
         {
             if !self.state_allowed(
@@ -10594,7 +10829,7 @@ impl Queue {
                 let reason = format!(
                     "superseded by a newer upstream version, but an unreconciled action intent stands ({intent}); reconcile it before the refresh can proceed"
                 );
-                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                self.park_refresh_for_triage(&entry.target, &package, &instance, &reason, dry_run);
                 return Ok(None);
             }
             // A retained spawn belongs to the old version: the
@@ -10634,7 +10869,7 @@ impl Queue {
                 let reason = format!(
                     "superseded by a newer upstream version, but a dispatch intent (run {run_id}) stands unresolved and its worker may still be running; unpark it so the dispatch guard can stop the orphan before the refresh can retire it"
                 );
-                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                self.park_refresh_for_triage(&entry.target, &package, &instance, &reason, dry_run);
                 return Ok(None);
             }
             if let Some(spawn) = self.entries[at].union_spawn_record() {
@@ -10660,7 +10895,13 @@ impl Queue {
                         spawn.backend.as_str(),
                         spawn.run_id,
                     );
-                    self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                    self.park_refresh_for_triage(
+                        &entry.target,
+                        &package,
+                        &instance,
+                        &reason,
+                        dry_run,
+                    );
                     return Ok(None);
                 }
                 match &spawn.handover_path {
@@ -10674,7 +10915,13 @@ impl Queue {
                             spawn.backend.as_str(),
                             spawn.run_id,
                         );
-                        self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                        self.park_refresh_for_triage(
+                            &entry.target,
+                            &package,
+                            &instance,
+                            &reason,
+                            dry_run,
+                        );
                         return Ok(None);
                     }
                     Some(path) if dry_run.enabled() => {
@@ -10687,7 +10934,8 @@ impl Queue {
                         // removed/gone/terminal clears the spawn
                         // in the shadow and refreshes, mirroring
                         // the live arm's worst disposition.
-                        let paths = self.orphan_handover_paths_for(
+                        let paths = self.orphan_handover_paths_for_target(
+                            &entry.target,
                             &package,
                             &instance,
                             &spawn.run_id,
@@ -10743,7 +10991,13 @@ impl Queue {
                             }
                         }
                         if let Some(reason) = triage {
-                            self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                            self.park_refresh_for_triage(
+                                &entry.target,
+                                &package,
+                                &instance,
+                                &reason,
+                                dry_run,
+                            );
                             return Ok(None);
                         }
                         if let Some(message) = transient {
@@ -10752,6 +11006,7 @@ impl Queue {
                         }
                         if revoked {
                             match self.park_revoked_for_attestation(
+                                &entry.target,
                                 &package,
                                 &instance,
                                 &spawn.run_id,
@@ -10780,7 +11035,8 @@ impl Queue {
                         // or unusable) over a transient park
                         // over the attestation window.
                         let reason = "superseded by a newer upstream version";
-                        let paths = self.orphan_handover_paths_for(
+                        let paths = self.orphan_handover_paths_for_target(
+                            &entry.target,
                             &package,
                             &instance,
                             &spawn.run_id,
@@ -10852,7 +11108,13 @@ impl Queue {
                             }
                         }
                         if let Some(reason) = triage {
-                            self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                            self.park_refresh_for_triage(
+                                &entry.target,
+                                &package,
+                                &instance,
+                                &reason,
+                                dry_run,
+                            );
                             return Ok(None);
                         }
                         if let Some(message) = transient {
@@ -10866,6 +11128,7 @@ impl Queue {
                             // diagnostic goes to stderr like the
                             // other park branches.
                             match self.park_revoked_for_attestation(
+                                &entry.target,
                                 &package,
                                 &instance,
                                 &spawn.run_id,
@@ -10891,8 +11154,10 @@ impl Queue {
                         }
                     }
                 }
-                self.cancel_run_except(&package, &instance, None);
-                if let Err(e) = self.clear_spawn_for(&package, &instance, dry_run) {
+                self.cancel_run_except(&entry.target, &package, &instance, None);
+                if let Err(e) =
+                    self.clear_spawn_for_target(&entry.target, &package, &instance, dry_run)
+                {
                     // Fail closed: the old spawn is still
                     // recorded, so the refresh parks and the
                     // next poll retries the retirement instead
@@ -11484,6 +11749,7 @@ impl Queue {
             })
             .map(|entry| {
                 (
+                    entry.target.clone(),
                     entry.package.clone(),
                     entry.instance.clone(),
                     entry
@@ -11494,12 +11760,13 @@ impl Queue {
                 )
             })
             .collect();
-        for (package, instance, legacy, intent) in &stale {
+        for (target, package, instance, legacy, intent) in &stale {
             let reason =
                 "Hotfix review provenance missing or stale; recheck the review before retrying";
             if let Some(intent) = intent {
                 // Escalation retains the intent and names it. Keep the routed grade: the action may have landed.
-                self.escalate_for(
+                self.escalate_for_target(
+                    target,
                     package,
                     instance,
                     &format!("{reason}; unreconciled action intent: {intent}"),
@@ -11507,7 +11774,7 @@ impl Queue {
                 )?;
                 continue;
             }
-            self.escalate_for(package, instance, reason, dry_run)?;
+            self.escalate_for_target(target, package, instance, reason, dry_run)?;
             if self.namespace_matches(dry_run)
                 && let Some(record) = legacy
                     .as_ref()
@@ -12166,8 +12433,39 @@ impl Queue {
     /// poll — never appears open and is never observed. Only a
     /// numeric OBS id on a named instance records a handle; a
     /// Gitea PR id or an unresolvable alias records none.
+    /// `mark_filed_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn mark_filed_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        sr_id: &str,
+        obs_instance: &str,
+        filed_package: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.mark_filed_for_target(
+            &target,
+            package,
+            instance,
+            sr_id,
+            obs_instance,
+            filed_package,
+            dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_filed_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         sr_id: &str,
@@ -12181,7 +12479,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.sr_id = Some(sr_id.to_string());
         entry.filed_at = Some(now_iso());
@@ -12280,6 +12578,11 @@ impl Queue {
     /// event land; the filed record then restores the escalated
     /// status `mark_filed_for` set to done.
     #[allow(clippy::too_many_arguments)]
+    /// `mark_filed_escalated_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn mark_filed_escalated_for(
         &mut self,
         package: &str,
@@ -12290,7 +12593,35 @@ impl Queue {
         reason: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.escalate_for(package, instance, reason, dry_run)?;
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.mark_filed_escalated_for_target(
+            &target,
+            package,
+            instance,
+            sr_id,
+            obs_instance,
+            filed_package,
+            reason,
+            dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_filed_escalated_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        sr_id: &str,
+        obs_instance: &str,
+        filed_package: &str,
+        reason: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.escalate_for_target(target, package, instance, reason, dry_run)?;
         self.mark_filed_for(
             package,
             instance,
@@ -12303,7 +12634,7 @@ impl Queue {
             let entry = self
                 .entries
                 .iter_mut()
-                .find(|e| e.matches_identity(package, instance))
+                .find(|e| e.matches_identity_target(target, package, instance))
                 .ok_or_else(|| Self::no_entry_error(package, instance))?;
             entry.status = "escalated".to_string();
             entry.updated_at = now_iso();
@@ -12369,8 +12700,51 @@ impl Queue {
         })
     }
 
+    /// Record a declined filing matched on filed evidence
+    /// alone: the (instance, request id, filed package)
+    /// evidence names one filing, so no target is needed to
+    /// disambiguate — a sibling entry for another target
+    /// carries different evidence and never matches.
     pub fn record_declined_filing(
         &mut self,
+        package: &str,
+        instance: &str,
+        sr_id: &str,
+        decliner: &str,
+        comment: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, QueueError> {
+        self.record_declined_filing_inner(
+            None, package, instance, sr_id, decliner, comment, dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_declined_filing_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        sr_id: &str,
+        decliner: &str,
+        comment: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, QueueError> {
+        self.record_declined_filing_inner(
+            Some(target),
+            package,
+            instance,
+            sr_id,
+            decliner,
+            comment,
+            dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_declined_filing_inner(
+        &mut self,
+        target: Option<&Target>,
         package: &str,
         instance: &str,
         sr_id: &str,
@@ -12387,10 +12761,12 @@ impl Queue {
         // decline, and an SR-id match would let equal
         // numeric ids on another instance cross-match.
         let at = self.entries.iter().position(|e| {
-            matches!(
-                e.status.as_str(),
-                "done" | "pending" | "blocked" | "cancelled"
-            ) && !e.needs_cancel_collection()
+            target.is_none_or(|target| e.target == *target)
+                && matches!(
+                    e.status.as_str(),
+                    "done" | "pending" | "blocked" | "cancelled"
+                )
+                && !e.needs_cancel_collection()
                 && e.filed_filing.as_ref().is_some_and(|f| {
                     f.sr_id == sr_id && f.instance == instance && f.package == package
                 })
@@ -12440,7 +12816,14 @@ impl Queue {
             // be the renamed devel name, which names no entry.
             let entry_package = self.entries[at].package.clone();
             let entry_instance = self.entries[at].instance.clone();
-            self.escalate_for(&entry_package, &entry_instance, &reason, dry_run)?;
+            let entry_target = self.entries[at].target.clone();
+            self.escalate_for_target(
+                &entry_target,
+                &entry_package,
+                &entry_instance,
+                &reason,
+                dry_run,
+            )?;
         }
         let entry = &mut self.entries[at];
         entry.declined_filing = Some(declined);
@@ -12469,8 +12852,28 @@ impl Queue {
     /// Matches strictly (see `QueueEntry::matches_identity`), so a
     /// filing (or its retry backoff) lands on the entry that built
     /// it, never another instance's entry for the same package.
+    /// `record_pending_filing_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_pending_filing_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        filing: PendingFiling,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_pending_filing_for_target(&target, package, instance, filing, dry_run)
+    }
+
+    pub fn record_pending_filing_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         filing: PendingFiling,
@@ -12482,7 +12885,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         // An active backoff survives a fresh handoff: the worker
         // rebuilt the filing while the submitter's retry was still
@@ -12575,7 +12978,8 @@ impl Queue {
             .entries
             .iter_mut()
             .find(|e| {
-                e.matches_identity(&entry.package, &entry.instance) && e.spawn_record.is_none()
+                e.matches_identity_target(&entry.target, &entry.package, &entry.instance)
+                    && e.spawn_record.is_none()
             })
             .and_then(|e| e.lock.as_mut())
         else {
@@ -12610,11 +13014,17 @@ impl Queue {
         }
     }
 
-    fn cancel_run_except(&mut self, package: &str, instance: &str, continuing: Option<&str>) {
+    fn cancel_run_except(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        continuing: Option<&str>,
+    ) {
         if let Some(entry) = self
             .entries
             .iter()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
         {
             // A stale worker can hand the same attempt to its successor.
             let active = entry.lock.as_ref().and_then(|lock| {
@@ -12652,8 +13062,28 @@ impl Queue {
     /// reclaim integration may clear
     /// it — overwriting it here would lose the running agent's
     /// refs.
+    /// `record_spawn_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_spawn_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        spawn: SpawnRecord,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_spawn_for_target(&target, package, instance, spawn, dry_run)
+    }
+
+    pub fn record_spawn_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         spawn: SpawnRecord,
@@ -12668,7 +13098,7 @@ impl Queue {
                 spawn.run_id
             )));
         }
-        let at = self.vacant_spawn(package, instance)?;
+        let at = self.vacant_spawn(target, package, instance)?;
         let entry = &mut self.entries[at];
         if entry.cancelling() || entry.cancelled() {
             return Err(QueueError(
@@ -12712,11 +13142,9 @@ impl Queue {
             if let Some(first) = first {
                 queue.decisions.insert(0, first);
             }
-            if let Some(row) = queue
-                .entries
-                .iter_mut()
-                .find(|row| row.matches_identity(&before.package, &before.instance))
-            {
+            if let Some(row) = queue.entries.iter_mut().find(|row| {
+                row.matches_identity_target(&before.target, &before.package, &before.instance)
+            }) {
                 row.status = "pending".into();
                 row.run_generation = before.run_generation;
                 row.cancellation.clone_from(&before.cancellation);
@@ -12728,11 +13156,16 @@ impl Queue {
         }
     }
 
-    fn vacant_spawn(&self, package: &str, instance: &str) -> Result<usize, QueueError> {
+    fn vacant_spawn(
+        &self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+    ) -> Result<usize, QueueError> {
         let at = self
             .entries
             .iter()
-            .position(|e| e.matches_identity(package, instance))
+            .position(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if let Some(existing) = &self.entries[at].spawn_record {
             // The instance rides the error like `no_entry_error`:
@@ -12756,6 +13189,11 @@ impl Queue {
     /// revoke and clears `revoked_at`, so restoring through it
     /// would lose the deadline. In dry-run, records the would-do
     /// and mutates the shadow preview, like every other queue mutator.
+    /// `restore_spawn_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn restore_spawn_for(
         &mut self,
         package: &str,
@@ -12764,11 +13202,37 @@ impl Queue {
         revoked_at: Option<String>,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.restore_spawn_for_at(package, instance, spawn, revoked_at, now_iso(), dry_run)
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.restore_spawn_for_target(&target, package, instance, spawn, revoked_at, dry_run)
     }
 
+    pub fn restore_spawn_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        spawn: SpawnRecord,
+        revoked_at: Option<String>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.restore_spawn_for_at(
+            target,
+            package,
+            instance,
+            spawn,
+            revoked_at,
+            now_iso(),
+            dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_spawn_for_at(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         spawn: SpawnRecord,
@@ -12779,7 +13243,7 @@ impl Queue {
         if !self.state_allowed(dry_run, &format!("restore spawn for {package}")) {
             return Ok(());
         }
-        let at = self.vacant_spawn(package, instance)?;
+        let at = self.vacant_spawn(target, package, instance)?;
         if spawn.backend == AgentBackend::Muse {
             self.pending_target_cleanups
                 .retain(|c| c.run_id != spawn.run_id);
@@ -12810,8 +13274,11 @@ impl Queue {
                 .entries
                 .iter_mut()
                 .find(|e| {
-                    e.matches_identity(&original.package, &original.instance)
-                        && e.spawn_record == original.spawn_record
+                    e.matches_identity_target(
+                        &original.target,
+                        &original.package,
+                        &original.instance,
+                    ) && e.spawn_record == original.spawn_record
                 })
                 .and_then(|e| e.spawn_record.as_mut())
             && !spawn.finished
@@ -12833,8 +13300,11 @@ impl Queue {
                 .entries
                 .iter_mut()
                 .find(|e| {
-                    e.matches_identity(&original.package, &original.instance)
-                        && e.spawn_record == original.spawn_record
+                    e.matches_identity_target(
+                        &original.target,
+                        &original.package,
+                        &original.instance,
+                    ) && e.spawn_record == original.spawn_record
                 })
                 .and_then(|e| e.spawn_record.as_mut())
             && (!spawn.finished || (!spawn.backend.is_handover() && !spawn.settlement_deferred))
@@ -12853,7 +13323,7 @@ impl Queue {
 
     pub(crate) fn obs_entry_mut(&mut self, original: &QueueEntry) -> Option<&mut QueueEntry> {
         let position = self.entries.iter().position(|e| {
-            e.matches_identity(&original.package, &original.instance)
+            e.matches_identity_target(&original.target, &original.package, &original.instance)
                 && e.upstream_version == original.upstream_version
                 && e.spawn_record.is_some()
                 && e.spawn_record == original.spawn_record
@@ -12885,6 +13355,7 @@ impl Queue {
     /// the record changed.
     pub(crate) fn record_spawn_crash_reason(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
@@ -12897,7 +13368,7 @@ impl Queue {
         let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.package == package && entry.instance == instance)
+            .find(|entry| entry.matches_identity_target(target, package, instance))
         else {
             return false;
         };
@@ -12930,13 +13401,32 @@ impl Queue {
     /// running worker keeps its cache, and the cleanup defers
     /// to the reclaim sweep (see `sweep_pending_target_cleanups`)
     /// instead of racing the live build.
+    /// `clear_spawn_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn clear_spawn_for(
         &mut self,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<Option<String>, QueueError> {
-        match self.clear_spawn_deferrable(package, instance, dry_run)? {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.clear_spawn_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn clear_spawn_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, QueueError> {
+        match self.clear_spawn_deferrable(target, package, instance, dry_run)? {
             SpawnClear::Cleared(path) => Ok(path),
             // Single-entry callers keep the error: the spawn
             // stands and the caller must not proceed as if
@@ -12952,11 +13442,12 @@ impl Queue {
     /// distinct deferral for loop callers.
     pub(crate) fn clear_spawn_deferrable(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<SpawnClear, QueueError> {
-        let spawn = match self.take_spawn_for(package, instance, dry_run)? {
+        let spawn = match self.take_spawn_for(target, package, instance, dry_run)? {
             SpawnTake::Taken(spawn, _) => *spawn,
             SpawnTake::Absent => return Ok(SpawnClear::Cleared(None)),
             SpawnTake::BrokerBusy(run_id) => return Ok(SpawnClear::BrokerBusy(run_id)),
@@ -12964,7 +13455,7 @@ impl Queue {
         if dry_run.live()
             && !self.shadow
             && self.lock_file.is_some()
-            && let Some(entry) = self.find_for(package, instance)
+            && let Some(entry) = self.find_for_target(target, package, instance)
         {
             crate::worker_log::finish(entry, &spawn.run_id);
         }
@@ -12974,11 +13465,12 @@ impl Queue {
 
     pub(crate) fn take_spawn_for_route(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<SpawnTake, QueueError> {
-        let taken = self.take_spawn_for(package, instance, dry_run)?;
+        let taken = self.take_spawn_for(target, package, instance, dry_run)?;
         // The routing or reclaim save must include a retry if we crash before cleanup.
         if let SpawnTake::Taken(spawn, _) = &taken
             && spawn.backend == AgentBackend::Muse
@@ -12992,6 +13484,7 @@ impl Queue {
 
     fn take_spawn_for(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
@@ -13002,7 +13495,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.cancelling() {
             return Err(QueueError("cancellation pending".into()));
@@ -13413,6 +13906,11 @@ impl Queue {
     /// alone resolves on it even when the derived path is
     /// underivable. A distinct run's recorded path is never
     /// returned for this run.
+    /// `orphan_handover_paths_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn orphan_handover_paths_for(
         &self,
         package: &str,
@@ -13420,7 +13918,23 @@ impl Queue {
         run_id: &str,
         extra_recorded: Option<&str>,
     ) -> Vec<String> {
-        let mut paths = self.recorded_handover_paths_for(package, instance, run_id, extra_recorded);
+        if self.ambiguous_identity(package, instance) {
+            return Vec::new();
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.orphan_handover_paths_for_target(&target, package, instance, run_id, extra_recorded)
+    }
+
+    pub fn orphan_handover_paths_for_target(
+        &self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        extra_recorded: Option<&str>,
+    ) -> Vec<String> {
+        let mut paths =
+            self.recorded_handover_paths_for(target, package, instance, run_id, extra_recorded);
         if let Ok(dir) = self.handover_dir()
             && let Some(path) = crate::handover::derived_handover_path_in(&dir, run_id)
         {
@@ -13440,6 +13954,7 @@ impl Queue {
     /// run's recorded path is never returned for this run.
     fn recorded_handover_paths_for(
         &self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
@@ -13451,7 +13966,7 @@ impl Queue {
                 paths.push(path.to_string());
             }
         };
-        if let Some(entry) = self.find_for(package, instance) {
+        if let Some(entry) = self.find_for_target(target, package, instance) {
             // The union recorded set for this run: spawn and
             // matching intent, primary and extra paths alike.
             if let Some(spawn) = &entry.spawn_record
@@ -13485,12 +14000,13 @@ impl Queue {
     /// with the other namespace's watcher liveness.
     fn namespace_handover_paths_for(
         &self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
     ) -> (Vec<String>, Result<std::path::PathBuf, std::io::Error>) {
         (
-            self.orphan_handover_paths_for(package, instance, run_id, None),
+            self.orphan_handover_paths_for_target(target, package, instance, run_id, None),
             self.handover_dir(),
         )
     }
@@ -13499,8 +14015,26 @@ impl Queue {
     /// recorded: the expected run every revoke read checks its
     /// handover file against. With no spawn, the primary
     /// dispatch intent's run. `None` when neither stands.
+    /// `spawn_run_id_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn spawn_run_id_for(&self, package: &str, instance: &str) -> Option<String> {
-        let entry = self.find_for(package, instance)?;
+        if self.ambiguous_identity(package, instance) {
+            return None;
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.spawn_run_id_for_target(&target, package, instance)
+    }
+
+    pub fn spawn_run_id_for_target(
+        &self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+    ) -> Option<String> {
+        let entry = self.find_for_target(target, package, instance)?;
         entry
             .spawn_record
             .as_ref()
@@ -13522,8 +14056,14 @@ impl Queue {
     /// unparsable value reads as no window, so the next
     /// reclaim starts a fresh one instead of clearing a run
     /// on a corrupt clock.
-    fn revoked_at_for(&self, package: &str, instance: &str, run_id: &str) -> Option<u64> {
-        let entry = self.find_for(package, instance)?;
+    fn revoked_at_for(
+        &self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+    ) -> Option<u64> {
+        let entry = self.find_for_target(target, package, instance)?;
         if let Some(intent) = entry
             .dispatch_intents()
             .into_iter()
@@ -13557,6 +14097,7 @@ impl Queue {
     /// survives daemon restarts.
     fn set_revoked_at_for(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
@@ -13569,7 +14110,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         let mut anchored = false;
         if let Some(intent) = &mut entry.dispatch_intent
@@ -13610,8 +14151,10 @@ impl Queue {
     /// anchored it yet, like `park_revoked_for_attestation`, so
     /// the cap survives daemon restarts. In dry-run the anchor
     /// records in the shadow preview only.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn revoked_sidecar_wait_elapsed_secs(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
@@ -13619,10 +14162,10 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<u64, QueueError> {
-        let since_revoke = match self.revoked_at_for(package, instance, run_id) {
+        let since_revoke = match self.revoked_at_for(target, package, instance, run_id) {
             Some(revoked_at) => now.saturating_sub(revoked_at),
             None => {
-                self.set_revoked_at_for(package, instance, run_id, now, dry_run)?;
+                self.set_revoked_at_for(target, package, instance, run_id, now, dry_run)?;
                 0
             }
         };
@@ -13648,6 +14191,7 @@ impl Queue {
     /// window to attest.
     fn park_refresh_for_triage(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         reason: &str,
@@ -13663,7 +14207,7 @@ impl Queue {
             && let Some(entry) = self
                 .entries
                 .iter_mut()
-                .find(|e| e.matches_identity(package, instance))
+                .find(|e| e.matches_identity_target(target, package, instance))
         {
             entry.revoked_at = None;
             if let Some(intent) = &mut entry.dispatch_intent {
@@ -13673,9 +14217,11 @@ impl Queue {
                 intent.revoked_at = None;
             }
         }
-        let already = self.find_for(package, instance).is_some_and(|entry| {
-            entry.status == "escalated" && entry.escalation_reason.as_deref() == Some(reason)
-        });
+        let already = self
+            .find_for_target(target, package, instance)
+            .is_some_and(|entry| {
+                entry.status == "escalated" && entry.escalation_reason.as_deref() == Some(reason)
+            });
         if already {
             eprintln!("refresh: {package}: {reason}; parking the refresh");
             return;
@@ -13683,7 +14229,7 @@ impl Queue {
         let Some(at) = self
             .entries
             .iter()
-            .position(|e| e.matches_identity(package, instance))
+            .position(|e| e.matches_identity_target(target, package, instance))
         else {
             eprintln!("refresh: {package}: {reason}; no entry to escalate, parking the refresh");
             return;
@@ -13692,7 +14238,7 @@ impl Queue {
             || self.entries[at].cancelled()
             || self.entries[at].cancelling();
         if !terminal {
-            if let Err(e) = self.escalate_for(package, instance, reason, dry_run) {
+            if let Err(e) = self.escalate_for_target(target, package, instance, reason, dry_run) {
                 eprintln!(
                     "refresh: {package}: {reason}; cannot escalate ({e}), parking the refresh"
                 );
@@ -13769,13 +14315,14 @@ impl Queue {
     /// original timestamp, so the window never extends.
     fn park_revoked_for_attestation(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
         now: u64,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
-        match self.revoked_at_for(package, instance, run_id) {
+        match self.revoked_at_for(target, package, instance, run_id) {
             Some(revoked_at)
                 if now.saturating_sub(revoked_at) > crate::handover::ATTESTATION_WINDOW_SECS =>
             {
@@ -13783,7 +14330,7 @@ impl Queue {
             }
             Some(_) => Ok(true),
             None => {
-                self.set_revoked_at_for(package, instance, run_id, now, dry_run)?;
+                self.set_revoked_at_for(target, package, instance, run_id, now, dry_run)?;
                 Ok(true)
             }
         }
@@ -13807,7 +14354,7 @@ impl Queue {
         let stored = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(&entry.package, &entry.instance))
+            .find(|e| e.matches_identity_target(&entry.target, &entry.package, &entry.instance))
             .ok_or_else(|| Self::no_entry_error(&entry.package, &entry.instance))?;
         if verdict.kind() != OcrVerdictKind::NoGo
             || verdict.tree() != completion_tree
@@ -13836,9 +14383,10 @@ impl Queue {
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
         let staged = self
-            .find_for(&original.package, &original.instance)
+            .find_for_target(&original.target, &original.package, &original.instance)
             .is_some_and(|e| e.blocked_ocr.is_some());
         self.restore_spawn_for_at(
+            &original.target,
             &original.package,
             &original.instance,
             spawn,
@@ -13852,7 +14400,9 @@ impl Queue {
         let stored = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(&original.package, &original.instance))
+            .find(|e| {
+                e.matches_identity_target(&original.target, &original.package, &original.instance)
+            })
             .ok_or_else(|| Self::no_entry_error(&original.package, &original.instance))?;
         stored.blocked_ocr.clone_from(&original.blocked_ocr);
         stored.ocr_verdict.clone_from(&original.ocr_verdict);
@@ -13872,8 +14422,29 @@ impl Queue {
     /// this filing. In dry-run, records the
     /// would-do and mutates the shadow preview, like every other
     /// queue mutator.
+    /// `record_ocr_verdict_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_ocr_verdict(
         &mut self,
+        package: &str,
+        instance: &str,
+        verdict: OcrVerdict,
+        tree: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_ocr_verdict_target(&target, package, instance, verdict, tree, dry_run)
+    }
+
+    pub fn record_ocr_verdict_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         verdict: OcrVerdict,
@@ -13886,7 +14457,7 @@ impl Queue {
         // it is, evidence stripped. Only the daemon grader path
         // records proven, through `record_daemon_ocr_verdict`.
         let verdict = verdict.with_provenance(EvidenceProvenance::Attested);
-        self.record_ocr_verdict_inner(package, instance, verdict, tree, dry_run)
+        self.record_ocr_verdict_inner(target, package, instance, verdict, tree, dry_run)
     }
 
     /// Record a verdict the daemon itself graded: proven
@@ -13901,8 +14472,29 @@ impl Queue {
     /// produced over the exact stamped tree. A daemon NO-GO
     /// carries no stamp to bind (the red run drops it), so its
     /// shape is the record; it blocks, it never files.
+    /// `record_daemon_ocr_verdict_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_daemon_ocr_verdict(
         &mut self,
+        package: &str,
+        instance: &str,
+        verdict: OcrVerdict,
+        tree: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_daemon_ocr_verdict_target(&target, package, instance, verdict, tree, dry_run)
+    }
+
+    pub fn record_daemon_ocr_verdict_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         verdict: OcrVerdict,
@@ -13918,7 +14510,7 @@ impl Queue {
             let bound = self
                 .entries
                 .iter()
-                .find(|e| e.matches_identity(package, instance))
+                .find(|e| e.matches_identity_target(target, package, instance))
                 .is_some_and(|entry| {
                     entry
                         .gate_stamp
@@ -13931,11 +14523,12 @@ impl Queue {
                 )));
             }
         }
-        self.record_ocr_verdict_inner(package, instance, verdict, tree, dry_run)
+        self.record_ocr_verdict_inner(target, package, instance, verdict, tree, dry_run)
     }
 
     fn record_ocr_verdict_inner(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         verdict: OcrVerdict,
@@ -13949,7 +14542,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if verdict.tree() != tree {
             return Err(QueueError(format!(
@@ -14009,14 +14602,20 @@ impl Queue {
         // reserved slot releases with the hold, like every
         // other hold path. Per-entry reservations make the
         // release idempotent for already-held filings.
-        let held_filings: Vec<(String, String)> = self
+        let held_filings: Vec<(Target, String, String)> = self
             .entries
             .iter()
             .filter(|entry| entry.pending_filing.is_some())
-            .map(|entry| (entry.package.clone(), entry.instance.clone()))
+            .map(|entry| {
+                (
+                    entry.target.clone(),
+                    entry.package.clone(),
+                    entry.instance.clone(),
+                )
+            })
             .collect();
-        for (package, instance) in held_filings {
-            self.release_sr_slot_for(&package, &instance);
+        for (target, package, instance) in held_filings {
+            self.release_sr_slot_for(&target, &package, &instance);
         }
         let mut direct = 0;
         for entry in &mut self.entries {
@@ -14077,18 +14676,37 @@ impl Queue {
 
     /// Mark one entry drain-held: testing mark set, graduation
     /// revoked (the brake overrides the exemption).
+    /// `mark_drain_held_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn mark_drain_held_for(
         &mut self,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.mark_testing_for(package, instance, dry_run)?;
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.mark_drain_held_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn mark_drain_held_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.mark_testing_for_target(target, package, instance, dry_run)?;
         if self.namespace_matches(dry_run)
             && let Some(entry) = self
                 .entries
                 .iter_mut()
-                .find(|e| e.matches_identity(package, instance))
+                .find(|e| e.matches_identity_target(target, package, instance))
         {
             entry.testing_graduated = false;
         }
@@ -14100,8 +14718,27 @@ impl Queue {
     /// review until a decision files it. Idempotent. In dry-run,
     /// records the would-do and mutates the shadow preview, like every other
     /// queue mutator.
+    /// `mark_testing_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn mark_testing_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.mark_testing_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn mark_testing_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
@@ -14112,7 +14749,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.testing = true;
         entry.updated_at = now_iso();
@@ -14132,8 +14769,27 @@ impl Queue {
     /// without filing it. Matches strictly (see
     /// `QueueEntry::matches_identity`), so clearing one
     /// instance's stale filing never drops another's.
+    /// `clear_pending_filing_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn clear_pending_filing_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> bool {
+        if self.ambiguous_identity(package, instance) {
+            return false;
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.clear_pending_filing_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn clear_pending_filing_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
@@ -14144,7 +14800,7 @@ impl Queue {
         match self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
         {
             Some(entry) => {
                 let had = entry.pending_filing.is_some();
@@ -14175,12 +14831,31 @@ impl Queue {
     /// lock another executor still holds: retiring under it
     /// would steal the entry mid-work. The caller escalates
     /// the intent and re-gates the lock next cycle.
+    /// `retire_landed_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn retire_landed_for(&mut self, package: &str, instance: &str, dry_run: &DryRun) -> bool {
+        if self.ambiguous_identity(package, instance) {
+            return false;
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.retire_landed_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn retire_landed_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> bool {
         if !self.state_allowed(dry_run, &format!("retire landed entry for {package}")) {
             return false;
         }
         let Some(at) = self.entries.iter().position(|e| {
-            e.matches_identity(package, instance)
+            e.matches_identity_target(target, package, instance)
                 && e.status == "pending"
                 && !e.cancelling()
                 && !e.cancelled()
@@ -14207,7 +14882,7 @@ impl Queue {
         // Muse spawn's worktree cache and worker log finish with
         // the entry instead of leaking. Cancelling entries were
         // excluded above, so the funnel cannot refuse here.
-        let _ = self.clear_spawn_for(package, instance, dry_run);
+        let _ = self.clear_spawn_for_target(target, package, instance, dry_run);
         let entry = &mut self.entries[at];
         entry.status = "done".to_string();
         entry.pending_filing = None;
@@ -14235,7 +14910,10 @@ impl Queue {
             known: false,
             cleared: Vec::new(),
         };
-        if let Some(entry) = self.entries.iter().find(|e| e.package == package) {
+        // Every entry for the package, across targets: the
+        // operator heals the package's corrupt waits, and a
+        // sibling target's backoff is the same corruption.
+        for entry in self.entries.iter().filter(|e| e.package == package) {
             outcome.known = true;
             if let Some(filing) = &entry.pending_filing
                 && unreadable_wait(filing.retry_after.as_deref())
@@ -14289,12 +14967,13 @@ impl Queue {
         ) {
             return outcome;
         }
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.package == package)
-            && let Some(filing) = &mut entry.pending_filing
-            && unreadable_wait(filing.retry_after.as_deref())
-        {
-            filing.retry_after = None;
-            entry.updated_at = now_iso();
+        for entry in self.entries.iter_mut().filter(|e| e.package == package) {
+            if let Some(filing) = &mut entry.pending_filing
+                && unreadable_wait(filing.retry_after.as_deref())
+            {
+                filing.retry_after = None;
+                entry.updated_at = now_iso();
+            }
         }
         for record in self.reviews.iter_mut() {
             let Some(target) = record.binding.as_ref().and_then(|binding| {
@@ -14353,6 +15032,11 @@ impl Queue {
     /// Matches strictly (see `QueueEntry::matches_identity`), so
     /// the dispatcher escalates the entry it holds, never another
     /// instance's entry for the same package.
+    /// `escalate_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn escalate_for(
         &mut self,
         package: &str,
@@ -14360,7 +15044,22 @@ impl Queue {
         reason: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.escalate_with_handoff_for(package, instance, reason, None, dry_run)
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.escalate_for_target(&target, package, instance, reason, dry_run)
+    }
+
+    pub fn escalate_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        reason: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.escalate_with_handoff_for_target(target, package, instance, reason, None, dry_run)
     }
 
     /// Escalate with the handoff record the worker left: the reason
@@ -14383,8 +15082,29 @@ impl Queue {
     /// Escalate with the handoff record the worker left, for the
     /// (package, instance) pair. Matches strictly (see
     /// `QueueEntry::matches_identity`).
+    /// `escalate_with_handoff_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn escalate_with_handoff_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        reason: &str,
+        handoff: Option<HandoffRecord>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.escalate_with_handoff_for_target(&target, package, instance, reason, handoff, dry_run)
+    }
+
+    pub fn escalate_with_handoff_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         reason: &str,
@@ -14394,7 +15114,7 @@ impl Queue {
         let at = self
             .entries
             .iter()
-            .position(|e| e.matches_identity(package, instance));
+            .position(|e| e.matches_identity_target(target, package, instance));
         // A done entry never escalates: the work is finished, and
         // a waiting-user event on it would resurrect it as an
         // open ask. The guard sits before the dry-run branch, so
@@ -14570,8 +15290,28 @@ impl Queue {
     /// `QueueEntry::matches_identity`), so a stuck handoff parks
     /// on the entry that produced it, never another instance's
     /// entry for the same package.
+    /// `record_stuck_handoff_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_stuck_handoff_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        handoff: HandoffRecord,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_stuck_handoff_for_target(&target, package, instance, handoff, dry_run)
+    }
+
+    pub fn record_stuck_handoff_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         handoff: HandoffRecord,
@@ -14589,7 +15329,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.cancelling() {
             return Err(QueueError("cancellation pending".into()));
@@ -14655,59 +15395,75 @@ impl Queue {
     /// functions. `record_handoff_decision` calls it only
     /// after its no-entry forward fallback: a decision for a
     /// package with no entry may answer a held forward, so the
-    /// prelude errors only when nothing answers. An omitted
-    /// instance selects the package's one entry; several
-    /// entries on different instances refuse as ambiguous,
-    /// never guessed — naming the instance (the empty string
-    /// for the default instance) selects one. The missing
-    /// diagnostic keeps the three selectors distinct: omitted,
-    /// explicit empty, and named.
+    /// prelude errors only when nothing answers. Candidates
+    /// are the package's entries on the named instance (every
+    /// entry when the instance is omitted). One candidate
+    /// selects it; several refuse as ambiguous, never guessed
+    /// — unless the decision fingerprint answers exactly one
+    /// candidate (its handoff unknown or its testing review),
+    /// which names that entry across targets and instances.
+    /// Graduation passes no fingerprint: its fingerprint is
+    /// per package, so several candidates stay ambiguous.
+    /// The missing diagnostic keeps the selectors distinct:
+    /// omitted, explicit empty, and named.
     fn decidable_entry(
         &mut self,
         package: &str,
         instance: Option<&str>,
         kind: &str,
+        fingerprint: Option<&str>,
     ) -> Result<usize, QueueError> {
-        let at = match instance {
-            Some(instance) => self
-                .entries
-                .iter()
-                .position(|e| e.matches_identity(package, instance))
-                .ok_or_else(|| {
-                    QueueError(format!(
-                        "no queue entry for package {package:?} (instance {instance:?})"
-                    ))
-                })?,
-            None => {
-                let mut matches = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.package == package);
-                let Some((at, _)) = matches.next() else {
-                    return Err(QueueError(format!(
-                        "no queue entry for package {package:?}"
-                    )));
-                };
-                if matches.next().is_some() {
-                    let mut instances: Vec<&str> = self
-                        .entries
-                        .iter()
-                        .filter(|e| e.package == package)
-                        .map(|e| e.instance.as_str())
-                        .collect();
-                    instances.sort_unstable();
-                    instances.dedup();
-                    let named = instances
-                        .iter()
-                        .map(|instance| format!("{instance:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(QueueError(format!(
-                        "cannot record {kind} decision for {package}: the package exists on several instances ({named}); name the instance"
-                    )));
+        let candidates: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.package == package && instance.is_none_or(|instance| e.instance == instance)
+            })
+            .map(|(at, _)| at)
+            .collect();
+        let at = match candidates.as_slice() {
+            [] => {
+                return Err(QueueError(match instance {
+                    Some(instance) => {
+                        format!("no queue entry for package {package:?} (instance {instance:?})")
+                    }
+                    None => format!("no queue entry for package {package:?}"),
+                }));
+            }
+            [one] => *one,
+            several => {
+                let answering: Vec<usize> = fingerprint
+                    .map(|fingerprint| {
+                        several
+                            .iter()
+                            .copied()
+                            .filter(|at| {
+                                let entry = &self.entries[*at];
+                                entry.handoff.as_ref().is_some_and(|h| {
+                                    truncate_handoff_text(&h.fingerprint) == fingerprint
+                                }) || entry.testing_review_fingerprint().as_deref()
+                                    == Some(fingerprint)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match answering.as_slice() {
+                    [one] => *one,
+                    _ => {
+                        let named = several
+                            .iter()
+                            .map(|at| {
+                                let entry = &self.entries[*at];
+                                format!("{} instance {:?}", entry.target, entry.instance)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(QueueError(format!(
+                            "cannot record {kind} decision for {package}: the package exists for several targets/instances ({named}) and the decision fingerprint answers none of them alone; name the instance"
+                        )));
+                    }
                 }
-                at
             }
         };
         if self.entries[at].kind == UpdateKind::Hotfix {
@@ -14859,7 +15615,7 @@ impl Queue {
         {
             return Ok(changed);
         }
-        let at = self.decidable_entry(package, instance, "handoff")?;
+        let at = self.decidable_entry(package, instance, "handoff", Some(&decision.fingerprint))?;
         // Testing-review path: a pending testing-held entry answers
         // a `testing-review` decision for its held filing's tree.
         // The fingerprint must match exactly — a decision for
@@ -15170,7 +15926,7 @@ impl Queue {
         threshold: Option<u32>,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
-        let at = self.decidable_entry(package, instance, "graduation")?;
+        let at = self.decidable_entry(package, instance, "graduation", None)?;
         let expected = self.entries[at].testing_graduation_fingerprint();
         if decision.fingerprint != expected {
             return Err(Self::fingerprint_mismatch_error(
@@ -15236,7 +15992,7 @@ impl Queue {
         // dispatcher's lock is stale by then, so crash recovery
         // still resets it.
         let now = now_unix();
-        let stranded: Vec<(String, String)> = self
+        let stranded: Vec<(Target, String, String)> = self
             .entries
             .iter()
             .filter(|e| e.status == "in_progress")
@@ -15252,21 +16008,21 @@ impl Queue {
                     .as_ref()
                     .is_none_or(|lock| lock.action_intent.is_none() && lock.is_stale(now))
             })
-            .map(|e| (e.package.clone(), e.instance.clone()))
+            .map(|e| (e.target.clone(), e.package.clone(), e.instance.clone()))
             .collect();
         let count = stranded.len();
-        for (package, instance) in stranded {
-            let run = self.requeue_run(&package, &instance);
-            self.set_status_for(&package, &instance, "pending", dry_run)?;
+        for (target, package, instance) in stranded {
+            let run = self.requeue_run(&target, &package, &instance);
+            self.set_status_for_target(&target, &package, &instance, "pending", dry_run)?;
             if self.namespace_matches(dry_run) {
-                self.note_stale_requeue((package, instance), run);
+                self.note_stale_requeue((target, package, instance), run);
             }
         }
         Ok(count)
     }
 
-    fn requeue_run(&self, package: &str, instance: &str) -> Option<String> {
-        let entry = self.find_for(package, instance)?;
+    fn requeue_run(&self, target: &Target, package: &str, instance: &str) -> Option<String> {
+        let entry = self.find_for_target(target, package, instance)?;
         let lock = entry.lock.as_ref()?;
         let id = lock
             .external_run
@@ -15289,7 +16045,7 @@ impl Queue {
             .then(|| id.clone())
     }
 
-    fn note_stale_requeue(&mut self, key: (String, String), run: Option<String>) {
+    fn note_stale_requeue(&mut self, key: (Target, String, String), run: Option<String>) {
         self.entry_locks_taken.remove(&key);
         self.merge_baselines
             .insert(key, EntryMergeBaseline::StaleRequeue(run));
@@ -15322,8 +16078,29 @@ impl Queue {
     /// `QueueEntry::matches_identity`), so the dispatcher locks
     /// the entry it dispatches, never another instance's entry
     /// for the same package.
+    /// `lock_entry_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn lock_entry_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        executor: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.lock_entry_for_target(&target, package, instance, executor, now, dry_run)
+    }
+
+    pub fn lock_entry_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         executor: &str,
@@ -15336,7 +16113,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.status != "pending" && entry.status != "in_progress" {
             return Err(QueueError(format!(
@@ -15363,7 +16140,7 @@ impl Queue {
                 // This process owns the lock from here on: a later
                 // merge keeps it over a disk lock (see
                 // `merge_lock_fields`).
-                let key = (package.to_string(), instance.to_string());
+                let key = (target.clone(), package.to_string(), instance.to_string());
                 self.entry_locks_taken.insert(key);
             }
         }
@@ -15493,8 +16270,28 @@ impl Queue {
     /// and forward paths record those, never an external event.
     /// Returns the board's print line,
     /// `<item> <old>→<new>: <event>`.
+    /// `record_external_event_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_external_event(
         &mut self,
+        package: &str,
+        instance: &str,
+        event: &ExternalEvent,
+        dry_run: &DryRun,
+    ) -> Result<String, QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_external_event_target(&target, package, instance, event, dry_run)
+    }
+
+    pub fn record_external_event_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         event: &ExternalEvent,
@@ -15566,7 +16363,7 @@ impl Queue {
         let at = self
             .entries
             .iter()
-            .position(|e| e.matches_identity(package, instance));
+            .position(|e| e.matches_identity_target(target, package, instance));
         let from = match at {
             Some(at) => Self::board_phase(&self.entries[at]).to_string(),
             None => "new".to_string(),
@@ -15713,10 +16510,19 @@ impl Queue {
                     "blocked" | "ready-to-file" | "waiting-user"
                 ) =>
             {
-                self.stale_takeover_eligible(package, instance, &agent, None, now_unix(), dry_run)?;
+                self.stale_takeover_eligible(
+                    target,
+                    package,
+                    instance,
+                    &agent,
+                    None,
+                    now_unix(),
+                    dry_run,
+                )?;
             }
             Some(_) if BOARD_WORKING_PHASES.contains(&event.to.as_str()) => {
                 self.working_transition_eligible(
+                    target,
                     package,
                     instance,
                     &agent,
@@ -15731,7 +16537,7 @@ impl Queue {
                 // already in flight or parked escalated on the
                 // same update (see `add`), so the dry run refuses
                 // the same way instead of reporting a would-do.
-                if self.in_flight_for(package, instance) {
+                if self.in_flight_for_target(target, package, instance) {
                     return Err(QueueError(format!(
                         "cannot create {package}: the same work item is already in flight"
                     )));
@@ -15745,7 +16551,7 @@ impl Queue {
                 // refuses through `add`.
                 let upstream = event.upstream_version.as_deref().unwrap_or_default();
                 if self.entries.iter().any(|e| {
-                    e.matches_work_item(package, instance)
+                    e.matches_work_item_target(target, package, instance)
                         && e.status == "escalated"
                         && compare_evr(&e.upstream_version, upstream) == Ordering::Equal
                 }) {
@@ -15799,7 +16605,9 @@ impl Queue {
                 let at = self
                     .entries
                     .iter()
-                    .position(|e| e.matches_identity(package, &created.instance))
+                    .position(|e| {
+                        e.matches_identity_target(&created.target, package, &created.instance)
+                    })
                     .ok_or_else(|| Self::no_entry_error(package, &created.instance))?;
                 let journal = QueueEvent::now(
                     package,
@@ -15825,7 +16633,14 @@ impl Queue {
                     // an unreconciled intent refuses the event
                     // instead of being discarded, like the
                     // working transition.
-                    self.reconcile_stale_lock_for(package, instance, &agent, now_unix(), dry_run)?;
+                    self.reconcile_stale_lock_for_target(
+                        target,
+                        package,
+                        instance,
+                        &agent,
+                        now_unix(),
+                        dry_run,
+                    )?;
                     let ask = event.ask.clone().ok_or_else(|| {
                         QueueError("--ask is required with --to waiting-user".to_string())
                     })?;
@@ -15847,7 +16662,8 @@ impl Queue {
                         None,
                     )
                     .with_options(event.options.clone());
-                    self.escalate_with_handoff_for(
+                    self.escalate_with_handoff_for_target(
+                        target,
                         package,
                         instance,
                         &reason,
@@ -15857,14 +16673,22 @@ impl Queue {
                     return Ok(line);
                 }
                 if event.to == "ready-to-file" {
-                    self.reconcile_stale_lock_for(package, instance, &agent, now_unix(), dry_run)?;
-                    self.set_status_for(package, instance, "pending", dry_run)?;
+                    self.reconcile_stale_lock_for_target(
+                        target,
+                        package,
+                        instance,
+                        &agent,
+                        now_unix(),
+                        dry_run,
+                    )?;
+                    self.set_status_for_target(target, package, instance, "pending", dry_run)?;
                 } else if BOARD_WORKING_PHASES.contains(&event.to.as_str()) {
                     // The shared transition: a pending filing
                     // refuses the event, and a stale lock is
                     // reconciled before the lock is taken; the
                     // working phase rides the lock step.
-                    self.transition_to_working_for(
+                    self.transition_to_working_for_target(
+                        target,
                         package,
                         instance,
                         &agent,
@@ -15874,8 +16698,15 @@ impl Queue {
                     )?;
                 } else {
                     // "blocked": the remaining board phase.
-                    self.reconcile_stale_lock_for(package, instance, &agent, now_unix(), dry_run)?;
-                    self.set_status_for(package, instance, "blocked", dry_run)?;
+                    self.reconcile_stale_lock_for_target(
+                        target,
+                        package,
+                        instance,
+                        &agent,
+                        now_unix(),
+                        dry_run,
+                    )?;
+                    self.set_status_for_target(target, package, instance, "blocked", dry_run)?;
                 }
                 let mut journal =
                     QueueEvent::now(package, instance, &from, &event.to, &event.event, &agent);
@@ -15994,8 +16825,29 @@ impl Queue {
     /// records the claim; after it, `heartbeat` works for the
     /// external worker, so lock progress feeds stale reclaim and
     /// content-silence escalation.
+    /// `claim_entry_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn claim_entry_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        worker: &str,
+        run: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.claim_entry_for_target(&target, package, instance, worker, run, dry_run)
+    }
+
+    pub fn claim_entry_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         worker: &str,
@@ -16014,7 +16866,7 @@ impl Queue {
         let at = self
             .entries
             .iter()
-            .position(|e| e.matches_identity(package, instance))
+            .position(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if self.entries[at].status != "pending" && self.entries[at].status != "in_progress" {
             return Err(QueueError(format!(
@@ -16077,7 +16929,7 @@ impl Queue {
         // dropped) before the lock is taken. The transition's
         // eligibility runs in dry-run too, so the gate below
         // guards only the journal, never the refusals.
-        self.start_work_for(package, instance, worker, run_id, now, dry_run)?;
+        self.start_work_for(target, package, instance, worker, run_id, now, dry_run)?;
         if !self.state_allowed(dry_run, &format!("claim {package} for {worker}")) {
             return Ok(());
         }
@@ -16159,8 +17011,31 @@ impl Queue {
     /// are different work items (see `QueueEntry::matches_identity`)
     /// and a package-only lookup would report to the first match —
     /// a guess. Callers that know the instance report here.
+    /// `heartbeat_entry_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn heartbeat_entry_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        step: Option<String>,
+        progress: HandoffProgress,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.heartbeat_entry_for_target(&target, package, instance, step, progress, now, dry_run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn heartbeat_entry_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         step: Option<String>,
@@ -16174,7 +17049,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         match &mut entry.lock {
             Some(lock) => lock.report_content(step, progress, now),
@@ -16202,8 +17077,27 @@ impl Queue {
     /// survives the unlock: it is the durable guard against
     /// re-committing a possibly-landed write, cleared only by a
     /// reconciled action or an escalation.
+    /// `unlock_entry_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn unlock_entry_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.unlock_entry_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn unlock_entry_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
@@ -16214,7 +17108,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.cancelling() {
             return Err(QueueError("cancellation pending".into()));
@@ -16234,8 +17128,27 @@ impl Queue {
     /// call made (a heartbeat re-acquire takes no attempt, so
     /// callers only restore one they know they took). In dry-run,
     /// records the would-do and mutates the shadow preview.
+    /// `unspend_attempt_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn unspend_attempt_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.unspend_attempt_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn unspend_attempt_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
@@ -16246,7 +17159,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.attempts = entry.attempts.saturating_sub(1);
         entry.updated_at = now_iso();
@@ -16280,8 +17193,28 @@ impl Queue {
     /// entry that will take the action, never another instance's
     /// entry for the same package — a package-only lookup would
     /// attach to the first match, a guess.
+    /// `record_action_intent_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_action_intent_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        intent: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_action_intent_for_target(&target, package, instance, intent, dry_run)
+    }
+
+    pub fn record_action_intent_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         intent: &str,
@@ -16296,7 +17229,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.lock.is_none() {
             return Err(QueueError(format!(
@@ -16325,14 +17258,33 @@ impl Queue {
     /// there is no such entry: clearing is a repair step, never a
     /// store operation. No lock needed: the intent lives on the
     /// entry, not the lock.
+    /// `clear_action_intent_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn clear_action_intent_for(&mut self, package: &str, instance: &str, dry_run: &DryRun) {
+        if self.ambiguous_identity(package, instance) {
+            return;
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.clear_action_intent_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn clear_action_intent_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) {
         if !self.state_allowed(dry_run, &format!("clear action intent for {package}")) {
             return;
         }
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
         {
             entry.action_intent = None;
         }
@@ -16345,20 +17297,63 @@ impl Queue {
     /// of filing clean. In memory only, like
     /// `clear_action_intent_for` — the caller's outcome save
     /// persists it with the retained intent.
+    /// `note_foreign_duplicate_intent_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn note_foreign_duplicate_intent_for(
         &mut self,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
     ) {
-        self.note_foreign_duplicate_intent_with_reason_for(package, instance, None, dry_run);
+        if self.ambiguous_identity(package, instance) {
+            return;
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.note_foreign_duplicate_intent_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn note_foreign_duplicate_intent_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) {
+        self.note_foreign_duplicate_intent_with_reason_for_target(
+            target, package, instance, None, dry_run,
+        );
     }
 
     /// [`Self::note_foreign_duplicate_intent_for`] carrying
     /// an escalation reason on the retained intent (see
     /// `mark_intent_foreign_duplicate_with_reason`).
+    /// `note_foreign_duplicate_intent_with_reason_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn note_foreign_duplicate_intent_with_reason_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        reason: Option<&str>,
+        dry_run: &DryRun,
+    ) {
+        if self.ambiguous_identity(package, instance) {
+            return;
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.note_foreign_duplicate_intent_with_reason_for_target(
+            &target, package, instance, reason, dry_run,
+        )
+    }
+
+    pub fn note_foreign_duplicate_intent_with_reason_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         reason: Option<&str>,
@@ -16373,7 +17368,7 @@ impl Queue {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             && let Some(intent) = &entry.action_intent
         {
             entry.action_intent = Some(mark_intent_foreign_duplicate_with_reason(intent, reason));
@@ -16392,6 +17387,11 @@ impl Queue {
     /// dispatch must never overwrite it), or when a spawn
     /// record already stands (the entry is parked, not
     /// dispatchable).
+    /// `record_dispatch_intent_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_dispatch_intent_for(
         &mut self,
         package: &str,
@@ -16400,7 +17400,24 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.record_dispatch_intent_with_backend_for(
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_dispatch_intent_for_target(&target, package, instance, run_id, now, dry_run)
+    }
+
+    pub fn record_dispatch_intent_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.record_dispatch_intent_with_backend_for_target(
+            target,
             package,
             instance,
             run_id,
@@ -16417,6 +17434,11 @@ impl Queue {
     /// through here; the plain form keeps the
     /// container-bearing reading for callers that name no
     /// backend.
+    /// `record_dispatch_intent_with_backend_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_dispatch_intent_with_backend_for(
         &mut self,
         package: &str,
@@ -16426,8 +17448,28 @@ impl Queue {
         backend: Option<crate::config::AgentBackend>,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.record_dispatch_intent_with_backend_and_mode_for(
-            package, instance, run_id, now, backend, None, dry_run,
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_dispatch_intent_with_backend_for_target(
+            &target, package, instance, run_id, now, backend, dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dispatch_intent_with_backend_for_target(
+        &mut self,
+        target: &Target,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        now: u64,
+        backend: Option<crate::config::AgentBackend>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.record_dispatch_intent_with_backend_and_mode_for_target(
+            target, package, instance, run_id, now, backend, None, dry_run,
         )
     }
 
@@ -16436,8 +17478,34 @@ impl Queue {
     /// same-run union read it, so the mode survives compaction
     /// and duplicate merges.
     #[allow(clippy::too_many_arguments)]
+    /// `record_dispatch_intent_with_backend_and_mode_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn record_dispatch_intent_with_backend_and_mode_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        now: u64,
+        backend: Option<crate::config::AgentBackend>,
+        mode: Option<crate::live_gate::LiveGate>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.record_dispatch_intent_with_backend_and_mode_for_target(
+            &target, package, instance, run_id, now, backend, mode, dry_run,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dispatch_intent_with_backend_and_mode_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
@@ -16455,7 +17523,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if entry.cancelling() || entry.cancelled() {
             return Err(QueueError("cancellation pending".into()));
@@ -16502,6 +17570,7 @@ impl Queue {
     /// `clear_resolved_dispatch_intent_run_for`.
     pub(crate) fn clear_dispatch_intent_run_for(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
@@ -16509,7 +17578,7 @@ impl Queue {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
         {
             entry.remove_dispatch_intent_run(run_id);
         }
@@ -16530,6 +17599,7 @@ impl Queue {
     /// record, so both stand beside it.
     fn clear_resolved_dispatch_intent_run_for(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
@@ -16539,12 +17609,14 @@ impl Queue {
         // last record: an in-flight broker mutation reports
         // unconfirmed and the intent stands for the retry,
         // instead of clearing beside the landing mutation.
-        let spawn_stands = self.find_for(package, instance).is_some_and(|entry| {
-            entry
-                .spawn_record
-                .as_ref()
-                .is_some_and(|spawn| spawn.run_id == run_id)
-        });
+        let spawn_stands = self
+            .find_for_target(target, package, instance)
+            .is_some_and(|entry| {
+                entry
+                    .spawn_record
+                    .as_ref()
+                    .is_some_and(|spawn| spawn.run_id == run_id)
+            });
         if !spawn_stands
             && dry_run.live()
             && !self.shadow
@@ -16559,20 +17631,24 @@ impl Queue {
             );
             return;
         }
-        let captured = self.find_for(package, instance).and_then(|entry| {
-            entry
-                .dispatch_intents()
-                .into_iter()
-                .find(|intent| intent.run_id == run_id)
-        });
-        self.clear_dispatch_intent_run_for(package, instance, run_id);
-        let stands = self.find_for(package, instance).is_some_and(|entry| {
-            entry
-                .spawn_record
-                .as_ref()
-                .is_some_and(|spawn| spawn.run_id == run_id)
-                || entry.has_dispatch_intent_run(run_id)
-        });
+        let captured = self
+            .find_for_target(target, package, instance)
+            .and_then(|entry| {
+                entry
+                    .dispatch_intents()
+                    .into_iter()
+                    .find(|intent| intent.run_id == run_id)
+            });
+        self.clear_dispatch_intent_run_for(target, package, instance, run_id);
+        let stands = self
+            .find_for_target(target, package, instance)
+            .is_some_and(|entry| {
+                entry
+                    .spawn_record
+                    .as_ref()
+                    .is_some_and(|spawn| spawn.run_id == run_id)
+                    || entry.has_dispatch_intent_run(run_id)
+            });
         // The broker/log abandon is a live external action: a
         // shadow clear updates only the preview record.
         if !stands && dry_run.live() && !self.shadow {
@@ -16590,7 +17666,7 @@ impl Queue {
                     "broker operation for run {run_id} still in flight; keeping its dispatch intent"
                 );
                 if let Some(intent) = captured {
-                    self.add_dispatch_intent_for(package, instance, intent);
+                    self.add_dispatch_intent_for(target, package, instance, intent);
                 }
                 return;
             }
@@ -16604,6 +17680,7 @@ impl Queue {
     /// already standing.
     pub(crate) fn add_dispatch_intent_for(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         intent: DispatchIntent,
@@ -16611,7 +17688,7 @@ impl Queue {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
         {
             entry.add_dispatch_intent(intent);
         }
@@ -16626,11 +17703,12 @@ impl Queue {
     /// is never overwritten — the restored run rides beside it.
     pub(crate) fn restore_dispatch_intent_for(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         intent: DispatchIntent,
     ) {
-        self.add_dispatch_intent_for(package, instance, intent);
+        self.add_dispatch_intent_for(target, package, instance, intent);
     }
 
     /// Reclaim locks that are old and stale (see
@@ -16712,6 +17790,7 @@ impl Queue {
     #[allow(clippy::too_many_arguments)]
     fn reclaim_revoke_run(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         run_id: &str,
@@ -16721,7 +17800,7 @@ impl Queue {
         spawn_phase: bool,
         preview: bool,
     ) -> Result<(bool, bool, Option<String>), QueueError> {
-        let paths = self.orphan_handover_paths_for(package, instance, run_id, None);
+        let paths = self.orphan_handover_paths_for_target(target, package, instance, run_id, None);
         if paths.is_empty() {
             let kind = if spawn_phase {
                 "spawn"
@@ -16798,7 +17877,7 @@ impl Queue {
                     ) {
                         Some(age) => {
                             let elapsed = self.revoked_sidecar_wait_elapsed_secs(
-                                package, instance, run_id, age, now, dry_run,
+                                target, package, instance, run_id, age, now, dry_run,
                             )?;
                             if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
                                 triage_reason.get_or_insert_with(|| {
@@ -16819,7 +17898,7 @@ impl Queue {
                         }
                         None => {
                             if self.park_revoked_for_attestation(
-                                package, instance, run_id, now, dry_run,
+                                target, package, instance, run_id, now, dry_run,
                             )? {
                                 resolved = false;
                                 park = true;
@@ -16828,7 +17907,9 @@ impl Queue {
                     }
                 }
                 Ok(crate::handover::RevokeOutcome::Revoked) => {
-                    if self.park_revoked_for_attestation(package, instance, run_id, now, dry_run)? {
+                    if self.park_revoked_for_attestation(
+                        target, package, instance, run_id, now, dry_run,
+                    )? {
                         resolved = false;
                         park = true;
                     }
@@ -16873,9 +17954,10 @@ impl Queue {
         dry_run: &DryRun,
         claim_window: &dyn Fn(AgentBackend) -> u64,
     ) -> Result<ReclaimReport, QueueError> {
-        // (package, instance, action intent, spawn backend,
-        // dispatch-intent orphans, spawn run)
+        // (target, package, instance, action intent, spawn
+        // backend, dispatch-intent orphans, spawn run)
         type Reclaimable = (
+            Target,
             String,
             String,
             Option<String>,
@@ -16888,6 +17970,7 @@ impl Queue {
             .filter(|e| !e.muse_spawn_finished())
             .map(|e| {
                 (
+                    e.target.clone(),
                     e.package.clone(),
                     e.instance.clone(),
                     e.action_intent.clone(),
@@ -16898,7 +17981,8 @@ impl Queue {
             })
             .collect();
         let mut report = ReclaimReport::default();
-        for (package, instance, intent, backend, dispatch_intents, spawn_run) in reclaimable {
+        for (target, package, instance, intent, backend, dispatch_intents, spawn_run) in reclaimable
+        {
             // Live-unclaimed preservation, run-validated: the
             // backend is read from the handover file only when
             // the file names the intent run it was derived for.
@@ -16909,7 +17993,7 @@ impl Queue {
                 // derives its fallback in `handover.dry-run`,
                 // never the live derived file.
                 let (paths, _) =
-                    self.namespace_handover_paths_for(&package, &instance, &intent.run_id);
+                    self.namespace_handover_paths_for(&target, &package, &instance, &intent.run_id);
                 paths.iter().find_map(|path| {
                     crate::handover::HandoverFile::read_from(std::path::Path::new(path))
                         .ok()
@@ -16919,6 +18003,7 @@ impl Queue {
             });
             if let Some(backend) = backend
                 && self.handover_is_live_unclaimed_request(
+                    &target,
                     &package,
                     &instance,
                     backend,
@@ -16975,6 +18060,7 @@ impl Queue {
                     .filter(|orphan| Some(orphan.run_id.as_str()) != spawn_run.as_deref())
                 {
                     let (resolved, run_park, run_triage) = self.reclaim_revoke_run(
+                        &target,
                         &package,
                         &instance,
                         &orphan.run_id,
@@ -16995,7 +18081,7 @@ impl Queue {
                 // Primary spawn phase.
                 if let Some(run_id) = &spawn_run {
                     let (resolved, run_park, run_triage) = self.reclaim_revoke_run(
-                        &package, &instance, run_id, &reason, now, dry_run, true, false,
+                        &target, &package, &instance, run_id, &reason, now, dry_run, true, false,
                     )?;
                     spawn_resolved = resolved;
                     park |= run_park;
@@ -17017,6 +18103,7 @@ impl Queue {
                     .filter(|orphan| Some(orphan.run_id.as_str()) != spawn_run.as_deref())
                 {
                     let (resolved, run_park, run_triage) = self.reclaim_revoke_run(
+                        &target,
                         &package,
                         &instance,
                         &orphan.run_id,
@@ -17036,7 +18123,7 @@ impl Queue {
                 }
                 if let Some(run_id) = &spawn_run {
                     let (resolved, run_park, run_triage) = self.reclaim_revoke_run(
-                        &package, &instance, run_id, &reason, now, dry_run, true, true,
+                        &target, &package, &instance, run_id, &reason, now, dry_run, true, true,
                     )?;
                     spawn_resolved = resolved;
                     park |= run_park;
@@ -17053,23 +18140,23 @@ impl Queue {
                 // unresolved records stand.
                 for run_id in &resolved_intents {
                     self.clear_resolved_dispatch_intent_run_for(
-                        &package, &instance, run_id, dry_run,
+                        &target, &package, &instance, run_id, dry_run,
                     );
                 }
                 continue;
             }
-            let run = self.requeue_run(&package, &instance);
+            let run = self.requeue_run(&target, &package, &instance);
             if self.namespace_matches(dry_run) {
-                self.cancel_run_except(&package, &instance, None);
+                self.cancel_run_except(&target, &package, &instance, None);
             }
             if intent.is_some() || !dispatch_intents.is_empty() || triage_reason.is_some() {
                 let escalate_reason = triage_reason.unwrap_or_else(|| reason.clone());
                 eprintln!("reclaim: {escalate_reason}");
-                self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
+                self.escalate_for_target(&target, &package, &instance, &escalate_reason, dry_run)?;
                 if self.namespace_matches(dry_run) {
                     for run_id in &resolved_intents {
                         self.clear_resolved_dispatch_intent_run_for(
-                            &package, &instance, run_id, dry_run,
+                            &target, &package, &instance, run_id, dry_run,
                         );
                     }
                     // The spawn clears only when its own revoke
@@ -17078,7 +18165,7 @@ impl Queue {
                     // cleared-path report is the live revoke's:
                     // a shadow clear reports none.
                     if spawn_resolved {
-                        match self.clear_spawn_deferrable(&package, &instance, dry_run)? {
+                        match self.clear_spawn_deferrable(&target, &package, &instance, dry_run)? {
                             SpawnClear::Cleared(Some(cleared)) if dry_run.live() => {
                                 report
                                     .cleared_handover_paths
@@ -17098,18 +18185,20 @@ impl Queue {
                     report.parked += 1;
                 }
             } else {
-                self.set_status_for(&package, &instance, "pending", dry_run)?;
+                self.set_status_for_target(&target, &package, &instance, "pending", dry_run)?;
                 if dry_run.live()
                     && !self.shadow
                     && self.lock_file.is_some()
                     && let Some(entry) = self
-                        .find_for(&package, &instance)
+                        .find_for_target(&target, &package, &instance)
                         .filter(|e| e.spawn_record.is_some() || e.has_dispatch_intent())
                 {
                     let parked = crate::worker_log::parked(std::slice::from_ref(entry));
                     self.merged_away_runs.extend(parked);
                 }
-                let broker_busy = match self.take_spawn_for_route(&package, &instance, dry_run)? {
+                let broker_busy = match self
+                    .take_spawn_for_route(&target, &package, &instance, dry_run)?
+                {
                     SpawnTake::Taken(spawn, _) => {
                         if let Some(path) = spawn.handover_path
                             && dry_run.live()
@@ -17130,7 +18219,7 @@ impl Queue {
                     }
                 };
                 if !broker_busy && self.namespace_matches(dry_run) {
-                    self.note_stale_requeue((package, instance), run);
+                    self.note_stale_requeue((target, package, instance), run);
                     report.requeued += 1;
                 }
             }
@@ -17160,6 +18249,7 @@ impl Queue {
     /// too, or the crash would destroy what reclaim preserves.
     pub(crate) fn handover_is_live_unclaimed_request(
         &self,
+        target: &Target,
         package: &str,
         instance: &str,
         backend: AgentBackend,
@@ -17179,10 +18269,11 @@ impl Queue {
         // with only a derived path preserves on the shadow
         // file. The derived fallback keeps the run-id
         // validation; an invalid id derives nothing.
-        let Some(expected_run) = self.spawn_run_id_for(package, instance) else {
+        let Some(expected_run) = self.spawn_run_id_for_target(target, package, instance) else {
             return false;
         };
-        let (paths, dir) = self.namespace_handover_paths_for(package, instance, &expected_run);
+        let (paths, dir) =
+            self.namespace_handover_paths_for(target, package, instance, &expected_run);
         let live_request = paths.iter().any(|path| {
             crate::handover::HandoverFile::read_from(std::path::Path::new(path)).is_ok_and(
                 |handover| {
@@ -17213,7 +18304,7 @@ impl Queue {
     /// reclaim clears the records. The shared `reclaimable_entries`
     /// filter plus a spawn record. Pure: no mutation, so the caller
     /// can inspect and kill first and reclaim after.
-    pub fn reclaimable_spawns(&self, now: u64) -> Vec<(String, String, SpawnRecord)> {
+    pub fn reclaimable_spawns(&self, now: u64) -> Vec<(Target, String, String, SpawnRecord)> {
         let mut spawns = Vec::new();
         for entry in self.reclaimable_entries(now) {
             // The matching pair reads as its union: a recorded
@@ -17221,7 +18312,12 @@ impl Queue {
             // inspected/killed beside the spawn's own, never
             // left beside the escalated entry uninspected.
             if let Some(spawn) = entry.union_spawn_record() {
-                spawns.push((entry.package.clone(), entry.instance.clone(), spawn));
+                spawns.push((
+                    entry.target.clone(),
+                    entry.package.clone(),
+                    entry.instance.clone(),
+                    spawn,
+                ));
             }
             // Every distinct dispatch-intent orphan may have a
             // live container under its derived name (or its
@@ -17249,7 +18345,12 @@ impl Queue {
                 spawn.handover_path = orphan.handover_path.clone();
                 spawn.extra_container_targets = orphan.extra_container_targets.clone();
                 spawn.extra_handover_paths = orphan.extra_handover_paths.clone();
-                spawns.push((entry.package.clone(), entry.instance.clone(), spawn));
+                spawns.push((
+                    entry.target.clone(),
+                    entry.package.clone(),
+                    entry.instance.clone(),
+                    spawn,
+                ));
             }
         }
         spawns
@@ -17276,7 +18377,7 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<usize, QueueError> {
-        let silent: Vec<(String, String, String)> = self
+        let silent: Vec<(Target, String, String, String)> = self
             .entries
             .iter()
             .filter(|e| e.status == "in_progress" || e.status == "pending")
@@ -17299,6 +18400,7 @@ impl Queue {
                     .filter(|lock| lock.content_silent_updater(now))
                     .map(|lock| {
                         (
+                            e.target.clone(),
                             e.package.clone(),
                             e.instance.clone(),
                             lock.content_silence_reason(e.action_intent.as_deref()),
@@ -17307,8 +18409,8 @@ impl Queue {
             })
             .collect();
         let mut escalated = 0;
-        for (package, instance, reason) in silent {
-            self.escalate_for(&package, &instance, &reason, dry_run)?;
+        for (target, package, instance, reason) in silent {
+            self.escalate_for_target(&target, &package, &instance, &reason, dry_run)?;
             if self.namespace_matches(dry_run) {
                 escalated += 1;
             }
@@ -17336,8 +18438,29 @@ impl Queue {
     /// `QueueEntry::matches_identity`), so a sweep records states
     /// on the Routine entry it covers, never a Hotfix entry for
     /// the same package.
+    /// `set_source_state_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn set_source_state_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        source: &str,
+        state: SourceState,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.set_source_state_for_target(&target, package, instance, source, state, dry_run)
+    }
+
+    pub fn set_source_state_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         source: &str,
@@ -17353,7 +18476,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.source_states.insert(source.to_string(), state);
         entry.updated_at = now_iso();
@@ -17584,8 +18707,28 @@ impl Queue {
     /// elapse across rechecks instead of restarting on every one.
     /// A changed verdict starts a new window from its own
     /// `recorded_at`.
+    /// `set_wait_state_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn set_wait_state_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        state: WaitState,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.set_wait_state_for_target(&target, package, instance, state, dry_run)
+    }
+
+    pub fn set_wait_state_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         state: WaitState,
@@ -17600,7 +18743,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         let mut state = state;
         if let Some(existing) = &entry.wait
@@ -17624,8 +18767,27 @@ impl Queue {
     /// Clear the wait state on the entry for the (package,
     /// instance) pair. Matches strictly (see
     /// `QueueEntry::matches_identity`).
+    /// `clear_wait_state_for_target` without naming the target: acts only
+    /// when every entry for the (package, instance) pair shares
+    /// one target. Several targets for one package make the
+    /// pair ambiguous, and an ambiguous lookup acts on none of
+    /// them rather than the first.
     pub fn clear_wait_state_for(
         &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if self.ambiguous_identity(package, instance) {
+            return Err(Self::ambiguous_identity_error(package, instance));
+        }
+        let target = self.unambiguous_target(package, instance);
+        self.clear_wait_state_for_target(&target, package, instance, dry_run)
+    }
+
+    pub fn clear_wait_state_for_target(
+        &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
@@ -17636,7 +18798,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.wait = None;
         entry.updated_at = now_iso();
@@ -17694,8 +18856,10 @@ impl Queue {
     /// in dry-run records the would-do and mutates the shadow
     /// preview. Returns Stamped, Dropped (run RED), or
     /// LeftUntouched (not proven, or no entry).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stamp_gate_run_for(
         &mut self,
+        target: &Target,
         package: &str,
         instance: &str,
         files: BTreeMap<String, String>,
@@ -17709,7 +18873,7 @@ impl Queue {
         let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
+            .find(|e| e.matches_identity_target(target, package, instance))
         else {
             return GateRecord::LeftUntouched;
         };
@@ -17930,7 +19094,11 @@ impl Queue {
         }
         *self
             .reserved_sr_slots
-            .entry((entry.package.clone(), entry.instance.clone()))
+            .entry((
+                entry.target.clone(),
+                entry.package.clone(),
+                entry.instance.clone(),
+            ))
             .or_default() += 1;
         true
     }
@@ -17944,13 +19112,13 @@ impl Queue {
     /// from an earlier run, a second release at an exit hold)
     /// frees nothing and can never free another entry's slot.
     pub fn release_sr_slot(&mut self, entry: &QueueEntry) {
-        self.release_sr_slot_for(&entry.package, &entry.instance);
+        self.release_sr_slot_for(&entry.target, &entry.package, &entry.instance);
     }
 
     /// Release one entry's reservation by identity, for hold
     /// sites that name the entry without holding it.
-    pub(crate) fn release_sr_slot_for(&mut self, package: &str, instance: &str) {
-        let key = (package.to_string(), instance.to_string());
+    pub(crate) fn release_sr_slot_for(&mut self, target: &Target, package: &str, instance: &str) {
+        let key = (target.clone(), package.to_string(), instance.to_string());
         if let Some(count) = self.reserved_sr_slots.get_mut(&key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -18463,7 +19631,11 @@ mod tests {
         .unwrap();
         // Inserted after preparation: the miss falls back to
         // the scan instead of reading absent.
-        assert!(entries.get(&q, "foo", "").is_some());
+        assert!(
+            entries
+                .get(&q, &crate::target::Target::Factory, "foo", "")
+                .is_some()
+        );
         assert!(reviews.get(&q, "default", "obs:1").is_none());
         let _ = fs::remove_file(&path);
     }
@@ -18535,7 +19707,9 @@ mod tests {
         index.refresh(&q);
         assert!(index.any_for_package(&q, "foo", |e| e.status == "escalated"));
         assert_eq!(
-            index.get(&q, "foo", "api").map(|e| e.status.as_str()),
+            index
+                .get(&q, &Target::Factory, "foo", "api")
+                .map(|e| e.status.as_str()),
             Some("escalated")
         );
         assert!(!index.any_for_package(&q, "baz", |_| true));
@@ -18598,7 +19772,9 @@ mod tests {
         index.refresh(&q);
         assert!(index.any_for_package(&q, "foo", |e| e.instance.is_empty()));
         assert_eq!(
-            index.get(&q, "foo", "").map(|e| e.package.as_str()),
+            index
+                .get(&q, &Target::Factory, "foo", "")
+                .map(|e| e.package.as_str()),
             Some("foo")
         );
         // An insert before the indexed positions shifts them:
@@ -19856,10 +21032,15 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err}").contains("run-a"), "unexpected: {err}");
         // Clear is run-exact: another run's clear keeps it.
-        q.clear_dispatch_intent_run_for("foo", "", "run-b");
+        q.clear_dispatch_intent_run_for(&crate::target::Target::Factory, "foo", "", "run-b");
         assert!(q.find("foo").unwrap().has_dispatch_intent());
         // Restore of a distinct run preserves both orphans.
-        q.restore_dispatch_intent_for("foo", "", DispatchIntent::new("run-b", "1000"));
+        q.restore_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new("run-b", "1000"),
+        );
         let runs: Vec<String> = q
             .find("foo")
             .unwrap()
@@ -19869,7 +21050,7 @@ mod tests {
             .collect();
         assert_eq!(runs, vec!["run-a".to_string(), "run-b".to_string()]);
         // Clearing the primary promotes the extra.
-        q.clear_dispatch_intent_run_for("foo", "", "run-a");
+        q.clear_dispatch_intent_run_for(&crate::target::Target::Factory, "foo", "", "run-a");
         assert_eq!(
             q.find("foo")
                 .unwrap()
@@ -19878,7 +21059,7 @@ mod tests {
                 .map(|i| i.run_id.as_str()),
             Some("run-b")
         );
-        q.clear_dispatch_intent_run_for("foo", "", "run-b");
+        q.clear_dispatch_intent_run_for(&crate::target::Target::Factory, "foo", "", "run-b");
         assert!(!q.find("foo").unwrap().has_dispatch_intent());
         // A standing spawn refuses a fresh intent.
         q.record_spawn_for(
@@ -20247,7 +21428,12 @@ mod tests {
         let (path, mut q) = setup(Some("spawn-run"));
         // record_spawn cleared the matching intent; restore it
         // so the pair stands like a crash residue pair.
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new("spawn-run", "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new("spawn-run", "1000"),
+        );
         let err = q
             .claim_entry_for("foo", "", "worker-2", Some("replacement-run"), &live())
             .unwrap_err();
@@ -20311,7 +21497,12 @@ mod tests {
             )
             .unwrap();
             // Matching intent+spawn pair stands, like crash residue.
-            q.add_dispatch_intent_for("foo", "", DispatchIntent::new("spawn-run", "1000"));
+            q.add_dispatch_intent_for(
+                &crate::target::Target::Factory,
+                "foo",
+                "",
+                DispatchIntent::new("spawn-run", "1000"),
+            );
             if own_lock {
                 q.entries[0].lock = Some(ItemLock::new("worker-2", now_unix()));
             } else {
@@ -20391,7 +21582,7 @@ mod tests {
         let handover = write_test_handover(dir.path(), "run-a.json", "run-a", "working");
         let mut intent = DispatchIntent::new("run-a", "1000");
         intent.handover_path = Some(handover.to_string_lossy().to_string());
-        q.add_dispatch_intent_for("foo", "", intent);
+        q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         q.claim_entry_for("foo", "", "worker-2", Some("run-a"), &live())
             .unwrap();
         let entry = q.find("foo").unwrap();
@@ -20492,7 +21683,7 @@ mod tests {
         let derived = write_test_handover(&derived_dir, "run-a.json", "run-a", "working");
         let mut intent = DispatchIntent::new("run-a", "1000");
         intent.handover_path = Some(recorded.to_string_lossy().to_string());
-        q.add_dispatch_intent_for("foo", "", intent);
+        q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         // First reclaim revokes both and parks for attestation.
         q.reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
             .unwrap();
@@ -20537,7 +21728,7 @@ mod tests {
         let intent_handover = write_test_handover(dir.path(), "run-b.json", "run-b", "working");
         let mut intent = DispatchIntent::new("run-b", "1000");
         intent.handover_path = Some(intent_handover.to_string_lossy().to_string());
-        q.add_dispatch_intent_for("foo", "", intent);
+        q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         // The spawn run's anchor expired long ago.
         q.entries[0].revoked_at = Some("1000".to_string());
         q.reclaim_stale(10000, &live(), &|_| {
@@ -20587,7 +21778,12 @@ mod tests {
             &live(),
         )
         .unwrap();
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new("run-a", "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new("run-a", "1000"),
+        );
         q.unlock_entry("foo", &live()).unwrap();
         q.entries[0].status = "done".to_string();
         q.entries[0].declined_filing = Some(DeclinedFiling {
@@ -20652,7 +21848,12 @@ mod tests {
                 &live(),
             )
             .unwrap();
-            q.add_dispatch_intent_for("foo", "", DispatchIntent::new("run-a", "1000"));
+            q.add_dispatch_intent_for(
+                &crate::target::Target::Factory,
+                "foo",
+                "",
+                DispatchIntent::new("run-a", "1000"),
+            );
             q.unlock_entry("foo", &live()).unwrap();
             q.entries[0].status = status.to_string();
             let refreshed = q
@@ -20705,7 +21906,7 @@ mod tests {
             "retire cleared an unresolved intent"
         );
         assert!(q.find("foo").unwrap().has_dispatch_intent());
-        q.clear_dispatch_intent_run_for("foo", "", "run-a");
+        q.clear_dispatch_intent_run_for(&crate::target::Target::Factory, "foo", "", "run-a");
         q.record_spawn_for(
             "foo",
             "",
@@ -20787,7 +21988,7 @@ mod tests {
         fs::write(&handover, "{}").unwrap();
         let mut intent = DispatchIntent::new("run-a", "1000");
         intent.handover_path = Some(handover.to_string_lossy().to_string());
-        q.add_dispatch_intent_for("foo", "", intent);
+        q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         q.reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
             .unwrap();
         let entry = q.find("foo").unwrap();
@@ -20808,6 +22009,7 @@ mod tests {
         q.record_dispatch_intent_for("foo", "", "run-a", 1000, &live())
             .unwrap();
         q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
             "foo",
             "",
             DispatchIntent::from_spawn(&SpawnRecord::new(
@@ -20818,18 +22020,24 @@ mod tests {
             )),
         );
         let spawns = q.reclaimable_spawns(4600);
-        let mut runs: Vec<&str> = spawns.iter().map(|(_, _, s)| s.run_id.as_str()).collect();
+        let mut runs: Vec<&str> = spawns
+            .iter()
+            .map(|(_, _, _, s)| s.run_id.as_str())
+            .collect();
         runs.sort();
         assert_eq!(runs, vec!["run-a", "run-b"]);
-        let run_b = spawns.iter().find(|(_, _, s)| s.run_id == "run-b").unwrap();
-        assert_eq!(run_b.2.container_id.as_deref(), Some("cid-b"));
+        let run_b = spawns
+            .iter()
+            .find(|(_, _, _, s)| s.run_id == "run-b")
+            .unwrap();
+        assert_eq!(run_b.3.container_id.as_deref(), Some("cid-b"));
         assert_eq!(
-            run_b.2.container_name.as_deref(),
+            run_b.3.container_name.as_deref(),
             Some("renamed-run-b"),
             "reclaim kill pass lost the recorded container name"
         );
         assert_eq!(
-            run_b.2.container_targets().unwrap(),
+            run_b.3.container_targets().unwrap(),
             vec![
                 "freshcrab-worker-run-b".to_string(),
                 "cid-b".to_string(),
@@ -20863,15 +22071,15 @@ mod tests {
         intent.container_id = Some("cid-a".to_string());
         intent.container_name = Some("renamed-a".to_string());
         intent.handover_path = Some("/srv/handover/intent-a.json".to_string());
-        q.add_dispatch_intent_for("foo", "", intent);
+        q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         let spawns = q.reclaimable_spawns(4600);
         assert_eq!(spawns.len(), 1, "matching pair is one run: {spawns:?}");
         assert!(
-            spawns[0].2.container_bearing(),
+            spawns[0].3.container_bearing(),
             "matching intent container identity makes the pair container-bearing"
         );
         assert_eq!(
-            spawns[0].2.container_targets().unwrap(),
+            spawns[0].3.container_targets().unwrap(),
             vec![
                 "freshcrab-worker-run-a".to_string(),
                 "cid-a".to_string(),
@@ -20928,7 +22136,7 @@ mod tests {
             let mut intent = DispatchIntent::new("run-a", "1000");
             intent.container_id = Some("cid-a".to_string());
             intent.container_name = Some("renamed-a".to_string());
-            q.add_dispatch_intent_for("foo", "", intent);
+            q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
             (path, q)
         };
         let (path, mut q) = setup();
@@ -20989,7 +22197,7 @@ mod tests {
         q.escalate("foo", "worker stuck", &live()).unwrap();
         let mut intent = DispatchIntent::new("run-old", "1000");
         intent.container_name = Some("renamed-old".to_string());
-        q.add_dispatch_intent_for("foo", "", intent);
+        q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         assert!(
             q.add(newer(), DedupChecks::none(), &live())
                 .unwrap()
@@ -21059,7 +22267,7 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
         );
-        q.add_dispatch_intent_for("foo", "", intent);
+        q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
         let refreshed = q.add(newer(), DedupChecks::none(), &live()).unwrap();
         assert!(refreshed.is_some(), "handover-only pair must retire");
         let entry = q.find("foo").unwrap();
@@ -21694,7 +22902,7 @@ mod tests {
             q.record_spawn_for("foo", "", spawn, &live()).unwrap();
             q.set_status_for("foo", "", "in_progress", &live()).unwrap();
             if let Some(intent) = intent {
-                q.add_dispatch_intent_for("foo", "", intent);
+                q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
             }
             (path, q)
         };
@@ -21712,7 +22920,10 @@ mod tests {
                 .is_none(),
             "mixed handover+container pair must refuse cancellation"
         );
-        let SpawnTake::Taken(taken, _) = q.take_spawn_for_route("foo", "", &live()).unwrap() else {
+        let SpawnTake::Taken(taken, _) = q
+            .take_spawn_for_route(&crate::target::Target::Factory, "foo", "", &live())
+            .unwrap()
+        else {
             panic!("spawn taken");
         };
         assert!(taken.container_bearing());
@@ -21778,7 +22989,7 @@ mod tests {
             q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
             q.record_spawn_for("foo", "", spawn, &live()).unwrap();
             q.set_status_for("foo", "", "in_progress", &live()).unwrap();
-            q.add_dispatch_intent_for("foo", "", intent);
+            q.add_dispatch_intent_for(&crate::target::Target::Factory, "foo", "", intent);
             (path, q)
         };
         let intent = |fill: &dyn Fn(&mut DispatchIntent)| {
@@ -22103,6 +23314,7 @@ mod tests {
         let now = now_unix();
         assert!(
             !q.handover_is_live_unclaimed_request(
+                &crate::target::Target::Factory,
                 "foo",
                 "",
                 crate::config::AgentBackend::Muse,
@@ -22120,6 +23332,7 @@ mod tests {
         let _ = handover;
         assert!(
             q.handover_is_live_unclaimed_request(
+                &crate::target::Target::Factory,
                 "foo",
                 "",
                 crate::config::AgentBackend::Muse,
@@ -22165,6 +23378,7 @@ mod tests {
         let now = now_unix();
         assert!(
             !shadow.handover_is_live_unclaimed_request(
+                &crate::target::Target::Factory,
                 "foo",
                 "",
                 crate::config::AgentBackend::Muse,
@@ -22182,6 +23396,7 @@ mod tests {
         );
         assert!(
             shadow.handover_is_live_unclaimed_request(
+                &crate::target::Target::Factory,
                 "foo",
                 "",
                 crate::config::AgentBackend::Muse,
@@ -24994,13 +26209,25 @@ mod tests {
         )
         .unwrap();
         q.entries[0].revoked_at = Some("1000".to_string());
-        q.park_refresh_for_triage("foo", "", "anomaly", &live());
+        q.park_refresh_for_triage(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            "anomaly",
+            &live(),
+        );
         assert_eq!(
             q.find("foo").unwrap().revoked_at.as_deref(),
             Some("1000"),
             "mismatched gate clears nothing"
         );
-        q.park_refresh_for_triage("foo", "", "anomaly", &dry_run);
+        q.park_refresh_for_triage(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            "anomaly",
+            &dry_run,
+        );
         assert_eq!(
             q.find("foo").unwrap().revoked_at,
             None,
@@ -25601,6 +26828,179 @@ mod tests {
     }
 
     #[test]
+    fn multi_target_entries_coexist_and_act_per_target() {
+        // One package on Factory and two Leap releases: three
+        // entries, security first across targets, refresh and
+        // marks bound to their own target, and the
+        // package-only lookup ambiguous rather than first-match.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let leap16 = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        let leap156 = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        for target in [&leap16, &leap156] {
+            q.add(
+                QueueEntry::new(
+                    "foo",
+                    "1.8",
+                    "2.0",
+                    "leap-cve",
+                    target,
+                    UpdateKind::Security,
+                )
+                .with_cves(vec!["CVE-2026-12345".to_string()]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        assert_eq!(q.entries().len(), 3);
+        let pending: Vec<&Target> = q.pending().iter().map(|e| &e.target).collect();
+        assert_eq!(pending, vec![&leap16, &leap156, &Target::Factory]);
+        assert!(
+            q.find_for("foo", "").is_none(),
+            "ambiguous lookup acts on none"
+        );
+        assert_eq!(
+            q.find_for_target(&leap16, "foo", "")
+                .unwrap()
+                .factory_version,
+            "1.8"
+        );
+        assert!(q.mark_testing_for("foo", "", &live()).is_err());
+        assert!(q.entries().iter().all(|e| !e.testing));
+        q.mark_testing_for_target(&leap16, "foo", "", &live())
+            .unwrap();
+        assert!(q.find_for_target(&leap16, "foo", "").unwrap().testing);
+        assert!(
+            !q.find_for_target(&Target::Factory, "foo", "")
+                .unwrap()
+                .testing
+        );
+        // A Factory refresh moves only the Factory entry, even
+        // with an escalated Leap sibling standing.
+        q.escalate_for_target(&leap156, "foo", "", "needs judgment", &live())
+            .unwrap();
+        q.set_status_for_target(&Target::Factory, "foo", "", "blocked", &live())
+            .unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "2.0",
+                "2.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(q.entries().len(), 3);
+        assert_eq!(
+            q.find_for_target(&Target::Factory, "foo", "")
+                .unwrap()
+                .upstream_version,
+            "2.1"
+        );
+        assert_eq!(
+            q.find_for_target(&leap16, "foo", "")
+                .unwrap()
+                .upstream_version,
+            "2.0"
+        );
+        // Save and reload: compaction keeps every target.
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.entries().len(), 3);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_queue_entry_coexists_with_a_leap_entry() {
+        // A queue file written before targets existed loads as
+        // Factory, and a Leap entry for the same package queues
+        // beside it instead of refreshing it.
+        let path = tmp_path();
+        let old_json = r#"[{"package": "foo", "factory_version": "1.9", "upstream_version": "2.0", "source": "repology", "status": "pending", "created_at": "1", "updated_at": "1"}]"#;
+        fs::write(&path, old_json).unwrap();
+        let mut q = Queue::open(&path).unwrap();
+        let leap = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        q.add(
+            QueueEntry::new("foo", "1.8", "2.0", "leap-cve", &leap, UpdateKind::Security)
+                .with_cves(vec!["CVE-2026-12345".to_string()]),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(q.entries().len(), 2);
+        assert_eq!(
+            q.find_for_target(&Target::Factory, "foo", "").unwrap().kind,
+            UpdateKind::Routine
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sr_reservations_are_per_target() {
+        // The daily cap is global, but a reservation belongs
+        // to its (target, package, instance): releasing the
+        // Leap slot twice never frees the Factory slot.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let factory = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let leap = QueueEntry::new(
+            "foo",
+            "1.8",
+            "2.0",
+            "leap-cve",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Security,
+        );
+        assert!(q.reserve_sr_slot(Some(2), &factory));
+        assert!(q.reserve_sr_slot(Some(2), &leap));
+        assert_eq!(q.sr_slots_remaining(Some(2)), Some(0));
+        q.release_sr_slot(&leap);
+        q.release_sr_slot(&leap);
+        assert_eq!(q.sr_slots_remaining(Some(2)), Some(1));
+        q.release_sr_slot(&factory);
+        assert_eq!(q.sr_slots_remaining(Some(2)), Some(2));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn dry_run_security_plan_names_the_kind() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -26110,7 +27510,7 @@ mod tests {
         assert!(queue.outcomes.runs.is_empty());
         assert_eq!(
             queue.find("foo"),
-            baseline.get(&("foo".into(), String::new()))
+            baseline.get(&(crate::target::Target::Factory, "foo".into(), String::new()))
         );
 
         // A leaked first merge would look like a local edit and win over the newer CLI value.
@@ -27897,12 +29297,13 @@ mod tests {
     #[test]
     fn record_handoff_decision_for_selects_the_named_instance() {
         // Two escalated entries for one package on different
-        // instances: a package-only decision is ambiguous and
-        // records on neither; naming the instance selects that
-        // entry, and explicitly naming the default instance
-        // (the empty string) selects the default entry. The
-        // missing-entry diagnostic distinguishes an explicit
-        // empty instance from an omitted selector.
+        // instances: a package-only decision whose fingerprint
+        // answers neither is ambiguous and records on neither;
+        // a fingerprint answering exactly one selects it, and
+        // explicitly naming the default instance (the empty
+        // string) selects the default entry. The missing-entry
+        // diagnostic distinguishes an explicit empty instance
+        // from an omitted selector.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
@@ -27927,9 +29328,9 @@ mod tests {
         let decision =
             |fingerprint: &str| HandoffDecision::new(fingerprint, "retry", "tom", None, None);
         let err = q
-            .record_handoff_decision_for("foo", None, decision("build:other question?"), &live())
+            .record_handoff_decision_for("foo", None, decision("build:unmatched?"), &live())
             .unwrap_err();
-        assert!(err.0.contains("several instances"), "{err:?}");
+        assert!(err.0.contains("several targets/instances"), "{err:?}");
         assert!(err.0.contains("\"other\""), "{err:?}");
         assert!(
             q.entries
@@ -27938,15 +29339,11 @@ mod tests {
             "ambiguous decision recorded somewhere: {:?}",
             q.entries
         );
-        // Selection by instance lands only there.
+        // Selection by the answering fingerprint lands only
+        // on the entry whose unknown it names.
         assert!(
-            q.record_handoff_decision_for(
-                "foo",
-                Some("other"),
-                decision("build:other question?"),
-                &live(),
-            )
-            .unwrap()
+            q.record_handoff_decision_for("foo", None, decision("build:other question?"), &live(),)
+                .unwrap()
         );
         assert_eq!(q.find_for("foo", "other").unwrap().status, "pending");
         assert_eq!(q.find_for("foo", "").unwrap().status, "escalated");
@@ -33081,8 +34478,15 @@ third"
         let spawn = SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1");
         q.record_spawn_for("foo", "", spawn.clone(), &live())
             .unwrap();
-        q.set_revoked_at_for("foo", "", "run-1", 4600, &live())
-            .unwrap();
+        q.set_revoked_at_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            "run-1",
+            4600,
+            &live(),
+        )
+        .unwrap();
         let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
         assert_eq!(cleared.as_deref(), Some("/srv/handover/run-1.json"));
         assert!(q.find("foo").unwrap().spawn_record.is_none());
@@ -33182,12 +34586,14 @@ third"
         )
         .unwrap();
         assert!(matches!(
-            q.take_spawn_for_route("foo", "", &dry()).unwrap(),
+            q.take_spawn_for_route(&crate::target::Target::Factory, "foo", "", &dry())
+                .unwrap(),
             SpawnTake::Absent
         ));
         assert!(call().is_ok(), "a dry-run take stops nothing");
         assert!(matches!(
-            q.take_spawn_for_route("foo", "", &live()).unwrap(),
+            q.take_spawn_for_route(&crate::target::Target::Factory, "foo", "", &live())
+                .unwrap(),
             SpawnTake::Taken(..)
         ));
         assert!(call().is_err(), "taking the spawn stops the run's broker");
@@ -33411,7 +34817,12 @@ third"
         // Intent-only orphan cleared on disk: the reload retires
         // its broker and finishes its log receiver.
         let (run_id, socket, token) = serve("load");
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new(&run_id, "1000"),
+        );
         q.save(&live()).unwrap();
         q.load().unwrap();
         assert!(
@@ -33435,7 +34846,12 @@ third"
         // Intent-only orphan cleared on disk beside no spawn:
         // the confirming save merge retires its broker.
         let (run_id, socket, token) = serve("merge");
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new(&run_id, "1000"),
+        );
         q.save(&live()).unwrap();
         rewrite(false, false);
         assert!(call(&socket, token).is_ok(), "the merge has not landed yet");
@@ -33457,7 +34873,12 @@ third"
             &live(),
         )
         .unwrap();
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new(&run_id, "1000"),
+        );
         q.save(&live()).unwrap();
         rewrite(true, false);
         q.load().unwrap();
@@ -33484,7 +34905,12 @@ third"
             &live(),
         )
         .unwrap();
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new(&run_id, "1000"),
+        );
         q.save(&live()).unwrap();
         rewrite(false, true);
         q.load().unwrap();
@@ -33505,7 +34931,12 @@ third"
         // duplicate in this process: the broker and receiver
         // the spawn just registered stay.
         let (run_id, socket, token) = serve("record");
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new(&run_id, "1000"),
+        );
         q.record_spawn_for(
             "foo",
             "",
@@ -33733,7 +35164,12 @@ third"
             &live(),
         )
         .unwrap();
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&orphan_run, "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new(&orphan_run, "1000"),
+        );
         let spawn_dir = crate::test_support::ShortWorkdir::new("park-spawn");
         let orphan_dir = crate::test_support::ShortWorkdir::new("park-orphan");
         let (spawn_handle, spawn_socket, spawn_token) =
@@ -34475,7 +35911,7 @@ third"
         .unwrap();
         q.lock_entry("qux", "worker-1", 1000, &live()).unwrap();
         let spawns = q.reclaimable_spawns(4600);
-        let names: Vec<&str> = spawns.iter().map(|(p, _, _)| p.as_str()).collect();
+        let names: Vec<&str> = spawns.iter().map(|(_, p, _, _)| p.as_str()).collect();
         assert_eq!(names, ["foo", "qux"]);
         drop(q);
         let _ = fs::remove_file(&path);
@@ -34601,7 +36037,7 @@ third"
             .collect();
         assert_eq!(entries, ["foo", "bar", "qux", "quux"]);
         let spawns = q.reclaimable_spawns(4600);
-        let names: Vec<&str> = spawns.iter().map(|(p, _, _)| p.as_str()).collect();
+        let names: Vec<&str> = spawns.iter().map(|(_, p, _, _)| p.as_str()).collect();
         // No guard on the spawn snapshot: the finished Muse run
         // is still listed, so the kill pass sees the same set
         // the entries carry.
@@ -34820,7 +36256,12 @@ third"
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
         let busy_run = "busy-resolved-intent-run-1";
-        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(busy_run, "1000"));
+        q.add_dispatch_intent_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            DispatchIntent::new(busy_run, "1000"),
+        );
         let broker_tmp = crate::test_support::test_tempdir().unwrap();
         let (handle, socket, token, started, release) =
             crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
@@ -34846,7 +36287,13 @@ third"
         .unwrap();
         crate::worker_egress::register(busy_run, &egress);
         assert!(crate::worker_egress::registered(busy_run));
-        q.clear_resolved_dispatch_intent_run_for("foo", "", busy_run, &live());
+        q.clear_resolved_dispatch_intent_run_for(
+            &crate::target::Target::Factory,
+            "foo",
+            "",
+            busy_run,
+            &live(),
+        );
         assert!(
             q.find("foo")
                 .unwrap()
@@ -44711,7 +46158,7 @@ third"
                 q.record_pending_filing("foo", pending_filing(), &live())
                     .unwrap();
             }
-            q.cancel_run_except("foo", "", None);
+            q.cancel_run_except(&crate::target::Target::Factory, "foo", "", None);
             assert_eq!(q.outcomes.runs.len(), 1);
             assert_eq!(q.outcomes.runs[0].state, result);
         }

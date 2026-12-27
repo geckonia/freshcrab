@@ -1580,9 +1580,10 @@ fn main() -> ExitCode {
     testing.log_mode();
     testing.warn_if_dry_run(&dry_run);
 
-    // The target gate, after the testing mode resolves: one
-    // target runs, and a Leap target runs in testing mode
-    // only, with listed CVEs and an explicit package list
+    // The target gate, after the testing mode resolves:
+    // several targets may run together, and any Leap target
+    // runs in testing mode only, with listed CVEs and an
+    // explicit package list
     // (see `Config::validate_targets`). A reload cannot
     // switch targets or end testing (the mode boundary), so
     // the startup verdict holds for the daemon's lifetime.
@@ -2445,7 +2446,7 @@ fn main() -> ExitCode {
         }
     }
     let watcher = Watcher::new(&http, factory, None, &dry_run)
-        .with_target(config.target())
+        .with_targets(config.targets.clone())
         .with_leap_cves(config.leap_cves.clone());
     // This watcher serves the operator-invoked one-shot
     // check (the daemon builds its own per cycle and never

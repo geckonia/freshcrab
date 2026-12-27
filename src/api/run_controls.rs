@@ -33,7 +33,7 @@ pub(super) fn control(
                 .then_some(WorkerControlDto::Retry(body)),
             None => {
                 let in_flight = snapshot.entries.iter().any(|other| {
-                    other.matches_work_item(&entry.package, &entry.instance)
+                    other.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
                         && (other.status == "pending" || other.status == "in_progress")
                 });
                 (config.watched(&entry.package) && !in_flight)

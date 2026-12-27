@@ -323,6 +323,7 @@ mod tests {
         WatchCoverage {
             checked: 2,
             packages: vec![PackageCoverage {
+                target: crate::target::Target::Factory,
                 package: "foo".to_string(),
                 sources: vec![("repology".to_string(), SourceState::Ok)],
                 lost: Vec::new(),

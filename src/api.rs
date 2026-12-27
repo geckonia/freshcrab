@@ -1383,10 +1383,14 @@ impl PendingOverlay {
                         .is_some_and(|c| c.phase == crate::queue::CancelPhase::Retried);
                 if retry_shaped
                     && snapshot.entries.iter().any(|other| {
-                        other.matches_work_item(&after.package, &after.instance)
-                            && !(other.package == after.package
-                                && other.instance == after.instance
-                                && other.created_at == after.created_at)
+                        other.matches_work_item_target(
+                            &after.target,
+                            &after.package,
+                            &after.instance,
+                        ) && !(other.target == after.target
+                            && other.package == after.package
+                            && other.instance == after.instance
+                            && other.created_at == after.created_at)
                             && (other.status == "pending" || other.status == "in_progress")
                     })
                 {
@@ -1400,14 +1404,18 @@ impl PendingOverlay {
                     .entries
                     .iter()
                     .position(|slot| {
-                        slot.package == after.package
+                        slot.target == after.target
+                            && slot.package == after.package
                             && slot.instance == after.instance
                             && slot.created_at == after.created_at
                     })
                     .or_else(|| {
                         snapshot.entries.iter().position(|slot| {
-                            slot.matches_work_item(&after.package, &after.instance)
-                                && slot.created_at == after.created_at
+                            slot.matches_work_item_target(
+                                &after.target,
+                                &after.package,
+                                &after.instance,
+                            ) && slot.created_at == after.created_at
                         })
                     });
                 let Some(slot_at) = slot_at else {
@@ -1418,11 +1426,9 @@ impl PendingOverlay {
                     // stale row beside it on every rebuild. A
                     // different non-empty instance is a sibling
                     // work item and does not drop the read-back.
-                    if snapshot
-                        .entries
-                        .iter()
-                        .any(|row| row.matches_work_item(&after.package, &after.instance))
-                    {
+                    if snapshot.entries.iter().any(|row| {
+                        row.matches_work_item_target(&after.target, &after.package, &after.instance)
+                    }) {
                         return false;
                     }
                     // Genuinely absent: the cycle has not
