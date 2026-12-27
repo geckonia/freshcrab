@@ -39,7 +39,10 @@ use crate::collectors::npm::NpmCollector;
 use crate::collectors::pypi::PypiCollector;
 use crate::collectors::repology::RepologyCollector;
 use crate::collectors::source0::{Forge, is_local_source0, parse_spec_sources, resolve_upstream};
-use crate::collectors::suse_cve::{CsafCorroboration, corroborate as csaf_corroborate};
+use crate::collectors::suse_cve::{
+    CsafCorroboration, CsafDiscoveryReport, corroborate as csaf_corroborate,
+    discover as csaf_discover,
+};
 use crate::collectors::upstream::{
     CredentialSettle, GithubReleasesChecker, GitlabTagsChecker, TagFilter, UpstreamChecker,
 };
@@ -293,6 +296,13 @@ pub struct WatchCoverage {
     /// stays the bounding override — the shadow widens
     /// nothing.
     pub shadow_scope: Vec<LeapShadowScope>,
+    /// The bounded CSAF discovery report for this sweep
+    /// (testing mode with a Leap 16.x target and discovery
+    /// state wired; `None` otherwise): hits admitted to the
+    /// explicit sweep list, scan completeness, and the
+    /// watermark/cache progress. An incomplete scan is
+    /// reported here, never read as no discovered CVEs.
+    pub csaf_discovery: Option<CsafDiscoveryReport>,
 }
 
 /// The maintained-scope shadow derivation for one Leap
@@ -327,12 +337,12 @@ impl LeapShadowScope {
     pub fn log_line(&self) -> String {
         match &self.error {
             Some(error) => format!(
-                "leap shadow scope {}: derivation unjudgeable ({error}); explicit list of {} package(s) bounds the sweep",
+                "leap shadow scope {}: derivation unjudgeable ({error}); maintained-only read not proven, explicit list of {} package(s) bounds the sweep",
                 self.target, self.sweep_packages
             ),
             None => {
                 let mut line = format!(
-                    "leap shadow scope {}: project lists {} package(s); derivation admits {} of {} explicit sweep package(s), {} of {} leap_cves package(s) in project; explicit list bounds the sweep",
+                    "leap shadow scope {}: project lists {} package(s); derivation admits {} of {} explicit sweep package(s), {} of {} leap_cves package(s) in project; maintained-only read not proven, explicit list bounds the sweep",
                     self.target,
                     self.project_packages.unwrap_or_default(),
                     self.sweep_in_project,
@@ -453,6 +463,21 @@ pub fn repology_state_dir(queue_path: &str) -> Option<std::path::PathBuf> {
         .map(|dir| dir.to_path_buf())
 }
 
+/// The CSAF discovery state path for a queue path: beside
+/// the queue file, in the store's namespace (`shadow` adds
+/// the `.dry-run` suffix), so the watermark/cache survive
+/// restarts and a dry-run sweep never advances the live
+/// watermark. One derivation for the one-shot and daemon
+/// watchers.
+pub fn csaf_discovery_state_path(queue_path: &str, shadow: bool) -> std::path::PathBuf {
+    let live = std::path::PathBuf::from(format!("{queue_path}.csaf-discovery.json"));
+    if shadow {
+        crate::dry_run::shadow_path(&live)
+    } else {
+        live
+    }
+}
+
 /// Where the upstream confirm checkers get forge tokens.
 /// The unauthenticated GitHub quota (60/hour per IP) cannot
 /// confirm a sweep — which packages fail then depends on
@@ -520,6 +545,22 @@ pub struct Watcher<'a> {
     leap_cves: Vec<LeapCve>,
     forge_tokens: ForgeTokens,
     testing_mode: bool,
+    csaf_discovery: Option<CsafDiscoveryWiring>,
+}
+
+/// Where CSAF discovery persists its watermark/cache, and
+/// the store namespace that path belongs to. The namespace
+/// is fixed at startup like the Repology state: a reload
+/// flipping the dry-run gate away from the store namespace
+/// must not write either fork's discovery state.
+/// Discovered CSAF listings admitted for one sweep, per
+/// Leap target.
+type DiscoveredListings = Vec<(Target, Vec<LeapCve>)>;
+
+#[derive(Clone)]
+struct CsafDiscoveryWiring {
+    path: std::path::PathBuf,
+    namespace_shadow: bool,
 }
 
 impl<'a> Watcher<'a> {
@@ -540,6 +581,7 @@ impl<'a> Watcher<'a> {
             leap_cves: Vec::new(),
             forge_tokens: ForgeTokens::None,
             testing_mode: false,
+            csaf_discovery: None,
         }
     }
 
@@ -604,6 +646,131 @@ impl<'a> Watcher<'a> {
     pub fn with_testing_mode(mut self, testing_mode: bool) -> Self {
         self.testing_mode = testing_mode;
         self
+    }
+
+    /// Wire CSAF discovery state (the watermark/cache file
+    /// beside the queue, in the store namespace): production
+    /// wiring in the one-shot and daemon watchers. Without
+    /// it no discovery scan is spent; with it, a testing-mode
+    /// sweep carrying a Leap 16.x target runs one bounded
+    /// scan before the package checks and admits exact
+    /// `known_affected` hits for explicit sweep packages as
+    /// discovered listings for that target (the Leap
+    /// changelog still decides queueing). A gate that no
+    /// longer matches the namespace refuses the scan loud
+    /// instead of writing the wrong fork's state.
+    pub fn with_csaf_discovery_state(
+        mut self,
+        path: std::path::PathBuf,
+        namespace_shadow: bool,
+    ) -> Self {
+        self.csaf_discovery = Some(CsafDiscoveryWiring {
+            path,
+            namespace_shadow,
+        });
+        self
+    }
+
+    /// Run the bounded CSAF discovery scan for this sweep
+    /// and judge admission: a hit admits only for an
+    /// explicit sweep package, on a swept Leap release,
+    /// whose package carries no embargoed listing (counted
+    /// redacted, never named) and which the operator did
+    /// not already list publicly. Returns the report (hits
+    /// replaced by the admitted hits) and the discovered
+    /// listings per target. `None` when discovery does not
+    /// run this sweep: outside testing mode, no Leap 16.x
+    /// target swept, no state wired, an empty sweep, or a
+    /// noted auth rejection.
+    fn run_csaf_discovery(
+        &self,
+        packages: &[&str],
+    ) -> Option<(CsafDiscoveryReport, DiscoveredListings)> {
+        let wiring = self.csaf_discovery.as_ref()?;
+        let leap_versions: Vec<&str> = self
+            .targets
+            .iter()
+            .filter(|target| target.is_implemented())
+            .filter_map(|target| target.leap_version())
+            .filter(|version| matches!(*version, "16.0" | "16.1"))
+            .collect();
+        if !self.testing_mode
+            || packages.is_empty()
+            || leap_versions.is_empty()
+            || crate::error::auth_rejection_noted()
+        {
+            return None;
+        }
+        if !self.dry_run.matches_shadow(wiring.namespace_shadow) {
+            let report = CsafDiscoveryReport {
+                hits: Vec::new(),
+                scanned: 0,
+                fetched: 0,
+                cache_hits: 0,
+                unjudgeable: 0,
+                redacted: 0,
+                complete: false,
+                budget_exhausted: false,
+                watermark_before: None,
+                watermark_after: None,
+                error: Some(
+                    "CSAF discovery refused: the dry-run gate no longer matches the store namespace; no state read or written until the restart that opens the matching namespace"
+                        .to_string(),
+                ),
+            };
+            return Some((report, Vec::new()));
+        }
+        let embargoed_cves: std::collections::BTreeSet<String> = self
+            .leap_cves
+            .iter()
+            .filter(|entry| entry.embargoed)
+            .map(|entry| entry.cve.clone())
+            .collect();
+        let mut report = csaf_discover(self.http, &wiring.path, &embargoed_cves);
+        let explicit: std::collections::BTreeSet<&str> = packages.iter().copied().collect();
+        let mut admitted = Vec::new();
+        let mut discovered: DiscoveredListings = Vec::new();
+        for hit in std::mem::take(&mut report.hits) {
+            if !explicit.contains(hit.package.as_str())
+                || !leap_versions.contains(&hit.leap_version.as_str())
+            {
+                continue;
+            }
+            if self.embargoed_listing(&hit.package) {
+                // Counted, never named: which package
+                // carries an undisclosed CVE is embargoed
+                // detail, and a public hit for it admits
+                // nothing while the hold stands.
+                report.redacted += 1;
+                continue;
+            }
+            if self.leap_cves.iter().any(|entry| {
+                entry.package == hit.package && entry.cve == hit.cve && !entry.embargoed
+            }) {
+                continue;
+            }
+            let target = Target::Leap {
+                version: hit.leap_version.clone(),
+            };
+            match discovered.iter_mut().find(|(known, _)| *known == target) {
+                Some((_, listings)) => listings.push(LeapCve {
+                    package: hit.package.clone(),
+                    cve: hit.cve.clone(),
+                    embargoed: false,
+                }),
+                None => discovered.push((
+                    target,
+                    vec![LeapCve {
+                        package: hit.package.clone(),
+                        cve: hit.cve.clone(),
+                        embargoed: false,
+                    }],
+                )),
+            }
+            admitted.push(hit);
+        }
+        report.hits = admitted;
+        Some((report, discovered))
     }
 
     /// Derive the maintained-scope shadow for one Leap
@@ -757,6 +924,7 @@ impl<'a> Watcher<'a> {
             &DistrowatchSweep::default(),
             None,
             &CredentialSettle::new(),
+            &[],
         )?;
         // The single-package check has no sweep filter after it, so
         // the queue decision is final here: report it now. The sweep
@@ -776,6 +944,7 @@ impl<'a> Watcher<'a> {
         sweep: &DistrowatchSweep,
         package_override: Option<&PackageOverride>,
         settle: &CredentialSettle,
+        discovered: &[LeapCve],
     ) -> Result<PackageCheck, WatchError> {
         // An unmaintained Leap release fails loudly before any
         // network I/O, so no rate-limited collector requests are
@@ -837,6 +1006,18 @@ impl<'a> Watcher<'a> {
                 if entry.embargoed {
                     listed_embargoed_cves.push(cve);
                 } else {
+                    listed_cves.push(cve);
+                }
+            }
+            // CSAF-discovered listings for this target join
+            // the operator list for this check: public,
+            // exact `known_affected` hits for an explicit
+            // sweep package, judged by the same changelog
+            // rule. Admission already excluded embargoed
+            // packages and operator-listed duplicates.
+            for entry in discovered.iter().filter(|e| e.package == package) {
+                let cve = CveId::parse(&entry.cve).map_err(|_| WatchError::InvalidLeapCve)?;
+                if !listed_cves.contains(&cve) {
                     listed_cves.push(cve);
                 }
             }
@@ -1709,6 +1890,13 @@ impl<'a> Watcher<'a> {
             } else {
                 Vec::new()
             };
+        // One bounded CSAF discovery scan per sweep (testing
+        // mode, Leap 16.x target, state wired): admitted
+        // hits join the operator list per target below.
+        let (csaf_discovery, discovered) = match self.run_csaf_discovery(packages) {
+            Some((report, discovered)) => (Some(report), discovered),
+            None => (None, Vec::new()),
+        };
         for package in packages {
             // A noted auth rejection stops the sweep: every
             // remaining package would present the same
@@ -1740,12 +1928,18 @@ impl<'a> Watcher<'a> {
                 continue;
             }
             for target in &self.targets {
+                let target_discovered: &[LeapCve] = discovered
+                    .iter()
+                    .find(|(known, _)| known == target)
+                    .map(|(_, listings)| listings.as_slice())
+                    .unwrap_or(&[]);
                 match self.check_in_sweep(
                     target,
                     package,
                     &sweep,
                     override_for(overrides, package),
                     &settle,
+                    target_discovered,
                 ) {
                     Ok(check) => {
                         if let Some(entry) = check.entry {
@@ -2027,6 +2221,7 @@ impl<'a> Watcher<'a> {
                 notes,
                 csaf,
                 shadow_scope,
+                csaf_discovery,
             },
             rejected,
         )
@@ -3534,6 +3729,87 @@ mod tests {
         );
     }
 
+    fn csaf_discovery_http() -> FakeHttpClient {
+        leap_http(Some("- Update to 1.9.\n"))
+            .with(
+                "https://ftp.suse.com/pub/projects/security/csaf-vex/changes.csv",
+                "\"2026/cve-2026-22222.json\",\"2026-12-27T00:43:33Z\"\n\"2026/cve-2026-33333.json\",\"2026-12-26T00:43:33Z\"\n",
+            )
+            .with(
+                "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-22222.json",
+                r#"{"document": {"category": "csaf_vex", "csaf_version": "2.0"}, "product_tree": {"relationships": [{"category": "default_component_of", "full_product_name": {"name": "foo as component of openSUSE Leap 16.0", "product_id": "openSUSE Leap 16.0:foo"}, "product_reference": "foo", "relates_to_product_reference": "openSUSE Leap 16.0"}]}, "vulnerabilities": [{"cve": "CVE-2026-22222", "product_status": {"known_affected": ["openSUSE Leap 16.0:foo"]}}]}"#,
+            )
+            .with(
+                "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-33333.json",
+                r#"{"document": {"category": "csaf_vex", "csaf_version": "2.0"}, "product_tree": {"relationships": [{"category": "default_component_of", "full_product_name": {"name": "bar as component of openSUSE Leap 16.0", "product_id": "openSUSE Leap 16.0:bar"}, "product_reference": "bar", "relates_to_product_reference": "openSUSE Leap 16.0"}]}, "vulnerabilities": [{"cve": "CVE-2026-33333", "product_status": {"known_affected": ["openSUSE Leap 16.0:bar"]}}]}"#,
+            )
+    }
+
+    #[test]
+    fn leap_csaf_discovery_admits_explicit_package_hit() {
+        // A discovered exact known_affected hit for an
+        // explicit sweep package joins the operator list:
+        // the changelog does not name it, so the security
+        // entry carries it. A hit outside the explicit list
+        // (bar) admits nothing and widens nothing.
+        let http: &'static FakeHttpClient = Box::leak(Box::new(csaf_discovery_http()));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_testing_mode(true)
+            .with_csaf_discovery_state(dir.path().join("csaf.json"), false);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].cves, vec!["CVE-2026-22222".to_string()]);
+        let discovery = coverage.csaf_discovery.expect("discovery report");
+        assert_eq!(discovery.hits.len(), 1, "{discovery:?}");
+        assert_eq!(discovery.hits[0].package, "foo");
+        assert!(discovery.complete, "{discovery:?}");
+    }
+
+    #[test]
+    fn leap_csaf_discovery_absent_outside_testing() {
+        // Without testing mode no discovery scan is spent,
+        // even with state wired.
+        let http: &'static FakeHttpClient = Box::leak(Box::new(csaf_discovery_http()));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let watcher =
+            leap_watcher(http).with_csaf_discovery_state(dir.path().join("csaf.json"), false);
+        let (_entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(coverage.csaf_discovery.is_none());
+        assert!(
+            http.gets().iter().all(|url| !url.contains("changes.csv")),
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn leap_csaf_discovery_embargoed_package_suppressed() {
+        // A public hit for an embargoed package admits
+        // nothing and is counted redacted, never named; the
+        // held entry stands.
+        let http: &'static FakeHttpClient = Box::leak(Box::new(csaf_discovery_http()));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let watcher = leap_watcher_embargoed(http)
+            .with_testing_mode(true)
+            .with_csaf_discovery_state(dir.path().join("csaf.json"), false);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].embargoed);
+        assert!(entries[0].cves.is_empty());
+        let discovery = coverage.csaf_discovery.expect("discovery report");
+        assert!(discovery.hits.is_empty(), "{discovery:?}");
+        assert!(discovery.redacted >= 1, "{discovery:?}");
+        assert!(
+            !discovery.log_line().contains("foo"),
+            "{}",
+            discovery.log_line()
+        );
+    }
+
     fn leap_watcher_embargoed(http: &'static FakeHttpClient) -> Watcher<'static> {
         watcher_with_http(http, live())
             .with_target(Target::Leap {
@@ -3932,6 +4208,7 @@ mod tests {
             notes: vec![],
             csaf: vec![],
             shadow_scope: vec![],
+            csaf_discovery: None,
         }
     }
 

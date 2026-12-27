@@ -11,10 +11,16 @@ Leap watcher produces security entries for the configured
 Each listed public CVE the changelog does not name is
 corroborated per-CVE against the SUSE CSAF/VEX tree (exact
 Leap 16.0/16.1 product/package, fail-closed, evidence only:
-the operator listing and the changelog decide queueing);
-discovering CVEs for a package from a data source is the
-remaining producer work, and the CSAF tree is CVE-keyed
-with no proven package index.
+the operator listing and the changelog decide queueing).
+Discovery also runs from the CSAF tree's `changes.csv`
+index under a persisted watermark/cache with a per-sweep
+budget (below): an exact Leap 16.0/16.1 `known_affected`
+hit for an explicit sweep package joins the operator list
+for that target, and the changelog still decides queueing.
+The explicit `packages:` list and a non-empty operator
+`leap_cves:` list stay required: discovery covers changes
+since its bootstrap window, not history, and no
+maintained-only scope read is proven.
 Leap has its own CVEs: a listed public CVE absent from the
 Leap changelog queues a Leap security entry even when no newer
 upstream release exists and Factory has no entry for it (a
@@ -216,10 +222,39 @@ CVE validation needs two inputs per (Leap release, package):
   with the package related as a component of each Leap
   product. Leap 15.6 in CSAF is unproven — no product name is
   guessed for it and no document is fetched on its behalf.
-  The tree is keyed by CVE id with no proven package index:
-  discovering which CVEs affect a Leap package would mean
-  scanning the whole tree, which is not done. The integrated
-  shape is per-listed-CVE corroboration
+  The tree is keyed by CVE id with no proven package index, so
+  discovery reads the tree's root `changes.csv` index
+  (82,021 documents, most-recent-first, roughly a thousand
+  changed documents per day, bulk-regeneration days far
+  more) from a persisted watermark instead of scanning the
+  whole tree. The cost bound is measured: the 200 most
+  recently changed documents total 120 MB and took 89 s
+  sequential, so one sweep fetches at most 64 documents and
+  16 MiB of document bytes, scans at most 8,192 index
+  entries, and judges the rest from the persisted cache on
+  later sweeps (state beside the queue file, in the store
+  namespace; a dry-run sweep advances only the shadow
+  watermark). The watermark advances only past judged
+  entries: a budget-exhausted, unread-index, or
+  fetch-failed scan reports incomplete on the coverage and
+  keeps its cache progress, and a corrupt state file fails
+  closed rather than resetting and silently skipping
+  history. Bootstrap (no watermark) judges the newest
+  window within budget and claims coverage only for that
+  window; older history stays the operator list's. Only an
+  exact Leap 16.0/16.1 `known_affected` product/package
+  hit (product-tree relationship required, no conflicting
+  or unknown status) is discovered, and the watcher admits
+  it only for an explicit sweep package on a swept Leap
+  release: it joins the operator list for that target and
+  the changelog rule queues or not, exactly as a listed
+  CVE. A hit for a package outside the explicit list admits
+  nothing and widens nothing; a hit for an embargoed
+  package is counted redacted and admits nothing, and a
+  document naming an embargoed CVE is never fetched,
+  cached, or named. Leap 15.6 discovery does not run (no
+  proven CSAF product mapping). Beside discovery, the
+  integrated shape is per-listed-CVE corroboration
   (`src/collectors/suse_cve.rs`): for each operator-listed
   public CVE the Leap changelog does not name, the watcher
   fetches that CVE's document and judges the exact Leap
@@ -231,7 +266,8 @@ CVE validation needs two inputs per (Leap release, package):
   evidence for the testing-mode operator; it never queues
   or suppresses work, because the operator listing and the
   changelog rule decide. An embargoed CVE is never fetched:
-  the package holds before any public probe.
+  the package holds before any public probe, and discovery
+  skips its document the same way.
 - **The package changelog: what the Leap package actually
   contains.** The `.changes` file from OBS for the package on the
   Leap project (authenticated read — same as the Factory
@@ -283,9 +319,12 @@ answers exactly one entry.
 Where it sits: the watcher, per target.
 
 ```
+watcher (testing mode, Leap 16.x target: one bounded CSAF
+  discovery scan admits known_affected hits for explicit
+  sweep packages as discovered listings for that target)
 watcher (each configured target, per package)
   Factory: collectors -> confirm -> version compare -> queue entry
-  Leap:    listed CVEs -> Leap spec + changelog ->
+  Leap:    listed + discovered CVEs -> Leap spec + changelog ->
            embargoed unfixed -> held entry (no collector probe)
            public unfixed -> CSAF corroboration (evidence) ->
            collectors -> confirm -> candidate entry, or
@@ -313,10 +352,11 @@ not hold. A package with no listed CVE is not Leap work and
 is not probed; an unread changelog fails the check closed. The rule is `changelog_names_cve` /
 `unfixed_cves` in `src/cve.rs`. Leap entries skip the Factory
 devel/open-SR dedup: their dedup is the changelog policy plus
-geectl's open-incident check at filing time. The
-data-source-backed CVE discovery is the remaining producer
-work and builds on the same rule; the CSAF corroboration
-above is evidence beside it, not the discovery input.
+geectl's open-incident check at filing time. CSAF discovery
+builds on the same rule (above); the CSAF corroboration is
+evidence beside it, not the discovery input. Discovery is
+sweep-only: a single-package check spends no scan and
+judges the operator list alone.
 
 ### Queue ordering: security first
 
@@ -484,8 +524,11 @@ change, not in the gates:
   on the explicit list alone.
 - `src/collectors/suse_cve.rs` — per-listed-public-CVE CSAF
   corroboration (exact Leap 16.0/16.1 product/package,
-  fail-closed, evidence on the coverage; no discovery, no
-  package index, no embargoed fetch, no Leap 15.6 fetch).
+  fail-closed, evidence on the coverage; no embargoed
+  fetch, no Leap 15.6 fetch) and bounded CSAF discovery
+  (`changes.csv` watermark/cache/budget, exact
+  `known_affected` hits admitted only inside the explicit
+  sweep list, incomplete scans reported on the coverage).
 - `src/factory.rs` — the project-parameterized OBS reads
   (`get_spec_from`, `get_changes_from`, `get_service_from`,
   `list_packages_from`) the Leap watcher reads the Leap project
@@ -513,20 +556,19 @@ change, not in the gates:
 
 ## Remaining work
 
-- CVE discovery for public CVEs (which CVEs affect a Leap
-  package, from the SUSE CVE database or another source;
-  the changelog read, the rule, and per-listed-CVE CSAF
-  corroboration for Leap 16.x are in place). A CVE fixed
-  only in an unreleased commit or a same-version patch
-  queues as Leap-only work from the operator list today.
-  Embargoed discovery is not integrated and must not be:
-  embargoed CVEs are operator input, and a private filing
-  surface for them is unproven, so they hold until
-  disclosure. The CSAF/VEX tree is CVE-keyed with a proven
-  Leap 16.0/16.1 product mapping and no package-addressable
-  discovery (see "CVE sources"), and Leap 15.6 in CSAF is
-  unproven, so the operator `leap_cves:` list stays the
-  input until discovery is proven.
+- CVE discovery history and Leap 15.6 discovery: CSAF
+  discovery covers changes since its bootstrap window for
+  Leap 16.0/16.1 inside the explicit sweep list (see "CVE
+  sources"); a CVE changed before the window, a Leap 15.6
+  CVE (CSAF product mapping unproven), and a CVE for a
+  package outside the explicit list still enter only
+  through the operator `leap_cves:` list, which stays
+  required. A CVE fixed only in an unreleased commit or a
+  same-version patch queues as Leap-only work from the
+  operator list or a discovered hit today. Embargoed
+  discovery is not integrated and must not be: embargoed
+  CVEs are operator input, and a private filing surface
+  for them is unproven, so they hold until disclosure.
 - Live verification of the maintenance path end to end, and the
   maintenance-discovery question above (listing vs explicit
   `:Update` branch). Leap runs in testing mode until it lands:
@@ -534,12 +576,20 @@ change, not in the gates:
 - A maintained-only Leap scope: the explicit `packages:` list
   is the Leap sweep scope. Listing the Leap project
   (`list_packages_from`) returns the whole project, not a
-  maintained-only set, and a not-SLE membership verdict proves
-  the community route, not that a package is maintained — so
-  no derived scope is claimed until a maintained-only read is
+  maintained-only set, a not-SLE membership verdict proves
+  the community route, not that a package is maintained,
+  maintained-instance discovery returns no Leap instances
+  (the update projects carry no `OBS:Maintained`
+  attribute; a live read-only probe also returned a server
+  error), and geectl has no project-attribute /
+  maintained-set leaf (only the `OBS:UpdateProject` proof
+  read and per-package maintained instances) — so no
+  derived scope is claimed until a maintained-only read is
   proven. The testing-mode shadow derivation reports what
   the project listing would admit beside the explicit list
-  (which stays required and bounding), and an unread or
+  (which stays required and bounding) and states the
+  maintained-only read is not proven, and an unread or
   empty derivation fails closed rather than widening the
   sweep; dropping the explicit-list requirement waits on a
-  proven maintained-only read.
+  proven maintained-only read, which needs a geectl leaf
+  first if the read belongs there.
