@@ -3731,6 +3731,7 @@ mod tests {
                 title: None,
                 description: String::new(),
                 actions: Vec::new(),
+                action_diffs: Vec::new(),
                 priority: None,
                 state: geectl::obs::RequestStateInfo {
                     name: state,
