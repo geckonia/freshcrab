@@ -49,8 +49,10 @@
 //! persisted interval and evicts its cache entries, so
 //! catch-up always progresses in-band; only a backlog
 //! segment the interval cannot claim (more entries at one
-//! timestamp than the cache holds, or an index prefix
-//! past the walk cap) fails loud with the watermark kept.
+//! timestamp than the cache holds, an index prefix past
+//! the walk cap, or a backlog fragmented into more than
+//! 1,024 disjoint compacted intervals) fails loud with
+//! the watermark kept.
 
 use crate::cve::CveId;
 use crate::http::HttpClient;
@@ -313,7 +315,11 @@ const MAX_DISCOVERY_INDEX_BYTES: usize = 32 * 1024 * 1024;
 /// corrupt/unjudgeable, never silently truncated or reset.
 /// The cache bound does not wedge catch-up: a contiguous
 /// judged segment compacts into an interval and its cache
-/// entries are evicted (see [`compact_judged_run`]).
+/// entries are evicted (see [`compact_judged_run`]). A
+/// backlog fragmented by gaps into more than
+/// `MAX_DISCOVERY_COMPACTED_INTERVALS` disjoint intervals
+/// refuses a new interval and fails loud cache-full with
+/// the watermark kept, never a silent skip.
 const MAX_DISCOVERY_CACHE_ENTRIES: usize = 16384;
 const MAX_DISCOVERY_COMPACTED_INTERVALS: usize = 1024;
 const MAX_DISCOVERY_HITS_PER_DOC: usize = 512;
@@ -471,13 +477,21 @@ impl CompactedInterval {
 }
 
 /// One contiguous run of entries judged in a single scan,
-/// newest (`through`) to oldest (`oldest`). A fetch
+/// down to its oldest entry (`oldest`). A fetch
 /// failure or a deferred entry ends the run: compaction
-/// must never claim the gap it left.
+/// must never claim the gap it left. The run below a gap
+/// carries the gap bound above it (`gap_above`): when the
+/// gap shares the timestamp of the first judged entries
+/// below it, compaction claims only below that timestamp
+/// (`claim_through`, the highest judged timestamp strictly
+/// below the gap) and the same-timestamp judged entries
+/// stay cached, so the interval never contains the
+/// unjudged gap entry.
 #[derive(Debug, Clone)]
 struct JudgedRun {
-    through: String,
     oldest: String,
+    gap_above: Option<String>,
+    claim_through: Option<String>,
 }
 
 /// Merge `interval` into the sorted disjoint interval set,
@@ -517,24 +531,27 @@ fn merge_compacted_interval(
     true
 }
 
-/// Compact the judged segment `(after, run.through]` into
-/// a persisted interval and evict its cache entries,
+/// Compact the judged segment `(after, run.claim_through]`
+/// into a persisted interval and evict its cache entries,
 /// returning how many were evicted. The scan walked every
 /// index entry in that timestamp range contiguously and
 /// judged each one (fetch, cache, compacted skip, or
 /// embargoed redaction), so the interval claim is exact;
 /// entries at `after` itself stay cached, because
 /// same-timestamp entries below the scan point are not
-/// judged yet. Returns the evicted count, or `None` when
-/// the segment has no span or its interval cannot be
-/// persisted (nothing is evicted then).
+/// judged yet, and entries at the gap timestamp above the
+/// run stay cached, because `claim_through` is strictly
+/// below it. Returns the evicted count, or `None` when
+/// the segment has no claimable span or its interval
+/// cannot be persisted (nothing is evicted then).
 fn compact_judged_run(state: &mut DiscoveryState, run: &JudgedRun, after: &str) -> Option<usize> {
-    if run.through.as_str() <= after {
+    let claim_through = run.claim_through.as_ref()?;
+    if claim_through.as_str() <= after {
         return None;
     }
     let interval = CompactedInterval {
         after: after.to_string(),
-        through: run.through.clone(),
+        through: claim_through.clone(),
     };
     if !merge_compacted_interval(&mut state.compacted, interval.clone()) {
         return None;
@@ -614,6 +631,46 @@ fn valid_package_name(package: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
 }
 
+/// The shape the loader accepts, checked identically on
+/// save: saving must never persist a state the loader
+/// would refuse, which would wedge discovery on a state
+/// this code wrote itself.
+fn discovery_state_shape_valid(state: &DiscoveryState) -> bool {
+    let intervals_valid = state.compacted.len() <= MAX_DISCOVERY_COMPACTED_INTERVALS
+        && state.compacted.iter().all(|interval| {
+            valid_timestamp(&interval.after)
+                && valid_timestamp(&interval.through)
+                && interval.after < interval.through
+                && state
+                    .watermark
+                    .as_deref()
+                    .is_none_or(|watermark| watermark <= interval.after.as_str())
+        })
+        && state
+            .compacted
+            .windows(2)
+            .all(|pair| pair[0].through < pair[1].after)
+        && state.cache.values().all(|entry| {
+            !state
+                .compacted
+                .iter()
+                .any(|interval| interval.contains(&entry.changed))
+        });
+    ((state.version == 1 && state.compacted.is_empty()) || state.version == DISCOVERY_STATE_VERSION)
+        && intervals_valid
+        && state.watermark.as_deref().is_none_or(valid_timestamp)
+        && state.cache.len() <= MAX_DISCOVERY_CACHE_ENTRIES
+        && state.cache.iter().all(|(path, entry)| {
+            parse_changes_path(path).is_some()
+                && valid_timestamp(&entry.changed)
+                && entry.hits.len() <= MAX_DISCOVERY_HITS_PER_DOC
+                && entry.hits.iter().all(|hit| {
+                    valid_package_name(&hit.package)
+                        && CSAF_LEAP_VERSIONS.contains(&hit.leap_version.as_str())
+                })
+        })
+}
+
 /// Load the persisted discovery state. Absent is the
 /// bootstrap state; present-but-unreadable, oversized, or
 /// malformed is an error the caller reports fail-closed —
@@ -659,40 +716,7 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
             path.display()
         )
     })?;
-    let intervals_valid = state.compacted.len() <= MAX_DISCOVERY_COMPACTED_INTERVALS
-        && state.compacted.iter().all(|interval| {
-            valid_timestamp(&interval.after)
-                && valid_timestamp(&interval.through)
-                && interval.after < interval.through
-                && state
-                    .watermark
-                    .as_deref()
-                    .is_none_or(|watermark| watermark <= interval.after.as_str())
-        })
-        && state
-            .compacted
-            .windows(2)
-            .all(|pair| pair[0].through < pair[1].after)
-        && state.cache.values().all(|entry| {
-            !state
-                .compacted
-                .iter()
-                .any(|interval| interval.contains(&entry.changed))
-        });
-    let valid = ((state.version == 1 && state.compacted.is_empty())
-        || state.version == DISCOVERY_STATE_VERSION)
-        && intervals_valid
-        && state.watermark.as_deref().is_none_or(valid_timestamp)
-        && state.cache.len() <= MAX_DISCOVERY_CACHE_ENTRIES
-        && state.cache.iter().all(|(path, entry)| {
-            parse_changes_path(path).is_some()
-                && valid_timestamp(&entry.changed)
-                && entry.hits.len() <= MAX_DISCOVERY_HITS_PER_DOC
-                && entry.hits.iter().all(|hit| {
-                    valid_package_name(&hit.package)
-                        && CSAF_LEAP_VERSIONS.contains(&hit.leap_version.as_str())
-                })
-        });
+    let valid = discovery_state_shape_valid(&state);
     if !valid {
         return Err(format!(
             "CSAF discovery state {} has an unjudgeable shape; discovery refused, state not reset",
@@ -705,11 +729,16 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
 fn save_discovery_state(path: &Path, state: &DiscoveryState) -> Result<(), String> {
     let mut state = state.clone();
     state.version = DISCOVERY_STATE_VERSION;
+    // Never persist a state the loader would refuse, for
+    // shape or size: that would wedge discovery on a state
+    // this code wrote itself.
+    if !discovery_state_shape_valid(&state) {
+        return Err(
+            "CSAF discovery state has an unjudgeable shape; progress not persisted".to_string(),
+        );
+    }
     let body = serde_json::to_string(&state)
         .map_err(|error| format!("cannot encode CSAF discovery state: {error}"))?;
-    // Never persist a state the loader would refuse as
-    // oversized: that would wedge discovery on a state this
-    // code wrote itself.
     if body.len() as u64 > MAX_DISCOVERY_STATE_BYTES {
         return Err(format!(
             "CSAF discovery state encodes to {} bytes, over the {MAX_DISCOVERY_STATE_BYTES} byte bound; progress not persisted",
@@ -810,15 +839,32 @@ fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, (
         .collect())
 }
 
-fn extend_run(current: &mut Option<JudgedRun>, changed: &str) {
+fn extend_run(
+    current: &mut Option<JudgedRun>,
+    pending_gap_above: &mut Option<String>,
+    changed: &str,
+) {
     match current {
         None => {
+            let gap_above = pending_gap_above.take();
+            let claim_through = gap_above
+                .as_deref()
+                .is_none_or(|gap| changed < gap)
+                .then(|| changed.to_string());
             *current = Some(JudgedRun {
-                through: changed.to_string(),
                 oldest: changed.to_string(),
+                gap_above,
+                claim_through,
             });
         }
-        Some(run) => run.oldest = changed.to_string(),
+        Some(run) => {
+            run.oldest = changed.to_string();
+            if run.claim_through.is_none()
+                && run.gap_above.as_deref().is_none_or(|gap| changed < gap)
+            {
+                run.claim_through = Some(changed.to_string());
+            }
+        }
     }
 }
 
@@ -826,6 +872,23 @@ fn close_run(runs: &mut Vec<JudgedRun>, current: &mut Option<JudgedRun>) {
     if let Some(run) = current.take() {
         runs.push(run);
     }
+}
+
+/// Close the judged run above an unjudged gap entry (a
+/// deferred or fetch-failed document) and carry the gap
+/// timestamp as the bound above the next run, so its
+/// compaction never claims the gap — including when the
+/// gap shares the timestamp of the judged entries below
+/// it. Consecutive gaps overwrite the bound: the latest
+/// gap is the one adjacent above the next run.
+fn close_run_for_gap(
+    runs: &mut Vec<JudgedRun>,
+    current: &mut Option<JudgedRun>,
+    pending_gap_above: &mut Option<String>,
+    gap_changed: &str,
+) {
+    close_run(runs, current);
+    *pending_gap_above = Some(gap_changed.to_string());
 }
 
 /// Run one bounded CSAF discovery scan: stream the
@@ -839,12 +902,23 @@ fn close_run(runs: &mut Vec<JudgedRun>, current: &mut Option<JudgedRun>) {
 /// and the watermark is kept); on bootstrap (no watermark)
 /// it advances to the oldest judged entry, claiming
 /// coverage only for the judged window and reporting the
-/// scan incomplete. A backlog larger than the cache bound
-/// compacts each contiguous judged segment into a persisted
-/// interval and evicts its cache entries, so catch-up
-/// progresses in-band without manual state deletion and
-/// without skipping unjudged entries: a fetch failure or a
-/// deferred entry is a gap no interval claims. A document
+/// scan incomplete — unless that entry is above a
+/// compacted interval's start, where advancing would
+/// persist a shape the loader rejects, so the bootstrap
+/// watermark stays unset and progress is kept in the
+/// cache and intervals. A backlog larger than the cache
+/// bound compacts each contiguous judged segment into a
+/// persisted interval and evicts its cache entries, so
+/// catch-up progresses in-band without manual state
+/// deletion and without skipping unjudged entries: a fetch
+/// failure or a deferred entry is a gap no interval
+/// claims, including when the gap shares the timestamp of
+/// the judged entries below it (compaction claims only
+/// below the gap timestamp and same-timestamp judged
+/// entries stay cached), and a scan stopped on an
+/// unjudgeable index line, out-of-order entry, or index
+/// read error does not compact at scan end over the entry
+/// it stopped at. A document
 /// naming an embargoed CVE is never fetched, cached, or
 /// named: it is counted redacted and the scan continues
 /// past it. Fetch failures are not cached (a transient
@@ -898,10 +972,18 @@ pub fn discover(
     let mut index_truncated = false;
     let mut state_dirty = false;
     // Contiguous judged runs this scan, for compaction; a
-    // fetch failure or deferred entry closes the run so no
-    // interval claims the gap.
+    // fetch failure or deferred entry closes the run and
+    // bounds the next run from above so no interval claims
+    // the gap, at its timestamp or any other.
     let mut runs: Vec<JudgedRun> = Vec::new();
     let mut current_run: Option<JudgedRun> = None;
+    let mut pending_gap_above: Option<String> = None;
+    // The scan stopped on an unjudgeable index line, an
+    // out-of-order entry, or an index read error: the entry
+    // it stopped at (or the corrected entry) may lie inside
+    // the judged segment above it, so that segment does not
+    // compact at scan end.
+    let mut index_unjudgeable = false;
     let mut deferred = 0usize;
     let mut evicted = 0usize;
     let mut index_cap_exhausted = false;
@@ -936,6 +1018,7 @@ pub fn discover(
             }
             Err(error) => {
                 report.error = Some(format!("CSAF changes index read failed: {error}"));
+                index_unjudgeable = true;
                 break;
             }
         }
@@ -944,6 +1027,7 @@ pub fn discover(
                 "CSAF changes index carries an unjudgeable line; scan stopped, watermark not advanced"
                     .to_string(),
             );
+            index_unjudgeable = true;
             break;
         };
         if let Some(previous) = &previous
@@ -953,6 +1037,7 @@ pub fn discover(
                 "CSAF changes index is not most-recent-first; scan stopped, watermark not advanced"
                     .to_string(),
             );
+            index_unjudgeable = true;
             break;
         }
         previous = Some(changed.clone());
@@ -974,7 +1059,7 @@ pub fn discover(
             // segment is still counted redacted, never
             // silently absorbed by the interval.
             report.redacted += 1;
-            extend_run(&mut current_run, &changed);
+            extend_run(&mut current_run, &mut pending_gap_above, &changed);
             oldest_judged = Some(changed);
             continue;
         }
@@ -987,7 +1072,7 @@ pub fn discover(
             // sweep, then compacted out of the cache: skip
             // without fetching or re-reporting its hits.
             report.cache_hits += 1;
-            extend_run(&mut current_run, &changed);
+            extend_run(&mut current_run, &mut pending_gap_above, &changed);
             oldest_judged = Some(changed);
             continue;
         }
@@ -1051,7 +1136,12 @@ pub fn discover(
                         _ => {
                             deferred += 1;
                             report.budget_exhausted = true;
-                            close_run(&mut runs, &mut current_run);
+                            close_run_for_gap(
+                                &mut runs,
+                                &mut current_run,
+                                &mut pending_gap_above,
+                                &changed,
+                            );
                             continue;
                         }
                     }
@@ -1091,9 +1181,15 @@ pub fn discover(
                         // scan stays incomplete and the
                         // watermark does not advance. The
                         // failure is a gap: close the judged
-                        // run so compaction never claims it.
+                        // run and bound the next run above so
+                        // compaction never claims it.
                         fetch_failures += 1;
-                        close_run(&mut runs, &mut current_run);
+                        close_run_for_gap(
+                            &mut runs,
+                            &mut current_run,
+                            &mut pending_gap_above,
+                            &changed,
+                        );
                         oldest_judged = Some(changed);
                         continue;
                     }
@@ -1114,7 +1210,7 @@ pub fn discover(
             state.cache.insert(path, entry);
             state_dirty = true;
         }
-        extend_run(&mut current_run, &changed);
+        extend_run(&mut current_run, &mut pending_gap_above, &changed);
         oldest_judged = Some(changed);
     }
     close_run(&mut runs, &mut current_run);
@@ -1169,10 +1265,22 @@ pub fn discover(
             && deferred == 0
             && report.error.is_none()
             && let Some(oldest) = &oldest_judged
+            && state
+                .compacted
+                .iter()
+                .all(|interval| oldest.as_str() <= interval.after.as_str())
         {
             // Bootstrap: coverage is claimed only for the
             // judged window; older history stays the
-            // operator list's.
+            // operator list's. The advance is refused while
+            // the oldest judged entry is above a compacted
+            // interval's start (inside or above the
+            // interval): the loader requires the watermark
+            // at or below every interval start, so advancing
+            // there would persist a state it rejects. The
+            // bootstrap watermark stays unset and the cache
+            // and interval progress is kept for the next
+            // sweep.
             report.watermark_after = Some(oldest.clone());
         }
         // End-of-sweep compaction: a cache that ends the
@@ -1180,13 +1288,19 @@ pub fn discover(
         // past the loader's bound) compacts its judged runs
         // now, so the next sweep's fetch budget fits without
         // a deferred walk. Runs compact largest-eviction
-        // first; a run with no span (one timestamp) evicts
-        // nothing and stays cached.
+        // first; a run with no claimable span (one
+        // timestamp, or only the gap timestamp above it)
+        // evicts nothing and stays cached. A scan stopped
+        // on an unjudgeable index does not compact here: the
+        // entry it stopped at may lie inside the segment
+        // above it. Fetch-failure and deferred gaps do
+        // compact: their runs are gap-bounded on both sides.
         let mut state_bytes = serde_json::to_string(&state)
             .map(|body| body.len() as u64)
             .unwrap_or(u64::MAX);
-        if state.cache.len() + MAX_DISCOVERY_DOCS_PER_SWEEP > MAX_DISCOVERY_CACHE_ENTRIES
-            || state_bytes > MAX_DISCOVERY_STATE_BYTES
+        if !index_unjudgeable
+            && (state.cache.len() + MAX_DISCOVERY_DOCS_PER_SWEEP > MAX_DISCOVERY_CACHE_ENTRIES
+                || state_bytes > MAX_DISCOVERY_STATE_BYTES)
         {
             let mut candidates = runs.clone();
             candidates.sort_by_key(|run| {
@@ -1196,7 +1310,10 @@ pub fn discover(
                         .values()
                         .filter(|entry| {
                             run.oldest.as_str() < entry.changed.as_str()
-                                && entry.changed.as_str() <= run.through.as_str()
+                                && run
+                                    .claim_through
+                                    .as_deref()
+                                    .is_some_and(|claim| entry.changed.as_str() <= claim)
                         })
                         .count(),
                 )
@@ -2165,6 +2282,330 @@ mod tests {
             report.watermark_after.as_deref(),
             Some("2026-12-20T00:00:00Z")
         );
+    }
+
+    /// An unjudged gap entry at the newest timestamp, a
+    /// cached segment whose first entry shares that
+    /// timestamp, and one older uncached entry. The gap
+    /// document is fetchable only when `gap_fetchable`.
+    fn same_timestamp_gap_fixture(
+        cached_count: usize,
+        gap_fetchable: bool,
+    ) -> (String, FakeHttpClient) {
+        let gap_path = "2026/cve-2026-60000.json";
+        let mut index = format!("\"{gap_path}\",\"{}\"\n", backlog_ts(0));
+        let mut cache = String::new();
+        for n in 0..cached_count as i64 {
+            index.push_str(&format!("\"{}\",\"{}\"\n", backlog_path(n), backlog_ts(n)));
+            if n > 0 {
+                cache.push(',');
+            }
+            cache.push_str(&format!(
+                "\"{}\":{{\"changed\":\"{}\",\"hits\":[],\"unjudgeable\":false}}",
+                backlog_path(n),
+                backlog_ts(n)
+            ));
+        }
+        let older = cached_count as i64;
+        index.push_str(&format!(
+            "\"{}\",\"{}\"\n",
+            backlog_path(older),
+            backlog_ts(older)
+        ));
+        index.push_str("\"2026/cve-2026-00001.json\",\"2026-12-19T00:00:00Z\"\n");
+        let mut http = FakeHttpClient::new().with(
+            &format!("{CSAF_VEX_BASE}/{}", backlog_path(older)),
+            &discovery_document(
+                &format!("CVE-2026-{}", 40000 + older),
+                "foo",
+                "known_not_affected",
+            ),
+        );
+        if gap_fetchable {
+            http = http.with(
+                &format!("{CSAF_VEX_BASE}/{gap_path}"),
+                &discovery_document("CVE-2026-60000", "foo", "known_not_affected"),
+            );
+        }
+        let seed = format!(
+            "{{\"version\":1,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{{cache}}}}}"
+        );
+        (seed, http.with(CSAF_CHANGES_URL, &index))
+    }
+
+    #[test]
+    fn discover_compaction_never_covers_same_timestamp_deferred_gap() {
+        // The deferred entry shares the timestamp of the
+        // first judged entry below it: compaction of the
+        // segment below must claim only below the gap
+        // timestamp (same-timestamp judged entries stay
+        // cached), so the next sweep fetches the deferred
+        // document instead of skipping it as compacted.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        let (seed, http) = same_timestamp_gap_fixture(MAX_DISCOVERY_CACHE_ENTRIES, true);
+        std::fs::write(&state, seed).unwrap();
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.error.is_none(), "{report:?}");
+        assert!(!report.complete, "{report:?}");
+        assert_eq!(report.fetched, 1, "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some("2026-12-20T00:00:00Z")
+        );
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.error.is_none(), "{report:?}");
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.fetched, 1, "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some(backlog_ts(0).as_str())
+        );
+        assert_eq!(
+            http.gets()
+                .iter()
+                .filter(|url| url.contains("60000"))
+                .count(),
+            1,
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn discover_compaction_never_covers_same_timestamp_fetch_failure_gap() {
+        // The fetch-failed entry shares the timestamp of
+        // the first judged entry below it, and the cache
+        // fills below the gap: end-of-sweep compaction of
+        // the segment below must claim only below the gap
+        // timestamp, so the next sweep retries the failed
+        // document instead of skipping it as compacted.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        let (seed, http) = same_timestamp_gap_fixture(MAX_DISCOVERY_CACHE_ENTRIES - 1, false);
+        std::fs::write(&state, seed).unwrap();
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.error.is_some(), "{report:?}");
+        assert!(!report.complete, "{report:?}");
+        assert_eq!(report.fetched, 2, "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some("2026-12-20T00:00:00Z")
+        );
+        let (_, http) = same_timestamp_gap_fixture(MAX_DISCOVERY_CACHE_ENTRIES - 1, true);
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.error.is_none(), "{report:?}");
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.fetched, 1, "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some(backlog_ts(0).as_str())
+        );
+        assert!(
+            http.gets().iter().any(|url| url.contains("60000")),
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn discover_bootstrap_watermark_never_lands_inside_compacted_interval() {
+        // Bootstrap with a persisted compacted interval: the
+        // fetch budget exhausts on newer entries, the
+        // compacted segment walks, and the budget break
+        // below it must not advance the bootstrap watermark
+        // to the oldest judged entry inside the interval —
+        // that shape is one the loader rejects, so saving it
+        // would wedge every later sweep. The watermark stays
+        // unset, progress is kept, and the next sweep
+        // completes.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        std::fs::write(
+            &state,
+            r#"{"version":2,"watermark":null,"cache":{},"compacted":[{"after":"2026-12-26T00:00:00Z","through":"2026-12-27T00:00:00Z"}]}"#,
+        )
+        .unwrap();
+        let mut index = String::new();
+        let mut http = FakeHttpClient::new();
+        for n in 0..MAX_DISCOVERY_DOCS_PER_SWEEP {
+            let minute = 59 - (n / 60);
+            let second = 59 - (n % 60);
+            index.push_str(&format!(
+                "\"2026/cve-2026-{}.json\",\"2026-12-28T00:{minute:02}:{second:02}Z\"\n",
+                70000 + n
+            ));
+            http = http.with(
+                &format!(
+                    "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-{}.json",
+                    70000 + n
+                ),
+                &discovery_document(
+                    &format!("CVE-2026-{}", 70000 + n),
+                    "foo",
+                    "known_not_affected",
+                ),
+            );
+        }
+        index.push_str("\"2026/cve-2026-71000.json\",\"2026-12-26T12:00:00Z\"\n");
+        index.push_str("\"2026/cve-2026-71001.json\",\"2026-12-26T06:00:00Z\"\n");
+        index.push_str("\"2026/cve-2026-71002.json\",\"2026-12-25T00:00:00Z\"\n");
+        let http = http.with(CSAF_CHANGES_URL, &index).with(
+            "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-71002.json",
+            &discovery_document("CVE-2026-71002", "foo", "known_not_affected"),
+        );
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.error.is_none(), "{report:?}");
+        assert!(report.budget_exhausted, "{report:?}");
+        assert!(!report.complete, "{report:?}");
+        assert_eq!(report.fetched, MAX_DISCOVERY_DOCS_PER_SWEEP, "{report:?}");
+        assert_eq!(report.watermark_after, None, "{report:?}");
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.error.is_none(), "{report:?}");
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.fetched, 1, "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some("2026-12-28T00:59:59Z")
+        );
+    }
+
+    #[test]
+    fn save_discovery_state_refuses_loader_rejected_shape() {
+        // Saving validates the full shape the loader checks,
+        // not only the encoded size: a watermark inside a
+        // compacted interval, or a cache entry inside one,
+        // is refused and nothing is persisted.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        let interval = CompactedInterval {
+            after: "2026-12-26T00:00:00Z".to_string(),
+            through: "2026-12-27T00:00:00Z".to_string(),
+        };
+        for invalid in [
+            DiscoveryState {
+                version: DISCOVERY_STATE_VERSION,
+                watermark: Some("2026-12-26T12:00:00Z".to_string()),
+                cache: BTreeMap::new(),
+                compacted: vec![interval.clone()],
+            },
+            DiscoveryState {
+                version: DISCOVERY_STATE_VERSION,
+                watermark: Some("2026-12-20T00:00:00Z".to_string()),
+                cache: [(
+                    "2026/cve-2026-40000.json".to_string(),
+                    CacheEntry {
+                        changed: "2026-12-26T12:00:00Z".to_string(),
+                        hits: Vec::new(),
+                        unjudgeable: false,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                compacted: vec![interval],
+            },
+        ] {
+            assert!(save_discovery_state(&state, &invalid).is_err());
+            assert!(!state.exists());
+        }
+    }
+
+    #[test]
+    fn discover_index_error_does_not_compact_over_unjudged_entry() {
+        // The scan stops on an out-of-order entry whose
+        // timestamp lies inside the judged segment above it:
+        // end-of-sweep compaction must not claim that
+        // timestamp, so a corrected index judges the entry
+        // instead of skipping it as compacted.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        let cached: Vec<i64> = (0..MAX_DISCOVERY_CACHE_ENTRIES as i64).collect();
+        let (seed, _) = backlog_fixture(0..=cached[cached.len() - 1], &cached, &[]);
+        std::fs::write(&state, seed).unwrap();
+        let mut index = String::new();
+        for n in &cached {
+            index.push_str(&format!(
+                "\"{}\",\"{}\"\n",
+                backlog_path(*n),
+                backlog_ts(*n)
+            ));
+        }
+        index.push_str(&format!(
+            "\"2026/cve-2026-60000.json\",\"{}\"\n",
+            backlog_ts(100)
+        ));
+        index.push_str("\"2026/cve-2026-00001.json\",\"2026-12-19T00:00:00Z\"\n");
+        let http = FakeHttpClient::new().with(CSAF_CHANGES_URL, &index);
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.error.is_some(), "{report:?}");
+        assert!(!report.complete, "{report:?}");
+        assert_eq!(report.fetched, 0, "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some("2026-12-20T00:00:00Z")
+        );
+        // Corrected index: the entry sits in order at its
+        // timestamp and is fetched, not skipped.
+        let mut index = String::new();
+        for n in &cached {
+            index.push_str(&format!(
+                "\"{}\",\"{}\"\n",
+                backlog_path(*n),
+                backlog_ts(*n)
+            ));
+            if *n == 100 {
+                index.push_str(&format!(
+                    "\"2026/cve-2026-60000.json\",\"{}\"\n",
+                    backlog_ts(100)
+                ));
+            }
+        }
+        index.push_str("\"2026/cve-2026-00001.json\",\"2026-12-19T00:00:00Z\"\n");
+        let http = FakeHttpClient::new().with(CSAF_CHANGES_URL, &index).with(
+            "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-60000.json",
+            &discovery_document("CVE-2026-60000", "foo", "known_not_affected"),
+        );
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.error.is_none(), "{report:?}");
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.fetched, 1, "{report:?}");
+        assert!(
+            http.gets().iter().any(|url| url.contains("60000")),
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn compacted_interval_bound_refuses_new_disjoint_interval() {
+        // The stated bound: at 1,024 disjoint intervals a
+        // new disjoint interval is refused (nothing evicted,
+        // the caller defers loud cache-full), while an
+        // interval merging into the existing set still
+        // lands.
+        let mut intervals: Vec<CompactedInterval> = (0..MAX_DISCOVERY_COMPACTED_INTERVALS as i64)
+            .rev()
+            .map(|i| CompactedInterval {
+                after: backlog_ts(i * 3 + 2),
+                through: backlog_ts(i * 3),
+            })
+            .collect();
+        assert!(!merge_compacted_interval(
+            &mut intervals,
+            CompactedInterval {
+                after: backlog_ts(4000),
+                through: backlog_ts(3999),
+            }
+        ));
+        assert_eq!(intervals.len(), MAX_DISCOVERY_COMPACTED_INTERVALS);
+        assert!(merge_compacted_interval(
+            &mut intervals,
+            CompactedInterval {
+                after: backlog_ts(3),
+                through: backlog_ts(2),
+            }
+        ));
+        assert_eq!(intervals.len(), MAX_DISCOVERY_COMPACTED_INTERVALS - 1);
     }
 
     #[test]

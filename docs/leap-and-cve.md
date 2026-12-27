@@ -245,12 +245,21 @@ CVE validation needs two inputs per (Leap release, package):
   evicts its cache entries, so catch-up progresses in-band
   sweep by sweep without manual state deletion; a fetch
   failure or a deferred entry is a gap no interval claims,
-  and hits are reported in the sweep that judges them.
-  Only a segment the interval cannot claim — more entries
-  at one timestamp than the cache holds, or an index
-  prefix past the walk cap — fails loud incomplete with
-  the watermark kept. Sweep cadence against daily churn
-  is not proven here: a busy day needs many sweeps at the
+  including when the gap shares the timestamp of the
+  judged entries below it (compaction claims only below
+  the gap timestamp and same-timestamp judged entries
+  stay cached), a scan stopped on an unjudgeable index
+  line, out-of-order entry, or index read error does not
+  compact at scan end over the entry it stopped at, and
+  hits are reported in the sweep that judges them. Only
+  a segment the interval cannot claim — more entries at
+  one timestamp than the cache holds, an index prefix
+  past the walk cap, or a backlog fragmented by gaps
+  into more than 1,024 disjoint compacted intervals —
+  fails loud incomplete with the watermark kept. An entry
+  appearing backdated inside an already-compacted
+  interval is the same index trust the watermark makes.
+  Sweep cadence against daily churn is not proven here: a busy day needs many sweeps at the
   fetch budget, and the lag reports incomplete on the
   coverage rather than silently skipping. The watermark
   advances only past judged entries: a budget-exhausted,
@@ -258,10 +267,15 @@ CVE validation needs two inputs per (Leap release, package):
   older than the watermark), or fetch-failed scan reports
   incomplete on the coverage and keeps its cache progress,
   and a corrupt state file fails closed rather than
-  resetting and silently skipping history. Bootstrap (no watermark) judges the newest
-  window within budget and claims coverage only for that
-  window; older history stays the operator list's. Only an
-  exact Leap 16.0/16.1 `known_affected` product/package
+  resetting and silently skipping history; saving refuses
+  a state the loader would reject, for shape or size.
+  Bootstrap (no watermark) judges the newest window
+  within budget and claims coverage only for that window
+  (the advance is refused while the oldest judged entry
+  is above a compacted interval's start, where it would
+  persist a loader-rejected shape; progress is kept in
+  the cache and intervals); older history stays the
+  operator list's. Only an exact Leap 16.0/16.1 `known_affected` product/package
   hit (product-tree relationship required, no conflicting
   or unknown status) is discovered, and the watcher admits
   it only for an explicit sweep package on a swept Leap
