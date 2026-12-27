@@ -633,6 +633,17 @@ pub struct ObserverSettings {
     /// The output tokens one action unit is estimated to cost,
     /// like `action_unit_estimate_input_tokens`.
     pub action_unit_estimate_output_tokens: u64,
+    /// The extra input tokens each additional member of a
+    /// batched coordinated release is estimated to cost beyond
+    /// the first: the batch reservation is the action-unit
+    /// estimate plus this increment per additional member,
+    /// taken whole or not at all. Zero (absent) derives the
+    /// increment from the action-unit estimate, so the batch
+    /// estimate is the member count times the solo estimate.
+    pub batch_per_package_estimate_input_tokens: u64,
+    /// The extra output tokens per additional batch member,
+    /// like `batch_per_package_estimate_input_tokens`.
+    pub batch_per_package_estimate_output_tokens: u64,
 }
 
 /// The default review-action caps: the totals, the
@@ -700,11 +711,9 @@ pub struct Config {
     /// `docs/batched-updates.md`): pending routine entries
     /// sharing a devel project and a factory-to-upstream version
     /// pair group into one batch at this size, and members are
-    /// held from solo dispatch. 0 disables grouping and is the
-    /// default until batch dispatch lands; 8 is the recommended
-    /// size when enabling it, and a lab proving the route
-    /// lowers it. 1 is refused: a batch of one is a solo
-    /// submission.
+    /// held from solo dispatch. The default is 8; 0 disables
+    /// grouping, and a lab proving the route lowers it. 1 is
+    /// refused: a batch of one is a solo submission.
     pub batch_min_size: u32,
     /// The most review actions one run may post, across both
     /// stages: the total bound the per-kind caps sit
@@ -1016,7 +1025,7 @@ impl Default for Config {
             leap_cves: Vec::new(),
             concurrency: DEFAULT_CONCURRENCY,
             daily_sr_cap: Some(10),
-            batch_min_size: 0,
+            batch_min_size: 8,
             max_review_actions_per_run: Some(DEFAULT_MAX_REVIEW_ACTIONS_PER_RUN),
             max_review_actions_per_day: Some(DEFAULT_MAX_REVIEW_ACTIONS_PER_DAY),
             max_comment_actions_per_run: Some(DEFAULT_MAX_COMMENT_ACTIONS_PER_RUN),
@@ -2613,7 +2622,7 @@ fn require_int(
 ) -> Result<i64, ConfigError> {
     let default = match name {
         "concurrency" => DEFAULT_CONCURRENCY as i64,
-        "batch_min_size" => 0,
+        "batch_min_size" => 8,
         "review_canary_size" => DEFAULT_REVIEW_CANARY_SIZE as i64,
         "handoff_max_respawns" => 1,
         "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
@@ -4306,6 +4315,8 @@ const OBSERVER_KEYS: &[&str] = &[
     "action_unit_model",
     "action_unit_estimate_input_tokens",
     "action_unit_estimate_output_tokens",
+    "batch_per_package_estimate_input_tokens",
+    "batch_per_package_estimate_output_tokens",
 ];
 
 const PLANNER_KEYS: &[&str] = &["poll_interval_seconds"];
@@ -4486,10 +4497,18 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
     };
     let action_unit_estimate_input_tokens = count("action_unit_estimate_input_tokens")?;
     let action_unit_estimate_output_tokens = count("action_unit_estimate_output_tokens")?;
+    let batch_per_package_estimate_input_tokens = count("batch_per_package_estimate_input_tokens")?;
+    let batch_per_package_estimate_output_tokens =
+        count("batch_per_package_estimate_output_tokens")?;
     // A nonzero estimate needs a priced model, or the spend
     // cannot be accounted: fail at load, not mid-batch when the
     // dispatcher takes the first reservation.
-    if action_unit_estimate_input_tokens + action_unit_estimate_output_tokens > 0 {
+    if action_unit_estimate_input_tokens
+        + action_unit_estimate_output_tokens
+        + batch_per_package_estimate_input_tokens
+        + batch_per_package_estimate_output_tokens
+        > 0
+    {
         if action_unit_model.is_empty() {
             return Err(ConfigError(
                 "observer action_unit_model: a nonzero action-unit estimate needs a model"
@@ -4511,6 +4530,8 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
         action_unit_model,
         action_unit_estimate_input_tokens,
         action_unit_estimate_output_tokens,
+        batch_per_package_estimate_input_tokens,
+        batch_per_package_estimate_output_tokens,
     })
 }
 
@@ -6615,8 +6636,9 @@ mod tests {
     }
 
     #[test]
-    fn batch_min_size_defaults_disabled_and_validates() {
-        assert_eq!(load_config_text("").unwrap().batch_min_size, 0);
+    fn batch_min_size_defaults_to_eight_and_validates() {
+        assert_eq!(load_config_text("").unwrap().batch_min_size, 8);
+        assert_eq!(Config::default().batch_min_size, 8);
         assert_eq!(
             load_config_text("batch_min_size: 8\n")
                 .unwrap()

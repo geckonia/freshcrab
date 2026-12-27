@@ -8815,6 +8815,8 @@ mod tests {
             action_unit_model: "cheap".to_string(),
             action_unit_estimate_input_tokens: 100_000,
             action_unit_estimate_output_tokens: 50_000,
+            batch_per_package_estimate_input_tokens: 0,
+            batch_per_package_estimate_output_tokens: 0,
         };
         let mut observer =
             crate::observer::Observer::initialize(&settings, &queue_path, &live()).unwrap();

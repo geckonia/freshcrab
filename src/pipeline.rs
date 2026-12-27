@@ -1251,7 +1251,7 @@ fn collect_runs(
     // snapshot: a Live -> Testing flip before collect holds
     // the result instead of reserving an SR slot under the
     // stale live gate.
-    let router = CollectRouter::new(config, dry_run, gate);
+    let router = CollectRouter::new(config, dry_run, gate).with_worker(worker);
     if crate::live_gate::MayAct::resolve(config, dry_run, testing).live_run() {
         if observer.is_some()
             || (queue.retire_charge.is_none()
@@ -35482,6 +35482,8 @@ pub(crate) mod tests {
             action_unit_model: "test/model".to_string(),
             action_unit_estimate_input_tokens: 100,
             action_unit_estimate_output_tokens: 50,
+            batch_per_package_estimate_input_tokens: 0,
+            batch_per_package_estimate_output_tokens: 0,
             ..ObserverSettings::default()
         };
         settings.model_prices.insert(

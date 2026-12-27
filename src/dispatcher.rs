@@ -158,6 +158,53 @@ pub trait GateSource {
 /// stub returning a canned outcome.
 pub trait WorkerRunner {
     fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome;
+
+    /// Drive one member of a batched coordinated release
+    /// through the batch's shared branch subproject. The
+    /// default fails closed: a runner without batch support
+    /// escalates the member instead of running it solo into a
+    /// per-submission subproject.
+    fn run_batch_member(
+        &self,
+        entry: &QueueEntry,
+        _queue: &mut Queue,
+        batch: &crate::worker::BatchDrive,
+    ) -> WorkerOutcome {
+        WorkerOutcome::Escalated {
+            reason: format!(
+                "runner does not support batch member runs ({} in {})",
+                entry.package, batch.branch_project
+            ),
+            handoff: None,
+        }
+    }
+
+    /// Resolve the batch's one shared branch subproject.
+    /// `member` is any member entry (the gateway route); the
+    /// default refuses, like `run_batch_member`.
+    #[allow(clippy::result_large_err)]
+    fn batch_branch_project(
+        &self,
+        _batch: &crate::batch::BatchRecord,
+        _branch_packages: &[String],
+        _member: &QueueEntry,
+    ) -> Result<Option<String>, WorkerOutcome> {
+        Err(WorkerOutcome::Escalated {
+            reason: "runner does not support batch branch resolution".to_string(),
+            handoff: None,
+        })
+    }
+
+    /// The batch members' build-dependency graph, or `None`
+    /// when it cannot be read (ordering falls back to sorted,
+    /// a split decision holds all).
+    fn batch_dependency_graph(
+        &self,
+        _batch: &crate::batch::BatchRecord,
+        _member: &QueueEntry,
+    ) -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
+        None
+    }
     /// Stop the possible worker container for a spawn or
     /// intent that never landed. Returns whether it is
     /// confirmed stopped (see `UpdateExecutor::stop_spawn`:
@@ -214,6 +261,44 @@ pub trait WorkerRunner {
 impl WorkerRunner for Worker<'_> {
     fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
         Worker::run(self, entry, queue)
+    }
+
+    fn run_batch_member(
+        &self,
+        entry: &QueueEntry,
+        queue: &mut Queue,
+        batch: &crate::worker::BatchDrive,
+    ) -> WorkerOutcome {
+        Worker::run_batch_member(self, entry, queue, batch)
+    }
+
+    fn batch_branch_project(
+        &self,
+        batch: &crate::batch::BatchRecord,
+        branch_packages: &[String],
+        member: &QueueEntry,
+    ) -> Result<Option<String>, WorkerOutcome> {
+        let gateway = self.gateway_for(member)?;
+        self.resolve_batch_branch_project(gateway, batch, branch_packages)
+            .map_err(|e| {
+                self.escalate_failure(
+                    member,
+                    &e,
+                    "batch branch project resolution failed",
+                    AuthForge::Obs,
+                    "branch-project",
+                    None,
+                )
+            })
+    }
+
+    fn batch_dependency_graph(
+        &self,
+        batch: &crate::batch::BatchRecord,
+        member: &QueueEntry,
+    ) -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
+        let gateway = self.gateway_for(member).ok()?;
+        Worker::batch_dependency_graph(self, gateway, batch)
     }
 
     fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
@@ -950,6 +1035,11 @@ pub(crate) struct CollectRouter<'a> {
     config: &'a Config,
     dry_run: &'a DryRun,
     gate: crate::live_gate::LiveGate,
+    /// The worker, for the batch dependency graph a collected
+    /// member failure's split decision reads. None in tests
+    /// that route solo outcomes only: a batch failure then
+    /// holds whole on the unread graph, never splits blind.
+    worker: Option<&'a dyn WorkerRunner>,
 }
 
 impl<'a> CollectRouter<'a> {
@@ -962,7 +1052,13 @@ impl<'a> CollectRouter<'a> {
             config,
             dry_run,
             gate,
+            worker: None,
         }
+    }
+
+    pub(crate) fn with_worker(mut self, worker: &'a dyn WorkerRunner) -> Self {
+        self.worker = Some(worker);
+        self
     }
 
     /// Route one collected outcome. `observer` is the cycle's
@@ -978,6 +1074,9 @@ impl<'a> CollectRouter<'a> {
         outcome: WorkerOutcome,
         report: &mut DispatchReport,
     ) -> Result<(), QueueError> {
+        if entry.batch_id.is_some() {
+            return self.route_batch_member(queue, entry, outcome, report);
+        }
         let mut outage_packages: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         // The collected spawn's matching intent cleared at
@@ -1215,6 +1314,183 @@ impl<'a> CollectRouter<'a> {
     }
 }
 
+impl<'a> CollectRouter<'a> {
+    /// Route one collected batch member outcome: the member
+    /// filing accumulates on the batch (no member pending
+    /// filing, no member SR slot), a failure routes by class
+    /// like a dispatch failure, and the last proven member
+    /// records the one batch pending filing with its one
+    /// SR-cap slot. The batch lock and spawn mirror clear;
+    /// the member returns to pending held by its batch stamp.
+    fn route_batch_member(
+        &self,
+        queue: &mut Queue,
+        entry: &QueueEntry,
+        outcome: WorkerOutcome,
+        report: &mut DispatchReport,
+    ) -> Result<(), QueueError> {
+        let batch_id = entry.batch_id.clone().expect("batch member");
+        let batch = queue.batch(&batch_id).cloned().ok_or_else(|| {
+            QueueError(format!(
+                "batch member {} names missing batch {batch_id}",
+                entry.package
+            ))
+        })?;
+        queue.set_batch_spawn(&batch_id, None, self.dry_run);
+        queue.unlock_batch(&batch_id, self.dry_run);
+        if entry.status == "in_progress" {
+            queue.set_status_for(&entry.package, &entry.instance, "pending", self.dry_run)?;
+        }
+        let gate = crate::live_gate::LiveGate::effective(entry.stamped_mode(), self.gate);
+        match outcome {
+            WorkerOutcome::ReadyToFile {
+                plan,
+                filing,
+                ocr_verdict,
+            } => {
+                if ocr_verdict.tree() != filing.tree
+                    || batch.branch_project.as_deref().is_some_and(|branch| {
+                        plan.branch_project.as_deref() != Some(branch)
+                            || filing.source_project != branch
+                    })
+                {
+                    return route_batch_failure(
+                        queue,
+                        self.config,
+                        self.dry_run,
+                        gate.holds_filing(),
+                        &batch_id,
+                        &entry.package,
+                        "collected batch member filing does not prove the batch branch subproject tree",
+                        None,
+                        None,
+                        report,
+                    );
+                }
+                let stamp_bound =
+                    queue
+                        .find_for(&entry.package, &entry.instance)
+                        .is_some_and(|stored| {
+                            stored
+                                .gate_stamp
+                                .as_ref()
+                                .is_some_and(|stamp| stamp.verdict_evidence_bound(&ocr_verdict))
+                        });
+                if stamp_bound {
+                    queue.record_daemon_ocr_verdict(
+                        &entry.package,
+                        &entry.instance,
+                        *ocr_verdict,
+                        &filing.tree,
+                        self.dry_run,
+                    )?;
+                } else {
+                    queue.record_ocr_verdict(
+                        &entry.package,
+                        &entry.instance,
+                        *ocr_verdict,
+                        &filing.tree,
+                        self.dry_run,
+                    )?;
+                }
+                queue.record_batch_member_filing(
+                    &batch_id,
+                    &entry.package,
+                    *filing,
+                    self.dry_run,
+                )?;
+                queue.record_batch_member_outcome(
+                    &batch_id,
+                    crate::batch::BatchMemberOutcome {
+                        package: entry.package.clone(),
+                        state: "proven".to_string(),
+                        step: String::new(),
+                        detail: String::new(),
+                    },
+                    self.dry_run,
+                );
+                let batch = queue.batch(&batch_id).expect("batch").clone();
+                if queue.batch_filing_members(&batch).is_some() {
+                    finish_batch_filing(
+                        queue,
+                        self.config,
+                        self.dry_run,
+                        gate.holds_filing() || gate.drains(),
+                        &batch_id,
+                        report,
+                    )?;
+                } else {
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
+                        outcome: "pending-filing".to_string(),
+                        reason: "batch member proven; the batch files once every member is proven"
+                            .to_string(),
+                        sr_id: None,
+                        forward: false,
+                    });
+                }
+                record_dispatch_outcome(
+                    queue,
+                    self.dry_run,
+                    report.outcomes.last().expect("outcome just pushed"),
+                )?;
+                Ok(())
+            }
+            WorkerOutcome::AuthRejected { reason, forge } => Err(QueueError(match forge {
+                AuthForge::Obs => format!(
+                    "OBS {} ({reason}); stopping collect \u{2014} check {OBS_CREDENTIAL_SOURCES}",
+                    crate::error::AUTH_REJECTED_MARKER
+                ),
+                AuthForge::Gitea => format!(
+                    "Gitea {} ({reason}); stopping collect \u{2014} check GEECTL_GITEA_TOKEN",
+                    crate::error::AUTH_REJECTED_MARKER
+                ),
+            })),
+            WorkerOutcome::Planned { .. } | WorkerOutcome::Started { .. } => {
+                Err(QueueError(format!(
+                    "collect returned a dispatch outcome for batch member {}",
+                    entry.package
+                )))
+            }
+            outcome => {
+                let (reason, handoff) = match outcome {
+                    WorkerOutcome::Skipped { reason } => (reason, None),
+                    WorkerOutcome::NoDevelProject => {
+                        ("no devel project for this package".to_string(), None)
+                    }
+                    WorkerOutcome::NotMaintained { reason } => (reason, None),
+                    WorkerOutcome::Stuck { handoff } => (handoff.unknown.clone(), Some(handoff)),
+                    WorkerOutcome::Escalated { reason, handoff } => (reason, handoff),
+                    _ => unreachable!("remaining outcomes handled above"),
+                };
+                let graph = self
+                    .worker
+                    .and_then(|worker| worker.batch_dependency_graph(&batch, entry));
+                route_batch_failure(
+                    queue,
+                    self.config,
+                    self.dry_run,
+                    gate.holds_filing(),
+                    &batch_id,
+                    &entry.package,
+                    &reason,
+                    handoff,
+                    graph.as_ref(),
+                    report,
+                )?;
+                record_dispatch_outcome(
+                    queue,
+                    self.dry_run,
+                    report.outcomes.last().expect("outcome just pushed"),
+                )?;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// One orphan run's identity for the resolution authority:
 /// the entry it stands on, its run id, and the recorded
 /// container/handover identity when known.
@@ -1317,6 +1593,21 @@ pub(crate) fn drain_grader_spends(
             obs.release(id);
         }
     }
+}
+
+/// What the batch dispatch unit decided this cycle.
+enum BatchDispatch {
+    /// No dispatchable batch, or a blocker (security work,
+    /// live solo workers, outage) goes first: the solo scan
+    /// runs as usual.
+    NotApplicable,
+    /// The batch dispatched (or held whole on its budget):
+    /// the exclusive unit owns the cycle.
+    Done(DispatchReport),
+    /// The daily SR cap is spent: the batch waits whole and
+    /// solo non-SR work may still proceed; the caller merges
+    /// this report into the solo report.
+    CapStopped(DispatchReport),
 }
 
 impl<'a> Dispatcher<'a> {
@@ -1969,6 +2260,903 @@ impl<'a> Dispatcher<'a> {
     /// exhausted budget stops the batch, and a failed budget check
     /// fails the run loudly (the observer is fail-closed). `None`
     /// reserves nothing and defers persisted-retry entries.
+    /// The batch dispatch unit (see `docs/batched-updates.md`):
+    /// one batched coordinated release dispatches as one
+    /// exclusive operation — no solo entry dispatches beside
+    /// it in the same cycle, security/hotfix work and live
+    /// solo workers go first, and the scaled observer
+    /// reservation is taken whole or not at all. Member runs
+    /// drive sequentially in dependency order through the
+    /// worker; a spawned member parks the batch for collect,
+    /// proven members accumulate their filings on the batch,
+    /// and once every required member is proven the one
+    /// pending filing records on the batch with exactly one
+    /// SR-cap slot reserved. Report counts count the one
+    /// operation; outcomes list every member.
+    fn dispatch_batch(
+        &self,
+        queue: &mut Queue,
+        observer: &mut Option<&mut Observer>,
+        gate: crate::live_gate::LiveGate,
+    ) -> Result<BatchDispatch, QueueError> {
+        // The dispatchable batch: pending, no standing filing
+        // or intent, every member present and held, no member
+        // spawn or intent in flight (collect and the guard own
+        // those). Oldest member first, then batch id.
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for batch in queue.batches() {
+            if batch.status != "pending" && batch.status != "in_progress" {
+                continue;
+            }
+            if batch.pending_filing.is_some()
+                || batch.sr_id.is_some()
+                || batch.action_intent.is_some()
+                || batch.members.len() < 2
+            {
+                continue;
+            }
+            let members = queue.batch_member_entries(batch);
+            if members.len() != batch.members.len()
+                || members.iter().any(|e| {
+                    e.kind != UpdateKind::Routine
+                        || e.target.is_leap()
+                        || e.spawn_record.is_some()
+                        || e.has_dispatch_intent()
+                        || (e.status != "pending" && e.status != "in_progress")
+                })
+            {
+                continue;
+            }
+            let oldest = members
+                .iter()
+                .map(|e| e.created_at.clone())
+                .min()
+                .unwrap_or_default();
+            candidates.push((oldest, batch.id.clone()));
+        }
+        candidates.sort();
+        let Some((_, batch_id)) = candidates.into_iter().next() else {
+            return Ok(BatchDispatch::NotApplicable);
+        };
+        // Security and hotfix work dispatches first; live solo
+        // workers drain toward exclusivity; guard residue and
+        // a declared LLM outage keep the solo path. The batch
+        // waits whole in every case.
+        let blocked = queue.llm_backend_outage().is_some()
+            || queue.entries().iter().any(|e| {
+                e.batch_id.is_none() && e.status == "pending" && e.kind != UpdateKind::Routine
+            })
+            || queue.entries().iter().any(|e| {
+                e.unfinished_spawn().is_some()
+                    || e.distinct_orphan_intent_count() > 0
+                    || (e.status == "pending"
+                        && e.batch_id.is_none()
+                        && (e.has_dispatch_intent() || e.spawn_record.is_some()))
+            });
+        if blocked {
+            return Ok(BatchDispatch::NotApplicable);
+        }
+        let batch = queue.batch(&batch_id).expect("candidate batch").clone();
+        let mut report = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            review_classification: None,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: queue.cap_remaining(self.config.daily_sr_cap),
+            dispatch_by_forge: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        let member_outcomes = |report: &mut DispatchReport,
+                               batch: &crate::batch::BatchRecord,
+                               outcome: &str,
+                               reason: &str| {
+            for member in &batch.members {
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: member.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: String::new(),
+                    outcome: outcome.to_string(),
+                    reason: reason.to_string(),
+                    sr_id: None,
+                    forward: false,
+                });
+            }
+        };
+        // A foreign batch lock holds the whole unit: another
+        // executor owns it, and solo work beside it would
+        // break the exclusive unit.
+        if let Some(lock) = &batch.lock
+            && lock.locked_by != DISPATCHER_EXECUTOR
+        {
+            report.held += 1;
+            member_outcomes(
+                &mut report,
+                &batch,
+                "held",
+                &format!("batch locked by {}", lock.locked_by),
+            );
+            return Ok(BatchDispatch::Done(report));
+        }
+        // The daily SR cap: the batch spends one slot, so it
+        // waits for one slot. Solo non-SR work may still
+        // proceed this cycle (the caller merges this report).
+        if !self.testing && queue.no_sr_slot_left(self.config.daily_sr_cap) {
+            report.count_cap_stopped(ForgeKind::Obs.as_str(), "");
+            member_outcomes(
+                &mut report,
+                &batch,
+                "cap-stopped",
+                "daily SR cap exhausted; the batch waits whole for one slot",
+            );
+            return Ok(BatchDispatch::CapStopped(report));
+        }
+        queue.lock_batch(&batch_id, DISPATCHER_EXECUTOR, now_unix(), self.dry_run)?;
+        queue.save(self.dry_run)?;
+        let batch = queue.batch(&batch_id).expect("locked batch").clone();
+        // The shared branch subproject, resolved once and
+        // stored on the record.
+        let branch_project = match &batch.branch_project {
+            Some(branch) => branch.clone(),
+            None => {
+                let member = queue
+                    .batch_member_entries(&batch)
+                    .into_iter()
+                    .next()
+                    .expect("members checked")
+                    .clone();
+                let mut branch_packages = batch.members.clone();
+                for filing in &batch.member_filings {
+                    branch_packages.push(filing.filing.source_packages[0].clone());
+                }
+                match self
+                    .worker
+                    .batch_branch_project(&batch, &branch_packages, &member)
+                {
+                    Ok(Some(branch)) => {
+                        queue.set_batch_branch_project(&batch_id, &branch, self.dry_run);
+                        queue.save(self.dry_run)?;
+                        branch
+                    }
+                    Ok(None) => {
+                        let cause = "no home project resolves for the batch branch subproject";
+                        queue.escalate_batch(&batch_id, cause, None, None, self.dry_run);
+                        report.escalated += 1;
+                        member_outcomes(&mut report, &batch, "escalated", cause);
+                        queue.save_and_flush_last(self.dry_run)?;
+                        return Ok(BatchDispatch::Done(report));
+                    }
+                    Err(WorkerOutcome::AuthRejected { reason, forge }) => {
+                        queue.unlock_batch(&batch_id, self.dry_run);
+                        self.flush_on_abort(queue);
+                        return Err(QueueError(match forge {
+                            AuthForge::Obs => format!(
+                                "OBS {} ({reason}); stopping dispatch \u{2014} check {OBS_CREDENTIAL_SOURCES}",
+                                crate::error::AUTH_REJECTED_MARKER
+                            ),
+                            AuthForge::Gitea => format!(
+                                "Gitea {} ({reason}); stopping dispatch \u{2014} check GEECTL_GITEA_TOKEN",
+                                crate::error::AUTH_REJECTED_MARKER
+                            ),
+                        }));
+                    }
+                    Err(outcome) => {
+                        let (reason, handoff) = match outcome {
+                            WorkerOutcome::Escalated { reason, handoff } => (reason, handoff),
+                            WorkerOutcome::Stuck { handoff } => {
+                                (handoff.unknown.clone(), Some(handoff))
+                            }
+                            _ => ("batch branch resolution failed".to_string(), None),
+                        };
+                        queue.escalate_batch(&batch_id, &reason, None, handoff, self.dry_run);
+                        report.escalated += 1;
+                        member_outcomes(&mut report, &batch, "escalated", &reason);
+                        queue.save_and_flush_last(self.dry_run)?;
+                        return Ok(BatchDispatch::Done(report));
+                    }
+                }
+            }
+        };
+        let batch = queue.batch(&batch_id).expect("batch").clone();
+        // Dependency order for the member runs; an unread
+        // graph orders sorted and never splits.
+        let first_member = queue
+            .batch_member_entries(&batch)
+            .into_iter()
+            .next()
+            .expect("members checked")
+            .clone();
+        let graph = self.worker.batch_dependency_graph(&batch, &first_member);
+        let ordered = match &graph {
+            Some(deps) => crate::batch::dependency_order(&batch.members, deps),
+            None => batch.members.clone(),
+        };
+        for member in &ordered {
+            let state = if batch.member_proven(member) {
+                "proven"
+            } else {
+                "pending"
+            };
+            queue.record_batch_member_outcome(
+                &batch_id,
+                crate::batch::BatchMemberOutcome {
+                    package: member.clone(),
+                    state: state.to_string(),
+                    step: String::new(),
+                    detail: String::new(),
+                },
+                self.dry_run,
+            );
+        }
+        queue.save(self.dry_run)?;
+        let unproven: Vec<String> = ordered
+            .iter()
+            .filter(|m| !batch.member_proven(m))
+            .cloned()
+            .collect();
+        // The scaled observer reservation, whole or not at
+        // all: a batch that does not fit waits whole, and no
+        // solo routine work dispatches to fit under the cap.
+        let mut reservation: Option<Reservation> = None;
+        if !unproven.is_empty()
+            && let Some(obs) = observer.as_deref_mut()
+        {
+            match obs.check_batch_action_unit(unproven.len()) {
+                Ok(BudgetDecision::Proceed(res)) => reservation = Some(res),
+                Ok(
+                    BudgetDecision::Throttled { reason }
+                    | BudgetDecision::BudgetExhausted { reason },
+                ) => {
+                    queue.unlock_batch(&batch_id, self.dry_run);
+                    report.held += 1;
+                    member_outcomes(
+                        &mut report,
+                        &batch,
+                        "held",
+                        &format!("batch budget reservation refused whole: {reason}"),
+                    );
+                    queue.save_and_flush_last(self.dry_run)?;
+                    return Ok(BatchDispatch::Done(report));
+                }
+                Err(e) => {
+                    queue.unlock_batch(&batch_id, self.dry_run);
+                    self.flush_on_abort(queue);
+                    return Err(QueueError(format!(
+                        "batch budget check failed ({e}); stopping dispatch"
+                    )));
+                }
+            }
+        }
+        report.count_dispatched(ForgeKind::Obs.as_str(), "");
+        let context = crate::batch::BatchPlanContext::from_batch(&batch, &branch_project, &ordered);
+        let drive = crate::worker::BatchDrive {
+            branch_project: branch_project.clone(),
+            context,
+        };
+        let mut parked = false;
+        let mut failure: Option<(String, String, Option<HandoffRecord>)> = None;
+        let mut planned = 0usize;
+        for member in &unproven {
+            let entry = queue
+                .entries()
+                .iter()
+                .find(|e| &e.package == member && e.batch_id.as_deref() == Some(batch_id.as_str()))
+                .expect("member checked")
+                .clone();
+            // The durable dispatch intent on the member entry,
+            // persisted before the worker runs, exactly like a
+            // solo dispatch: a crash after a spawn leaves the
+            // record reclaim resolves. The member lock and
+            // attempts stay untouched; the batch lock stands.
+            let mut dispatch_intent: Option<crate::queue::DispatchIntent> = None;
+            if self.dry_run.live() && !queue.is_shadow() {
+                let run_id = crate::handover::new_run_id();
+                if let Err(e) = queue.record_dispatch_intent_with_backend_and_mode_for(
+                    &entry.package,
+                    &entry.instance,
+                    &run_id,
+                    now_unix(),
+                    self.worker.spawn_backend(),
+                    Some(gate),
+                    self.dry_run,
+                ) {
+                    release_reservation(observer, reservation);
+                    queue.unlock_batch(&batch_id, self.dry_run);
+                    self.flush_on_abort(queue);
+                    return Err(QueueError(format!(
+                        "cannot record the dispatch intent for batch member {} ({e}); stopping dispatch",
+                        entry.package
+                    )));
+                }
+                if let Err(e) = queue.save(self.dry_run) {
+                    queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, &run_id);
+                    release_reservation(observer, reservation);
+                    queue.unlock_batch(&batch_id, self.dry_run);
+                    self.flush_on_abort(queue);
+                    return Err(QueueError(format!(
+                        "cannot persist the dispatch intent for batch member {} ({e}); stopping dispatch",
+                        entry.package
+                    )));
+                }
+                dispatch_intent = queue
+                    .find_for(&entry.package, &entry.instance)
+                    .and_then(|e| e.dispatch_intent.clone());
+            }
+            self.reserve_grader_budget(observer);
+            let outcome = self.worker.run_batch_member(&entry, queue, &drive);
+            self.drain_grader_spends(observer);
+            // A non-Started outcome may still have spawned
+            // partially: resolve the intent run through the
+            // orphan authority before recording, like solo.
+            if self.dry_run.live()
+                && !queue.is_shadow()
+                && !matches!(outcome, WorkerOutcome::Started { .. })
+                && let Some(intent) = &dispatch_intent
+            {
+                let reason = format!(
+                    "batch member dispatch intent (run {}) outcome recorded without a spawn record; stopping the possible partial spawn",
+                    intent.run_id
+                );
+                if self.resolve_orphan_run(
+                    queue,
+                    OrphanRun {
+                        package: &entry.package,
+                        instance: &entry.instance,
+                        run_id: &intent.run_id,
+                        container_bearing: intent.container_bearing(),
+                        container_id: intent.container_id.as_deref(),
+                        container_name: intent.container_name.as_deref(),
+                        handover_path: intent.handover_path.as_deref(),
+                        extra_container_targets: &intent.extra_container_targets,
+                        extra_handover_paths: &intent.extra_handover_paths,
+                    },
+                    &reason,
+                ) {
+                    queue.clear_dispatch_intent_run_for(
+                        &entry.package,
+                        &entry.instance,
+                        &intent.run_id,
+                    );
+                } else {
+                    queue.restore_dispatch_intent_for(
+                        &entry.package,
+                        &entry.instance,
+                        intent.clone(),
+                    );
+                }
+            }
+            match outcome {
+                WorkerOutcome::ReadyToFile {
+                    plan,
+                    filing,
+                    ocr_verdict,
+                } => {
+                    if ocr_verdict.tree() != filing.tree
+                        || plan.branch_project.as_deref() != Some(branch_project.as_str())
+                        || filing.source_project != branch_project
+                    {
+                        failure = Some((
+                            member.clone(),
+                            format!(
+                                "batch member {member} filing does not prove the batch branch subproject tree"
+                            ),
+                            None,
+                        ));
+                        break;
+                    }
+                    // The member verdict records on the member
+                    // entry (daemon-bound evidence preserved);
+                    // the filing accumulates on the batch. No
+                    // member pending filing, no member SR slot.
+                    let stamp_bound =
+                        queue
+                            .find_for(&entry.package, &entry.instance)
+                            .is_some_and(|stored| {
+                                stored
+                                    .gate_stamp
+                                    .as_ref()
+                                    .is_some_and(|stamp| stamp.verdict_evidence_bound(&ocr_verdict))
+                            });
+                    let recorded = if stamp_bound {
+                        queue.record_daemon_ocr_verdict(
+                            &entry.package,
+                            &entry.instance,
+                            *ocr_verdict,
+                            &filing.tree,
+                            self.dry_run,
+                        )
+                    } else {
+                        queue.record_ocr_verdict(
+                            &entry.package,
+                            &entry.instance,
+                            *ocr_verdict,
+                            &filing.tree,
+                            self.dry_run,
+                        )
+                    };
+                    if let Err(e) = recorded.and_then(|()| {
+                        queue.record_batch_member_filing(&batch_id, member, *filing, self.dry_run)
+                    }) {
+                        failure = Some((member.clone(), e.to_string(), None));
+                        break;
+                    }
+                    queue.record_batch_member_outcome(
+                        &batch_id,
+                        crate::batch::BatchMemberOutcome {
+                            package: member.clone(),
+                            state: "proven".to_string(),
+                            step: String::new(),
+                            detail: String::new(),
+                        },
+                        self.dry_run,
+                    );
+                    queue.save(self.dry_run)?;
+                }
+                WorkerOutcome::Started { mut spawn } => {
+                    spawn.mode = Some(gate);
+                    if let Some(intent) = &dispatch_intent
+                        && spawn.run_id != intent.run_id
+                    {
+                        release_reservation(observer, reservation);
+                        queue.unlock_batch(&batch_id, self.dry_run);
+                        self.flush_on_abort(queue);
+                        return Err(QueueError(format!(
+                            "batch member spawn run {} does not match the dispatch intent run {} for {}; refusing the untracked spawn",
+                            spawn.run_id, intent.run_id, entry.package
+                        )));
+                    }
+                    if self.dry_run.live() {
+                        spawn.dispatch_charge = observer
+                            .as_deref()
+                            .zip(reservation.as_ref())
+                            .map(|(obs, res)| obs.dispatch_charge(res))
+                            .transpose()
+                            .map_err(QueueError)?
+                            .map(Box::new);
+                    }
+                    queue.record_spawn_for(
+                        &entry.package,
+                        &entry.instance,
+                        spawn.clone(),
+                        self.dry_run,
+                    )?;
+                    queue.set_batch_spawn(&batch_id, Some(spawn.clone()), self.dry_run);
+                    if self.testing {
+                        queue.mark_testing_for(&entry.package, &entry.instance, self.dry_run)?;
+                    }
+                    queue.set_status_for(
+                        &entry.package,
+                        &entry.instance,
+                        "in_progress",
+                        self.dry_run,
+                    )?;
+                    queue.record_batch_member_outcome(
+                        &batch_id,
+                        crate::batch::BatchMemberOutcome {
+                            package: member.clone(),
+                            state: "started".to_string(),
+                            step: String::new(),
+                            detail: format!("run {}", spawn.run_id),
+                        },
+                        self.dry_run,
+                    );
+                    if let Some(charge) = &spawn.dispatch_charge {
+                        queue.pending_dispatch =
+                            Some(charge.pending(queue.path(), &entry, &spawn.run_id));
+                    }
+                    report.parked += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: member.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
+                        outcome: "started".to_string(),
+                        reason: format!(
+                            "batch member handed to the {} backend (run {})",
+                            spawn.backend.as_str(),
+                            spawn.run_id
+                        ),
+                        sr_id: None,
+                        forward: false,
+                    });
+                    queue.save(self.dry_run)?;
+                    parked = true;
+                    break;
+                }
+                WorkerOutcome::Planned { .. } => {
+                    planned += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: member.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
+                        outcome: "planned".to_string(),
+                        reason: "dry-run: batch member plan logged, nothing filed".to_string(),
+                        sr_id: None,
+                        forward: false,
+                    });
+                }
+                WorkerOutcome::Skipped { reason } => {
+                    failure = Some((member.clone(), reason, None));
+                    break;
+                }
+                WorkerOutcome::NoDevelProject => {
+                    failure = Some((
+                        member.clone(),
+                        "no devel project for this package".to_string(),
+                        None,
+                    ));
+                    break;
+                }
+                WorkerOutcome::NotMaintained { reason } => {
+                    failure = Some((member.clone(), reason, None));
+                    break;
+                }
+                WorkerOutcome::Stuck { handoff } => {
+                    let reason = handoff.unknown.clone();
+                    failure = Some((member.clone(), reason, Some(handoff)));
+                    break;
+                }
+                WorkerOutcome::Escalated { reason, handoff } => {
+                    failure = Some((member.clone(), reason, handoff));
+                    break;
+                }
+                WorkerOutcome::AuthRejected { reason, forge } => {
+                    release_reservation(observer, reservation);
+                    queue.unlock_batch(&batch_id, self.dry_run);
+                    self.flush_on_abort(queue);
+                    return Err(QueueError(match forge {
+                        AuthForge::Obs => format!(
+                            "OBS {} ({reason}); stopping dispatch \u{2014} check {OBS_CREDENTIAL_SOURCES}",
+                            crate::error::AUTH_REJECTED_MARKER
+                        ),
+                        AuthForge::Gitea => format!(
+                            "Gitea {} ({reason}); stopping dispatch \u{2014} check GEECTL_GITEA_TOKEN",
+                            crate::error::AUTH_REJECTED_MARKER
+                        ),
+                    }));
+                }
+            }
+        }
+        // Commit the scaled reservation: the unit ran (or
+        // parked its member spawn, whose charge the pending
+        // dispatch carries), so the reserved estimate is the
+        // recorded spend. A dry-run planned unit releases it.
+        if let Some(res) = reservation
+            && let Some(obs) = observer.as_deref_mut()
+        {
+            let result = if parked && self.dry_run.live() {
+                finish_dispatch_charge(queue, obs, self.dry_run, Some(res.id))
+            } else if planned > 0 && failure.is_none() && !parked {
+                obs.release(res.id);
+                Ok(())
+            } else {
+                obs.commit_estimate(res.id, self.dry_run)
+                    .map(|_| ())
+                    .map_err(|e| QueueError(e.to_string()))
+            };
+            if let Err(e) = result {
+                eprintln!("batch budget commit failed ({e}): stopping dispatch");
+                if !parked {
+                    queue.unlock_batch(&batch_id, self.dry_run);
+                }
+                self.flush_on_abort(queue);
+                return Err(e);
+            }
+        }
+        if parked {
+            // The batch lock stands with the parked member
+            // spawn; collect accumulates the member and the
+            // next cycle resumes the unit.
+            report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
+            queue.save_and_flush_last(self.dry_run)?;
+            return Ok(BatchDispatch::Done(report));
+        }
+        if planned > 0 && failure.is_none() {
+            report.planned += 1;
+            queue.unlock_batch(&batch_id, self.dry_run);
+            report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
+            queue.save_and_flush_last(self.dry_run)?;
+            return Ok(BatchDispatch::Done(report));
+        }
+        if let Some((member, reason, handoff)) = failure {
+            self.route_batch_failure(
+                queue,
+                &batch_id,
+                &member,
+                &reason,
+                handoff,
+                graph.as_ref(),
+                &mut report,
+            )?;
+            report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
+            queue.save_and_flush_last(self.dry_run)?;
+            return Ok(BatchDispatch::Done(report));
+        }
+        // Every required member proven: the one pending filing
+        // on the batch, exactly one SR-cap slot unless the
+        // testing hold withholds it.
+        self.finish_batch_filing(queue, &batch_id, &mut report)?;
+        report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
+        queue.save_and_flush_last(self.dry_run)?;
+        Ok(BatchDispatch::Done(report))
+    }
+
+    /// Record the batch pending filing and reserve its one
+    /// SR-cap slot (unless testing holds it), with per-member
+    /// pending-filing outcomes. Shared by the dispatch unit
+    /// and the collect router's last-member accumulation.
+    fn finish_batch_filing(
+        &self,
+        queue: &mut Queue,
+        batch_id: &str,
+        report: &mut DispatchReport,
+    ) -> Result<(), QueueError> {
+        finish_batch_filing(
+            queue,
+            self.config,
+            self.dry_run,
+            self.testing,
+            batch_id,
+            report,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_batch_failure(
+        &self,
+        queue: &mut Queue,
+        batch_id: &str,
+        member: &str,
+        reason: &str,
+        handoff: Option<HandoffRecord>,
+        graph: Option<&std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+        report: &mut DispatchReport,
+    ) -> Result<(), QueueError> {
+        route_batch_failure(
+            queue,
+            self.config,
+            self.dry_run,
+            self.testing,
+            batch_id,
+            member,
+            reason,
+            handoff,
+            graph,
+            report,
+        )
+    }
+}
+
+/// Record the batch pending filing and reserve its one
+/// SR-cap slot (unless testing holds it), with per-member
+/// pending-filing outcomes.
+fn finish_batch_filing(
+    queue: &mut Queue,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    batch_id: &str,
+    report: &mut DispatchReport,
+) -> Result<(), QueueError> {
+    let filed = queue.record_batch_pending_filing(batch_id, testing, dry_run)?;
+    if !testing && !queue.reserve_sr_slot_batch(config.daily_sr_cap, batch_id) {
+        return Err(QueueError(format!(
+            "cap reservation failed for pre-check-passed batch {batch_id}"
+        )));
+    }
+    for member in &filed {
+        report.outcomes.push(DispatchEntryOutcome {
+            package: member.clone(),
+            forge: ForgeKind::Obs.as_str().to_string(),
+            instance: String::new(),
+            outcome: "pending-filing".to_string(),
+            reason: "coordinated release submit request ready to file".to_string(),
+            sr_id: None,
+            forward: false,
+        });
+    }
+    Ok(())
+}
+
+/// Route one member failure by class: transient retries
+/// the batch as one item (proven members keep their
+/// stamps) until the batch attempt budget is spent; an
+/// OCR NO-GO clears only the named member's proof and
+/// re-runs it; a deterministic failure splits the member
+/// out only when the dependency graph proves nothing
+/// depends on it, else the whole batch holds escalated
+/// naming the release, member count and blocking member,
+/// with hold / retry / file-partial as the human decide
+/// options. Partial filing is never automatic.
+#[allow(clippy::too_many_arguments)]
+fn route_batch_failure(
+    queue: &mut Queue,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    batch_id: &str,
+    member: &str,
+    reason: &str,
+    handoff: Option<HandoffRecord>,
+    graph: Option<&std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+    report: &mut DispatchReport,
+) -> Result<(), QueueError> {
+    let batch = queue.batch(batch_id).expect("batch").clone();
+    let class = crate::batch::classify_failure(handoff.as_ref(), reason);
+    queue.record_batch_member_outcome(
+        batch_id,
+        crate::batch::BatchMemberOutcome {
+            package: member.to_string(),
+            state: "blocked".to_string(),
+            step: handoff.as_ref().map(|h| h.step.clone()).unwrap_or_default(),
+            detail: reason.to_string(),
+        },
+        dry_run,
+    );
+    match class {
+        crate::batch::BatchFailureClass::Transient
+            if batch.attempts <= config.handoff_max_respawns =>
+        {
+            // Retry next cycle as one item; the handoff
+            // stands on the batch for the re-drive context.
+            if let Some(handoff) = handoff {
+                queue.set_batch_handoff(batch_id, Some(handoff), dry_run);
+            }
+            queue.unlock_batch(batch_id, dry_run);
+            report.stuck += 1;
+            for m in &batch.members {
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: m.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: String::new(),
+                    outcome: "stuck".to_string(),
+                    reason: format!(
+                        "batch member {member} failed transiently; the batch retries whole: {reason}"
+                    ),
+                    sr_id: None,
+                    forward: false,
+                });
+            }
+            Ok(())
+        }
+        crate::batch::BatchFailureClass::OcrNoGo
+            if batch.attempts <= config.handoff_max_respawns =>
+        {
+            // Scoped fix round: only the named member's
+            // proof clears; siblings keep theirs.
+            queue.clear_batch_member_proof(batch_id, member, dry_run);
+            queue.unlock_batch(batch_id, dry_run);
+            report.stuck += 1;
+            for m in &batch.members {
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: m.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: String::new(),
+                    outcome: "stuck".to_string(),
+                    reason: format!(
+                        "OCR NO-GO scoped to batch member {member}; only it re-runs: {reason}"
+                    ),
+                    sr_id: None,
+                    forward: false,
+                });
+            }
+            Ok(())
+        }
+        crate::batch::BatchFailureClass::Deterministic => {
+            match crate::batch::split_decision(member, graph) {
+                crate::batch::SplitDecision::SafeSplit => {
+                    // The member leaves to solo handling
+                    // escalated with its reason; the rest
+                    // re-stamp and file together when proven.
+                    let dissolved = queue.split_batch_member(batch_id, member, dry_run);
+                    queue.escalate_for(member, "", reason, dry_run)?;
+                    report.escalated += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: member.to_string(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: String::new(),
+                        outcome: "escalated".to_string(),
+                        reason: format!(
+                            "split out of the coordinated release (nothing depends on it): {reason}"
+                        ),
+                        sr_id: None,
+                        forward: false,
+                    });
+                    if !dissolved {
+                        let batch = queue.batch(batch_id).expect("batch").clone();
+                        if queue.batch_filing_members(&batch).is_some() {
+                            finish_batch_filing(queue, config, dry_run, testing, batch_id, report)?;
+                        } else {
+                            queue.unlock_batch(batch_id, dry_run);
+                            for m in &batch.members {
+                                report.outcomes.push(DispatchEntryOutcome {
+                                    package: m.clone(),
+                                    forge: ForgeKind::Obs.as_str().to_string(),
+                                    instance: String::new(),
+                                    outcome: "stuck".to_string(),
+                                    reason: format!(
+                                        "batch continues without {member}; remaining members still proving"
+                                    ),
+                                    sr_id: None,
+                                    forward: false,
+                                });
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                crate::batch::SplitDecision::HoldAll { dependents } => {
+                    let cause = format!(
+                        "{reason}; {} depend on {member}, so the batch holds whole (decide: hold, retry, or file-partial)",
+                        dependents.join(", ")
+                    );
+                    queue.escalate_batch(batch_id, &cause, Some(member), handoff, dry_run);
+                    report.escalated += 1;
+                    for m in &batch.members {
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: m.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: String::new(),
+                            outcome: "escalated".to_string(),
+                            reason: batch.escalation_line(&cause, Some(member)),
+                            sr_id: None,
+                            forward: false,
+                        });
+                    }
+                    Ok(())
+                }
+                crate::batch::SplitDecision::HoldAllUnknown => {
+                    let cause = format!(
+                        "{reason}; the dependency graph could not be read, so no safe split is proven and the batch holds whole (decide: hold, retry, or file-partial)"
+                    );
+                    queue.escalate_batch(batch_id, &cause, Some(member), handoff, dry_run);
+                    report.escalated += 1;
+                    for m in &batch.members {
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: m.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: String::new(),
+                            outcome: "escalated".to_string(),
+                            reason: batch.escalation_line(&cause, Some(member)),
+                            sr_id: None,
+                            forward: false,
+                        });
+                    }
+                    Ok(())
+                }
+            }
+        }
+        _ => {
+            // Transient or OCR failure with the attempt
+            // budget spent: hold-all escalation naming the
+            // release, member count and blocking member.
+            let cause = format!(
+                "{reason}; the batch attempt budget is spent (decide: hold, retry, or file-partial)"
+            );
+            queue.escalate_batch(batch_id, &cause, Some(member), handoff, dry_run);
+            report.escalated += 1;
+            for m in &batch.members {
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: m.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: String::new(),
+                    outcome: "escalated".to_string(),
+                    reason: batch.escalation_line(&cause, Some(member)),
+                    sr_id: None,
+                    forward: false,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+impl<'a> Dispatcher<'a> {
     pub fn dispatch(
         &self,
         queue: &mut Queue,
@@ -2034,6 +3222,17 @@ impl<'a> Dispatcher<'a> {
         // clear, unconfirmed stand and keep counting.
         if self.dry_run.live() && !queue.is_shadow() {
             self.reconcile_terminal_residue(queue, now)?;
+        }
+        // The batch unit: one batched coordinated release
+        // dispatches exclusively before the solo scan, unless
+        // security work, live solo workers, guard residue or
+        // an outage go first, or the SR cap holds it whole
+        // while solo non-SR work proceeds.
+        let mut batch_cap_report: Option<DispatchReport> = None;
+        match self.dispatch_batch(queue, &mut observer, gate)? {
+            BatchDispatch::Done(report) => return Ok(report),
+            BatchDispatch::CapStopped(report) => batch_cap_report = Some(report),
+            BatchDispatch::NotApplicable => {}
         }
         // Dispatch order comes from Queue::pending_prioritized():
         // the config's effective priority rank — an override for a
@@ -4215,6 +5414,17 @@ impl<'a> Dispatcher<'a> {
         // spend before an abort can return; anything left
         // here meters the same way, never silently dropped.
         self.drain_grader_spends(&mut observer);
+        if let Some(batch_report) = batch_cap_report {
+            report.cap_stopped += batch_report.cap_stopped;
+            for (key, counts) in batch_report.dispatch_by_forge {
+                let entry = report.dispatch_by_forge.entry(key).or_default();
+                entry.dispatched += counts.dispatched;
+                entry.skipped += counts.skipped;
+                entry.cap_stopped += counts.cap_stopped;
+            }
+            report.outcomes.extend(batch_report.outcomes);
+            report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
+        }
         queue.save_and_flush_last(self.dry_run)?;
         Ok(report)
     }
@@ -10852,6 +12062,8 @@ pub(crate) mod tests {
             action_unit_model: "test-model".to_string(),
             action_unit_estimate_input_tokens: estimate_input,
             action_unit_estimate_output_tokens: estimate_output,
+            batch_per_package_estimate_input_tokens: 0,
+            batch_per_package_estimate_output_tokens: 0,
         };
         let queue = dir.join("queue.json");
         Observer::initialize(&settings, queue.to_str().unwrap(), &DryRun::new(false)).unwrap()
@@ -13119,6 +14331,8 @@ pub(crate) mod tests {
                 action_unit_model: "test-model".to_string(),
                 action_unit_estimate_input_tokens: 20,
                 action_unit_estimate_output_tokens: 10,
+                batch_per_package_estimate_input_tokens: 0,
+                batch_per_package_estimate_output_tokens: 0,
             }
         };
         let reloaded = Observer::load(&settings, &path_str, &DryRun::new(false)).unwrap();

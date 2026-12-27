@@ -11620,6 +11620,654 @@ impl Queue {
         }
     }
 
+    /// One batch record by id.
+    pub fn batch(&self, batch_id: &str) -> Option<&BatchRecord> {
+        self.batches.iter().find(|b| b.id == batch_id)
+    }
+
+    fn batch_mut(&mut self, batch_id: &str) -> Option<&mut BatchRecord> {
+        self.batches.iter_mut().find(|b| b.id == batch_id)
+    }
+
+    /// The member entries a batch holds, in member order.
+    pub fn batch_member_entries<'a>(&'a self, batch: &BatchRecord) -> Vec<&'a QueueEntry> {
+        batch
+            .members
+            .iter()
+            .filter_map(|member| {
+                self.entries.iter().find(|e| {
+                    &e.package == member && e.batch_id.as_deref() == Some(batch.id.as_str())
+                })
+            })
+            .collect()
+    }
+
+    /// Take the batch lock for one exclusive dispatch unit: a
+    /// fresh take bumps the batch attempts only — member
+    /// attempts and member locks are untouched while batched.
+    /// A same-executor re-take heartbeats; a foreign lock
+    /// refuses (reclaim decides staleness before this is
+    /// called on a stale lock).
+    pub fn lock_batch(
+        &mut self,
+        batch_id: &str,
+        executor: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !self.state_allowed(dry_run, &format!("lock batch {batch_id}")) {
+            return Ok(());
+        }
+        let batch = self
+            .batch_mut(batch_id)
+            .ok_or_else(|| QueueError(format!("no batch {batch_id}")))?;
+        if batch.status != "pending" && batch.status != "in_progress" {
+            return Err(QueueError(format!(
+                "cannot lock batch {batch_id}: batch is {}",
+                batch.status
+            )));
+        }
+        match &mut batch.lock {
+            Some(lock) if lock.locked_by == executor => lock.heartbeat(now),
+            Some(lock) => {
+                return Err(QueueError(format!(
+                    "batch {batch_id} is already locked by {}",
+                    lock.locked_by
+                )));
+            }
+            None => {
+                batch.lock = Some(ItemLock {
+                    tracks_external_run: true,
+                    ..ItemLock::new(executor, now)
+                });
+                batch.attempts += 1;
+            }
+        }
+        batch.status = "in_progress".to_string();
+        batch.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Release the batch lock; the batch returns to pending
+    /// unless it already reached a terminal or escalated
+    /// state. Idempotent.
+    pub fn unlock_batch(&mut self, batch_id: &str, dry_run: &DryRun) {
+        if !self.state_allowed(dry_run, &format!("unlock batch {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.lock = None;
+            if batch.status == "in_progress" {
+                batch.status = "pending".to_string();
+            }
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Store the resolved shared branch subproject on the
+    /// batch: the member runs and the collect path read it
+    /// from the record, never re-resolve solo.
+    pub fn set_batch_branch_project(
+        &mut self,
+        batch_id: &str,
+        branch_project: &str,
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(dry_run, &format!("set batch branch project {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.branch_project = Some(branch_project.to_string());
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Record one member's handover outcome on the batch: the
+    /// batch handover surface (member, state, step, detail)
+    /// beside the batch handoff record.
+    pub fn record_batch_member_outcome(
+        &mut self,
+        batch_id: &str,
+        outcome: crate::batch::BatchMemberOutcome,
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(dry_run, &format!("record batch member outcome {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch
+                .member_outcomes
+                .retain(|o| o.package != outcome.package);
+            batch.member_outcomes.push(outcome);
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Accumulate one proven member's filing on the batch. The
+    /// member carries no pending filing of its own; the batch
+    /// filing is built once every required member is proven.
+    /// A re-proof at a moved tree invalidates the standing
+    /// batch filing, stamp and combined verdict.
+    pub fn record_batch_member_filing(
+        &mut self,
+        batch_id: &str,
+        package: &str,
+        filing: PendingFiling,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !self.state_allowed(dry_run, &format!("record batch member filing {package}")) {
+            return Ok(());
+        }
+        let batch = self
+            .batch(batch_id)
+            .cloned()
+            .ok_or_else(|| QueueError(format!("no batch {batch_id}")))?;
+        if !batch.members.iter().any(|m| m == package) {
+            return Err(QueueError(format!(
+                "{package} is not a member of batch {batch_id}"
+            )));
+        }
+        if filing.kind != "submit"
+            || filing.target_project != batch.devel_project
+            || filing.source_packages.len() != 1
+            || batch
+                .branch_project
+                .as_deref()
+                .is_some_and(|branch| filing.source_project != branch)
+        {
+            return Err(QueueError(format!(
+                "batch member filing for {package} does not target {} from the batch branch subproject",
+                batch.devel_project
+            )));
+        }
+        let batch = self.batch_mut(batch_id).expect("batch checked above");
+        let moved = batch
+            .member_filings
+            .iter()
+            .find(|f| f.package == package)
+            .is_some_and(|f| f.filing.tree != filing.tree);
+        batch.member_filings.retain(|f| f.package != package);
+        batch.member_filings.push(crate::batch::BatchMemberFiling {
+            package: package.to_string(),
+            filing,
+        });
+        if moved {
+            batch.pending_filing = None;
+            batch.batch_stamp = None;
+            batch.ocr_verdict = None;
+            batch.testing_approved_stamp = None;
+        }
+        batch.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Drop one member's proof (an OCR NO-GO scoped to that
+    /// member): its filing and the batch filing/stamp/verdict
+    /// clear; sibling proofs stand.
+    pub fn clear_batch_member_proof(&mut self, batch_id: &str, package: &str, dry_run: &DryRun) {
+        if !self.state_allowed(dry_run, &format!("clear batch member proof {package}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.member_filings.retain(|f| f.package != package);
+            batch.pending_filing = None;
+            batch.batch_stamp = None;
+            batch.ocr_verdict = None;
+            batch.testing_approved_stamp = None;
+            batch.updated_at = now_iso();
+        }
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.package == package && e.batch_id.as_deref() == Some(batch_id))
+        {
+            entry.gate_stamp = None;
+            entry.ocr_verdict = None;
+            entry.updated_at = now_iso();
+        }
+    }
+
+    /// The members a batch filing covers: every member, or —
+    /// only under a human partial-filing decision — the proven
+    /// subset. `None` when not every required member is proven
+    /// or the covered set cannot form a multi-action filing.
+    pub fn batch_filing_members(&self, batch: &BatchRecord) -> Option<Vec<String>> {
+        let proven: Vec<String> = batch
+            .members
+            .iter()
+            .filter(|m| batch.member_proven(m))
+            .cloned()
+            .collect();
+        if proven.len() == batch.members.len() && proven.len() >= 2 {
+            return Some(proven);
+        }
+        if batch.partial_approved && proven.len() >= 2 {
+            return Some(proven);
+        }
+        None
+    }
+
+    /// Build the one pending filing on the batch from the
+    /// proven member filings: source packages are every filed
+    /// member's branch package, the tree is the batch stamp
+    /// over the member trees, the identity pins merge the
+    /// member pins, and the combined OCR verdict binds that
+    /// stamp. Every filed member must carry a clean GO verdict
+    /// on its filing tree — a nits or NO-GO member is a fix
+    /// round scoped to that member, never filed. Returns the
+    /// filing members in filing order.
+    pub fn record_batch_pending_filing(
+        &mut self,
+        batch_id: &str,
+        testing: bool,
+        dry_run: &DryRun,
+    ) -> Result<Vec<String>, QueueError> {
+        if !self.state_allowed(dry_run, &format!("record batch pending filing {batch_id}")) {
+            return Ok(Vec::new());
+        }
+        let batch = self
+            .batch(batch_id)
+            .cloned()
+            .ok_or_else(|| QueueError(format!("no batch {batch_id}")))?;
+        let filed = self.batch_filing_members(&batch).ok_or_else(|| {
+            QueueError(format!(
+                "batch {batch_id} is not fully proven; no batch filing"
+            ))
+        })?;
+        let branch_project = batch
+            .branch_project
+            .clone()
+            .ok_or_else(|| QueueError(format!("batch {batch_id} has no branch subproject")))?;
+        let mut source_packages = Vec::new();
+        let mut member_trees: Vec<(String, String)> = Vec::new();
+        let mut identity = StampIdentity::default();
+        let mut graders: Vec<String> = Vec::new();
+        for member in &filed {
+            let member_filing = batch
+                .member_filings
+                .iter()
+                .find(|f| &f.package == member)
+                .expect("proven member carries a filing");
+            let entry = self
+                .entries
+                .iter()
+                .find(|e| &e.package == member && e.batch_id.as_deref() == Some(batch_id))
+                .ok_or_else(|| QueueError(format!("batch member {member} has no entry")))?;
+            let verdict = entry.ocr_verdict.as_ref().ok_or_else(|| {
+                QueueError(format!("batch member {member} carries no OCR verdict"))
+            })?;
+            if verdict.kind() != OcrVerdictKind::Go
+                || !verdict.findings().is_empty()
+                || verdict.tree() != member_filing.filing.tree
+            {
+                return Err(QueueError(format!(
+                    "batch member {member} verdict is not a clean GO on its filing tree"
+                )));
+            }
+            if entry
+                .gate_stamp
+                .as_ref()
+                .is_none_or(|stamp| stamp.tree != member_filing.filing.tree)
+            {
+                return Err(QueueError(format!(
+                    "batch member {member} gate stamp does not prove its filing tree"
+                )));
+            }
+            let source_package = member_filing.filing.source_packages[0].clone();
+            for (package, rev) in &member_filing.filing.identity.source_revs {
+                if identity
+                    .source_revs
+                    .insert(package.clone(), rev.clone())
+                    .is_some()
+                {
+                    return Err(QueueError(format!(
+                        "batch member filings pin {package} twice"
+                    )));
+                }
+            }
+            if !identity.source_revs.contains_key(&source_package) {
+                return Err(QueueError(format!(
+                    "batch member {member} filing carries no pin for {source_package}"
+                )));
+            }
+            graders.push(format!("{member}:{}", verdict.grader()));
+            source_packages.push(source_package);
+            member_trees.push((member.clone(), member_filing.filing.tree.clone()));
+        }
+        let stamp = crate::batch::batch_stamp(&member_trees);
+        let combined = OcrVerdict::go(
+            stamp.clone(),
+            format!("batch:{}", graders.join(",")),
+            None,
+            now_iso(),
+        )
+        .map_err(QueueError)?;
+        let filing = PendingFiling {
+            kind: "submit".to_string(),
+            source_project: branch_project,
+            source_packages,
+            target_project: batch.devel_project.clone(),
+            target_releaseproject: None,
+            description: crate::batch::batch_description(&batch, &filed),
+            changes_entry: format!(
+                "Coordinated release {} {} -> {}: {} packages update together.",
+                batch.devel_project,
+                batch.factory_version,
+                batch.upstream_version,
+                filed.len()
+            ),
+            cves: Vec::new(),
+            tree: stamp.clone(),
+            identity,
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
+        };
+        let batch = self.batch_mut(batch_id).expect("batch checked above");
+        batch.batch_stamp = Some(stamp);
+        batch.ocr_verdict = Some(combined);
+        batch.pending_filing = Some(filing);
+        batch.testing = testing;
+        batch.status = "pending".to_string();
+        batch.lock = None;
+        batch.handoff = None;
+        batch.escalation_reason = None;
+        batch.blocking_member = None;
+        batch.updated_at = now_iso();
+        Ok(filed)
+    }
+
+    /// Escalate the whole batch (hold-all): the reason names
+    /// the release, the member count and the blocking member;
+    /// members stay stamped and held, their own state
+    /// untouched.
+    pub fn escalate_batch(
+        &mut self,
+        batch_id: &str,
+        cause: &str,
+        blocking: Option<&str>,
+        handoff: Option<HandoffRecord>,
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(dry_run, &format!("escalate batch {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.escalation_reason = Some(batch.escalation_line(cause, blocking));
+            batch.blocking_member = blocking.map(str::to_string);
+            if handoff.is_some() {
+                batch.handoff = handoff;
+            }
+            batch.status = "escalated".to_string();
+            batch.lock = None;
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Split one member out of the batch (the safe-split leg):
+    /// its stamp clears and it returns to solo handling; the
+    /// rest keep the batch identity and their proofs. A batch
+    /// left below two members dissolves: the last member's
+    /// stamp clears too and the record drops. Returns true
+    /// when the batch dissolved.
+    pub fn split_batch_member(&mut self, batch_id: &str, package: &str, dry_run: &DryRun) -> bool {
+        if !self.state_allowed(dry_run, &format!("split batch member {package}")) {
+            return false;
+        }
+        let Some(batch) = self.batch_mut(batch_id) else {
+            return false;
+        };
+        batch.members.retain(|m| m != package);
+        batch.member_filings.retain(|f| f.package != package);
+        batch.member_outcomes.retain(|o| o.package != package);
+        batch.pending_filing = None;
+        batch.batch_stamp = None;
+        batch.ocr_verdict = None;
+        batch.testing_approved_stamp = None;
+        batch.partial_approved = false;
+        if batch.blocking_member.as_deref() == Some(package) {
+            batch.blocking_member = None;
+        }
+        batch.updated_at = now_iso();
+        let dissolved = batch.members.len() < 2;
+        let remaining: Vec<String> = batch.members.clone();
+        if dissolved {
+            self.batches.retain(|b| b.id != batch_id);
+        }
+        for entry in self.entries.iter_mut() {
+            if entry.batch_id.as_deref() == Some(batch_id)
+                && (entry.package == package || dissolved)
+            {
+                entry.batch_id = None;
+                entry.updated_at = now_iso();
+            }
+        }
+        let _ = remaining;
+        dissolved
+    }
+
+    /// Record a human batch decision. `hold` keeps the
+    /// escalation; `retry` clears it and re-drives the
+    /// unproven members (proven proofs stand); `file-partial`
+    /// approves filing the proven subset — human decide only,
+    /// never automatic; `approve-testing` approves the
+    /// standing batch stamp in testing mode. Unknown decisions
+    /// refuse.
+    pub fn record_batch_decision(
+        &mut self,
+        batch_id: &str,
+        decision: &str,
+        decided_by: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !self.state_allowed(dry_run, &format!("record batch decision {batch_id}")) {
+            return Ok(());
+        }
+        let batch = self
+            .batch_mut(batch_id)
+            .ok_or_else(|| QueueError(format!("no batch {batch_id}")))?;
+        match decision {
+            "hold" => {
+                if batch.status != "escalated" {
+                    return Err(QueueError(format!(
+                        "batch {batch_id} is not escalated; nothing to hold"
+                    )));
+                }
+            }
+            "retry" | "fix" => {
+                if batch.status != "escalated" {
+                    return Err(QueueError(format!(
+                        "batch {batch_id} is not escalated; nothing to retry"
+                    )));
+                }
+                batch.status = "pending".to_string();
+                batch.escalation_reason = None;
+                batch.blocking_member = None;
+                batch.handoff = None;
+            }
+            "file-partial" => {
+                if batch.status != "escalated" {
+                    return Err(QueueError(format!(
+                        "batch {batch_id} is not escalated; partial filing is a decision on a held batch"
+                    )));
+                }
+                if batch.member_filings.len() < 2 {
+                    return Err(QueueError(format!(
+                        "batch {batch_id} has fewer than two proven members; a partial filing needs a multi-action subset"
+                    )));
+                }
+                batch.partial_approved = true;
+                batch.status = "pending".to_string();
+                batch.escalation_reason = None;
+                batch.blocking_member = None;
+                batch.handoff = None;
+            }
+            "approve-testing" => {
+                let stamp = batch.batch_stamp.clone().ok_or_else(|| {
+                    QueueError(format!(
+                        "batch {batch_id} carries no batch stamp to approve"
+                    ))
+                })?;
+                batch.testing_approved_stamp = Some(stamp);
+            }
+            other => {
+                return Err(QueueError(format!(
+                    "unknown batch decision {other}: hold, retry, file-partial or approve-testing"
+                )));
+            }
+        }
+        batch.decision = Some(decision.to_string());
+        batch.decided_by = Some(decided_by.to_string());
+        batch.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Store the batch handoff record (the transient-retry
+    /// context) without escalating the batch.
+    pub fn set_batch_handoff(
+        &mut self,
+        batch_id: &str,
+        handoff: Option<HandoffRecord>,
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(dry_run, &format!("set batch handoff {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.handoff = handoff;
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Mirror the running member spawn on the batch record:
+    /// the member entry carries the spawn collect reads, the
+    /// batch carries the same record so the batch state names
+    /// its live member run.
+    pub fn set_batch_spawn(
+        &mut self,
+        batch_id: &str,
+        spawn: Option<SpawnRecord>,
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(dry_run, &format!("set batch spawn {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.spawn_record = spawn;
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Reserve the batch's one daily-SR-cap slot, keyed by the
+    /// batch identity so it can never collide with a member
+    /// reservation. False when the cap is spent.
+    pub fn reserve_sr_slot_batch(&mut self, cap: Option<u32>, batch_id: &str) -> bool {
+        let Some(cap) = cap else {
+            return true;
+        };
+        if self.no_sr_slot_left(Some(cap)) {
+            return false;
+        }
+        *self
+            .reserved_sr_slots
+            .entry((format!("batch:{batch_id}"), String::new()))
+            .or_default() += 1;
+        true
+    }
+
+    /// Free the batch's reserved SR slot (the submitter
+    /// returns it before deciding, like a solo filing).
+    pub fn release_sr_slot_batch(&mut self, batch_id: &str) {
+        self.release_sr_slot_for(&format!("batch:{batch_id}"), "");
+    }
+
+    /// Record the batch action intent before the filing POST:
+    /// one intent on the batch, none on the members. First
+    /// wins, like the entry intent.
+    pub fn set_batch_action_intent(&mut self, batch_id: &str, intent: &str, dry_run: &DryRun) {
+        if !self.state_allowed(dry_run, &format!("set batch action intent {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id)
+            && batch.action_intent.is_none()
+        {
+            batch.action_intent = Some(intent.to_string());
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Clear the batch action intent after a proven refusal or
+    /// a reconciled filing.
+    pub fn clear_batch_action_intent(&mut self, batch_id: &str, dry_run: &DryRun) {
+        if !self.state_allowed(dry_run, &format!("clear batch action intent {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.action_intent = None;
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Mirror a filed batch SR onto the batch and every filed
+    /// member in one in-memory mutation (the caller saves
+    /// once, immediately): the same SR id and filed_at on
+    /// every member, filed evidence and the submission
+    /// baseline through the solo `mark_filed_for` leg. The
+    /// daily cap deduplicates the shared SR id, so the batch
+    /// spends exactly one slot.
+    pub fn mark_batch_filed(
+        &mut self,
+        batch_id: &str,
+        sr_id: &str,
+        obs_instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !self.state_allowed(dry_run, &format!("record filed batch SR {sr_id}")) {
+            return Ok(());
+        }
+        let batch = self
+            .batch(batch_id)
+            .cloned()
+            .ok_or_else(|| QueueError(format!("no batch {batch_id}")))?;
+        let filed: Vec<(String, String)> = batch
+            .member_filings
+            .iter()
+            .filter(|f| {
+                batch.pending_filing.as_ref().is_some_and(|filing| {
+                    filing
+                        .source_packages
+                        .contains(&f.filing.source_packages[0])
+                })
+            })
+            .map(|f| (f.package.clone(), f.filing.source_packages[0].clone()))
+            .collect();
+        let filed_at = now_iso();
+        for (package, source_package) in &filed {
+            self.mark_filed_for(package, "", sr_id, obs_instance, source_package, dry_run)?;
+            if let Some(entry) = self.entries.iter_mut().find(|e| &e.package == package) {
+                entry.filed_at = Some(filed_at.clone());
+            }
+        }
+        let batch = self.batch_mut(batch_id).expect("batch checked above");
+        batch.sr_id = Some(sr_id.to_string());
+        batch.filed_at = Some(filed_at);
+        batch.status = "done".to_string();
+        batch.pending_filing = None;
+        batch.action_intent = None;
+        batch.lock = None;
+        batch.handoff = None;
+        batch.escalation_reason = None;
+        batch.blocking_member = None;
+        batch.testing = false;
+        batch.updated_at = now_iso();
+        Ok(())
+    }
+
     /// The prioritized pending list, rotated to start after the
     /// scan cursor: a persistent gated/waiting/lock-skipped prefix
     /// would otherwise occupy the scan bound every run and starve
@@ -17044,6 +17692,28 @@ impl Queue {
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
         if !self.state_allowed(dry_run, &format!("heartbeat {package}")) {
+            return Ok(());
+        }
+        // A batch member run heartbeats the batch lock: member
+        // locks stay untouched while batched, so the progress
+        // content lands on the batch's lock instead.
+        let batch_id = self
+            .entries
+            .iter()
+            .find(|e| e.matches_identity(package, instance))
+            .and_then(|e| e.batch_id.clone());
+        if let Some(batch_id) = batch_id
+            && self
+                .entries
+                .iter()
+                .find(|e| e.matches_identity(package, instance))
+                .is_some_and(|e| e.lock.is_none())
+            && let Some(batch) = self.batch_mut(&batch_id)
+            && let Some(lock) = &mut batch.lock
+        {
+            lock.report_content(step, progress, now);
+            batch.updated_at = now_iso();
+            self.report_progress();
             return Ok(());
         }
         let entry = self
