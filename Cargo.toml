@@ -94,6 +94,12 @@ zstd = "0.14"
 # the hand-rolled loops are replaced by the crate's encode sets
 # (2.3.2 is already in the lock via ureq; no new transitive deps).
 percent-encoding = "2"
+# Unicode general categories (src/releaser.rs): decision
+# validation refuses format characters (Cf — bidi overrides,
+# zero-width) by category, not a hand-rolled range list.
+# Already in the lock via url/idna, so this adds no new
+# transitive dependency.
+icu_properties = "2"
 # URL parsing (src/url.rs, src/config.rs, src/http.rs): the
 # hand-rolled scheme/authority splits are replaced by the WHATWG
 # parser — host, port, userinfo, query and fragment come from it,
