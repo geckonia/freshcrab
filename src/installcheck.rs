@@ -926,7 +926,11 @@ pub fn snapshot_bound(cells: &[RepoCell], target_project: &str, source_package: 
 /// repository it came from passed staging), a planted
 /// clash or dropped capability judges Fail, and a
 /// shape the snapshot evidence cannot decide judges
-/// Unknown.
+/// Unknown. An expected-Pass case the judge Fails on
+/// breakage the snapshot already carries is
+/// snapshot-broken, counted apart from false positives:
+/// the published repository, not the judge, is wrong
+/// there.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayExpectation {
@@ -952,16 +956,25 @@ pub struct ReplayCaseResult {
     pub name: String,
     pub expected: ReplayExpectation,
     pub outcome: CheckOutcome,
+    /// The snapshot breakage an expected-Pass Fail rests
+    /// on, naming the broken requirement or the verbatim
+    /// candidate set: `Some` only for a snapshot-broken
+    /// case, never a false positive.
+    pub snapshot_broken: Option<String>,
 }
 
 /// The candidate-replay report over one pinned snapshot:
-/// false positives are expected-Pass (or expected-Unknown)
-/// cases the judge Fails, false negatives are
-/// expected-Fail (or expected-Unknown) cases it Passes,
-/// and unproven cases are expected-Pass/Fail cases it
-/// cannot decide from the snapshot evidence. Unknown is
-/// counted apart from both error rates: it blocks filing
-/// like a Fail, but it is not a false claim.
+/// false positives are expected-Pass cases the judge
+/// Fails on breakage the snapshot does not already carry
+/// (and expected-Unknown cases it Fails), false
+/// negatives are expected-Fail (or expected-Unknown)
+/// cases it Passes, snapshot-broken cases are
+/// expected-Pass cases it Fails on breakage already in
+/// the snapshot, and unproven cases are
+/// expected-Pass/Fail cases it cannot decide from the
+/// snapshot evidence. Unknown and snapshot-broken are
+/// counted apart from both error rates: neither is a
+/// false claim by the judge.
 #[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct ReplayReport {
@@ -969,6 +982,7 @@ pub struct ReplayReport {
     pub correct: usize,
     pub false_positives: usize,
     pub false_negatives: usize,
+    pub snapshot_broken: usize,
     pub unproven: usize,
     /// Unproven cases by the evidence gap that left them
     /// undecided, so a corpus run names which exemption
@@ -1015,6 +1029,11 @@ impl ReplayReport {
         rate(self.false_negatives, self.cases.len())
     }
 
+    /// Snapshot-broken cases over every replayed case.
+    pub fn snapshot_broken_rate(&self) -> f64 {
+        rate(self.snapshot_broken, self.cases.len())
+    }
+
     /// Unproven cases over every replayed case.
     pub fn unproven_rate(&self) -> f64 {
         rate(self.unproven, self.cases.len())
@@ -1030,6 +1049,85 @@ fn rate(part: usize, whole: usize) -> f64 {
     }
 }
 
+/// The snapshot breakage an expected-Pass Fail rests on,
+/// when the breakage pre-exists in the unmodified
+/// snapshot: a requirement recorded on a snapshot row
+/// and named in the Fail reason that nothing in the
+/// unmodified snapshot satisfies (judged through the
+/// judge's own provider lookup and satisfaction test,
+/// co-installability included), or a candidate set
+/// that is a verbatim subset of the snapshot rows, so
+/// the repository as published already contains the
+/// breakage the Fail names - a survivor requirement
+/// only a replaced duplicate version satisfied, a
+/// co-owned file clash between published rows. A
+/// candidate the snapshot does not carry with a missing
+/// requirement, or a planted clash, meets neither and
+/// stays a false positive. Classification only: the
+/// judge outcome is unchanged.
+#[cfg(test)]
+fn snapshot_broken_reason(
+    arch: &str,
+    target: &[BinaryPackage],
+    index: &TargetIndex,
+    case: &ReplayCase,
+    outcome: &CheckOutcome,
+) -> Option<String> {
+    let CheckOutcome::Fail { reason } = outcome else {
+        return None;
+    };
+    let views = index.parsed_views();
+    let survivor = vec![true; views.len()];
+    let candidate: &[Parsed<'_>] = &[];
+    let lookup = ProviderLookup::new(index, candidate, &views, &survivor);
+    for view in &views {
+        if !arch_in_cell(arch, &view.pkg.arch) || malformed_identity(view.pkg) {
+            continue;
+        }
+        if !reason.contains(&view.pkg.name) {
+            continue;
+        }
+        for req in view.requires {
+            if !reason.contains(&req.name)
+                || !reason.contains(&format!("{} requires {}", view.pkg.name, cap_text(req)))
+            {
+                continue;
+            }
+            if requirement_satisfied(arch, view, req, &lookup.providers(&req.name, false), index)
+                == Some(false)
+            {
+                return Some(format!(
+                    "{} requires {}, unsatisfied in the unmodified snapshot",
+                    view.pkg.name,
+                    cap_text(req)
+                ));
+            }
+        }
+    }
+    if !case.candidate.is_empty() {
+        let mut used = vec![false; target.len()];
+        let verbatim = case.candidate.iter().all(|cand| {
+            match target
+                .iter()
+                .enumerate()
+                .find(|(at, row)| !used[*at] && *row == cand)
+            {
+                Some((at, _)) => {
+                    used[at] = true;
+                    true
+                }
+                None => false,
+            }
+        });
+        if verbatim {
+            return Some(format!(
+                "candidate set is verbatim in the snapshot: {reason}"
+            ));
+        }
+    }
+    None
+}
+
 /// Replay a candidate set against one pinned target
 /// snapshot, judging every case through the same cached
 /// snapshot index the daemon judges submissions against
@@ -1040,8 +1138,12 @@ fn rate(part: usize, whole: usize) -> f64 {
 /// candidates taken from a published Factory snapshot
 /// (expected Pass) beside planted clashes (expected
 /// Fail) and read the false-positive / false-negative /
-/// unproven rates off the report, instead of discovering
-/// exemption gaps as false gate refusals in live use.
+/// snapshot-broken / unproven rates off the report,
+/// instead of discovering exemption gaps as false gate
+/// refusals in live use. An expected-Pass Fail on
+/// breakage the snapshot already carries counts
+/// snapshot-broken, apart from false positives, so the
+/// false-positive rate gates judge regressions only.
 #[cfg(test)]
 pub fn replay_candidate_set(
     project: &str,
@@ -1113,12 +1215,29 @@ pub fn replay_candidate_set(
             .collect()
     });
     let mut report = ReplayReport::default();
+    // The unmodified-snapshot index the snapshot-broken
+    // classification judges against, built only when an
+    // expected-Pass case Fails.
+    let mut snapshot_index: Option<TargetIndex> = None;
     for (case, outcome) in cases.iter().zip(outcomes) {
+        let snapshot_broken = if matches!(
+            (case.expected, &outcome),
+            (ReplayExpectation::Pass, CheckOutcome::Fail { .. })
+        ) {
+            let index =
+                snapshot_index.get_or_insert_with(|| TargetIndex::build(None, target.clone()));
+            snapshot_broken_reason(arch, &target, index, case, &outcome)
+        } else {
+            None
+        };
         match (case.expected, &outcome) {
             (ReplayExpectation::Pass, CheckOutcome::Pass)
             | (ReplayExpectation::Fail, CheckOutcome::Fail { .. })
             | (ReplayExpectation::Unknown, CheckOutcome::Unknown { .. }) => {
                 report.correct += 1;
+            }
+            (ReplayExpectation::Pass, CheckOutcome::Fail { .. }) if snapshot_broken.is_some() => {
+                report.snapshot_broken += 1;
             }
             (ReplayExpectation::Pass, CheckOutcome::Fail { .. })
             | (ReplayExpectation::Unknown, CheckOutcome::Fail { .. }) => {
@@ -1140,6 +1259,7 @@ pub fn replay_candidate_set(
             name: case.name.clone(),
             expected: case.expected,
             outcome,
+            snapshot_broken,
         });
     }
     report
@@ -7195,13 +7315,15 @@ mod tests {
                 report.correct,
                 report.false_positives,
                 report.false_negatives,
+                report.snapshot_broken,
                 report.unproven
             ),
-            (4, 0, 0, 0),
+            (4, 0, 0, 0, 0),
             "{report:?}"
         );
         assert_eq!(report.false_positive_rate(), 0.0);
         assert_eq!(report.false_negative_rate(), 0.0);
+        assert_eq!(report.snapshot_broken_rate(), 0.0);
         // Mislabelled expectations land in the rates:
         // a clash expected Pass is a false positive, a
         // clean candidate expected Fail is a false
@@ -7224,15 +7346,200 @@ mod tests {
                 report.correct,
                 report.false_positives,
                 report.false_negatives,
+                report.snapshot_broken,
                 report.unproven
             ),
-            (0, 1, 1, 1),
+            (0, 1, 1, 0, 1),
             "{report:?}"
         );
         assert_eq!(
             report.unproven_by_reason.get("co-owned-file-identity"),
             Some(&1),
             "{report:?}"
+        );
+    }
+
+    #[test]
+    fn replay_snapshot_broken_counts_apart_from_false_positives() {
+        // Snapshot breakage is not a judge false
+        // positive: a candidate row the snapshot carries
+        // requiring a capability nothing provides, and a
+        // verbatim candidate whose replacement drops a
+        // survivor requirement only a replaced duplicate
+        // version satisfied, count snapshot-broken. A
+        // candidate the snapshot does not carry with a
+        // missing requirement, and a planted clash, stay
+        // false positives; expected-Fail and
+        // expected-Unknown Fails classify as before.
+        let mut broken = pkg("broken", "1.0-1");
+        broken.requires = vec!["this-is-only-for-build-envs".to_string()];
+        let mut soup_new = pkg("libsoup", "2.0-1");
+        soup_new.provides = vec!["libsoup.so.0()(64bit)".to_string()];
+        let mut soup_old = pkg("libsoup", "1.0-1");
+        soup_old.provides = vec!["pkgconfig(libsoup-2.4)".to_string()];
+        let mut soup_user = pkg("soup-user", "3.0-1");
+        soup_user.requires = vec!["pkgconfig(libsoup-2.4)".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![PackageFile {
+            digest: Some("other-bytes".to_string()),
+            ..file("/usr/share/shared")
+        }];
+        let target = vec![
+            broken.clone(),
+            soup_new.clone(),
+            soup_old,
+            soup_user,
+            other,
+            pkg("foo", "1.0-1"),
+            pkg("newpkg", "1.0-1"),
+        ];
+        // Same recorded broken requirement, not a
+        // verbatim row: the requirement arm alone
+        // classifies it.
+        let mut broken_variant = broken.clone();
+        broken_variant.files.push(file("/usr/bin/broken-extra"));
+        let mut missing = pkg("newpkg", "2.0-1");
+        missing.requires = vec!["missing-cap".to_string()];
+        let mut clash = pkg("foo", "2.0-1");
+        clash.files = vec![PackageFile {
+            digest: Some("candidate-bytes".to_string()),
+            ..file("/usr/share/shared")
+        }];
+        let case = |name: &str,
+                    source: &str,
+                    candidate: BinaryPackage,
+                    expected: ReplayExpectation| ReplayCase {
+            name: name.to_string(),
+            source_package: source.to_string(),
+            candidate: vec![candidate],
+            expected,
+        };
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("replay-snapshot-broken")),
+            target,
+            &[
+                case(
+                    "broken-verbatim",
+                    "broken",
+                    broken.clone(),
+                    ReplayExpectation::Pass,
+                ),
+                case(
+                    "broken-variant",
+                    "broken",
+                    broken_variant,
+                    ReplayExpectation::Pass,
+                ),
+                case(
+                    "soup-verbatim",
+                    "libsoup",
+                    soup_new,
+                    ReplayExpectation::Pass,
+                ),
+                case(
+                    "missing-not-in-snapshot",
+                    "newpkg",
+                    missing,
+                    ReplayExpectation::Pass,
+                ),
+                case("clash-as-pass", "foo", clash, ReplayExpectation::Pass),
+                case(
+                    "broken-as-fail",
+                    "broken",
+                    broken.clone(),
+                    ReplayExpectation::Fail,
+                ),
+                case(
+                    "broken-as-unknown",
+                    "broken",
+                    broken,
+                    ReplayExpectation::Unknown,
+                ),
+            ],
+        );
+        assert_eq!(
+            (
+                report.correct,
+                report.false_positives,
+                report.false_negatives,
+                report.snapshot_broken,
+                report.unproven
+            ),
+            (1, 3, 0, 3, 0),
+            "{report:?}"
+        );
+        assert_eq!(report.snapshot_broken_rate(), 3.0 / 7.0);
+        let broken_reason = |name: &str| {
+            report
+                .cases
+                .iter()
+                .find(|result| result.name == name)
+                .unwrap_or_else(|| panic!("case {name} in {report:?}"))
+                .snapshot_broken
+                .clone()
+        };
+        assert!(
+            broken_reason("broken-verbatim")
+                .is_some_and(|reason| reason.contains("this-is-only-for-build-envs")),
+            "{report:?}"
+        );
+        assert!(
+            broken_reason("broken-variant")
+                .is_some_and(|reason| reason.contains("this-is-only-for-build-envs")),
+            "{report:?}"
+        );
+        assert!(
+            broken_reason("soup-verbatim")
+                .is_some_and(|reason| reason.contains("pkgconfig(libsoup-2.4)")),
+            "{report:?}"
+        );
+        for name in [
+            "missing-not-in-snapshot",
+            "clash-as-pass",
+            "broken-as-fail",
+            "broken-as-unknown",
+        ] {
+            assert_eq!(broken_reason(name), None, "{name}: {report:?}");
+        }
+        // Every snapshot-broken case still judges Fail:
+        // classification never changes the outcome.
+        for result in &report.cases {
+            if result.snapshot_broken.is_some() {
+                assert!(
+                    matches!(result.outcome, CheckOutcome::Fail { .. }),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_broken_reason_names_preexisting_survivor_requirement() {
+        // A Fail reason naming a survivor requirement
+        // nothing in the unmodified snapshot satisfies
+        // classifies snapshot-broken even when the
+        // candidate set is not verbatim in the snapshot.
+        let mut survivor = pkg("survivor", "1.0-1");
+        survivor.requires = vec!["missing-cap".to_string()];
+        let target = vec![survivor, pkg("foo", "1.0-1")];
+        let index = TargetIndex::build(None, target.clone());
+        let case = ReplayCase {
+            name: "survivor-broken".to_string(),
+            source_package: "foo".to_string(),
+            candidate: vec![pkg("foo", "2.0-1")],
+            expected: ReplayExpectation::Pass,
+        };
+        let outcome = CheckOutcome::Fail {
+            reason: "installcheck: standard/x86_64: survivor requires missing-cap, \
+                     which nothing co-installable in the merged repo provides"
+                .to_string(),
+        };
+        assert_eq!(
+            snapshot_broken_reason("x86_64", &target, &index, &case, &outcome).as_deref(),
+            Some("survivor requires missing-cap, unsatisfied in the unmodified snapshot")
         );
     }
 
@@ -7252,8 +7559,9 @@ mod tests {
     /// judge runs a whole-source case in well under a
     /// second, so a widened limit is a corpus run, not
     /// an overnight one). The report prints the
-    /// FP/FN/unproven rates; a false positive is a judge
-    /// bug and fails here.
+    /// FP/FN/snapshot-broken/unproven rates and lists
+    /// snapshot-broken cases apart; a false positive is
+    /// a judge bug and fails here.
     #[test]
     #[ignore = "live Factory snapshot replay, run on demand with FRESHCRAB_INSTALLCHECK_SNAPSHOT"]
     fn factory_snapshot_candidate_replay() {
@@ -7380,19 +7688,23 @@ mod tests {
             &cases,
         );
         println!(
-            "factory replay: {binaries} snapshot binaries, {} cases, correct {}, false positives {} ({:.3}), false negatives {} ({:.3}), unproven {} ({:.3})",
+            "factory replay: {binaries} snapshot binaries, {} cases, correct {}, false positives {} ({:.3}), false negatives {} ({:.3}), snapshot-broken {} ({:.3}), unproven {} ({:.3})",
             report.cases.len(),
             report.correct,
             report.false_positives,
             report.false_positive_rate(),
             report.false_negatives,
             report.false_negative_rate(),
+            report.snapshot_broken,
+            report.snapshot_broken_rate(),
             report.unproven,
             report.unproven_rate(),
         );
         println!("  unproven by reason: {:?}", report.unproven_by_reason);
         for result in &report.cases {
-            if !matches!(result.outcome, CheckOutcome::Pass) {
+            if let Some(broken) = &result.snapshot_broken {
+                println!("  snapshot-broken {}: {broken}", result.name);
+            } else if !matches!(result.outcome, CheckOutcome::Pass) {
                 let outcome = format!("{:?}", result.outcome);
                 println!(
                     "  {} (expected {:?}): {}",
