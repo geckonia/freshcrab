@@ -410,6 +410,9 @@ pub struct SnapshotDto {
     #[serde(default)]
     pub update_checks: Vec<UpdateCheckDto>,
     pub entries: Vec<QueueEntry>,
+    /// The review records, escalation reason/question/
+    /// fingerprint and testing-decision text scrubbed
+    /// daemon-side (`served_review`) like a served entry's.
     pub reviews: Vec<ReviewRecord>,
     /// The batched coordinated-release records, identity- and
     /// evidence-scrubbed daemon-side (`served_batch`, the
