@@ -548,15 +548,15 @@ pub struct Watcher<'a> {
     csaf_discovery: Option<CsafDiscoveryWiring>,
 }
 
+/// Discovered CSAF listings admitted for one sweep, per
+/// Leap target.
+type DiscoveredListings = Vec<(Target, Vec<LeapCve>)>;
+
 /// Where CSAF discovery persists its watermark/cache, and
 /// the store namespace that path belongs to. The namespace
 /// is fixed at startup like the Repology state: a reload
 /// flipping the dry-run gate away from the store namespace
 /// must not write either fork's discovery state.
-/// Discovered CSAF listings admitted for one sweep, per
-/// Leap target.
-type DiscoveredListings = Vec<(Target, Vec<LeapCve>)>;
-
 #[derive(Clone)]
 struct CsafDiscoveryWiring {
     path: std::path::PathBuf,

@@ -100,6 +100,12 @@ pub enum HttpError {
     /// io `ErrorKind`); worth one retry, like a timeout.
     /// Carries the underlying error text.
     Transient(String),
+    /// The response body exceeded the caller's byte cap
+    /// (a bounded read): deterministic at that cap, never a
+    /// truncated body. A caller that must tell an oversized
+    /// document from a transient fetch failure reads this
+    /// variant, not the error text.
+    BodyTooLarge(String),
     /// Any other HTTP or transport failure (other statuses,
     /// unreadable bodies). Carries the underlying error text.
     Other(String),
@@ -142,6 +148,11 @@ impl HttpError {
     /// answers, never retried — retrying a throttle only
     /// deepens it. The classification happened typed at
     /// the mapper; this reads the variant only.
+    /// True when the body exceeded the caller's byte cap.
+    pub fn is_body_too_large(&self) -> bool {
+        matches!(self, HttpError::BodyTooLarge(_))
+    }
+
     pub fn is_transient_transport(&self) -> bool {
         matches!(self, HttpError::Timeout(_) | HttpError::Transient(_))
     }
@@ -179,6 +190,7 @@ impl fmt::Display for HttpError {
             HttpError::RateLimited(msg) => write!(f, "http error (rate limited): {msg}"),
             HttpError::Timeout(msg) => write!(f, "http error (timed out): {msg}"),
             HttpError::Transient(msg) => write!(f, "http error (transient): {msg}"),
+            HttpError::BodyTooLarge(msg) => write!(f, "http error (body too large): {msg}"),
             HttpError::Other(msg) => write!(f, "http error: {msg}"),
         }
     }
@@ -362,6 +374,7 @@ fn classify_ureq_error(e: &ureq::Error, credentialed: bool) -> Option<HttpError>
         // carry a credential: fixed message, never the URL.
         ureq::Error::BadUri(_) => HttpError::Other("bad uri".to_string()),
         ureq::Error::Timeout(_) => HttpError::Timeout(text),
+        ureq::Error::BodyExceedsLimit(_) => HttpError::BodyTooLarge(text),
         ureq::Error::HostNotFound
         | ureq::Error::ConnectionFailed
         | ureq::Error::ConnectProxyFailed(_)
@@ -942,7 +955,7 @@ pub trait HttpClient {
     fn get_bounded(&self, url: &str, max_bytes: usize) -> Result<String, HttpError> {
         let body = self.get(url)?;
         if body.len() > max_bytes {
-            return Err(HttpError::Other(format!(
+            return Err(HttpError::BodyTooLarge(format!(
                 "response body exceeds {max_bytes} bytes"
             )));
         }
@@ -1284,7 +1297,7 @@ impl UreqClient {
                         if storable(r.headers()) {
                             self.remember(url, entry);
                         }
-                        return Err(HttpError::Other(format!(
+                        return Err(HttpError::BodyTooLarge(format!(
                             "response body exceeds {max_bytes} bytes"
                         )));
                     }
@@ -2270,7 +2283,7 @@ impl DefaultCappedHttpClient {
 impl HttpClient for DefaultCappedHttpClient {
     fn get(&self, _url: &str) -> Result<String, HttpError> {
         if self.body.len() > DEFAULT_BODY_LIMIT {
-            return Err(HttpError::Other(format!(
+            return Err(HttpError::BodyTooLarge(format!(
                 "response body exceeds {DEFAULT_BODY_LIMIT} bytes"
             )));
         }
@@ -2279,7 +2292,7 @@ impl HttpClient for DefaultCappedHttpClient {
 
     fn get_bounded(&self, _url: &str, max_bytes: usize) -> Result<String, HttpError> {
         if self.body.len() > max_bytes {
-            return Err(HttpError::Other(format!(
+            return Err(HttpError::BodyTooLarge(format!(
                 "response body exceeds {max_bytes} bytes"
             )));
         }
