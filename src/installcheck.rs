@@ -60,17 +60,39 @@
 //! - File conflicts: a candidate file sharing a path with
 //!   a surviving target binary's file fails when the two
 //!   packages can co-install — neither conflicts with nor
-//!   obsoletes the other — and the files are not provably
-//!   identical (same digest, or same symlink target).
-//!   Directories shared by both are not a conflict; a
-//!   directory against a non-directory is. A ghost file
-//!   still owns its path: a ghost symlink against a real
-//!   file at the same path is a conflict unless the link
-//!   targets match, so the ghost spelling cannot hide a
-//!   clash. Explicit Conflicts between packages that stay
-//!   in the repository is not itself a failure —
-//!   alternatives coexist in a repository; it only means
-//!   the pair cannot co-install.
+//!   obsoletes the other — and the files are provably
+//!   different. Directories shared by both are not a
+//!   conflict; a directory against a non-directory is.
+//!   Provably identical files (same digest, or same
+//!   symlink target, mode and owner agreeing) pass, and
+//!   so do the co-ownership shapes a published repository
+//!   carries by construction: ghost against ghost (the
+//!   update-alternatives managed link every provider
+//!   owns, `/etc/alternatives/*` and the ghost soname /
+//!   `java` links alike), a symlink into
+//!   `/etc/alternatives/<name>` against a co-owner whose
+//!   metadata does not prove a real file there, and a
+//!   `-32bit` pair at the same EVR sharing its
+//!   architecture-independent files. A ghost file still
+//!   owns its path against a real file: a ghost symlink
+//!   against a proven real file at the same path is a
+//!   conflict unless the link targets match, so the
+//!   ghost spelling cannot hide a clash. Co-ownership
+//!   whose identity the snapshot cannot prove either way
+//!   — repodata carries no per-file digest, link target,
+//!   mode or owner for the target side, so a candidate
+//!   file co-owned by a survivor is usually exactly
+//!   this — reads Unknown, never a proven Fail on
+//!   unproven difference and never a Pass on unproven
+//!   identity. Usrmerge aliases are the same path:
+//!   `/bin`, `/sbin`, `/lib` and `/lib64` spellings are
+//!   judged against their `/usr` counterparts, so a
+//!   legacy-spelling candidate cannot hide a clash (or
+//!   earn a Pass) behind the alias. Explicit Conflicts
+//!   between packages that stay in the repository is not
+//!   itself a failure — alternatives coexist in a
+//!   repository; it only means the pair cannot
+//!   co-install.
 //! - Candidate binaries parse strictly: a rich (boolean)
 //!   dependency, a malformed capability or EVR, a relative
 //!   or `..` file path, a duplicate candidate name+arch,
@@ -688,6 +710,194 @@ pub fn snapshot_bound(cells: &[RepoCell], target_project: &str, source_package: 
         && cells
             .iter()
             .any(|cell| cell.judged && !cell.candidate.is_empty())
+}
+
+/// What a replay case is expected to judge, from evidence
+/// outside the judge: a candidate set taken from the
+/// published snapshot itself is expected to Pass (the
+/// repository it came from passed staging), a planted
+/// clash or dropped capability judges Fail, and a
+/// shape the snapshot evidence cannot decide judges
+/// Unknown.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayExpectation {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+/// One candidate set replayed against a pinned snapshot.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct ReplayCase {
+    pub name: String,
+    pub source_package: String,
+    pub candidate: Vec<BinaryPackage>,
+    pub expected: ReplayExpectation,
+}
+
+/// One replayed case's verdict beside its expectation.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct ReplayCaseResult {
+    pub name: String,
+    pub expected: ReplayExpectation,
+    pub outcome: CheckOutcome,
+}
+
+/// The candidate-replay report over one pinned snapshot:
+/// false positives are expected-Pass (or expected-Unknown)
+/// cases the judge Fails, false negatives are
+/// expected-Fail (or expected-Unknown) cases it Passes,
+/// and unproven cases are expected-Pass/Fail cases it
+/// cannot decide from the snapshot evidence. Unknown is
+/// counted apart from both error rates: it blocks filing
+/// like a Fail, but it is not a false claim.
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub struct ReplayReport {
+    pub cases: Vec<ReplayCaseResult>,
+    pub correct: usize,
+    pub false_positives: usize,
+    pub false_negatives: usize,
+    pub unproven: usize,
+}
+
+#[cfg(test)]
+impl ReplayReport {
+    /// False positives over every replayed case.
+    pub fn false_positive_rate(&self) -> f64 {
+        rate(self.false_positives, self.cases.len())
+    }
+
+    /// False negatives over every replayed case.
+    pub fn false_negative_rate(&self) -> f64 {
+        rate(self.false_negatives, self.cases.len())
+    }
+
+    /// Unproven cases over every replayed case.
+    pub fn unproven_rate(&self) -> f64 {
+        rate(self.unproven, self.cases.len())
+    }
+}
+
+#[cfg(test)]
+fn rate(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 / whole as f64
+    }
+}
+
+/// Replay a candidate set against one pinned target
+/// snapshot, judging every case through the same cached
+/// snapshot index the daemon judges submissions against
+/// (built once from `target`, keyed by `identity` when
+/// the snapshot read carried one; without an identity
+/// each case judges the supplied target uncached). This
+/// is the exemption-completeness corpus runner: replay
+/// candidates taken from a published Factory snapshot
+/// (expected Pass) beside planted clashes (expected
+/// Fail) and read the false-positive / false-negative /
+/// unproven rates off the report, instead of discovering
+/// exemption gaps as false gate refusals in live use.
+#[cfg(test)]
+pub fn replay_candidate_set(
+    project: &str,
+    repository: &str,
+    arch: &str,
+    identity: Option<SnapshotIdentity>,
+    target: Vec<BinaryPackage>,
+    cases: &[ReplayCase],
+) -> ReplayReport {
+    let cache = SnapshotCache::new();
+    // Cases judge in parallel over the one cached index:
+    // a whole-distro judge pass is seconds of CPU per
+    // case, so a sequential corpus run is not usable.
+    // Four workers bound the judge working set. The
+    // first case judges alone first: it supplies the
+    // snapshot the index is built from, and a case with
+    // no target of its own reads Unknown until that
+    // index is resident.
+    let judge = |at: usize, case: &ReplayCase| {
+        let cell = RepoCell {
+            project: project.to_string(),
+            source_package: case.source_package.clone(),
+            repository: repository.to_string(),
+            arch: arch.to_string(),
+            complete: true,
+            judged: true,
+            target_identity: identity.clone(),
+            candidate: case.candidate.clone(),
+            target: if identity.is_none() || at == 0 {
+                target.clone()
+            } else {
+                Vec::new()
+            },
+        };
+        installcheck_outcome_with_cache(Some(&[cell]), &cache)
+    };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4)
+        .min(cases.len().max(1));
+    let first = cases.first().map(|case| judge(0, case));
+    let outcomes: Vec<CheckOutcome> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for worker in 0..workers {
+            let judge = &judge;
+            handles.push(scope.spawn(move || {
+                cases
+                    .iter()
+                    .enumerate()
+                    .skip(worker + 1)
+                    .step_by(workers)
+                    .map(|(at, case)| (at, judge(at, case)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut outcomes: Vec<Option<CheckOutcome>> = (0..cases.len()).map(|_| None).collect();
+        if let Some(first) = first {
+            outcomes[0] = Some(first);
+        }
+        for handle in handles {
+            for (at, outcome) in handle.join().expect("replay worker panicked") {
+                outcomes[at] = Some(outcome);
+            }
+        }
+        outcomes
+            .into_iter()
+            .map(|outcome| outcome.expect("every case judged"))
+            .collect()
+    });
+    let mut report = ReplayReport::default();
+    for (case, outcome) in cases.iter().zip(outcomes) {
+        match (case.expected, &outcome) {
+            (ReplayExpectation::Pass, CheckOutcome::Pass)
+            | (ReplayExpectation::Fail, CheckOutcome::Fail { .. })
+            | (ReplayExpectation::Unknown, CheckOutcome::Unknown { .. }) => {
+                report.correct += 1;
+            }
+            (ReplayExpectation::Pass, CheckOutcome::Fail { .. })
+            | (ReplayExpectation::Unknown, CheckOutcome::Fail { .. }) => {
+                report.false_positives += 1;
+            }
+            (ReplayExpectation::Fail, CheckOutcome::Pass)
+            | (ReplayExpectation::Unknown, CheckOutcome::Pass) => {
+                report.false_negatives += 1;
+            }
+            _ => report.unproven += 1,
+        }
+        report.cases.push(ReplayCaseResult {
+            name: case.name.clone(),
+            expected: case.expected,
+            outcome,
+        });
+    }
+    report
 }
 
 enum CellVerdict {
@@ -2693,26 +2903,36 @@ fn judge_cell_inner(
         .collect();
     let mut survivor_owners: BTreeMap<&str, Vec<(&Parsed<'_>, PackageFile)>> = BTreeMap::new();
     for path in &candidate_paths {
-        for entry in index.files_for_path(path) {
-            let idx = entry.pkg as usize;
-            // A foreign-arch survivor cannot co-install in
-            // this cell, so its files clash with nothing
-            // here. A malformed-identity survivor stays out
-            // of the proven index too: its conflicts and
-            // obsoletes were stripped with its parsed
-            // capabilities, so an overlapping candidate
-            // path cannot prove a co-installable clash; the
-            // deferred arm below reads the overlap Unknown.
-            if !survivor[idx]
-                || !arch_in_cell(&cell.arch, &index.binaries[idx].arch)
-                || malformed_identity(&index.binaries[idx])
-            {
-                continue;
+        // The exact path and its usrmerge alias are the
+        // same file on a merged system, so a survivor
+        // owning either spelling co-owns the candidate
+        // path. The alias lookup is skipped when the
+        // candidate owns the alias spelling itself: the
+        // exact lookup for that path already pairs them.
+        let alias = usrmerge_alias(path).filter(|alias| !candidate_paths.contains(alias.as_str()));
+        let lookups: Vec<&str> = std::iter::once(*path).chain(alias.as_deref()).collect();
+        for lookup in lookups {
+            for entry in index.files_for_path(lookup) {
+                let idx = entry.pkg as usize;
+                // A foreign-arch survivor cannot co-install in
+                // this cell, so its files clash with nothing
+                // here. A malformed-identity survivor stays out
+                // of the proven index too: its conflicts and
+                // obsoletes were stripped with its parsed
+                // capabilities, so an overlapping candidate
+                // path cannot prove a co-installable clash; the
+                // deferred arm below reads the overlap Unknown.
+                if !survivor[idx]
+                    || !arch_in_cell(&cell.arch, &index.binaries[idx].arch)
+                    || malformed_identity(&index.binaries[idx])
+                {
+                    continue;
+                }
+                survivor_owners
+                    .entry(path)
+                    .or_default()
+                    .push((&target[idx], index.entry_file(entry)));
             }
-            survivor_owners
-                .entry(path)
-                .or_default()
-                .push((&target[idx], index.entry_file(entry)));
         }
     }
     let mut candidate_owners: BTreeMap<&str, Vec<(&Parsed<'_>, &PackageFile)>> = BTreeMap::new();
@@ -2733,6 +2953,15 @@ fn judge_cell_inner(
         if a_pkg.pkg.name == b_pkg.pkg.name && a_pkg.pkg.arch == b_pkg.pkg.arch {
             return;
         }
+        // The co-ownership shapes a published repository
+        // carries by construction pass before any clash
+        // reading: ghost against ghost, an alternatives
+        // link against an unproven co-owner, and a
+        // `-32bit` pair at one EVR (see
+        // `exempt_coownership`).
+        if exempt_coownership(a_pkg, a_file, b_pkg, b_file) {
+            return;
+        }
         match co_installable(a_pkg, b_pkg, &index) {
             Some(true) => {}
             Some(false) => return,
@@ -2740,9 +2969,9 @@ fn judge_cell_inner(
                 // The shared path is proven; whether the
                 // pair can co-install is not, so the clash
                 // reads Unknown, never a proven Fail or a
-                // silent Pass. Identical files clash with
-                // nothing either way.
-                if !(a_file.is_dir && b_file.is_dir) && !provably_identical(a_file, b_file) {
+                // silent Pass. Identical files and shared
+                // directories clash with nothing either way.
+                if !shared_dir(a_file, b_file) && !provably_identical(a_file, b_file) {
                     unknowns.push(format!(
                         "file {} is owned by both {} and {}, whose co-installability comparison is unparsable",
                         a_file.path, a_pkg.pkg.name, b_pkg.pkg.name
@@ -2751,16 +2980,7 @@ fn judge_cell_inner(
                 return;
             }
         }
-        if a_file.is_dir && b_file.is_dir {
-            // Shared directories are not a conflict unless
-            // both sides record a mode/owner and they differ.
-            let mode_clash = matches!((&a_file.mode, &b_file.mode), (Some(x), Some(y)) if x != y);
-            let owner_clash =
-                matches!((&a_file.owner, &b_file.owner), (Some(x), Some(y)) if x != y);
-            if !mode_clash && !owner_clash {
-                return;
-            }
-        } else if provably_identical(a_file, b_file) {
+        if shared_dir(a_file, b_file) || provably_identical(a_file, b_file) {
             return;
         }
         if [a_pkg, b_pkg].iter().any(|pkg| {
@@ -2777,10 +2997,24 @@ fn judge_cell_inner(
             ));
             return;
         }
-        problems.push(format!(
-            "file {} is owned by both {} and {}, which can co-install",
-            a_file.path, a_pkg.pkg.name, b_pkg.pkg.name
-        ));
+        if provably_different(a_file, b_file) {
+            problems.push(format!(
+                "file {} is owned by both {} and {}, which can co-install",
+                a_file.path, a_pkg.pkg.name, b_pkg.pkg.name
+            ));
+        } else {
+            // Co-owned, co-installable, and the snapshot
+            // proves neither identity nor difference
+            // (repodata carries no per-file digest, link
+            // target, mode or owner for the target side):
+            // unproven, never a proven Fail on unproven
+            // difference and never a Pass on unproven
+            // identity.
+            unknowns.push(format!(
+                "file {} is owned by both {} and {}, and the snapshot carries no per-file identity proving the co-owned files identical or different",
+                a_file.path, a_pkg.pkg.name, b_pkg.pkg.name
+            ));
+        }
     };
     for (path, entries) in &candidate_owners {
         for (i, (a_pkg, a_file)) in entries.iter().enumerate() {
@@ -2789,6 +3023,21 @@ fn judge_cell_inner(
             }
             if let Some(survivors_at_path) = survivor_owners.get(path) {
                 for (b_pkg, b_file) in survivors_at_path {
+                    check_pair(a_pkg, a_file, b_pkg, b_file, &mut problems, &mut unknowns);
+                }
+            }
+        }
+        // Candidate binaries spelling one usrmerged path
+        // both ways clash with each other exactly as they
+        // would with a survivor. Judged once, from the
+        // legacy spelling, so the pair is not reported
+        // twice.
+        if let Some(alias) = usrmerge_alias(path)
+            && path < &alias.as_str()
+            && let Some(alias_entries) = candidate_owners.get(alias.as_str())
+        {
+            for (a_pkg, a_file) in entries {
+                for (b_pkg, b_file) in alias_entries {
                     check_pair(a_pkg, a_file, b_pkg, b_file, &mut problems, &mut unknowns);
                 }
             }
@@ -2990,11 +3239,17 @@ fn judge_cell_inner(
     let mut normalized_candidate_owners: BTreeSet<usize> = BTreeSet::new();
     let mut exact_candidate_owners: BTreeSet<usize> = BTreeSet::new();
     for path in &candidate_paths {
-        for at in index.normalized_entries(path) {
-            normalized_candidate_owners.insert(index.files[*at as usize].pkg as usize);
-        }
-        for entry in index.files_for_path(path) {
-            exact_candidate_owners.insert(entry.pkg as usize);
+        // The usrmerge alias is the same file: a
+        // malformed survivor owning either spelling
+        // touches the candidate path.
+        let alias = usrmerge_alias(path);
+        for spelling in std::iter::once(path.to_string()).chain(alias) {
+            for at in index.normalized_entries(&spelling) {
+                normalized_candidate_owners.insert(index.files[*at as usize].pkg as usize);
+            }
+            for entry in index.files_for_path(&spelling) {
+                exact_candidate_owners.insert(entry.pkg as usize);
+            }
         }
     }
     for surv in &survivors {
@@ -3027,6 +3282,188 @@ fn judge_cell_inner(
         }
     }
     CellVerdict::Pass
+}
+
+/// The usrmerge alias of a path: `/bin`, `/sbin`, `/lib`
+/// and `/lib64` are symlinks into `/usr` on a merged
+/// system, so the two spellings name one file. `None`
+/// for a path outside those trees (and for the tree
+/// roots themselves, whose ownership is the filesystem
+/// package's, not a clash between spellings).
+fn usrmerge_alias(path: &str) -> Option<String> {
+    for (legacy, merged) in [
+        ("/bin/", "/usr/bin/"),
+        ("/sbin/", "/usr/sbin/"),
+        ("/lib64/", "/usr/lib64/"),
+        ("/lib/", "/usr/lib/"),
+    ] {
+        if let Some(rest) = path.strip_prefix(legacy) {
+            return Some(format!("{merged}{rest}"));
+        }
+        if let Some(rest) = path.strip_prefix(merged) {
+            return Some(format!("{legacy}{rest}"));
+        }
+    }
+    None
+}
+
+/// A shared directory: not a conflict unless both sides
+/// record a mode or owner and they differ.
+fn shared_dir(a: &PackageFile, b: &PackageFile) -> bool {
+    a.is_dir
+        && b.is_dir
+        && !matches!((&a.mode, &b.mode), (Some(x), Some(y)) if x != y)
+        && !matches!((&a.owner, &b.owner), (Some(x), Some(y)) if x != y)
+}
+
+/// A symlink into the update-alternatives farm for its
+/// own name: `/usr/bin/markdown` ->
+/// `/etc/alternatives/markdown`, the link every
+/// alternatives provider owns at the same path.
+fn alternatives_link(file: &PackageFile) -> bool {
+    let Some(target) = &file.link_target else {
+        return false;
+    };
+    let Some(name) = file.path.rsplit('/').next() else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    if target == &format!("/etc/alternatives/{name}") {
+        return true;
+    }
+    // A relative spelling into the farm resolves
+    // against the file parent directory and must land
+    // exactly on the farm path; a sibling tree proves
+    // no shared shape.
+    if target.starts_with(char::from(47u8)) {
+        return false;
+    }
+    let mut parts: Vec<&str> = file
+        .path
+        .rsplit_once(char::from(47u8))
+        .map(|(parent, _)| {
+            parent
+                .split(char::from(47u8))
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    for segment in target.split(char::from(47u8)) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts == ["etc", "alternatives", name]
+}
+
+/// Metadata proving a real (non-link) file: a recorded
+/// digest with no link target. A symlink's digest is
+/// empty or absent in the header evidence, and repodata
+/// records neither, so absence proves nothing.
+fn proven_real_file(file: &PackageFile) -> bool {
+    file.link_target.is_none()
+        && file
+            .digest
+            .as_deref()
+            .is_some_and(|digest| !digest.is_empty())
+}
+
+/// The co-ownership shapes a published repository
+/// carries by construction, exempt from the file-clash
+/// reading however the per-file identity evidence reads:
+///
+/// - ghost against ghost: the update-alternatives
+///   managed link (`/etc/alternatives/*`, the ghost
+///   soname and `java` links) every provider owns; the
+///   payload is created by scriptlets, not shipped, so
+///   co-ownership is the mechanism, not a clash;
+/// - an alternatives link against a co-owner whose
+///   metadata does not prove a real file at the path
+///   (repodata proves nothing about the survivor's
+///   link, and every provider spells the same link);
+/// - a `-32bit` pair at the same EVR: the pair is
+///   co-installable by construction and shares its
+///   architecture-independent files (documentation,
+///   configuration) from one build.
+fn exempt_coownership(
+    a_pkg: &Parsed<'_>,
+    a_file: &PackageFile,
+    b_pkg: &Parsed<'_>,
+    b_file: &PackageFile,
+) -> bool {
+    // Proven difference defeats every exemption: the
+    // shapes pass only while identity is unproven or
+    // identical. Ghost link targets may spell
+    // differently by construction (each provider
+    // points the managed link at its own payload), so
+    // that one variance is exempt; kind, mode, owner
+    // and digest clashes are not.
+    if a_file.ghost && b_file.ghost && !provably_different_ignoring_link(a_file, b_file) {
+        return true;
+    }
+    if !provably_different(a_file, b_file)
+        && ((alternatives_link(a_file) && !proven_real_file(b_file))
+            || (alternatives_link(b_file) && !proven_real_file(a_file)))
+    {
+        return true;
+    }
+    a_pkg.pkg.evr == b_pkg.pkg.evr
+        && !provably_different(a_file, b_file)
+        && (a_pkg.pkg.name.strip_suffix("-32bit") == Some(b_pkg.pkg.name.as_str())
+            || b_pkg.pkg.name.strip_suffix("-32bit") == Some(a_pkg.pkg.name.as_str()))
+}
+
+/// Whether the per-file evidence proves two co-owned
+/// files different: a directory against a non-directory,
+/// recorded digests, link targets, modes or owners that
+/// disagree, or a proven symlink against a proven real
+/// file. Missing metadata on either side proves
+/// nothing: repodata carries no digest, link target,
+/// mode or owner for the target side, so the ordinary
+/// candidate-against-survivor co-ownership is unproven
+/// identity, judged Unknown by the caller, never a
+/// proven clash.
+fn provably_different_ignoring_link(a: &PackageFile, b: &PackageFile) -> bool {
+    // Kind still counts: a proven symlink against a
+    // proven real file is a clash, only target against
+    // target spelling is exempt.
+    if (a.link_target.is_some() && proven_real_file(b))
+        || (b.link_target.is_some() && proven_real_file(a))
+    {
+        return true;
+    }
+    let mut a = a.clone();
+    let mut b = b.clone();
+    a.link_target = None;
+    b.link_target = None;
+    provably_different(&a, &b)
+}
+
+fn provably_different(a: &PackageFile, b: &PackageFile) -> bool {
+    if a.is_dir != b.is_dir {
+        return true;
+    }
+    if matches!((&a.digest, &b.digest), (Some(x), Some(y)) if !x.is_empty() && !y.is_empty() && x != y)
+    {
+        return true;
+    }
+    if matches!((&a.link_target, &b.link_target), (Some(x), Some(y)) if x != y) {
+        return true;
+    }
+    if matches!((&a.mode, &b.mode), (Some(x), Some(y)) if x != y) {
+        return true;
+    }
+    if matches!((&a.owner, &b.owner), (Some(x), Some(y)) if x != y) {
+        return true;
+    }
+    (a.link_target.is_some() && proven_real_file(b))
+        || (b.link_target.is_some() && proven_real_file(a))
 }
 
 fn provably_identical(a: &PackageFile, b: &PackageFile) -> bool {
@@ -3672,6 +4109,21 @@ mod tests {
             assert!(
                 matches!(outcome, CheckOutcome::Unknown { .. }),
                 "{arch:?}: {outcome:?}"
+            );
+        }
+        // A malformed survivor owning the usrmerge
+        // alias spelling of a candidate path touches it,
+        // either direction.
+        for (cand_path, surv_path) in [("/bin/foo", "/usr/bin/foo"), ("/usr/bin/foo", "/bin/foo")] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.files = vec![file(cand_path)];
+            let mut other = pkg("other", "1.0-1");
+            other.arch = " x86_64".to_string();
+            other.files = vec![file(surv_path)];
+            let outcome = outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]);
+            assert!(
+                matches!(outcome, CheckOutcome::Unknown { .. }),
+                "{cand_path} vs {surv_path}: {outcome:?}"
             );
         }
         // A case variant of the cell arch is a malformed
@@ -5686,6 +6138,559 @@ mod tests {
             cache.max_concurrent_builds() <= MAX_CACHED_SNAPSHOTS,
             "max in-flight builds {} exceeds resident cap",
             cache.max_concurrent_builds()
+        );
+    }
+
+    /// A repodata-shaped file: kind only, no digest, link
+    /// target, mode or owner — the target-side evidence a
+    /// published snapshot actually carries.
+    fn repodata_file(path: &str, kind: &str) -> PackageFile {
+        PackageFile {
+            path: path.to_string(),
+            is_dir: kind == "dir",
+            ghost: kind == "ghost",
+            digest: None,
+            link_target: None,
+            mode: None,
+            owner: None,
+        }
+    }
+
+    #[test]
+    fn exemption_corpus_alternatives_ghost_and_32bit_pass() {
+        // Alternatives: every provider owns the ghost
+        // /etc/alternatives link and the /usr/bin symlink
+        // into it. Ghost against ghost passes however the
+        // link targets spell, and the alternatives link
+        // passes against a survivor whose repodata
+        // metadata proves no real file there.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![
+            PackageFile {
+                ghost: true,
+                digest: None,
+                link_target: Some("/usr/bin/foo-new".to_string()),
+                ..file("/etc/alternatives/foo")
+            },
+            PackageFile {
+                digest: None,
+                link_target: Some("/etc/alternatives/foo".to_string()),
+                ..file("/usr/bin/foo")
+            },
+        ];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![
+            repodata_file("/etc/alternatives/foo", "ghost"),
+            repodata_file("/usr/bin/foo", "file"),
+        ];
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Pass
+        );
+        // The same alternatives link against a proven
+        // real file is a clash, not an exemption.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            digest: None,
+            link_target: Some("/etc/alternatives/foo".to_string()),
+            ..file("/usr/bin/foo")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![PackageFile {
+            digest: Some("real-bytes".to_string()),
+            ..file("/usr/bin/foo")
+        }];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Fail { .. }
+        ));
+        // Ghost against an unproven co-owner is Unknown:
+        // the ghost spelling hides nothing, and repodata
+        // proves neither identity nor difference.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            ghost: true,
+            digest: None,
+            link_target: Some("/etc/foo.conf".to_string()),
+            ..file("/etc/alternatives/foo")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![repodata_file("/etc/alternatives/foo", "file")];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // A -32bit pair at one EVR shares its
+        // architecture-independent files by construction;
+        // the same pairing across EVRs proves nothing.
+        for (survivor_evr, expected_pass) in [("2.0-1", true), ("1.0-1", false)] {
+            let mut cand = pkg("libfoo1", "2.0-1");
+            cand.files = vec![file("/usr/share/doc/libfoo/README")];
+            let mut pair = pkg("libfoo1-32bit", survivor_evr);
+            pair.files = vec![repodata_file("/usr/share/doc/libfoo/README", "file")];
+            let result = outcome(vec![cand], vec![pkg("libfoo1", "1.0-1"), pair]);
+            if expected_pass {
+                assert_eq!(result, CheckOutcome::Pass, "{survivor_evr}");
+            } else {
+                assert!(
+                    matches!(result, CheckOutcome::Unknown { .. }),
+                    "{survivor_evr}: {result:?}"
+                );
+            }
+        }
+        // Proven difference defeats the exemptions: an
+        // alternatives link against a proven different
+        // symlink or a proven directory, and ghost
+        // against ghost with a mode clash, all Fail.
+        for other_file in [
+            PackageFile {
+                digest: None,
+                link_target: Some("/usr/bin/foo-real".to_string()),
+                ..file("/usr/bin/foo")
+            },
+            PackageFile {
+                is_dir: true,
+                digest: None,
+                ..file("/usr/bin/foo")
+            },
+        ] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.files = vec![PackageFile {
+                digest: None,
+                link_target: Some("/etc/alternatives/foo".to_string()),
+                ..file("/usr/bin/foo")
+            }];
+            let mut other = pkg("other", "1.0-1");
+            other.files = vec![other_file];
+            assert!(matches!(
+                outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+                CheckOutcome::Fail { .. }
+            ));
+        }
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            ghost: true,
+            digest: None,
+            mode: Some("0755".to_string()),
+            ..file("/etc/alternatives/foo")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![PackageFile {
+            ghost: true,
+            digest: None,
+            mode: Some("0644".to_string()),
+            ..file("/etc/alternatives/foo")
+        }];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Fail { .. }
+        ));
+        // A link into a sibling tree spelling the farm
+        // suffix is no alternatives link: unproven
+        // co-ownership reads Unknown, never Pass.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            digest: None,
+            link_target: Some("/opt/etc/alternatives/foo".to_string()),
+            ..file("/usr/bin/foo")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![repodata_file("/usr/bin/foo", "file")];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Ghost symlink against ghost proven real file
+        // is a kind clash, not target variance.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            ghost: true,
+            digest: None,
+            link_target: Some("/usr/bin/foo-new".to_string()),
+            mode: Some("0777".to_string()),
+            ..file("/etc/alternatives/foo")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![PackageFile {
+            ghost: true,
+            digest: Some("real-bytes".to_string()),
+            mode: Some("0777".to_string()),
+            ..file("/etc/alternatives/foo")
+        }];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Fail { .. }
+        ));
+        // Relative alternatives spelling resolves
+        // against path depth: wrong depth is Unknown,
+        // correct depth still Passes.
+        for (path, target, pass) in [
+            ("/usr/share/foo/foo", "../etc/alternatives/foo", false),
+            ("/usr/bin/foo", "../../etc/alternatives/foo", true),
+            ("/bin/foo", "../etc/alternatives/foo", true),
+        ] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.files = vec![PackageFile {
+                digest: None,
+                link_target: Some(target.to_string()),
+                ..file(path)
+            }];
+            let mut other = pkg("other", "1.0-1");
+            other.files = vec![repodata_file(path, "file")];
+            let result = outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]);
+            if pass {
+                assert_eq!(result, CheckOutcome::Pass, "{path} -> {target}");
+            } else {
+                assert!(
+                    matches!(result, CheckOutcome::Unknown { .. }),
+                    "{path} -> {target}: {result:?}"
+                );
+            }
+        }
+        // Plain co-ownership with no per-file identity
+        // on the survivor side is unproven, never a
+        // proven Fail; proven-different digests still
+        // Fail (co_installable_file_conflict_fails).
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            digest: Some("candidate-bytes".to_string()),
+            ..file("/usr/share/shared")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![repodata_file("/usr/share/shared", "file")];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn exemption_corpus_multibuild_and_usrmerge_shapes() {
+        // Multibuild flavors built together share
+        // identical files as candidates; a flavor
+        // survivor at the replaced EVR is a plausible
+        // dropped output and reads Unknown, never a
+        // proven clash or a silent Pass.
+        let mut flavor1 = pkg("foo-flavor1", "2.0-1");
+        flavor1.files = vec![file("/usr/share/foo/data")];
+        let mut flavor2 = pkg("foo-flavor2", "2.0-1");
+        flavor2.files = vec![file("/usr/share/foo/data")];
+        assert_eq!(
+            outcome(
+                vec![flavor1.clone(), flavor2],
+                vec![pkg("foo-flavor1", "1.0-1"), pkg("foo-flavor2", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        let mut stale = pkg("foo-flavor2", "1.0-1");
+        stale.files = vec![repodata_file("/usr/share/foo/data", "file")];
+        assert!(matches!(
+            outcome(vec![flavor1], vec![pkg("foo-flavor1", "1.0-1"), stale]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Usrmerge: /bin/foo and /usr/bin/foo are one
+        // path. Unproven identity across the alias is
+        // Unknown, proven difference Fails, identical
+        // passes, and candidate binaries spelling the
+        // alias both ways clash with each other.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            digest: Some("candidate-bytes".to_string()),
+            ..file("/bin/foo")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![repodata_file("/usr/bin/foo", "file")];
+        assert!(matches!(
+            outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![PackageFile {
+            digest: Some("other-bytes".to_string()),
+            ..file("/usr/bin/foo")
+        }];
+        assert!(matches!(
+            outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![PackageFile {
+            digest: Some("candidate-bytes".to_string()),
+            ..file("/usr/bin/foo")
+        }];
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
+            CheckOutcome::Pass
+        );
+        let mut legacy = pkg("foo-legacybin", "2.0-1");
+        legacy.files = vec![PackageFile {
+            digest: Some("legacy-bytes".to_string()),
+            ..file("/bin/foo")
+        }];
+        let mut merged = pkg("foo", "2.0-1");
+        merged.files = vec![PackageFile {
+            digest: Some("merged-bytes".to_string()),
+            ..file("/usr/bin/foo")
+        }];
+        assert!(matches!(
+            outcome(
+                vec![merged, legacy],
+                vec![pkg("foo", "1.0-1"), pkg("foo-legacybin", "1.0-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn replay_candidate_set_records_fp_fn_and_unproven() {
+        // The corpus runner over one pinned snapshot:
+        // an alternatives candidate (expected Pass), a
+        // planted proven clash (expected Fail), a plain
+        // co-ownership the snapshot cannot decide
+        // (expected Unknown) and a clean candidate.
+        let mut provider = pkg("other", "1.0-1");
+        provider.files = vec![
+            repodata_file("/etc/alternatives/foo", "ghost"),
+            repodata_file("/usr/bin/foo", "file"),
+            PackageFile {
+                digest: Some("other-bytes".to_string()),
+                ..file("/usr/share/shared")
+            },
+            repodata_file("/usr/share/unproven", "file"),
+        ];
+        let target = vec![pkg("foo", "1.0-1"), provider];
+        let mut alternatives = pkg("foo", "2.0-1");
+        alternatives.files = vec![
+            repodata_file("/etc/alternatives/foo", "ghost"),
+            PackageFile {
+                digest: None,
+                link_target: Some("/etc/alternatives/foo".to_string()),
+                ..file("/usr/bin/foo")
+            },
+        ];
+        let mut clash = pkg("foo", "2.0-1");
+        clash.files = vec![PackageFile {
+            digest: Some("candidate-bytes".to_string()),
+            ..file("/usr/share/shared")
+        }];
+        let mut unproven = pkg("foo", "2.0-1");
+        unproven.files = vec![PackageFile {
+            digest: Some("candidate-bytes".to_string()),
+            ..file("/usr/share/unproven")
+        }];
+        let mut clean = pkg("foo", "2.0-1");
+        clean.files = vec![file("/usr/bin/foo-clean")];
+        let case = |name: &str, candidate: BinaryPackage, expected: ReplayExpectation| ReplayCase {
+            name: name.to_string(),
+            source_package: "foo".to_string(),
+            candidate: vec![candidate],
+            expected,
+        };
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("replay-corpus")),
+            target.clone(),
+            &[
+                case("alternatives", alternatives, ReplayExpectation::Pass),
+                case("planted-clash", clash.clone(), ReplayExpectation::Fail),
+                case("plain-coown", unproven.clone(), ReplayExpectation::Unknown),
+                case("clean", clean.clone(), ReplayExpectation::Pass),
+            ],
+        );
+        assert_eq!(
+            (
+                report.correct,
+                report.false_positives,
+                report.false_negatives,
+                report.unproven
+            ),
+            (4, 0, 0, 0),
+            "{report:?}"
+        );
+        assert_eq!(report.false_positive_rate(), 0.0);
+        assert_eq!(report.false_negative_rate(), 0.0);
+        // Mislabelled expectations land in the rates:
+        // a clash expected Pass is a false positive, a
+        // clean candidate expected Fail is a false
+        // negative, and an undecidable shape expected
+        // Pass is unproven, counted apart from both.
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("replay-corpus")),
+            target,
+            &[
+                case("clash-as-pass", clash, ReplayExpectation::Pass),
+                case("clean-as-fail", clean, ReplayExpectation::Fail),
+                case("unproven-as-pass", unproven, ReplayExpectation::Pass),
+            ],
+        );
+        assert_eq!(
+            (
+                report.correct,
+                report.false_positives,
+                report.false_negatives,
+                report.unproven
+            ),
+            (0, 1, 1, 1),
+            "{report:?}"
+        );
+    }
+
+    /// Live Factory snapshot replay, on demand: the
+    /// snapshot is a JSONL dump of one published
+    /// repository's primary+filelists (one binary per
+    /// line: name, arch, evr, src, provides, requires,
+    /// conflicts, obsoletes, files as [path, kind]
+    /// pairs), named by FRESHCRAB_INSTALLCHECK_SNAPSHOT.
+    /// Candidates are snapshot rows replayed against the
+    /// snapshot itself (expected Pass: the repository
+    /// they came from passed staging), selected
+    /// deterministically — named exemption-shape owners
+    /// first, then a fixed stride — up to
+    /// FRESHCRAB_INSTALLCHECK_REPLAY_LIMIT (default
+    /// 10, the named exemption-shape owners: a
+    /// whole-distro judge pass is over a minute per
+    /// whole-source case). The report prints the FP/FN/unproven rates;
+    /// a false positive is a judge bug and fails here.
+    #[test]
+    #[ignore = "live Factory snapshot replay, run on demand with FRESHCRAB_INSTALLCHECK_SNAPSHOT"]
+    fn factory_snapshot_candidate_replay() {
+        let path = std::env::var("FRESHCRAB_INSTALLCHECK_SNAPSHOT")
+            .expect("FRESHCRAB_INSTALLCHECK_SNAPSHOT names the snapshot JSONL");
+        let limit: usize = std::env::var("FRESHCRAB_INSTALLCHECK_REPLAY_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(10);
+        let text = std::fs::read_to_string(&path).expect("snapshot JSONL readable");
+        let mut target: Vec<BinaryPackage> = Vec::new();
+        let mut sources: Vec<String> = Vec::new();
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let row: serde_json::Value =
+                serde_json::from_str(line).expect("snapshot JSONL row parses");
+            let strings = |key: &str| -> Vec<String> {
+                row[key]
+                    .as_array()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let files = row["files"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| {
+                            let pair = value.as_array()?;
+                            Some(repodata_file(pair[0].as_str()?, pair[1].as_str()?))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            sources.push(
+                row["src"]
+                    .as_str()
+                    .unwrap_or_else(|| row["name"].as_str().unwrap_or_default())
+                    .to_string(),
+            );
+            target.push(BinaryPackage {
+                name: row["name"].as_str().unwrap_or_default().to_string(),
+                arch: row["arch"].as_str().unwrap_or_default().to_string(),
+                evr: row["evr"].as_str().unwrap_or_default().to_string(),
+                provides: strings("provides"),
+                requires: strings("requires"),
+                conflicts: strings("conflicts"),
+                obsoletes: strings("obsoletes"),
+                files,
+            });
+        }
+        assert!(!target.is_empty(), "snapshot carries binaries");
+        const NAMED: &[&str] = &[
+            "discount",
+            "MultiMarkdown-6",
+            "java-21-openjdk-devel",
+            "libblas3",
+            "libulmblas0",
+            "wine-32bit",
+            "bash-legacybin",
+            "bash",
+            "ansible-11",
+            "libgcc_s1-32bit",
+        ];
+        let mut picked: Vec<usize> = Vec::new();
+        for name in NAMED {
+            if let Some(at) = target.iter().position(|pkg| pkg.name == *name) {
+                picked.push(at);
+            }
+        }
+        let stride = (target.len() / limit.max(1)).max(1);
+        let mut at = 0;
+        while picked.len() < limit && at < target.len() {
+            if !picked.contains(&at) {
+                picked.push(at);
+            }
+            at += stride;
+        }
+        // The candidate set is the whole source build,
+        // as a submission carries it: every snapshot
+        // binary from the picked binary's source, so
+        // sibling outputs replace together instead of
+        // reading as plausible dropped outputs.
+        let cases: Vec<ReplayCase> = picked
+            .iter()
+            .map(|at| ReplayCase {
+                name: target[*at].name.clone(),
+                source_package: sources[*at].clone(),
+                candidate: target
+                    .iter()
+                    .zip(sources.iter())
+                    .filter(|(_, source)| *source == &sources[*at])
+                    .map(|(pkg, _)| pkg.clone())
+                    .collect(),
+                expected: ReplayExpectation::Pass,
+            })
+            .collect();
+        let binaries = target.len();
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("factory-snapshot-replay")),
+            target,
+            &cases,
+        );
+        println!(
+            "factory replay: {binaries} snapshot binaries, {} cases, correct {}, false positives {} ({:.3}), false negatives {} ({:.3}), unproven {} ({:.3})",
+            report.cases.len(),
+            report.correct,
+            report.false_positives,
+            report.false_positive_rate(),
+            report.false_negatives,
+            report.false_negative_rate(),
+            report.unproven,
+            report.unproven_rate(),
+        );
+        for result in &report.cases {
+            if !matches!(result.outcome, CheckOutcome::Pass) {
+                let outcome = format!("{:?}", result.outcome);
+                println!(
+                    "  {} (expected {:?}): {}",
+                    result.name,
+                    result.expected,
+                    &outcome[..outcome.len().min(300)]
+                );
+            }
+        }
+        assert_eq!(
+            report.false_positives, 0,
+            "snapshot candidates must never Fail: {report:?}"
         );
     }
 

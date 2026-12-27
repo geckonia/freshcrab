@@ -744,6 +744,14 @@ pub trait ContainerInspector {
             "container {container_id} removal unsupported by this inspector"
         ))
     }
+    /// The container log tail, for naming why a container
+    /// exited nonzero before it is removed. The default
+    /// cannot read logs; the caller reports the exit code
+    /// alone rather than guessing at the cause.
+    #[allow(dead_code)]
+    fn log_tail(&self, _container_id: &str) -> Result<String, String> {
+        Err("container log tail unavailable through this inspector".to_string())
+    }
     /// Scan the container's processes for deleted-but-held
     /// workdir inodes (see [`parse_deleted_workdir_scan`]):
     /// the raw scanner output, at most `max_lines` inode
@@ -1004,6 +1012,23 @@ impl ContainerInspector for PodmanInspector {
             ));
         }
         parse_inspect_format(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    fn log_tail(&self, container_id: &str) -> Result<String, String> {
+        let output = podman_command()
+            .args(["logs", "--tail", "20", container_id])
+            .output()
+            .map_err(|e| format!("cannot run podman logs (failed to start: {e})"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "podman logs failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        Ok(text)
     }
 
     fn kill(&self, container_id: &str) -> Result<(), String> {
@@ -1738,6 +1763,11 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         // so it is the agent's home.
         "--user".to_string(),
         spec.run_as.clone(),
+        // Rootless mapping: keep-id makes the container
+        // uid the host workdir owner, so /work (HOME) is
+        // writable; without it the numeric uid maps to a
+        // subuid and the agent cannot create ~/.local.
+        "--userns=keep-id".to_string(),
         // No network namespace route: loopback inside the
         // container plus the workdir sockets are the whole
         // path out, through the daemon egress proxy.
@@ -1750,6 +1780,13 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         "--http-proxy=false".to_string(),
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges".to_string(),
+        // The daemon egress/broker sockets live in the
+        // workdir mount: SELinux category separation denies
+        // the container connecting to a socket the daemon
+        // bound, so labelling is disabled for this confined
+        // container (cap-drop, no-new-privileges, read-only
+        // root and no network still hold).
+        "--security-opt=label=disable".to_string(),
         format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
         format!("--memory={CONTAINER_MEMORY}"),
         "--read-only".to_string(),
@@ -1759,7 +1796,7 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
     }
     argv.extend([
         "-v".to_string(),
-        format!("{}:{WORK_MOUNT}:rw", spec.workdir_host.display()),
+        format!("{}:{WORK_MOUNT}:rw,Z", spec.workdir_host.display()),
         "-e".to_string(),
         format!("HOME={WORK_MOUNT}"),
     ]);
@@ -1775,8 +1812,20 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         argv.push("-e".to_string());
         argv.push(format!("{name}={value}"));
     }
-    argv.push(spec.image.clone());
-    argv.extend(spec.command.iter().cloned());
+    // The spec command is the whole argv: the image
+    // entrypoint (the daemon binary) must not prefix it,
+    // or the container runs the daemon binary against
+    // the forwarder argv and exits on the unknown
+    // subcommand. The first command token is the
+    // entrypoint, the rest its arguments.
+    if let Some((entrypoint, args)) = spec.command.split_first() {
+        argv.push("--entrypoint".to_string());
+        argv.push(entrypoint.clone());
+        argv.push(spec.image.clone());
+        argv.extend(args.iter().cloned());
+    } else {
+        argv.push(spec.image.clone());
+    }
     argv
 }
 
@@ -2727,7 +2776,7 @@ impl LiveExecutor {
             "--format".to_string(),
             "json".to_string(),
             "--archived".to_string(),
-            "--session".to_string(),
+            "--title".to_string(),
             run_id.to_string(),
             "--file".to_string(),
             format!("{WORK_MOUNT}/{BRIEF_FILE}"),
@@ -2853,7 +2902,7 @@ pub(crate) fn prepare_grader_spec(
         "--format".to_string(),
         "json".to_string(),
         "--archived".to_string(),
-        "--session".to_string(),
+        "--title".to_string(),
         run_id.to_string(),
         "--file".to_string(),
         format!("{WORK_MOUNT}/{BRIEF_FILE}"),
@@ -3858,7 +3907,7 @@ mod tests {
                 "--format",
                 "json",
                 "--archived",
-                "--session",
+                "--title",
                 "run-1",
                 "--file",
                 "/work/brief.md",
@@ -3919,23 +3968,26 @@ mod tests {
                 "freshcrab-worker-run-1",
                 "--user",
                 "1001:1001",
+                "--userns=keep-id",
                 "--network=none",
                 "--http-proxy=false",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
+                "--security-opt=label=disable",
                 "--pids-limit=1024",
                 "--memory=8g",
                 "--read-only",
                 "--tmpfs=/tmp:rw,nosuid,nodev,size=2g",
                 "--tmpfs=/var/tmp:rw,nosuid,nodev,size=512m",
                 "-v",
-                "/srv/freshcrab/runs/run-1:/work:rw",
+                "/srv/freshcrab/runs/run-1:/work:rw,Z",
                 "-e",
                 "HOME=/work",
                 "-e",
                 "ANTHROPIC_API_KEY",
-                "localhost/freshcrab-worker:latest",
+                "--entrypoint",
                 "opencode",
+                "localhost/freshcrab-worker:latest",
                 "run",
                 "--model",
                 "anthropic/claude-opus-4-1",
@@ -3983,23 +4035,26 @@ mod tests {
                 "freshcrab-worker-run-1",
                 "--user",
                 "1001:1001",
+                "--userns=keep-id",
                 "--network=none",
                 "--http-proxy=false",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
+                "--security-opt=label=disable",
                 "--pids-limit=1024",
                 "--memory=8g",
                 "--read-only",
                 "--tmpfs=/tmp:rw,nosuid,nodev,size=2g",
                 "--tmpfs=/var/tmp:rw,nosuid,nodev,size=512m",
                 "-v",
-                "/srv/freshcrab/runs/run-1:/work:rw",
+                "/srv/freshcrab/runs/run-1:/work:rw,Z",
                 "-e",
                 "HOME=/work",
                 "-e",
                 "FRESHCRAB_OBS_BROKER=/work/.obs-broker",
-                "localhost/freshcrab-worker:latest",
+                "--entrypoint",
                 "opencode",
+                "localhost/freshcrab-worker:latest",
                 "run",
             ]
             .into_iter()
@@ -4837,7 +4892,7 @@ mod tests {
                 "--format",
                 "json",
                 "--archived",
-                "--session",
+                "--title",
                 &spawn.run_id,
                 "--file",
                 "/work/brief.md",

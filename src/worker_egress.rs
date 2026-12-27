@@ -1756,7 +1756,8 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
             resolver(&resolve_host, port)
         }) {
             Ok(resolved) => resolved,
-            Err(_) => {
+            Err(e) => {
+                eprintln!("egress proxy: resolve {host}:{port} failed: {e}");
                 // Abandon or the run deadline during resolve
                 // is a refusal (403), a resolver failure or
                 // its own bound is a gateway error (502).
@@ -1791,6 +1792,7 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
         move |addr, timeout| connector(addr, timeout),
     );
     let Ok(mut upstream) = upstream else {
+        eprintln!("egress proxy: connect {host}:{port} failed");
         // Abandon or the run deadline during connect is a
         // refusal (403), a connect failure or its own budget
         // is a gateway error (502).
@@ -2099,7 +2101,11 @@ fn forward_connection(
     head.push_str("\r\n");
     let mut upstream = match UnixStream::connect(socket) {
         Ok(upstream) => upstream,
-        Err(_) => {
+        Err(e) => {
+            eprintln!(
+                "worker-egress-proxy: cannot connect daemon socket {}: {e}",
+                socket.display()
+            );
             respond(&mut client, 502, "Bad Gateway", &[]);
             return;
         }
