@@ -3955,14 +3955,24 @@ impl ObsGateway for FakeObsGateway {
         max_bytes: usize,
     ) -> Result<Vec<u8>, GeectlError> {
         self.source_file_bytes_caps.borrow_mut().push(max_bytes);
-        let bytes = match self.source_file_bytes_by_key.get(&(
+        // Borrow the stored bytes through the cap check and
+        // clone only on success: an over-cap canned file is
+        // refused without copying it first. The text fallback
+        // is already owned, so it checks after conversion.
+        if let Some(bytes) = self.source_file_bytes_by_key.get(&(
             project.to_string(),
             package.to_string(),
             file.to_string(),
         )) {
-            Some(bytes) => bytes.clone(),
-            None => self.source_file(project, package, file, None)?.into_bytes(),
-        };
+            if bytes.len() > max_bytes {
+                return Err(GeectlError::new(
+                    ErrorKind::ContentTooLarge,
+                    "byte read over cap",
+                ));
+            }
+            return Ok(bytes.clone());
+        }
+        let bytes = self.source_file(project, package, file, None)?.into_bytes();
         if bytes.len() > max_bytes {
             return Err(GeectlError::new(
                 ErrorKind::ContentTooLarge,
@@ -3986,10 +3996,12 @@ impl ObsGateway for FakeObsGateway {
         {
             return Err(err.clone());
         }
+        // Borrow the stored blob through the cap check and
+        // clone only on success: an over-cap canned blob is
+        // refused without copying it first.
         let bytes = self
             .gitea_blob_bytes_by_key
             .get(&(owner.to_string(), repo.to_string(), sha.to_string()))
-            .cloned()
             .ok_or_else(|| GeectlError::new(ErrorKind::NotFound, "no canned blob"))?;
         if bytes.len() > max_bytes {
             return Err(GeectlError::new(
@@ -3997,7 +4009,7 @@ impl ObsGateway for FakeObsGateway {
                 "blob read over cap",
             ));
         }
-        Ok(bytes)
+        Ok(bytes.clone())
     }
 
     fn sle_membership_kind(
