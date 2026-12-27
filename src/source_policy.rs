@@ -72,6 +72,7 @@
 //! and on every redirect, with no environment proxy in
 //! between. Resolution failure fails closed.
 
+use crate::diagnostic::{bounded_message, sampled_join};
 use crate::validate::{generated_entry, has_suffix_ignore_case};
 use geectl::local_build::{ServiceUrlOutcome, UrlDownloader};
 use geectl::validators::{CommittedFiles, EffectivePackage};
@@ -198,36 +199,6 @@ impl SourcePolicyVerdict {
     fn unknowns_truncated(&self) -> bool {
         self.unknowns_truncated
     }
-}
-
-/// One verdict message, length-bounded: a single
-/// submitter-controlled token (a baselibs reference, a
-/// %files path) must not mint a message as large as the
-/// file it came from. The truncation is named, never
-/// silent.
-fn bounded_message(message: String) -> String {
-    const MAX_MESSAGE_CHARS: usize = 512;
-    if message.chars().count() <= MAX_MESSAGE_CHARS {
-        return message;
-    }
-    let mut bounded: String = message.chars().take(MAX_MESSAGE_CHARS).collect();
-    bounded.push_str("... (truncated)");
-    bounded
-}
-
-/// A name list for one message, sampled: the first names
-/// plus the count of the remainder, so a listing naming
-/// thousands of files cannot mint a message per name.
-fn sampled_join(names: &[&str]) -> String {
-    const SAMPLE: usize = 8;
-    if names.len() <= SAMPLE {
-        return names.join(", ");
-    }
-    format!(
-        "{}, and {} more",
-        names[..SAMPLE].join(", "),
-        names.len() - SAMPLE
-    )
 }
 
 /// The git-pool spelling equivalence: `+` and `_` name the
@@ -596,12 +567,7 @@ fn judge_keyring(
             format!(
                 "expecting one .keyring file, found {}: {}",
                 keyrings.len(),
-                sampled_join(
-                    &keyrings
-                        .iter()
-                        .map(|name| name.as_str())
-                        .collect::<Vec<_>>()
-                )
+                sampled_join(keyrings.iter().map(|name| name.as_str()))
             ),
         );
     } else if keyrings.is_empty() && !signatures.is_empty() && !generated_unjudged {
@@ -609,12 +575,7 @@ fn judge_keyring(
             "signature-without-keyring",
             format!(
                 "no .keyring file to validate signature(s): {}",
-                sampled_join(
-                    &signatures
-                        .iter()
-                        .map(|name| name.as_str())
-                        .collect::<Vec<_>>()
-                )
+                sampled_join(signatures.iter().map(|name| name.as_str()))
             ),
         );
     }
@@ -803,13 +764,7 @@ fn judge_filelist(specs: &SpecViews, verdict: &mut SourcePolicyVerdict) {
     if !specs.unread.is_empty() {
         verdict.unknown(format!(
             "the spec bytes were not read for {}, so the forbidden %files paths rule is unjudged for them",
-            sampled_join(
-                &specs
-                    .unread
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-            )
+            sampled_join(specs.unread.iter().map(|name| name.as_str()))
         ));
     }
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -889,13 +844,7 @@ fn judge_rust_audit(
     if !specs.unread.is_empty() {
         verdict.unknown(format!(
             "the spec bytes were not read for {}, so the rust audit rule is unjudged for them",
-            sampled_join(
-                &specs
-                    .unread
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-            )
+            sampled_join(specs.unread.iter().map(|name| name.as_str()))
         ));
     }
     const RUST_REQUIREMENTS: &[&str] = &[
