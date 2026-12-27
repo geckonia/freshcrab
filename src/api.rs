@@ -6454,12 +6454,14 @@ pub fn activity_stats(
                     }
                     reviewed += 1;
                     had_outcome = true;
-                    *reviewed_by_tier.entry(tier.to_string()).or_insert(0) += 1;
-                    *reviewed_by_backend.entry(backend.to_string()).or_insert(0) += 1;
+                    *reviewed_by_tier.entry(ocr::scrubbed(tier)).or_insert(0) += 1;
+                    *reviewed_by_backend
+                        .entry(ocr::scrubbed(backend))
+                        .or_insert(0) += 1;
                     if record.self_filed {
                         reviewed_self_filed += 1;
                     }
-                    *actions_by_kind.entry(action.to_string()).or_insert(0) += 1;
+                    *actions_by_kind.entry(ocr::scrubbed(action)).or_insert(0) += 1;
                     bump_day(&mut per_day, from, ts, |day| day.reviewed += 1);
                     if action == "request-changes" {
                         rejected_by_us += 1;
@@ -6467,7 +6469,9 @@ pub fn activity_stats(
                             Some(rule) => format!("rule \"{rule}\""),
                             None => "no matched rule".to_string(),
                         };
-                        *rejected_by_us_by_reason.entry(reason).or_insert(0) += 1;
+                        *rejected_by_us_by_reason
+                            .entry(ocr::scrubbed(&reason))
+                            .or_insert(0) += 1;
                         bump_day(&mut per_day, from, ts, |day| day.req_changes += 1);
                     }
                 }
@@ -6477,12 +6481,14 @@ pub fn activity_stats(
                     }
                     reviewed += 1;
                     had_outcome = true;
-                    *reviewed_by_tier.entry(tier.to_string()).or_insert(0) += 1;
-                    *reviewed_by_backend.entry(backend.to_string()).or_insert(0) += 1;
+                    *reviewed_by_tier.entry(ocr::scrubbed(tier)).or_insert(0) += 1;
+                    *reviewed_by_backend
+                        .entry(ocr::scrubbed(backend))
+                        .or_insert(0) += 1;
                     if record.self_filed {
                         reviewed_self_filed += 1;
                     }
-                    *human_decisions.entry(decision.to_string()).or_insert(0) += 1;
+                    *human_decisions.entry(ocr::scrubbed(decision)).or_insert(0) += 1;
                     bump_day(&mut per_day, from, ts, |day| {
                         day.reviewed += 1;
                         day.human += 1;
@@ -6500,7 +6506,7 @@ pub fn activity_stats(
                         continue;
                     }
                     forwards_decided += 1;
-                    *forward_verdicts.entry(verdict.to_string()).or_insert(0) += 1;
+                    *forward_verdicts.entry(ocr::scrubbed(verdict)).or_insert(0) += 1;
                     bump_day(&mut per_day, from, ts, |day| day.forwards += 1);
                     if ForwardVerdict::parse(verdict).is_some_and(|v| v.is_declined_to_us()) {
                         rejected_to_us += 1;
@@ -18378,6 +18384,58 @@ mod tests {
         let stats = activity_stats(&snapshot, 0, now + DAY_SECS, now, Default::default());
         assert_eq!(stats.reviewed, 0);
         assert_eq!(stats.reviewed_records, 0);
+    }
+
+    #[test]
+    fn activity_human_decisions_key_scrubs_like_served_review() {
+        let now = 1_800_000_000;
+        let mut snapshot = canned_activity_snapshot(now);
+        // Ordinary vocabulary crosses verbatim (pinned in the
+        // mock-shape test); an excerpt-shaped decision collapses
+        // to the served spelling, never a raw map key.
+        snapshot.reviews[1].human_decision =
+            Some("OCR NO-GO on tree abc: finding excerpt".to_string());
+        // Sibling activity keys scrub identically.
+        snapshot.reviews[0].tier = "OCR NO-GO tier excerpt".to_string();
+        snapshot.reviews[0].backend = "OCR NO-GO backend excerpt".to_string();
+        snapshot.reviews[0].matched_rule = Some("OCR NO-GO rule excerpt".to_string());
+        snapshot.reviews[0].action_history[0].action = "OCR NO-GO action excerpt".to_string();
+        snapshot.reviews[1].forward_verdict = Some("OCR NO-GO verdict excerpt".to_string());
+        let stats = activity_stats(
+            &snapshot,
+            day_start(now) - 2 * DAY_SECS,
+            day_start(now) + DAY_SECS,
+            now,
+            Default::default(),
+        );
+        assert_eq!(
+            stats.human_decisions,
+            BTreeMap::from([("OCR NO-GO (see OCR findings)".to_string(), 1)])
+        );
+        let scrubbed = "OCR NO-GO (see OCR findings)".to_string();
+        assert!(stats.reviewed_by_tier.contains_key(&scrubbed));
+        assert!(stats.reviewed_by_backend.contains_key(&scrubbed));
+        assert!(stats.actions_by_kind.contains_key(&scrubbed));
+        assert!(stats.forward_verdicts.contains_key(&scrubbed));
+        assert!(
+            stats
+                .rejected_by_us_by_reason
+                .keys()
+                .all(|k| !k.contains("excerpt")),
+            "rejected reasons: {:?}",
+            stats.rejected_by_us_by_reason
+        );
+        for map in [
+            &stats.reviewed_by_tier,
+            &stats.reviewed_by_backend,
+            &stats.actions_by_kind,
+            &stats.forward_verdicts,
+        ] {
+            assert!(
+                map.keys().all(|k| !k.contains("excerpt")),
+                "raw excerpt key in {map:?}"
+            );
+        }
     }
 
     #[test]
