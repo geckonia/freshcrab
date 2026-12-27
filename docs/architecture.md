@@ -1630,6 +1630,15 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   an unversioned provide satisfies a versioned
   requirement by name, and an intra-source sibling
   requirement resolves on the sibling provider. The
+  recorded rich version range `(name >= lo with
+  name < hi)` (2,370 of the snapshot's rich
+  requirements) is judged as one requirement both of
+  whose bounds a single provider binary must satisfy,
+  never split across two provider versions, beside a
+  parenthesised plain requirement; every other rich
+  shape (`or`, `and`, `if`, a different-name `with`,
+  nesting, an unversioned bound) still fails closed
+  as unparsable text. The
   live grader
   container proof is the on-demand
   `live_container_grader_proof` test in `src/grader.rs`,
