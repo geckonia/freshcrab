@@ -4,7 +4,10 @@
 //! STALE checks on the OBS rows. Store-read sections stream
 //! first, before any forge read; then the live view. First, a
 //! held-filings section lists the testing-mode filings the
-//! submitter held for human review:
+//! submitter held for human review, and a batches section lists
+//! the batched coordinated-release records (members, branch
+//! subproject, stamp, combined verdict, pending filing, SR id)
+//! the batch proof evidence record is read from:
 //! that section reads the queue store, never the forges, and is
 //! labelled store-read so it is never mistaken for live forge
 //! state. Below it, an escalated section lists the entries the
@@ -55,6 +58,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use crate::batch::BatchRecord;
 use crate::config::{Config, load_config};
 use crate::credential_policy::SshPullRequestClient;
 use crate::discovery::{
@@ -904,6 +908,7 @@ fn run_status_on_to(
     // even when a forge leg stalls to its deadline.
     let mut store = data.shadow_banner("sections below read");
     store.push_str(&held_filings_section(&data, packages));
+    store.push_str(&batches_section(&data, packages));
     store.push_str(&held_forwards_section(&data, packages));
     store.push_str(&escalated_section(&data, packages));
     store.push_str(&in_progress_section(&data, packages));
@@ -1492,7 +1497,7 @@ pub(crate) struct InFlightEntry {
     pub since: u64,
 }
 
-/// The in-flight entries: an entry or review record
+/// The in-flight entries: an entry, batch or review record
 /// with a live (non-reclaimable) lock, whatever its phase, an
 /// unfinished spawn record at any phase, or a
 /// dispatch-intent orphan (an
@@ -1554,6 +1559,36 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
                 step: Some("dispatch-intent-orphan".to_string()),
                 locked_by: intent.run_id.clone(),
                 since: intent.recorded_at.parse::<u64>().unwrap_or(0),
+            });
+        }
+    }
+    // A batch run holds its lock and spawn mirror on the
+    // batch record, member locks untouched: a live batch is
+    // in flight exactly like a locked entry, or the restart
+    // gate reads idle mid-batch. The row names the batch by
+    // its decide fingerprint.
+    for batch in queue.batches() {
+        let mut counted = false;
+        if let Some(lock) = &batch.lock
+            && !lock.reclaimable(now)
+        {
+            counted = true;
+            out.push(InFlightEntry {
+                package: format!("batch:{}", batch.id),
+                instance: String::new(),
+                step: lock.step.clone(),
+                locked_by: lock.locked_by.clone(),
+                since: lock.locked_at.parse::<u64>().unwrap_or(0),
+            });
+        }
+        if !counted && let Some(spawn) = batch.spawn_record.as_ref().filter(|spawn| !spawn.finished)
+        {
+            out.push(InFlightEntry {
+                package: format!("batch:{}", batch.id),
+                instance: String::new(),
+                step: None,
+                locked_by: spawn.run_id.clone(),
+                since: spawn.started_at.parse::<u64>().unwrap_or(0),
             });
         }
     }
@@ -1663,6 +1698,7 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
     let waiting = entry.status == "escalated";
     serde_json::json!({
         "package": entry.package,
+        "batch_id": entry.batch_id,
         "instance": entry.instance,
         "status": entry.status,
         "phase": Queue::board_phase(entry),
@@ -1717,7 +1753,13 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
 /// `in_flight` is the same answer `--in-flight` gates on,
 /// fail-closed: an unreadable store reads as busy, never idle.
 /// `packages` narrows the open items (and the counts) to the
-/// named packages; the budget and in-flight answers are global
+/// named packages, and `batches` lists the batched
+/// coordinated-release records with a member in the filter
+/// (every batch unfiltered): the batch proof evidence record
+/// (batch id, branch subproject, member stamps' combined
+/// stamp, verdict, pending filing, SR id, budget-charged
+/// members) reads from here, never from the raw queue store;
+/// the budget and in-flight answers are global
 /// and ignore it. `queue_error` names the queue load failure, or
 /// is `null` when the store read — an unreadable store reads as
 /// empty open items, so the failure must be visible in the
@@ -1754,7 +1796,16 @@ pub fn run_status_json(
             .collect(),
         None => Vec::new(),
     };
+    let batches: Vec<&BatchRecord> = match &data.queue {
+        Some(queue) => queue
+            .batches()
+            .iter()
+            .filter(|batch| batch_matches_filter(batch, filter.as_ref()))
+            .collect(),
+        None => Vec::new(),
+    };
     let counts = serde_json::json!({
+        "batches": batches.len(),
         "open": open.len(),
         "pending": open.iter().filter(|entry| entry.status == "pending").count(),
         "in_progress": open.iter().filter(|entry| entry.status == "in_progress").count(),
@@ -1790,6 +1841,7 @@ pub fn run_status_json(
         || !in_flight.is_empty();
     let verdict = data.verdict();
     let mut doc = serde_json::json!({
+        "batches": batches.iter().map(|batch| batch_json(batch)).collect::<Vec<_>>(),
         "open": null,
         "counts": counts,
         "budget": budget,
@@ -2133,6 +2185,201 @@ fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> Strin
         out.push_str(&format!("{}\n", held_row(entry, filing)));
     }
     out
+}
+
+/// Whether a batch renders under the `--packages` filter: no
+/// filter renders every batch; a filter renders a batch with
+/// at least one member named, so one member name reaches the
+/// whole coordinated release.
+fn batch_matches_filter(
+    batch: &BatchRecord,
+    filter: Option<&std::collections::HashSet<&str>>,
+) -> bool {
+    filter.is_none_or(|filter| {
+        batch
+            .members
+            .iter()
+            .any(|member| filter.contains(member.as_str()))
+    })
+}
+
+/// The batches section: batched coordinated-release records
+/// read from the queue store, one row per batch with the
+/// evidence the batch proof record names — batch id, release
+/// key, members, branch subproject, combined stamp, verdict,
+/// pending filing, testing hold and SR id. The section renders
+/// whenever the store reads, with its count, so an empty store
+/// reads as "none" instead of a missing section. A batch held
+/// in testing mode is the decide surface's input: the row
+/// carries the `batch:<id>` fingerprint `freshcrab decide`
+/// answers.
+fn batches_section(data: &StatusData, packages: Option<&[String]>) -> String {
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("batches");
+    };
+    let filter = package_filter(packages);
+    let batches: Vec<&BatchRecord> = queue
+        .batches()
+        .iter()
+        .filter(|batch| batch_matches_filter(batch, filter.as_ref()))
+        .collect();
+    if batches.is_empty() {
+        return format!(
+            "== batches (store-read from {}): none\n",
+            strip_newlines(&data.queue_path)
+        );
+    }
+    let mut out = format!(
+        "== batches (store-read from {}): {} batch(es)\n",
+        strip_newlines(&data.queue_path),
+        batches.len()
+    );
+    for batch in batches {
+        out.push_str(&format!("{}\n", batch_row(batch)));
+    }
+    out
+}
+
+/// One batch, one line. Store-controlled fields render
+/// stripped, like the held-filings rows: a newline in a member
+/// or project name would forge rows in the operator view.
+/// Absent legs read as a dash, never as proven: no stamp, no
+/// verdict, no pending filing and no SR id are exactly the
+/// NOT-PROVEN shape the proof record must state.
+fn batch_row(batch: &BatchRecord) -> String {
+    let dash = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(strip_newlines)
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let stamp = batch
+        .batch_stamp
+        .as_deref()
+        .map(|stamp| strip_newlines(stamp.get(..12).unwrap_or(stamp)))
+        .unwrap_or_else(|| "—".to_string());
+    let verdict = match &batch.ocr_verdict {
+        Some(verdict) => format!(
+            "{}/{}{}",
+            match verdict.kind() {
+                crate::worker::OcrVerdictKind::Go => "GO",
+                crate::worker::OcrVerdictKind::NoGo => "NO-GO",
+            },
+            strip_newlines(verdict.grader()),
+            if verdict.is_daemon_proven() {
+                "/daemon-proven"
+            } else {
+                "/attested"
+            }
+        ),
+        None => "—".to_string(),
+    };
+    let filing = match &batch.pending_filing {
+        Some(filing) => format!(
+            "{} {}:{} -> {}",
+            strip_newlines(&filing.kind),
+            strip_newlines(&filing.source_project),
+            filing
+                .source_packages
+                .iter()
+                .map(|package| strip_newlines(package))
+                .collect::<Vec<_>>()
+                .join(","),
+            strip_newlines(&filing.target_project)
+        ),
+        None => "—".to_string(),
+    };
+    let proven: Vec<String> = batch
+        .member_filings
+        .iter()
+        .map(|filing| strip_newlines(&filing.package))
+        .collect();
+    format!(
+        "batch {} {} {} {} members [{}] proven [{}] branch {} stamp {} verdict {} filing {} testing {} sr {} fingerprint batch:{}{}",
+        strip_newlines(&batch.id),
+        strip_newlines(&batch.status),
+        strip_newlines(&batch.release_key()),
+        batch.members.len(),
+        batch
+            .members
+            .iter()
+            .map(|member| strip_newlines(member))
+            .collect::<Vec<_>>()
+            .join(","),
+        proven.join(","),
+        dash(&batch.branch_project),
+        stamp,
+        verdict,
+        filing,
+        if batch.testing { "held" } else { "no" },
+        dash(&batch.sr_id),
+        strip_newlines(&batch.id),
+        match &batch.blocking_member {
+            Some(member) => format!(" blocked-by {}", strip_newlines(member)),
+            None => String::new(),
+        }
+    )
+}
+
+/// One batch as the `status --json` evidence record: every leg
+/// the batch proof names, with absent legs `null` — never an
+/// attested stand-in for a leg that has not run.
+fn batch_json(batch: &BatchRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": batch.id,
+        "status": batch.status,
+        "devel_project": batch.devel_project,
+        "factory_version": batch.factory_version,
+        "upstream_version": batch.upstream_version,
+        "members": batch.members,
+        "proven_members": batch
+            .member_filings
+            .iter()
+            .map(|filing| filing.package.clone())
+            .collect::<Vec<_>>(),
+        "member_outcomes": batch.member_outcomes.iter().map(|outcome| {
+            serde_json::json!({
+                "package": outcome.package,
+                "state": outcome.state,
+                "step": outcome.step,
+                "detail": outcome.detail,
+            })
+        }).collect::<Vec<_>>(),
+        "branch_project": batch.branch_project,
+        "batch_stamp": batch.batch_stamp,
+        "verdict": batch.ocr_verdict.as_ref().map(|verdict| {
+            serde_json::json!({
+                "kind": match verdict.kind() {
+                    crate::worker::OcrVerdictKind::Go => "GO",
+                    crate::worker::OcrVerdictKind::NoGo => "NO-GO",
+                },
+                "grader": verdict.grader(),
+                "tree": verdict.tree(),
+                "daemon_proven": verdict.is_daemon_proven(),
+            })
+        }),
+        "pending_filing": batch.pending_filing.as_ref().map(|filing| {
+            serde_json::json!({
+                "kind": filing.kind,
+                "source_project": filing.source_project,
+                "source_packages": filing.source_packages,
+                "target_project": filing.target_project,
+                "tree": filing.tree,
+            })
+        }),
+        "testing": batch.testing,
+        "testing_approved_stamp": batch.testing_approved_stamp,
+        "sr_id": batch.sr_id,
+        "filed_at": batch.filed_at,
+        "attempts": batch.attempts,
+        "budget_charged": batch.budget_charged,
+        "blocking_member": batch.blocking_member,
+        "escalation_reason": batch.escalation_reason,
+        "decision": batch.decision,
+        "decided_by": batch.decided_by,
+        "fingerprint": format!("batch:{}", batch.id),
+        "updated_at": batch.updated_at,
+    })
 }
 
 /// The held-forwards section: withheld forwards the submitter
@@ -3569,7 +3816,7 @@ mod tests {
         .unwrap();
         // Twenty lines: the live header, its credential-source
         // row (unknown: the missing store names no source), the
-        // held-filings, held-forwards, escalated-entries,
+        // held-filings, batches, held-forwards, escalated-entries,
         // in-progress, parked, and orphaned sections (all
         // store-read sections render even for a missing store),
         // the items-needing-human-review section (its store
@@ -3583,7 +3830,7 @@ mod tests {
         // warning twice — once for the
         // default caps, once for the default budget (no config
         // file, so both sections warn).
-        assert_eq!(view.lines().count(), 24, "view was: {view}");
+        assert_eq!(view.lines().count(), 25, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -6226,6 +6473,156 @@ mod tests {
             view.contains("warning: last cycle dispatch unreadable (see verdict"),
             "view was: {view}"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A store holding one formed batch of three members moving
+    /// 1.0 -> 2.0 in one devel project, nothing proven yet: the
+    /// NOT-PROVEN shape the proof record must state plainly.
+    fn store_with_batch(path: &str) -> String {
+        let mut queue = Queue::open(path).unwrap();
+        for package in ["foo", "bar", "baz"] {
+            queue
+                .add(
+                    QueueEntry::new(
+                        package,
+                        "1.0",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+        }
+        let report = queue.regroup_batches(3, &live(), &std::collections::BTreeSet::new(), |_| {
+            crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+        });
+        assert_eq!(report.formed, 1);
+        let id = queue.batches()[0].id.clone();
+        queue.save(&live()).unwrap();
+        id
+    }
+
+    #[test]
+    fn batches_section_lists_the_batch_with_absent_legs_dashed() {
+        let path = missing_queue_path();
+        let id = store_with_batch(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!("== batches (store-read from {path}): 1 batch(es)")),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "batch {id} pending KDE:Gear 1.0 -> 2.0 3 members [bar,baz,foo] proven [] branch — stamp — verdict — filing — testing no sr — fingerprint batch:{id}"
+            )),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_lock_counts_in_flight() {
+        // A batch run holds its lock on the batch record with
+        // member locks empty: the restart gate must still read
+        // busy, naming the batch fingerprint.
+        let path = missing_queue_path();
+        let id = store_with_batch(&path);
+        let mut queue = Queue::open(&path).unwrap();
+        assert!(queue.entries().iter().all(|entry| entry.lock.is_none()));
+        // No lock yet: idle.
+        let data = StatusData::load(&path, &missing_config_path(), &shipped_ruleset_path());
+        assert!(in_flight_entries(&data, crate::queue::now_unix()).is_empty());
+        drop(data);
+        queue
+            .lock_batch(&id, "dispatcher", crate::queue::now_unix(), &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let data = StatusData::load(&path, &missing_config_path(), &shipped_ruleset_path());
+        let in_flight = in_flight_entries(&data, crate::queue::now_unix());
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight[0].package, format!("batch:{id}"));
+        assert_eq!(in_flight[0].locked_by, "dispatcher");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batches_section_respects_the_packages_filter() {
+        let path = missing_queue_path();
+        store_with_batch(&path);
+        let member = vec!["foo".to_string()];
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&member),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+        )
+        .unwrap();
+        assert!(view.contains("1 batch(es)"), "view was: {view}");
+        let other = vec!["unrelated".to_string()];
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&other),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!("== batches (store-read from {path}): none")),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn status_json_carries_the_batch_evidence_record() {
+        let path = missing_queue_path();
+        let id = store_with_batch(&path);
+        let (text, _verdict) =
+            run_status_json(None, &path, &missing_config_path(), &shipped_ruleset_path()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["counts"]["batches"], 1);
+        let batch = &doc["batches"][0];
+        assert_eq!(batch["id"], id);
+        assert_eq!(batch["devel_project"], "KDE:Gear");
+        assert_eq!(batch["factory_version"], "1.0");
+        assert_eq!(batch["upstream_version"], "2.0");
+        assert_eq!(batch["members"], serde_json::json!(["bar", "baz", "foo"]));
+        assert_eq!(batch["proven_members"], serde_json::json!([]));
+        // Absent legs read null, never attested stand-ins.
+        for leg in [
+            "branch_project",
+            "batch_stamp",
+            "verdict",
+            "pending_filing",
+            "sr_id",
+        ] {
+            assert!(batch[leg].is_null(), "{leg} must read null: {batch}");
+        }
+        assert_eq!(batch["fingerprint"], format!("batch:{id}"));
+        // Member entries name their batch.
+        let open = doc["open"].as_array().unwrap();
+        assert_eq!(open.len(), 3);
+        assert!(open.iter().all(|entry| entry["batch_id"] == id));
         let _ = std::fs::remove_file(&path);
     }
 

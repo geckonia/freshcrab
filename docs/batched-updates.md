@@ -377,9 +377,12 @@ subproject, the member stamps, the combined verdict, the pending
 filing, the cap and reservation movement, and the SR id mirrored
 to every member after the stamp-bound `approve-testing` decision
 files it; any leg that cannot run reads NOT-PROVEN in the record,
-never attested from the fake proof. The full-size run repeats the
-same record at the default minimum before the route leaves testing
-mode.
+never attested from the fake proof. The record reads from
+`freshcrab status` (the batches section) and `status --json`
+(the `batches` array, absent legs `null`), beside the budget
+section's reservation and spend rows — never from the raw queue
+store. The full-size run repeats the same record at the
+default minimum before the route leaves testing mode.
 
 ## Implementation order
 
