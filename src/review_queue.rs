@@ -2502,7 +2502,7 @@ fn read_effective_package(
             && !expanded.files.iter().any(|entry| {
                 entry.name == "_service"
                     || entry.name.starts_with("_service:")
-                    || crate::worker::byte_judged_name(&entry.name)
+                    || crate::worker::byte_judged_name(plain_name(&entry.name))
             })
         {
             return Ok(effective_read(
@@ -2638,7 +2638,7 @@ fn read_effective_package(
             && !listing.entries.iter().any(|entry| {
                 entry.name == "_service"
                     || entry.name.starts_with("_service:")
-                    || crate::worker::byte_judged_name(&entry.name)
+                    || crate::worker::byte_judged_name(plain_name(&entry.name))
             })
         {
             return Ok(effective_read(

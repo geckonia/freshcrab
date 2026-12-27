@@ -8663,10 +8663,15 @@ mod workflow_reviewers_tests {
                     .create_new(true)
                     .open(path)
                     .map_err(|e| {
-                        GeectlError::new(
-                            ErrorKind::InternalError,
-                            format!("cannot create {}: {e}", path.display()),
-                        )
+                        // Existing destination is
+                        // `AlreadyExists`, like the real
+                        // transport and the shared fake path.
+                        let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            ErrorKind::AlreadyExists
+                        } else {
+                            ErrorKind::InternalError
+                        };
+                        GeectlError::new(kind, format!("cannot create {}: {e}", path.display()))
                     })?;
                 use std::io::Write;
                 file.write_all(body).map_err(|e| {

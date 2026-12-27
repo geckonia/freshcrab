@@ -2674,6 +2674,12 @@ pub struct FakeObsGateway {
     /// Raw blob bytes by (owner, repo, sha) for the Gitea
     /// byte-judged evidence read.
     pub gitea_blob_bytes_by_key: BTreeMap<(String, String, String), Vec<u8>>,
+    /// Blob errors by (owner, repo, sha), checked before
+    /// `gitea_blob_bytes_by_key`: tests that need a blob
+    /// read to fail with a named kind (an auth rejection
+    /// beside an ordinary failure) pin the error here; an
+    /// absent blob already reads NotFound.
+    pub gitea_blob_err_by_key: BTreeMap<(String, String, String), GeectlError>,
     /// File errors by (project, package, file), checked before
     /// `source_file_by_key`: tests that need one side's read to
     /// fail (a target read erroring beside a readable branch)
@@ -2941,6 +2947,7 @@ impl FakeObsGateway {
             source_file_bytes_by_key: BTreeMap::new(),
             source_file_bytes_caps: std::cell::RefCell::new(Vec::new()),
             gitea_blob_bytes_by_key: BTreeMap::new(),
+            gitea_blob_err_by_key: BTreeMap::new(),
             source_file_err_by_key: BTreeMap::new(),
             display_listings: BTreeMap::new(),
             public_files: BTreeMap::new(),
@@ -3964,6 +3971,12 @@ impl ObsGateway for FakeObsGateway {
     }
 
     fn gitea_blob_bytes(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+        if let Some(err) =
+            self.gitea_blob_err_by_key
+                .get(&(owner.to_string(), repo.to_string(), sha.to_string()))
+        {
+            return Err(err.clone());
+        }
         self.gitea_blob_bytes_by_key
             .get(&(owner.to_string(), repo.to_string(), sha.to_string()))
             .cloned()

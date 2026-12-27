@@ -5869,7 +5869,7 @@ impl<'a> Worker<'a> {
                     }
                     let pin = CheckedPin::Gitea(branch_tree.head_sha.clone());
                     let files = branch_tree.files;
-                    let (changelog, local_snapshot, target_snapshot) = self
+                    let (changelog, local_snapshot, target_snapshot, base_listing) = self
                         .gitea_changelog_outcome(
                             plan,
                             gateway,
@@ -5886,15 +5886,32 @@ impl<'a> Worker<'a> {
                         ByteEvidenceArm::Gitea { owner: login, repo },
                     )?;
                     // The pool base's signing state: the previous
-                    // side of the signing delta guard.
-                    let target_signing = read_target_signing_state(
-                        gateway,
-                        SigningArm::Gitea {
-                            owner,
-                            repo,
-                            branch: &options.base,
-                        },
-                    )?;
+                    // side of the signing delta guard, over the
+                    // base listing the changelog comparison
+                    // already read — one pinned snapshot for
+                    // both. Only an early changelog return
+                    // (no local snapshot to compare) left the
+                    // base unread; then the signing read
+                    // fetches it, still one listing total.
+                    let target_signing = match base_listing {
+                        Some(read) => signing_state_from_target_listing(
+                            gateway,
+                            SigningArm::Gitea {
+                                owner,
+                                repo,
+                                branch: &options.base,
+                            },
+                            read,
+                        )?,
+                        None => read_target_signing_state(
+                            gateway,
+                            SigningArm::Gitea {
+                                owner,
+                                repo,
+                                branch: &options.base,
+                            },
+                        )?,
+                    };
                     (
                         files,
                         changelog,
@@ -5946,15 +5963,16 @@ impl<'a> Worker<'a> {
                     let baseline = maintenance_target.is_none().then(|| {
                         crate::filing_diff::pin(gateway, plan, changelog_target, branch_package)
                     });
-                    let (changelog, local_snapshot, target_snapshot) = self.changelog_outcome(
-                        plan,
-                        gateway,
-                        branch_project,
-                        branch_package,
-                        local_stem,
-                        changelog_target,
-                        &files,
-                    )?;
+                    let (changelog, local_snapshot, target_snapshot, target_listing) = self
+                        .changelog_outcome(
+                            plan,
+                            gateway,
+                            branch_project,
+                            branch_package,
+                            local_stem,
+                            changelog_target,
+                            &files,
+                        )?;
                     comparison = baseline.map(|pin| (pin, target_snapshot.clone()));
                     let byte_files = read_byte_evidence(
                         gateway,
@@ -5965,16 +5983,30 @@ impl<'a> Worker<'a> {
                         },
                     )?;
                     // The changelog target's signing state: the
-                    // previous side of the signing delta guard.
-                    // No target named is no previous state read;
-                    // the source leg reads Unknown over it, as
-                    // it does over the missing base snapshot.
-                    let target_signing = match changelog_target {
-                        Some((project, package)) => read_target_signing_state(
+                    // previous side of the signing delta guard,
+                    // over the target listing the changelog
+                    // comparison already read — one pinned
+                    // snapshot for both, missing target
+                    // included. Only an early changelog return
+                    // left the target unread; then the signing
+                    // read fetches it, still one listing
+                    // total. No target named is no previous
+                    // state read; the source leg reads Unknown
+                    // over it, as it does over the missing
+                    // base snapshot.
+                    let target_signing = match (changelog_target, target_listing) {
+                        (Some((project, package)), Some(read)) => {
+                            signing_state_from_target_listing(
+                                gateway,
+                                SigningArm::Obs { project, package },
+                                read,
+                            )?
+                        }
+                        (Some((project, package)), None) => read_target_signing_state(
                             gateway,
                             SigningArm::Obs { project, package },
                         )?,
-                        None => None,
+                        (None, _) => None,
                     };
                     (
                         files,
@@ -7400,14 +7432,7 @@ impl<'a> Worker<'a> {
         base_owner: &str,
         base_branch: &str,
         listing: &BTreeMap<String, String>,
-    ) -> Result<
-        (
-            CheckOutcome,
-            Option<PackageSnapshot>,
-            Option<PackageSnapshot>,
-        ),
-        GeectlError,
-    > {
+    ) -> Result<ChangelogOutcome, GeectlError> {
         let text_files = listing_text_files(listing);
         let local = match self.read_gitea_changelog_snapshot(
             gateway,
@@ -7426,6 +7451,7 @@ impl<'a> Worker<'a> {
                     },
                     None,
                     None,
+                    None,
                 ));
             }
         };
@@ -7442,6 +7468,7 @@ impl<'a> Worker<'a> {
                         plan.package
                     ),
                 },
+                None,
                 None,
                 None,
             ));
@@ -7464,22 +7491,28 @@ impl<'a> Worker<'a> {
         // on the base itself, so a renamed base spec still
         // judges instead of reading Unknown forever.
         let mut target_names: Vec<String> = local.files.keys().cloned().collect();
+        let mut seen_target_names: std::collections::HashSet<String> =
+            target_names.iter().cloned().collect();
         // A missing base tree is no base snapshot; any other
         // failed tree read is an error, never a silently
-        // narrower snapshot falling back to Unknown.
-        match gateway.gitea_branch_tree(base_owner, repo, base_branch) {
+        // narrower snapshot falling back to Unknown. The
+        // listing read rides back to the caller: the
+        // signing delta guard judges the same pinned base
+        // snapshot instead of re-reading the tree.
+        let base_listing = match gateway.gitea_branch_tree(base_owner, repo, base_branch) {
             Ok(tree) => {
                 for name in tree.files.keys() {
                     if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
-                        && !target_names.contains(name)
+                        && seen_target_names.insert(name.clone())
                     {
                         target_names.push(name.clone());
                     }
                 }
+                TargetListingRead::Present(tree.files)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => TargetListingRead::Missing,
             Err(e) => return Err(e),
-        }
+        };
         let target = self.read_gitea_changelog_snapshot(
             gateway,
             base_owner,
@@ -7521,7 +7554,7 @@ impl<'a> Worker<'a> {
             &spec_name,
             &expected,
         );
-        Ok((outcome, Some(local), target))
+        Ok((outcome, Some(local), target, Some(base_listing)))
     }
 
     /// Read one side's spec/changes snapshot from the Gitea
@@ -7574,14 +7607,7 @@ impl<'a> Worker<'a> {
         file_stem: &str,
         target: Option<(&str, &str)>,
         listing: &BTreeMap<String, String>,
-    ) -> Result<
-        (
-            CheckOutcome,
-            Option<PackageSnapshot>,
-            Option<PackageSnapshot>,
-        ),
-        GeectlError,
-    > {
+    ) -> Result<ChangelogOutcome, GeectlError> {
         let text_files = listing_text_files(listing);
         let local = match self.read_changelog_snapshot(
             gateway,
@@ -7597,6 +7623,7 @@ impl<'a> Worker<'a> {
                     CheckOutcome::Unknown {
                         reason: format!("no .changes file on the branch for {}", plan.package),
                     },
+                    None,
                     None,
                     None,
                 ));
@@ -7618,6 +7645,7 @@ impl<'a> Worker<'a> {
                 },
                 None,
                 None,
+                None,
             ));
         }
         // The target snapshot carries the same names the branch
@@ -7625,24 +7653,32 @@ impl<'a> Worker<'a> {
         // in the target package itself, so a renamed target
         // spec still judges instead of reading Unknown forever.
         let mut target_names: Vec<String> = local.files.keys().cloned().collect();
+        let mut seen_target_names: std::collections::HashSet<String> =
+            target_names.iter().cloned().collect();
         // A missing target package is a new package; any
         // other failed listing read is an error, never a
         // silently narrower snapshot falling back to Unknown.
-        if let Some((project, package)) = target {
-            match gateway.source_files(project, package) {
+        // The listing read rides back to the caller: the
+        // signing delta guard judges the same pinned target
+        // snapshot instead of re-reading the listing. No
+        // target named is no listing read at all.
+        let target_listing = match target {
+            Some((project, package)) => match gateway.source_files(project, package) {
                 Ok(listing) => {
                     for name in listing.keys() {
                         if (crate::gates::is_spec_file(name) || crate::gates::is_changes_file(name))
-                            && !target_names.contains(name)
+                            && seen_target_names.insert(name.clone())
                         {
                             target_names.push(name.clone());
                         }
                     }
+                    Some(TargetListingRead::Present(listing))
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => Some(TargetListingRead::Missing),
                 Err(e) => return Err(e),
-            }
-        }
+            },
+            None => None,
+        };
         let target_snapshot = match target {
             None => None,
             Some((project, package)) => self.read_changelog_snapshot(
@@ -7688,6 +7724,7 @@ impl<'a> Worker<'a> {
             ),
             Some(local),
             target_snapshot,
+            target_listing,
         ))
     }
 
@@ -8596,6 +8633,14 @@ enum ByteEvidenceArm<'a> {
 /// 1024 entries); the OBS read cap is the remaining
 /// aggregate budget, so no file is downloaded past what the
 /// evidence could still hold.
+/// The file-count bound one evidence read may spend
+/// requests on: byte evidence and target keyrings alike
+/// pre-count their wanted entries (generated duplicates
+/// included) and refuse past it before any read, so many
+/// empty or tiny files cannot spend unbounded sequential
+/// requests under a byte budget they never approach.
+const MAX_BYTE_EVIDENCE_FILES: usize = 1024;
+
 fn read_byte_evidence(
     gateway: &dyn ObsGateway,
     listing: &BTreeMap<String, String>,
@@ -8603,7 +8648,6 @@ fn read_byte_evidence(
 ) -> Result<Option<BTreeMap<String, Vec<u8>>>, GeectlError> {
     const MAX_BYTE_FILE_BYTES: usize = 100 * 1024 * 1024;
     const MAX_BYTE_EVIDENCE_BYTES: usize = 100 * 1024 * 1024;
-    const MAX_BYTE_EVIDENCE_FILES: usize = 1024;
     // The signed payloads among the plain names, derived by
     // the validator itself so the payload read is the payload
     // verification judges.
@@ -8722,6 +8766,33 @@ fn read_byte_evidence(
     Ok(Some(bytes))
 }
 
+/// A changelog comparison's outcome: the check outcome,
+/// the local and target snapshots it judged, and the
+/// target listing read it made (`None` when an early
+/// return left the target unread, or no target was named)
+/// for the signing guard to share.
+type ChangelogOutcome = (
+    CheckOutcome,
+    Option<PackageSnapshot>,
+    Option<PackageSnapshot>,
+    Option<TargetListingRead>,
+);
+
+/// One pinned target listing read, shared by the
+/// changelog comparison and the signing delta guard so
+/// both judge the same target snapshot and the listing is
+/// fetched once: present with its name-to-hash entries, or
+/// proven missing (a first submission). An unreadable
+/// listing is neither: the changelog path propagates that
+/// error before a shared read exists, and a signing read
+/// that fetches its own listing maps it to unknown (auth
+/// rejection aside, which propagates).
+#[derive(Debug, PartialEq, Eq)]
+enum TargetListingRead {
+    Present(BTreeMap<String, String>),
+    Missing,
+}
+
 /// The arm a target signing-state read runs on.
 enum SigningArm<'a> {
     Obs {
@@ -8758,18 +8829,19 @@ enum SigningArm<'a> {
 /// a keyring past it
 /// is no evidence, never truncated material compared as
 /// whole. Duplicate keyring entries under one plain name
-/// carrying differing bytes are likewise no evidence.
+/// carrying differing bytes are likewise no evidence. The
+/// keyring entry count is pre-counted against
+/// `MAX_BYTE_EVIDENCE_FILES` before any byte read: the
+/// byte budget alone would let many empty keyrings spend
+/// a sequential request each.
 fn read_target_signing_state(
     gateway: &dyn ObsGateway,
     arm: SigningArm<'_>,
 ) -> Result<Option<SigningState>, GeectlError> {
-    const MAX_KEYRING_BYTES: usize = 100 * 1024 * 1024;
-    let listing = match &arm {
+    let read = match &arm {
         SigningArm::Obs { project, package } => match gateway.source_files(project, package) {
-            Ok(listing) => listing,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(Some(SigningState::empty()));
-            }
+            Ok(listing) => TargetListingRead::Present(listing),
+            Err(e) if e.kind() == ErrorKind::NotFound => TargetListingRead::Missing,
             Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
             Err(_) => return Ok(None),
         },
@@ -8778,19 +8850,60 @@ fn read_target_signing_state(
             repo,
             branch,
         } => match gateway.gitea_branch_tree(owner, repo, branch) {
-            Ok(tree) => tree.files,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(Some(SigningState::empty()));
-            }
+            Ok(tree) => TargetListingRead::Present(tree.files),
+            Err(e) if e.kind() == ErrorKind::NotFound => TargetListingRead::Missing,
             Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
             Err(_) => return Ok(None),
         },
+    };
+    signing_state_from_target_listing(gateway, arm, read)
+}
+
+/// The signing state over one already-read target listing
+/// (see `read_target_signing_state` for the outcome
+/// contract): a missing target is proven-empty, a present
+/// listing's keyring bytes are read and hash-verified
+/// against the pinned entries. The gate path passes the
+/// listing its changelog comparison already read, so the
+/// two comparisons judge one target snapshot and no
+/// second listing request can land on a newer revision.
+fn signing_state_from_target_listing(
+    gateway: &dyn ObsGateway,
+    arm: SigningArm<'_>,
+    read: TargetListingRead,
+) -> Result<Option<SigningState>, GeectlError> {
+    const MAX_KEYRING_BYTES: usize = 100 * 1024 * 1024;
+    let listing = match read {
+        TargetListingRead::Present(listing) => listing,
+        TargetListingRead::Missing => return Ok(Some(SigningState::empty())),
     };
     if matches!(&arm, SigningArm::Obs { .. })
         && listing.keys().any(|name| {
             crate::validate::listing_metadata(name) == Some(crate::validate::ListingMetadata::Link)
         })
     {
+        return Ok(None);
+    }
+    // Pre-count the wanted keyring entries, generated
+    // duplicates included: past the file bound the state
+    // is unknown before a single byte read, however tiny
+    // the keyrings are.
+    let keyring_entries = listing
+        .keys()
+        .filter(|name| {
+            !matches!(
+                crate::validate::listing_metadata(name),
+                Some(
+                    crate::validate::ListingMetadata::Link
+                        | crate::validate::ListingMetadata::Aggregate
+                )
+            ) && crate::validate::has_suffix_ignore_case(
+                crate::validate::generated_plain_name(name).unwrap_or(name.as_str()),
+                ".keyring",
+            )
+        })
+        .count();
+    if keyring_entries > MAX_BYTE_EVIDENCE_FILES {
         return Ok(None);
     }
     let mut keyring_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -9572,6 +9685,212 @@ mod tests {
     }
 
     #[test]
+    fn read_target_signing_state_gitea_base_tree() {
+        // The Gitea arm over the pool base tree: keyring
+        // bytes verify against the listed blob SHA and
+        // signature names ride the state; a missing base is
+        // proven-empty; a mismatched blob, an ordinary tree
+        // or blob failure is no state (unknown); an auth
+        // rejection on either read propagates as an error.
+        // Empty, unknown, and error stay distinct.
+        let keyring = b"keyring material".to_vec();
+        let sha = gitea_blob_sha_bytes(&keyring);
+        let listing = BTreeMap::from([
+            ("foo.keyring".to_string(), sha.clone()),
+            ("foo-1.0.tar.gz.asc".to_string(), "s".repeat(40)),
+            ("foo.spec".to_string(), "a".repeat(40)),
+        ]);
+        let arm = || SigningArm::Gitea {
+            owner: "pool",
+            repo: "foo",
+            branch: "factory",
+        };
+        let mut gateway = FakeObsGateway::default();
+        gateway.gitea_branch_files_by_key.insert(
+            ("pool".to_string(), "foo".to_string(), "factory".to_string()),
+            listing.clone(),
+        );
+        gateway.gitea_blob_bytes_by_key.insert(
+            ("pool".to_string(), "foo".to_string(), sha.clone()),
+            keyring.clone(),
+        );
+        let state = read_target_signing_state(&gateway, arm())
+            .expect("no auth failure")
+            .expect("gitea target signing state");
+        assert_eq!(state.keyring_bytes.get("foo.keyring"), Some(&keyring));
+        assert!(state.signatures.contains("foo-1.0.tar.gz.asc"));
+
+        // Mismatched blob bytes for the listed SHA: no state.
+        let mut gateway = FakeObsGateway::default();
+        gateway.gitea_branch_files_by_key.insert(
+            ("pool".to_string(), "foo".to_string(), "factory".to_string()),
+            listing.clone(),
+        );
+        gateway.gitea_blob_bytes_by_key.insert(
+            ("pool".to_string(), "foo".to_string(), sha.clone()),
+            b"other material".to_vec(),
+        );
+        assert!(
+            read_target_signing_state(&gateway, arm())
+                .expect("no auth failure")
+                .is_none(),
+            "mismatched blob is unknown, not a state"
+        );
+
+        // Missing base: proven-empty, not unknown.
+        let gateway = FakeObsGateway {
+            gitea_branch_files: Err(GeectlError::new(ErrorKind::NotFound, "no such branch")),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_target_signing_state(&gateway, arm()).expect("no auth failure"),
+            Some(SigningState::empty())
+        );
+
+        // Auth rejection on the tree read propagates; an
+        // ordinary tree failure is unknown.
+        for (kind, propagates) in [
+            (ErrorKind::AuthFailed, true),
+            (ErrorKind::ServerError, false),
+        ] {
+            let gateway = FakeObsGateway {
+                gitea_branch_files: Err(GeectlError::new(kind, "boom")),
+                ..Default::default()
+            };
+            let outcome = read_target_signing_state(&gateway, arm());
+            if propagates {
+                assert_eq!(outcome.unwrap_err().kind(), kind);
+            } else {
+                assert_eq!(outcome.expect("no auth failure"), None);
+            }
+        }
+
+        // Auth rejection on the blob read propagates; an
+        // ordinary blob failure (and an absent blob) is
+        // unknown.
+        for (kind, propagates) in [
+            (ErrorKind::AuthFailed, true),
+            (ErrorKind::ServerError, false),
+        ] {
+            let mut gateway = FakeObsGateway::default();
+            gateway.gitea_branch_files_by_key.insert(
+                ("pool".to_string(), "foo".to_string(), "factory".to_string()),
+                listing.clone(),
+            );
+            gateway.gitea_blob_err_by_key.insert(
+                ("pool".to_string(), "foo".to_string(), sha.clone()),
+                GeectlError::new(kind, "boom"),
+            );
+            let outcome = read_target_signing_state(&gateway, arm());
+            if propagates {
+                assert_eq!(outcome.unwrap_err().kind(), kind);
+            } else {
+                assert_eq!(outcome.expect("no auth failure"), None);
+            }
+        }
+        let mut gateway = FakeObsGateway::default();
+        gateway.gitea_branch_files_by_key.insert(
+            ("pool".to_string(), "foo".to_string(), "factory".to_string()),
+            listing,
+        );
+        assert_eq!(
+            read_target_signing_state(&gateway, arm()).expect("no auth failure"),
+            None,
+            "absent blob is unknown"
+        );
+    }
+
+    #[test]
+    fn read_target_signing_state_pre_counts_keyring_entries() {
+        // Many tiny keyrings are bounded by request count,
+        // not bytes: past the file bound the state is
+        // unknown before any byte read, generated
+        // duplicates of one plain name included in the
+        // count.
+        let mut listing = BTreeMap::new();
+        for i in 0..=MAX_BYTE_EVIDENCE_FILES / 2 {
+            listing.insert(format!("k{i}.keyring"), "k".repeat(32));
+            listing.insert(format!("_service:generate:k{i}.keyring"), "k".repeat(32));
+        }
+        assert!(listing.len() > MAX_BYTE_EVIDENCE_FILES);
+        let mut gateway = FakeObsGateway::default();
+        gateway
+            .source_files_by_key
+            .insert(("openSUSE:Factory".to_string(), "foo".to_string()), listing);
+        assert_eq!(
+            read_target_signing_state(
+                &gateway,
+                SigningArm::Obs {
+                    project: "openSUSE:Factory",
+                    package: "foo",
+                },
+            )
+            .expect("no auth failure"),
+            None
+        );
+        assert!(
+            gateway.source_file_bytes_caps.borrow().is_empty(),
+            "over-bound keyrings refused before any byte read"
+        );
+    }
+
+    #[test]
+    fn signing_state_from_shared_target_listing_reads_no_listing() {
+        // The shared-listing path judges the pinned listing
+        // it is handed: a gateway whose listing read would
+        // auth-fail still yields the state from the present
+        // listing (keyring bytes read against its hashes),
+        // and a missing listing is proven-empty — the
+        // changelog comparison's snapshot is the signing
+        // comparison's, with no second listing request.
+        let keyring = b"keyring material".to_vec();
+        let listing = BTreeMap::from([
+            (
+                "foo.keyring".to_string(),
+                format!("{:x}", md5::compute(&keyring)),
+            ),
+            ("foo-1.0.tar.gz.asc".to_string(), "s".repeat(32)),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::AuthFailed, "listing must not be re-read"),
+        );
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.keyring".to_string(),
+            ),
+            keyring.clone(),
+        );
+        let state = signing_state_from_target_listing(
+            &gateway,
+            SigningArm::Obs {
+                project: "openSUSE:Factory",
+                package: "foo",
+            },
+            TargetListingRead::Present(listing),
+        )
+        .expect("no listing re-read")
+        .expect("shared listing signing state");
+        assert_eq!(state.keyring_bytes.get("foo.keyring"), Some(&keyring));
+        assert!(state.signatures.contains("foo-1.0.tar.gz.asc"));
+        assert_eq!(
+            signing_state_from_target_listing(
+                &gateway,
+                SigningArm::Obs {
+                    project: "openSUSE:Factory",
+                    package: "foo",
+                },
+                TargetListingRead::Missing,
+            )
+            .expect("no listing re-read"),
+            Some(SigningState::empty())
+        );
+    }
+
+    #[test]
     fn read_byte_evidence_gitea_generated_and_hashless() {
         // Gitea arm verifies the blob SHA; a generated entry
         // keys by plain name; a hashless entry is no evidence.
@@ -10045,7 +10364,7 @@ mod tests {
             "slfo-1.2",
             &listing,
         ) {
-            Ok((CheckOutcome::Fail { reason }, _, _)) => {
+            Ok((CheckOutcome::Fail { reason }, _, _, _)) => {
                 assert!(
                     reason.contains("entry-author-matches-submitter"),
                     "fail names the author rule: {reason}"
@@ -10178,7 +10497,7 @@ mod tests {
             Some(("devel:languages:python", "foo")),
             &listing,
         ) {
-            Ok((CheckOutcome::Unknown { reason }, _, _)) => {
+            Ok((CheckOutcome::Unknown { reason }, _, _, _)) => {
                 assert!(reason.contains("moved"), "unknown names the move: {reason}");
                 assert!(
                     reason.contains("foo.changes"),
@@ -10257,7 +10576,7 @@ mod tests {
             Some(("openSUSE:Leap:15.6:Update", "foo")),
             &listing,
         ) {
-            Ok((CheckOutcome::Pass, _, _)) => (),
+            Ok((CheckOutcome::Pass, _, _, _)) => (),
             other => panic!("expected Pass on a clean backport, got {other:?}"),
         }
     }
@@ -10326,7 +10645,7 @@ mod tests {
             Some(("devel:languages:python", "foo")),
             &listing,
         ) {
-            Ok((CheckOutcome::Fail { reason }, _, _)) => {
+            Ok((CheckOutcome::Fail { reason }, _, _, _)) => {
                 assert!(
                     reason.contains("submission-carries-entry"),
                     "fail names the carried-entry rule: {reason}"
@@ -10400,7 +10719,7 @@ mod tests {
             Some(("devel:languages:python", "foo")),
             &listing,
         ) {
-            Ok((CheckOutcome::Fail { reason }, _, _)) => {
+            Ok((CheckOutcome::Fail { reason }, _, _, _)) => {
                 assert!(
                     reason.contains("changes-file-format"),
                     "fail names the format rule: {reason}"
@@ -10463,7 +10782,7 @@ mod tests {
             "slfo-1.2",
             &listing,
         ) {
-            Ok((CheckOutcome::Unknown { reason }, _, _)) => {
+            Ok((CheckOutcome::Unknown { reason }, _, _, _)) => {
                 assert!(reason.contains("moved"), "unknown names the move: {reason}");
                 assert!(
                     reason.contains("foo.changes"),
@@ -10523,7 +10842,7 @@ mod tests {
             "slfo-1.2",
             &listing,
         ) {
-            Ok((CheckOutcome::Pass, _, _)) => (),
+            Ok((CheckOutcome::Pass, _, _, _)) => (),
             other => panic!("expected Pass on a clean backport, got {other:?}"),
         }
     }
@@ -10897,7 +11216,7 @@ mod tests {
                 Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
             )
             .unwrap();
-        let (_, local, target) = worker
+        let (_, local, target, _) = worker
             .changelog_outcome(
                 &plan,
                 &gateway,
@@ -10992,7 +11311,7 @@ mod tests {
                 Some("home:scarabeus_iv".to_string()),
             )
             .unwrap();
-        let (_, local, target) = worker
+        let (_, local, target, _) = worker
             .gitea_changelog_outcome(
                 &plan,
                 &gateway,
@@ -11049,7 +11368,7 @@ mod tests {
                 Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
             )
             .unwrap();
-        let (_, _local, target) = worker
+        let (_, _local, target, _) = worker
             .changelog_outcome(
                 &plan,
                 &gateway,
@@ -11115,7 +11434,7 @@ mod tests {
                 Some("home:scarabeus_iv".to_string()),
             )
             .unwrap();
-        let (_, _local, target) = worker
+        let (_, _local, target, _) = worker
             .gitea_changelog_outcome(
                 &plan,
                 &gateway,
@@ -11181,7 +11500,7 @@ mod tests {
                 Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
             )
             .unwrap();
-        let (_, local, _target) = worker
+        let (_, local, _target, _) = worker
             .changelog_outcome(
                 &plan,
                 &gateway,
@@ -11264,7 +11583,7 @@ mod tests {
                 Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
             )
             .unwrap();
-        let (_, _local, target) = worker
+        let (_, _local, target, target_listing) = worker
             .changelog_outcome(
                 &plan,
                 &gateway,
@@ -11275,6 +11594,14 @@ mod tests {
                 &listing,
             )
             .unwrap();
+        // The target listing rides back for the signing
+        // guard: the same pinned snapshot, read once.
+        match target_listing {
+            Some(TargetListingRead::Present(listing)) => {
+                assert!(listing.contains_key("renamed.spec"), "{listing:?}");
+            }
+            other => panic!("expected present target listing, got {other:?}"),
+        }
         let target = target.expect("renamed target snapshot");
         assert_eq!(
             target.files.get("renamed.spec"),
@@ -11313,7 +11640,7 @@ mod tests {
             .source_file_by_key
             .retain(|(project, _, _), _| project != "devel:languages:python");
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
-        let (_, _local, target) = worker
+        let (_, _local, target, target_listing) = worker
             .changelog_outcome(
                 &plan,
                 &gateway,
@@ -11325,6 +11652,9 @@ mod tests {
             )
             .unwrap();
         assert!(target.is_none());
+        // Missing stays missing for the signing guard:
+        // proven-empty, never re-read as unknown.
+        assert_eq!(target_listing, Some(TargetListingRead::Missing));
     }
 
     #[test]
@@ -11383,7 +11713,10 @@ mod tests {
             if propagates {
                 assert_eq!(outcome.unwrap_err().kind(), kind);
             } else {
-                outcome.unwrap();
+                // A missing base rides back as missing for
+                // the signing guard: proven-empty there.
+                let (_, _, _, base_listing) = outcome.unwrap();
+                assert_eq!(base_listing, Some(TargetListingRead::Missing));
             }
         }
     }
