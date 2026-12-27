@@ -11999,6 +11999,77 @@ mod tests {
     }
 
     #[test]
+    fn retry_success_requeues_cancelled_entry_and_persists() {
+        // The item-retry success path end to end through the
+        // API route: a cancelled entry with a reconciled
+        // cancellation retries to pending on disk, with the
+        // cancellation marked retried. The refusal shapes are
+        // pinned beside this; the success shape was not.
+        use crate::queue::{CancelPhase, RunAction, SpawnRecord};
+        let (state, _dir, path) = decide_test_state();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = state.queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            let cancel = q
+                .find("active")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .unwrap();
+            assert!(
+                q.request_run_action(RunAction::Cancel, &cancel, &dry)
+                    .unwrap()
+            );
+            let active = q.find("active").unwrap().clone();
+            q.reconcile_cancel(&active, CancelPhase::Cancelled, now_unix(), &dry)
+                .unwrap();
+            q.save(&dry).unwrap();
+            refresh_published_snapshot(&state.published, &q);
+            serde_json::to_string(
+                &q.find("active")
+                    .unwrap()
+                    .run_request(RunAction::Retry(1))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut config = live_config();
+        config.report_only = false;
+        config.watch_all_packages = true;
+        let _held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide("/api/item/retry", &body),
+            &state,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let entry = disk.find("active").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(
+            entry.cancellation.as_ref().map(|c| c.phase),
+            Some(CancelPhase::Retried)
+        );
+    }
+
+    #[test]
     fn overlay_drops_on_replacement_and_bounds_absent_retention() {
         // A replacement entry (same package+instance, new
         // created_at, new question) supersedes a retained
