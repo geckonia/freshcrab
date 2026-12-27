@@ -40,9 +40,10 @@
 //! discovered; the watcher admits a hit only for an explicit
 //! sweep package on a swept Leap release, and the Leap
 //! changelog still decides queueing. An incomplete scan
-//! (budget, unread index, fetch failure) is reported as
-//! such and the watermark does not advance past unjudged
-//! entries; a corrupt state file fails closed and is never
+//! (budget, unread or truncated index, fetch failure) is
+//! reported as such and the watermark does not advance
+//! past unjudged entries; a corrupt state file fails
+//! closed and is never
 //! silently reset, which would skip history.
 
 use crate::cve::CveId;
@@ -285,12 +286,17 @@ const CSAF_CHANGES_URL: &str = "https://ftp.suse.com/pub/projects/security/csaf-
 /// sequential; a sweep fetches at most this many documents
 /// and this many document bytes, whichever bound hits first,
 /// and judges the rest from the cache on later sweeps. The
-/// scanned-entry bound caps the index prefix read (cache
-/// hits included) so a bulk-regeneration day cannot make
-/// one sweep walk the whole index.
+/// scanned-entry bound charges uncached entries only: a
+/// cache hit (or an embargoed entry, judged redacted with
+/// no fetch) is already-judged progress, and charging it
+/// would rescan the same newest window every sweep and
+/// wedge a backlog larger than the bound. The index byte
+/// cap bounds the prefix walk itself, cache hits included,
+/// so a bulk-regeneration day cannot make one sweep walk
+/// the whole index.
 const MAX_DISCOVERY_DOCS_PER_SWEEP: usize = 64;
 const MAX_DISCOVERY_BYTES_PER_SWEEP: usize = 16 * 1024 * 1024;
-const MAX_DISCOVERY_SCANNED_PER_SWEEP: usize = 8192;
+const MAX_DISCOVERY_UNCACHED_SCANNED_PER_SWEEP: usize = 8192;
 const MAX_DISCOVERY_INDEX_BYTES: usize = 1024 * 1024;
 
 /// Bounds on the persisted discovery state: cache entries
@@ -320,10 +326,16 @@ pub struct CsafDiscoveryHit {
 /// replaces it with the admitted hits, counting embargoed
 /// suppressions into `redacted`. `complete` is true only
 /// when the scan reached entries older than the watermark
-/// it started from (or the end of the index) with every
-/// newer entry judged or cached: anything else — budget,
-/// unread index, fetch failure — is incomplete and the
-/// watermark does not advance past unjudged entries.
+/// it started from with every newer entry judged or
+/// cached; on bootstrap (no watermark) reaching the end
+/// of the index completes, but with a watermark an index
+/// that ends first shrank or was truncated and proves
+/// nothing about the entries between. Anything else —
+/// budget, unread or truncated index, fetch failure — is
+/// incomplete and the watermark does not advance past
+/// unjudged entries. `scanned` counts the uncached entries
+/// charged to the scanned-entry bound; cache hits and
+/// embargoed entries are counted in their own fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsafDiscoveryReport {
     pub hits: Vec<CsafDiscoveryHit>,
@@ -361,7 +373,7 @@ impl CsafDiscoveryReport {
     /// in `redacted`, never named here.
     pub fn log_line(&self) -> String {
         let mut line = format!(
-            "leap CSAF discovery: scanned {} changed document(s), fetched {}, cache hits {}, unjudgeable {}, admitted hit(s) {}",
+            "leap CSAF discovery: scanned {} uncached changed document(s), fetched {}, cache hits {}, unjudgeable {}, admitted hit(s) {}",
             self.scanned,
             self.fetched,
             self.cache_hits,
@@ -653,9 +665,12 @@ fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, (
 /// fetch, and persist watermark/cache progress. The
 /// watermark advances to the newest index timestamp only
 /// when every entry newer than the old watermark was judged
-/// (complete); on bootstrap (no watermark) it advances to
-/// the oldest judged entry, claiming coverage only for the
-/// judged window and reporting the scan incomplete. A
+/// (complete: the scan reached an entry older than the old
+/// watermark; an index ending first is truncated/shrunk
+/// and the watermark is kept); on bootstrap (no watermark)
+/// it advances to the oldest judged entry, claiming
+/// coverage only for the judged window and reporting the
+/// scan incomplete. A
 /// document naming an embargoed CVE is never fetched,
 /// cached, or named: it is counted redacted and the scan
 /// continues past it. Fetch failures are not cached (a
@@ -706,15 +721,27 @@ pub fn discover(
     let mut oldest_judged: Option<String> = None;
     let mut fetch_failures = 0usize;
     let mut reached_watermark = false;
+    let mut index_truncated = false;
     let mut state_dirty = false;
     loop {
         let mut line = String::new();
         match lines.read_line(&mut line) {
             Ok(0) => {
-                // End of the index: complete only when the
-                // whole index was the prefix (a bootstrap
-                // scan reaching EOF judged everything).
-                reached_watermark = true;
+                // End of the index. On bootstrap the whole
+                // index was the prefix, so EOF judged
+                // everything. With a watermark, EOF before
+                // an entry older than it means the index
+                // shrank or was truncated mid-regeneration:
+                // the missing middle was never judged, so
+                // the scan stays incomplete and the
+                // watermark is kept, exactly as the
+                // rolled-back-index guard below refuses a
+                // newest entry older than the watermark.
+                if watermark_before.is_none() {
+                    reached_watermark = true;
+                } else {
+                    index_truncated = true;
+                }
                 break;
             }
             Ok(read) => {
@@ -755,14 +782,11 @@ pub fn discover(
             reached_watermark = true;
             break;
         }
-        if report.scanned >= MAX_DISCOVERY_SCANNED_PER_SWEEP {
-            report.budget_exhausted = true;
-            break;
-        }
-        report.scanned += 1;
         if embargoed_cves.contains(cve.as_str()) {
             // Never fetched, cached, or named: the public
             // tree is not probed for an undisclosed CVE.
+            // Judged redacted with no fetch, so it is not
+            // charged to the scanned-entry bound.
             report.redacted += 1;
             oldest_judged = Some(changed);
             continue;
@@ -774,10 +798,21 @@ pub fn discover(
             .cloned();
         let entry = match cached {
             Some(entry) => {
+                // Already-judged progress: not charged to
+                // the scanned-entry bound, or a cached
+                // backlog over the bound would rescan the
+                // same newest window every sweep and never
+                // reach the uncached remainder. The index
+                // byte cap still bounds this prefix walk.
                 report.cache_hits += 1;
                 entry
             }
             None => {
+                if report.scanned >= MAX_DISCOVERY_UNCACHED_SCANNED_PER_SWEEP {
+                    report.budget_exhausted = true;
+                    break;
+                }
+                report.scanned += 1;
                 // Strict byte bound: a fetch starts only
                 // when a whole maximum-size document still
                 // fits the budget, so fetched bytes never
@@ -874,6 +909,14 @@ pub fn discover(
             "CSAF changes index newest entry {newest} is older than the watermark {before}; index unjudgeable, watermark kept"
         ));
         reached_watermark = false;
+    }
+    if index_truncated
+        && let Some(before) = &watermark_before
+        && report.error.is_none()
+    {
+        report.error = Some(format!(
+            "CSAF changes index ended before any entry older than the watermark {before}; index truncated or shrunk, watermark kept"
+        ));
     }
     if newest.is_none() && report.error.is_none() {
         report.error = Some("CSAF changes index is empty; nothing judged".to_string());
@@ -1300,6 +1343,9 @@ mod tests {
                 ),
             );
         }
+        // An older-than-watermark tail entry: reaching it,
+        // not EOF, is what completes a watermark scan.
+        index.push_str("\"2026/cve-2026-00001.json\",\"2026-12-20T00:00:00Z\"\n");
         let http = http.with(CSAF_CHANGES_URL, &index);
         let report = discover(&http, &state, &BTreeSet::new());
         assert!(report.budget_exhausted, "{report:?}");
@@ -1337,6 +1383,136 @@ mod tests {
         assert!(report.complete, "{report:?}");
         assert_eq!(report.unjudgeable, 1, "{report:?}");
         assert!(report.error.is_none(), "{report:?}");
+    }
+
+    #[test]
+    fn discover_truncated_index_keeps_watermark() {
+        // An index that ends before any entry older than the
+        // watermark shrank or was truncated mid-regeneration:
+        // the entries between the watermark and the newest
+        // entry were never judged, so the scan is incomplete
+        // and the watermark does not advance past them. The
+        // judged newest entry stays cached, and a restored
+        // index completes from that progress.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        std::fs::write(
+            &state,
+            r#"{"version":1,"watermark":"2026-12-25T00:00:00Z","cache":{}}"#,
+        )
+        .unwrap();
+        let http = FakeHttpClient::new()
+            .with(
+                CSAF_CHANGES_URL,
+                "\"2026/cve-2026-22222.json\",\"2026-12-27T00:00:00Z\"\n",
+            )
+            .with(
+                "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-22222.json",
+                &discovery_document("CVE-2026-22222", "foo", "known_affected"),
+            );
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(!report.complete, "{report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("truncated")),
+            "{report:?}"
+        );
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some("2026-12-25T00:00:00Z")
+        );
+        assert_eq!(report.fetched, 1, "{report:?}");
+        let saved = std::fs::read_to_string(&state).unwrap();
+        assert!(saved.contains("2026-12-25T00:00:00Z"), "{saved}");
+        assert!(saved.contains("cve-2026-22222"), "{saved}");
+        // The restored index carries the missing middle and
+        // an older-than-watermark tail: the scan completes,
+        // judging the newest entry from cache.
+        let http = FakeHttpClient::new()
+            .with(
+                CSAF_CHANGES_URL,
+                "\"2026/cve-2026-22222.json\",\"2026-12-27T00:00:00Z\"\n\"2026/cve-2026-11111.json\",\"2026-12-26T00:00:00Z\"\n\"2026/cve-2026-00001.json\",\"2026-12-20T00:00:00Z\"\n",
+            )
+            .with(
+                "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-11111.json",
+                &discovery_document("CVE-2026-11111", "bar", "fixed"),
+            );
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.cache_hits, 1, "{report:?}");
+        assert_eq!(report.fetched, 1, "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some("2026-12-27T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn discover_cached_backlog_over_scanned_cap_catches_up() {
+        // A backlog larger than the scanned-entry cap, all
+        // but a few entries already judged and cached: cache
+        // hits do not count toward the scanned cap, so the
+        // sweep walks past them (the index byte cap bounds
+        // the prefix), fetches the uncached remainder, and
+        // completes instead of rescanning the same newest
+        // window every sweep.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        let cached = MAX_DISCOVERY_UNCACHED_SCANNED_PER_SWEEP + 808;
+        let mut index = String::new();
+        let mut cache = String::new();
+        for n in 0..cached {
+            index.push_str(&format!(
+                "\"2026/cve-2026-{}.json\",\"2026-12-27T00:00:00Z\"\n",
+                40000 + n
+            ));
+            if n > 0 {
+                cache.push(',');
+            }
+            cache.push_str(&format!(
+                "\"2026/cve-2026-{}.json\":{{\"changed\":\"2026-12-27T00:00:00Z\",\"hits\":[],\"unjudgeable\":false}}",
+                40000 + n
+            ));
+        }
+        let mut http = FakeHttpClient::new();
+        for n in 0..5 {
+            index.push_str(&format!(
+                "\"2026/cve-2026-{}.json\",\"2026-12-26T12:00:00Z\"\n",
+                50000 + n
+            ));
+            http = http.with(
+                &format!(
+                    "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-{}.json",
+                    50000 + n
+                ),
+                &discovery_document(
+                    &format!("CVE-2026-{}", 50000 + n),
+                    "foo",
+                    "known_not_affected",
+                ),
+            );
+        }
+        index.push_str("\"2026/cve-2026-00001.json\",\"2026-12-20T00:00:00Z\"\n");
+        std::fs::write(
+            &state,
+            format!(
+                "{{\"version\":1,\"watermark\":\"2026-12-26T00:00:00Z\",\"cache\":{{{cache}}}}}"
+            ),
+        )
+        .unwrap();
+        let http = http.with(CSAF_CHANGES_URL, &index);
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.complete, "{report:?}");
+        assert!(!report.budget_exhausted, "{report:?}");
+        assert_eq!(report.cache_hits, cached, "{report:?}");
+        assert_eq!(report.fetched, 5, "{report:?}");
+        assert_eq!(report.scanned, 5, "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some("2026-12-27T00:00:00Z")
+        );
     }
 
     #[test]
