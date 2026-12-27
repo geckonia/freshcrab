@@ -7155,22 +7155,12 @@ fn run_reviewer_discovery_with(
                 .map(|warning| strip_newlines(warning))
                 .collect(),
         };
-        for leg in [
-            &discovery.obs_leg,
-            &discovery.gitea_leg,
-            &discovery.github_leg,
-            &discovery.gitlab_leg,
-        ] {
-            if let crate::discovery::LegOutcome::Unknown(reason) = leg {
-                crate::error::note_possible_auth_rejection(reason);
-            }
-        }
+        discovery.note_auth_rejections();
         let complete = record.is_complete();
         // The warnings already carry their own `WARNING: `
         // prefix — no second one — and the leg reasons are
         // forge-influenced, so every line is stripped.
         for warning in &discovery.warnings {
-            crate::error::note_possible_auth_rejection(warning);
             eprintln!(
                 "reviewer discovery: {} {}",
                 strip_newlines(alias),
@@ -7178,7 +7168,6 @@ fn run_reviewer_discovery_with(
             );
         }
         for item in &discovery.unknown_items {
-            crate::error::note_possible_auth_rejection(&item.reason);
             eprintln!(
                 "reviewer discovery: {} unknown item {}: {}",
                 strip_newlines(alias),

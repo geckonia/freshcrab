@@ -425,6 +425,28 @@ pub struct ReviewerDiscovery {
 }
 
 impl ReviewerDiscovery {
+    /// Note an auth rejection carried by a leg outcome, for the
+    /// daemon circuit breaker. Only leg reasons classify: they
+    /// are our own stage errors. Warnings and unknown-item
+    /// reasons embed forge-influenced text (host names, row
+    /// references, server errors), so substring-classifying
+    /// them would let forge text trip the breaker; a genuine
+    /// rejection behind an unknown item is already noted typed
+    /// at its read site, and a leg failure's warning duplicates
+    /// the leg reason classified here.
+    pub fn note_auth_rejections(&self) {
+        for leg in [
+            &self.obs_leg,
+            &self.gitea_leg,
+            &self.github_leg,
+            &self.gitlab_leg,
+        ] {
+            if let LegOutcome::Unknown(reason) = leg {
+                crate::error::note_possible_auth_rejection(reason);
+            }
+        }
+    }
+
     /// True when all four legs are known and no item is
     /// unreadable: only then may a caller read "nothing pending"
     /// from empty buckets. Known legs with non-empty
@@ -9108,6 +9130,30 @@ mod tests {
         input.devel_scmsync = Some(false);
         input.own_prs = vec!["gitea:a/b#1".to_string()];
         assert!(dispatch_gate(input).is_err());
+    }
+
+    #[test]
+    fn note_auth_rejections_classifies_legs_not_forge_text() {
+        let _ = crate::error::take_auth_rejection();
+        let mut discovery = ReviewerDiscovery::default();
+        // Forge-influenced text carrying a marker phrase is not
+        // a credential rejection: it must not trip the breaker.
+        discovery.warnings.push(
+            "WARNING: github reviewer-discovery leg truncated on token rejected.example"
+                .to_string(),
+        );
+        discovery.unknown_items.push(UnknownItem {
+            handle: "token rejected".to_string(),
+            target: "group/project".to_string(),
+            reason: "detail reference mismatch: listed auth rejected".to_string(),
+        });
+        discovery.note_auth_rejections();
+        assert!(!crate::error::auth_rejection_noted());
+        // A leg failure carrying the marker still trips it.
+        discovery.obs_leg = LegOutcome::Unknown("authentication rejected: bad key".to_string());
+        discovery.note_auth_rejections();
+        assert!(crate::error::auth_rejection_noted());
+        let _ = crate::error::take_auth_rejection();
     }
 
     #[test]
