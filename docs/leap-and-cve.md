@@ -7,9 +7,14 @@ release, or two Leap releases): queue entries are keyed by
 Leap security entry for one package coexist, and the
 dispatcher drains security entries first across targets. The
 Leap watcher produces security entries for the configured
-`leap_cves` on a maintained Leap release, in testing mode; the
-CVE data-source integration (fetching the CVE list from the
-SUSE CVE database) is the remaining producer work.
+`leap_cves` on a maintained Leap release, in testing mode.
+Each listed public CVE the changelog does not name is
+corroborated per-CVE against the SUSE CSAF/VEX tree (exact
+Leap 16.0/16.1 product/package, fail-closed, evidence only:
+the operator listing and the changelog decide queueing);
+discovering CVEs for a package from a data source is the
+remaining producer work, and the CSAF tree is CVE-keyed
+with no proven package index.
 Leap has its own CVEs: a listed public CVE absent from the
 Leap changelog queues a Leap security entry even when no newer
 upstream release exists and Factory has no entry for it (a
@@ -203,14 +208,30 @@ CVE validation needs two inputs per (Leap release, package):
   fix. That table is the per-product, per-package answer to "does
   this CVE affect us, and is it fixed". SUSE publishes CSAF/VEX
   documents (one JSON document per CVE under
-  `ftp.suse.com/pub/projects/security/csaf-vex/`), and a probed
-  document is valid CSAF 2.0 — but it names SLE products only,
-  with no openSUSE Leap product, and the tree is keyed by CVE
-  id: discovering which CVEs affect a Leap package would mean
-  scanning the whole tree or guessing the Leap product naming,
-  neither of which is proven. Until a Leap-mapped,
-  package-addressable source is verified, the operator list is
-  the CVE input and no endpoint is assumed.
+  `ftp.suse.com/pub/projects/security/csaf-vex/<year>/`), and
+  the tree names openSUSE Leap 16.0 and 16.1 products: a
+  probed document (`cve-2026-151076.json`) places the exact
+  `openSUSE Leap 16.0:<package>` and
+  `openSUSE Leap 16.1:<package>` ids in `known_affected`,
+  with the package related as a component of each Leap
+  product. Leap 15.6 in CSAF is unproven — no product name is
+  guessed for it and no document is fetched on its behalf.
+  The tree is keyed by CVE id with no proven package index:
+  discovering which CVEs affect a Leap package would mean
+  scanning the whole tree, which is not done. The integrated
+  shape is per-listed-CVE corroboration
+  (`src/collectors/suse_cve.rs`): for each operator-listed
+  public CVE the Leap changelog does not name, the watcher
+  fetches that CVE's document and judges the exact Leap
+  16.x product/package status, fail-closed — an unread or
+  malformed document, a different CVE, a missing product
+  relationship, an absent product/package, or a conflicting
+  or unknown status is uncorroborated, never fixed or
+  not-affected. The verdict rides the sweep coverage as
+  evidence for the testing-mode operator; it never queues
+  or suppresses work, because the operator listing and the
+  changelog rule decide. An embargoed CVE is never fetched:
+  the package holds before any public probe.
 - **The package changelog: what the Leap package actually
   contains.** The `.changes` file from OBS for the package on the
   Leap project (authenticated read — same as the Factory
@@ -266,9 +287,10 @@ watcher (each configured target, per package)
   Factory: collectors -> confirm -> version compare -> queue entry
   Leap:    listed CVEs -> Leap spec + changelog ->
            embargoed unfixed -> held entry (no collector probe)
-           public unfixed -> collectors -> confirm ->
-           candidate entry, or Leap-only entry at the shipped
-           version when no candidate queues
+           public unfixed -> CSAF corroboration (evidence) ->
+           collectors -> confirm -> candidate entry, or
+           Leap-only entry at the shipped version when no
+           candidate queues
 queue (Factory dedup: devel already fixed? open SR? in flight?)
 dispatcher (security first, then routine; SR cap consumed security-first)
 worker (backport patch + .changes naming the CVE, or version bump)
@@ -292,8 +314,9 @@ is not probed; an unread changelog fails the check closed. The rule is `changelo
 `unfixed_cves` in `src/cve.rs`. Leap entries skip the Factory
 devel/open-SR dedup: their dedup is the changelog policy plus
 geectl's open-incident check at filing time. The
-data-source-backed CVE list is the remaining producer work and
-builds on the same rule.
+data-source-backed CVE discovery is the remaining producer
+work and builds on the same rule; the CSAF corroboration
+above is evidence beside it, not the discovery input.
 
 ### Queue ordering: security first
 
@@ -383,19 +406,28 @@ change, not in the gates:
   packagelist coordinates. A membership read that fails
   escalates/defers fail-closed — unjudgeable is never not-SLE
   and never defaults to Factory or community Leap filing.
-  Freshcrab does not file the SLE incident itself
+  The refusal judges the SLE incident target by its live
+  proof: geectl's `project_update_project` leaf reads the
+  server-recorded `OBS:UpdateProject` of the SLE project,
+  and only a recorded value exactly matching the derived
+  sibling (`SUSE:SLE-15-SP6:GA` ->
+  `SUSE:SLE-15-SP6:Update`) proves the target the refusal
+  may name. A missing recorded value (the live SLE GA
+  shape), a mismatch, or an unproven project shape refuses
+  naming the SLE project and the failed proof, never the
+  derived name as a target; a failed proof read
+  escalates/defers fail-closed; Community and SLFO
+  routings spend no proof read. A proven target alone
+  still files nothing. Freshcrab does not file the SLE
+  incident itself
   (tracked in https://github.com/geckonia/freshcrab/issues/1168): the
   existing payload targets `openSUSE:Maintenance` with the
   Leap release project derived from the entry target, and
   neither maintained-instance discovery for an SLE update
   project nor an SLE maintenance target is proven live (see
   the caveat below), so the refusal with the redirect named
-  is the routing, not a claimed SLE filing. The incident
-  target proof is fail-closed (`sle_incident_target`): only
-  a server-recorded `OBS:UpdateProject` matching the derived
-  sibling proves a target — no recorded value, a mismatch,
-  or an unproven project shape refuses, and a proven target
-  alone still files nothing until discovery and the incident
+  is the routing, not a claimed SLE filing, and a proven
+  target files no incident until discovery and the incident
   shape are proven live. The forward hop
   to Factory carries geectl's own live SLE/SLFO filing
   refusal.
@@ -441,7 +473,19 @@ change, not in the gates:
   the listed `leap_cves`, and a replaceable `policy`
   (`with_policy`, tests), and checks each package once per
   target. An unmaintained Leap release fails loudly before any
-  network I/O.
+  network I/O. In testing mode (`with_testing_mode`) each
+  sweep first derives the maintained-scope shadow per Leap
+  target: the Leap project listing judged against the
+  explicit sweep list, reported on the coverage
+  (`LeapShadowScope`) with embargoed packages counted, never
+  named. The shadow widens nothing — the explicit list stays
+  the bounding override — and an unread or empty listing
+  records the derivation unjudgeable with the sweep standing
+  on the explicit list alone.
+- `src/collectors/suse_cve.rs` — per-listed-public-CVE CSAF
+  corroboration (exact Leap 16.0/16.1 product/package,
+  fail-closed, evidence on the coverage; no discovery, no
+  package index, no embargoed fetch, no Leap 15.6 fetch).
 - `src/factory.rs` — the project-parameterized OBS reads
   (`get_spec_from`, `get_changes_from`, `get_service_from`,
   `list_packages_from`) the Leap watcher reads the Leap project
@@ -469,18 +513,20 @@ change, not in the gates:
 
 ## Remaining work
 
-- The CVE data-source integration for public CVEs (fetching
-  the CVE list from the SUSE CVE database; the changelog read
-  and the rule are in place). A CVE fixed only in an
-  unreleased commit or a same-version patch queues as
-  Leap-only work from the operator list today. Embargoed
-  discovery is not integrated and must not be: embargoed CVEs
-  are operator input, and a private filing surface for them
-  is unproven, so they hold until disclosure. The CSAF/VEX tree is verified machine-readable
-  per CVE but carries no proven Leap product mapping and no
-  package-addressable discovery (see "CVE sources"), so the
-  operator `leap_cves:` list stays the input until that is
-  proven.
+- CVE discovery for public CVEs (which CVEs affect a Leap
+  package, from the SUSE CVE database or another source;
+  the changelog read, the rule, and per-listed-CVE CSAF
+  corroboration for Leap 16.x are in place). A CVE fixed
+  only in an unreleased commit or a same-version patch
+  queues as Leap-only work from the operator list today.
+  Embargoed discovery is not integrated and must not be:
+  embargoed CVEs are operator input, and a private filing
+  surface for them is unproven, so they hold until
+  disclosure. The CSAF/VEX tree is CVE-keyed with a proven
+  Leap 16.0/16.1 product mapping and no package-addressable
+  discovery (see "CVE sources"), and Leap 15.6 in CSAF is
+  unproven, so the operator `leap_cves:` list stays the
+  input until discovery is proven.
 - Live verification of the maintenance path end to end, and the
   maintenance-discovery question above (listing vs explicit
   `:Update` branch). Leap runs in testing mode until it lands:
@@ -491,6 +537,9 @@ change, not in the gates:
   maintained-only set, and a not-SLE membership verdict proves
   the community route, not that a package is maintained — so
   no derived scope is claimed until a maintained-only read is
-  proven; the explicit list stays required, and an unread or
-  empty derivation must fail closed rather than widen the
-  sweep.
+  proven. The testing-mode shadow derivation reports what
+  the project listing would admit beside the explicit list
+  (which stays required and bounding), and an unread or
+  empty derivation fails closed rather than widening the
+  sweep; dropping the explicit-list requirement waits on a
+  proven maintained-only read.

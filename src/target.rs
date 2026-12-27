@@ -296,14 +296,16 @@ pub fn sle_refusal_reason<E>(
         return Ok(routing.refusal_reason(target, package));
     };
     let recorded = recorded(sle_project)?;
-    Ok(Some(match sle_incident_target(routing, recorded.as_deref()) {
-        Ok(proven) => format!(
-            "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow, as a maintenance incident to {proven}, instead; the target is proven by the server-recorded OBS:UpdateProject, but a proven target alone files nothing while SLE maintained-instance discovery and the incident shape are unproven live"
-        ),
-        Err(proof) => format!(
-            "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; submit it to {sle_project} through the SLE workflow instead; {proof}"
-        ),
-    }))
+    Ok(Some(
+        match sle_incident_target(routing, recorded.as_deref()) {
+            Ok(proven) => format!(
+                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow, as a maintenance incident to {proven}, instead; the target is proven by the server-recorded OBS:UpdateProject, but a proven target alone files nothing while SLE maintained-instance discovery and the incident shape are unproven live"
+            ),
+            Err(proof) => format!(
+                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; submit it to {sle_project} through the SLE workflow instead; {proof}"
+            ),
+        },
+    ))
 }
 
 impl SleRouting {
@@ -634,10 +636,7 @@ mod tests {
             .unwrap()
             .expect("SLE-base refuses");
         assert!(reason.contains("records no OBS:UpdateProject"), "{reason}");
-        assert!(
-            !reason.contains("maintenance incident to"),
-            "{reason}"
-        );
+        assert!(!reason.contains("maintenance incident to"), "{reason}");
         // Mismatching recorded value: unjudgeable, neither name
         // is resolved toward.
         let reason = sle_refusal_reason(&sle, &leap, "bash", |_| {
@@ -646,10 +645,7 @@ mod tests {
         .unwrap()
         .expect("SLE-base refuses");
         assert!(reason.contains("unjudgeable"), "{reason}");
-        assert!(
-            !reason.contains("maintenance incident to"),
-            "{reason}"
-        );
+        assert!(!reason.contains("maintenance incident to"), "{reason}");
         // A failed proof read is an error, never a refusal
         // judged on the name alone.
         assert!(
@@ -672,9 +668,14 @@ mod tests {
                 sle_project: "SUSE:Something:GA".to_string(),
             }),
         ] {
-            let reason = sle_refusal_reason(&routing, &leap, "bash", |_| -> Result<Option<String>, String> {
-                panic!("no proof fetch for a non-provable routing")
-            })
+            let reason = sle_refusal_reason(
+                &routing,
+                &leap,
+                "bash",
+                |_| -> Result<Option<String>, String> {
+                    panic!("no proof fetch for a non-provable routing")
+                },
+            )
             .unwrap();
             assert_eq!(reason, routing.refusal_reason(&leap, "bash"));
         }

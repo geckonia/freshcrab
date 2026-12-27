@@ -2757,9 +2757,12 @@ fn sle_routing_refusal(
     entry: &QueueEntry,
 ) -> Result<Option<String>, GeectlError> {
     let kind = gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)?;
-    sle_refusal_reason(&sle_routing(&kind), &entry.target, &entry.package, |project| {
-        gateway.project_update_project(project)
-    })
+    sle_refusal_reason(
+        &sle_routing(&kind),
+        &entry.target,
+        &entry.package,
+        |project| gateway.project_update_project(project),
+    )
 }
 
 /// Shared-devel alias embargo hold for one submit filing:

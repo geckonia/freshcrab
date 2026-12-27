@@ -12,6 +12,11 @@
 //!    the name comes from the `Source0` URL.
 //! 6. Distrowatch — secondary signal only (HTML table).
 //!
+//! Beside the version collectors, `suse_cve` corroborates an
+//! operator-listed public Leap CVE against the SUSE CSAF/VEX
+//! tree (CVE-keyed, exact Leap 16.x product/package): it
+//! discovers no versions and no CVEs.
+//!
 //! Freshmeat is defunct and is not used.
 //!
 //! A candidate version is confirmed before queueing when any of these
@@ -84,6 +89,7 @@ pub mod repology;
 pub mod repology_dump;
 pub mod repology_limiter;
 pub mod source0;
+pub mod suse_cve;
 pub mod upstream;
 
 /// A candidate version from one collector.
