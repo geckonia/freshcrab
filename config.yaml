@@ -6,11 +6,13 @@
 # watch all of Factory except the exclusions.
 # To watch only a specific set, list packages under `packages`.
 
-# Distributions to watch. Exactly one target runs: queue entries
-# are keyed by package, so two targets would collide on one entry.
-# A maintained Leap target (e.g. `leap-16.0`) runs in testing mode
-# only, with an explicit `packages` list and a `leap_cves` entry
-# per CVE to check — see docs/leap-and-cve.md.
+# Distributions to watch. Several targets run together (Factory
+# beside a Leap release): queue entries are keyed by target and
+# package. A maintained Leap target (e.g. `leap-16.0`) runs in
+# testing mode only, with a `leap_cves` entry per CVE to check;
+# an explicit `packages` list narrows the Leap sweep, and with
+# no list the maintained Leap set bounds it (Leap 16.0/16.1;
+# 15.6 still needs the list) — see docs/leap-and-cve.md.
 targets:
   - factory
 

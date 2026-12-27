@@ -333,7 +333,7 @@ mod tests {
             verdict,
             notes: Vec::new(),
             csaf: Vec::new(),
-            shadow_scope: Vec::new(),
+            maintained_scope: Vec::new(),
             csaf_discovery: None,
         }
     }
@@ -384,7 +384,7 @@ mod tests {
                 verdict: CoverageVerdict::Complete,
                 notes: Vec::new(),
                 csaf: Vec::new(),
-                shadow_scope: Vec::new(),
+                maintained_scope: Vec::new(),
                 csaf_discovery: None,
             },
             false,

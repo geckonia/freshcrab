@@ -15,12 +15,29 @@ the operator listing and the changelog decide queueing).
 Discovery also runs from the CSAF tree's `changes.csv`
 index under a persisted watermark/cache with a per-sweep
 budget (below): an exact Leap 16.0/16.1 `known_affected`
-hit for an explicit sweep package joins the operator list
-for that target, and the changelog still decides queueing.
-The explicit `packages:` list and a non-empty operator
-`leap_cves:` list stay required: discovery covers changes
-since its bootstrap window, not history, and no
-maintained-only scope read is proven.
+hit for a maintained package joins the operator list for
+that target, and the changelog still decides queueing.
+The maintained package set of a git-maintained release
+(16.0/16.1) is read through geectl's
+`maintained_packages` leaf — the composition the Leap
+project's meta records, component by component — and
+scopes discovery admission on every bound. The explicit
+`packages:` list is a narrowing override: configured, it
+bounds every target's sweep and must name the listed
+packages; empty, the maintained set bounds the Leap
+sweep instead (listed and discovered packages inside it
+are checked even when the resolved Factory scope does
+not name them, listed public packages outside it are
+not checked, and an unread set skips public Leap work
+fail-closed — the public part of a package carrying an
+embargoed listing beside it included; only the embargoed
+hold still lands, unless a noted auth rejection during
+the maintained read breaks the sweep first, in which case
+the hold lands on the next clean cycle). A
+release with no proven maintained set (15.6) still needs
+the explicit list. A non-empty operator `leap_cves:`
+list stays required: discovery covers changes since its
+bootstrap window, not history.
 Leap has its own CVEs: a listed public CVE absent from the
 Leap changelog queues a Leap security entry even when no newer
 upstream release exists and Factory has no entry for it (a
@@ -278,15 +295,20 @@ CVE validation needs two inputs per (Leap release, package):
   operator list's. Only an exact Leap 16.0/16.1 `known_affected` product/package
   hit (product-tree relationship required, no conflicting
   or unknown status) is discovered, and the watcher admits
-  it only for an explicit sweep package on a swept Leap
-  release: it joins the operator list for that target and
-  the changelog rule queues or not, exactly as a listed
-  CVE. A hit for a package outside the explicit list admits
-  nothing and widens nothing; a hit for an embargoed
+  it only for a package in the maintained set of a swept
+  Leap release, inside the scope bound (the explicit
+  narrowing list when configured, the maintained set
+  minus exclusions when not): it joins the operator list
+  for that target and the changelog rule queues or not,
+  exactly as a listed CVE. A hit outside the maintained
+  set or the bound admits nothing and widens nothing, and
+  an unread maintained set admits nothing for its
+  release; a hit for an embargoed
   package is counted redacted and admits nothing, and a
   document naming an embargoed CVE is never fetched,
   cached, or named. Leap 15.6 discovery does not run (no
-  proven CSAF product mapping). Beside discovery, the
+  proven CSAF product mapping, no proven maintained
+  set). Beside discovery, the
   integrated shape is per-listed-CVE corroboration
   (`src/collectors/suse_cve.rs`): for each operator-listed
   public CVE the Leap changelog does not name, the watcher
@@ -333,9 +355,10 @@ targets run together: queue entries are keyed by (target,
 package, instance), and identity, dedup, refresh, locks, SR
 reservations, and queue-file compaction all carry the target.
 The startup gate refuses a duplicated target, any Leap target
-outside testing mode, and a Leap target without listed CVEs
-and an explicit package list (the list bounds every target's
-sweep while a Leap target runs); `leap_cves` without a Leap
+outside testing mode, a Leap target without listed CVEs, an
+explicit package list that does not name a listed package,
+and a Leap target with no proven maintained set (15.6)
+without an explicit package list; `leap_cves` without a Leap
 target is refused. A discovery entry queues beside a live or
 terminal entry for another target, never refreshing into the
 other target's work; testing graduation is per entry, so proof
@@ -352,9 +375,10 @@ answers exactly one entry.
 Where it sits: the watcher, per target.
 
 ```
-watcher (testing mode, Leap 16.x target: one bounded CSAF
-  discovery scan admits known_affected hits for explicit
-  sweep packages as discovered listings for that target)
+watcher (testing mode, Leap target: the maintained set is
+  read per release; one bounded CSAF discovery scan admits
+  known_affected hits inside the maintained set and the
+  scope bound as discovered listings for that target)
 watcher (each configured target, per package)
   Factory: collectors -> confirm -> version compare -> queue entry
   Leap:    listed + discovered CVEs -> Leap spec + changelog ->
@@ -543,25 +567,34 @@ change, not in the gates:
   `changelog_names_cve` check, and `unfixed_cves`. No validator
   trait seam: the Leap integration builds on the rule directly.
 - `src/watcher.rs` — the watcher carries its `targets` list,
-  the listed `leap_cves`, and a replaceable `policy`
-  (`with_policy`, tests), and checks each package once per
-  target. An unmaintained Leap release fails loudly before any
-  network I/O. In testing mode (`with_testing_mode`) each
-  sweep first derives the maintained-scope shadow per Leap
-  target: the Leap project listing judged against the
-  explicit sweep list, reported on the coverage
-  (`LeapShadowScope`) with embargoed packages counted, never
-  named. The shadow widens nothing — the explicit list stays
-  the bounding override — and an unread or empty listing
-  records the derivation unjudgeable with the sweep standing
-  on the explicit list alone.
+  the listed `leap_cves`, the Leap scope bound
+  (`LeapScopeBound`: sweep list, explicit narrowing list, or
+  maintained), the Gitea client the maintained-set read
+  needs, and a replaceable `policy` (`with_policy`, tests),
+  and checks each package once per target. An unmaintained
+  Leap release fails loudly before any network I/O. In
+  testing mode (`with_testing_mode`), or on the maintained
+  bound, each sweep first reads the maintained set per Leap
+  target through geectl's `maintained_packages` leaf,
+  reported on the coverage (`LeapMaintainedScope`) with
+  embargoed packages counted, never named. The set scopes
+  CSAF discovery admission on every bound and bounds the
+  Leap sweep on the maintained bound (augmenting it with
+  listed and discovered packages, Leap targets only); an
+  unread or empty set, a missing Gitea client, and a
+  release with no proven set (15.6) record the derivation
+  unjudgeable — discovery admits nothing for the release,
+  public Leap work skips fail-closed on the maintained
+  bound, and the operator list stands on the explicit
+  bound.
 - `src/collectors/suse_cve.rs` — per-listed-public-CVE CSAF
   corroboration (exact Leap 16.0/16.1 product/package,
   fail-closed, evidence on the coverage; no embargoed
   fetch, no Leap 15.6 fetch) and bounded CSAF discovery
   (`changes.csv` watermark/cache/budget, exact
-  `known_affected` hits admitted only inside the explicit
-  sweep list, incomplete scans reported on the coverage).
+  `known_affected` hits admitted only inside the maintained
+  set and the scope bound, incomplete scans reported on
+  the coverage).
 - `src/factory.rs` — the project-parameterized OBS reads
   (`get_spec_from`, `get_changes_from`, `get_service_from`,
   `list_packages_from`) the Leap watcher reads the Leap project
@@ -584,19 +617,20 @@ change, not in the gates:
   the startup gate, and a config reload cannot switch targets
   or change the Leap scope (the mode boundary holds the startup
   target list, the listed CVEs, and — when a Leap target runs
-  — the explicit package list, and refuses an exclusion naming
-  a listed Leap package; changing them takes a restart).
+  — the package list, explicit or empty for the maintained
+  bound, and refuses an exclusion naming a listed Leap
+  package; changing them takes a restart).
 
 ## Remaining work
 
 - CVE discovery history and Leap 15.6 discovery: CSAF
   discovery covers changes since its bootstrap window for
-  Leap 16.0/16.1 inside the explicit sweep list (see "CVE
-  sources"); a CVE changed before the window, a Leap 15.6
-  CVE (CSAF product mapping unproven), and a CVE for a
-  package outside the explicit list still enter only
-  through the operator `leap_cves:` list, which stays
-  required. A CVE fixed only in an unreleased commit or a
+  Leap 16.0/16.1 inside the maintained set and the scope
+  bound (see "CVE sources"); a CVE changed before the
+  window, a Leap 15.6 CVE (CSAF product mapping and
+  maintained set unproven), and a CVE for a package
+  outside the bound still enter only through the operator
+  `leap_cves:` list, which stays required. A CVE fixed only in an unreleased commit or a
   same-version patch queues as Leap-only work from the
   operator list or a discovered hit today. Embargoed
   discovery is not integrated and must not be: embargoed
@@ -606,23 +640,16 @@ change, not in the gates:
   maintenance-discovery question above (listing vs explicit
   `:Update` branch). Leap runs in testing mode until it lands:
   filings hold for human approval.
-- A maintained-only Leap scope: the explicit `packages:` list
-  is the Leap sweep scope. Listing the Leap project
-  (`list_packages_from`) returns the whole project, not a
-  maintained-only set, a not-SLE membership verdict proves
-  the community route, not that a package is maintained,
-  maintained-instance discovery returns no Leap instances
-  (the update projects carry no `OBS:Maintained`
-  attribute; a live read-only probe also returned a server
-  error), and geectl has no project-attribute /
-  maintained-set leaf (only the `OBS:UpdateProject` proof
-  read and per-package maintained instances) — so no
-  derived scope is claimed until a maintained-only read is
-  proven. The testing-mode shadow derivation reports what
-  the project listing would admit beside the explicit list
-  (which stays required and bounding) and states the
-  maintained-only read is not proven, and an unread or
-  empty derivation fails closed rather than widening the
-  sweep; dropping the explicit-list requirement waits on a
-  proven maintained-only read, which needs a geectl leaf
-  first if the read belongs there.
+- A maintained-only Leap scope for 15.6, and the
+  component-project read: the maintained set is proven
+  and consumed for git-maintained 16.0/16.1 (the explicit
+  `packages:` list is a narrowing override there, not a
+  requirement). Leap 15.6 has no proven maintained set —
+  no scmsync composition, the update projects carry no
+  `OBS:Maintained` attribute — so its sweep stays on the
+  explicit list and discovery does not run for it. The
+  Leap watcher still reads the spec and changelog from
+  the Leap project; a maintained row whose component is
+  Backports or SLFO is checked through that project, and
+  whether every component package reads there is part of
+  the live maintenance-path verification above.

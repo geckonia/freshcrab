@@ -4707,10 +4707,33 @@ pub fn run_daemon(
                 .notifier()
                 .set_ui_base_url(current.ui_base_url.clone());
             let factory = FactoryClient::new(&obs);
+            // The maintained Leap set reads through the
+            // maintenance Gitea instance (geectl's
+            // `maintained_packages` leaf needs both arms):
+            // select it only when a git-maintained Leap
+            // target runs, so a Factory-only daemon spends
+            // no selection. No client leaves the set
+            // unavailable and the Leap scope fails closed on
+            // it; the selection error is already logged by
+            // the selector.
+            let leap_gitea = if current.targets.iter().any(|t| t.is_git_maintained()) {
+                let pool_host = (!current.maintenance_gitea_host.is_empty())
+                    .then_some(current.maintenance_gitea_host.as_str());
+                crate::pipeline::maintenance_gitea_client(geectl_http, pool_host)
+                    .client
+                    .map(|(_, client)| client)
+            } else {
+                None
+            };
             let mut watcher = Watcher::new(http, FactoryClient::new(&obs), None, dry_run)
                 .with_targets(current.targets.clone())
                 .with_leap_cves(current.leap_cves.clone())
-                .with_testing_mode(testing.enabled());
+                .with_testing_mode(testing.enabled())
+                .with_leap_scope_bound(crate::watcher::leap_scope_bound(
+                    &current.packages,
+                    &current.exclusions,
+                ))
+                .with_leap_gitea_client(leap_gitea);
             if let Some((dir, dump)) = &repology_dump {
                 watcher =
                     watcher.with_repology_shared_dump(dir.clone(), repology_namespace_shadow, dump);

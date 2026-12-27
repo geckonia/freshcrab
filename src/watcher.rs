@@ -289,82 +289,166 @@ pub struct WatchCoverage {
     /// Evidence for the testing-mode operator, never a
     /// queueing input and never an embargoed id.
     pub csaf: Vec<CsafCorroboration>,
-    /// The maintained-scope shadow derivation per Leap
-    /// target (testing mode only; empty otherwise): what
-    /// deriving the scope from the Leap project listing
-    /// would admit beside the explicit sweep list, which
-    /// stays the bounding override — the shadow widens
-    /// nothing.
-    pub shadow_scope: Vec<LeapShadowScope>,
+    /// The maintained Leap scope per Leap target (testing
+    /// mode, or a maintained-bound sweep; empty otherwise):
+    /// the maintained package set read through geectl's
+    /// `maintained_packages` leaf, judged against the sweep
+    /// and the listed CVEs. The set scopes CSAF discovery
+    /// admission on every bound and bounds the Leap sweep
+    /// itself on the maintained bound (see
+    /// [`LeapScopeBound`]).
+    pub maintained_scope: Vec<LeapMaintainedScope>,
     /// The bounded CSAF discovery report for this sweep
     /// (testing mode with a Leap 16.x target and discovery
-    /// state wired; `None` otherwise): hits admitted to the
-    /// explicit sweep list, scan completeness, and the
-    /// watermark/cache progress. An incomplete scan is
-    /// reported here, never read as no discovered CVEs.
+    /// state wired; `None` otherwise): hits admitted inside
+    /// the maintained set and the scope bound, scan
+    /// completeness, and the watermark/cache progress. An
+    /// incomplete scan is reported here, never read as no
+    /// discovered CVEs.
     pub csaf_discovery: Option<CsafDiscoveryReport>,
 }
 
-/// The maintained-scope shadow derivation for one Leap
-/// target: the Leap project listing judged against the
-/// explicit sweep list, in testing mode only. The listing is
-/// the whole Leap project, not a maintained-only set — no
-/// maintained-only read is proven — so the shadow reports
-/// what the derivation would admit (`sweep_in_project` of
-/// `sweep_packages`, against `project_packages` in the
-/// project) and which explicit packages the project does not
-/// carry, and the explicit list stays the bounding override:
-/// a package in the project but outside the list is never
-/// swept on the shadow's say-so. An unread or empty listing
-/// is `error`: the derivation is unjudgeable and the sweep
-/// stands on the explicit list alone, never widened.
-/// Embargoed packages are counted, never named.
+/// The maintained Leap scope for one Leap target: the
+/// maintained package set of the release, read through
+/// geectl's `maintained_packages` leaf (the composition the
+/// Leap project's meta records, component by component),
+/// judged against the sweep list and the listed CVEs. The
+/// set is the maintained-only scope: CSAF discovery admits
+/// only inside it on every bound, and on the maintained
+/// bound ([`LeapScopeBound::Maintained`]) it bounds the
+/// Leap sweep itself — a listed public package outside the
+/// set is not checked, and a discovered or listed package
+/// inside it is checked even when the resolved sweep list
+/// does not name it. An explicit package list stays a
+/// narrowing override: on that bound the operator list
+/// stands and the set only scopes discovery. A release
+/// with no proven maintained set (15.6, an OBS-incident
+/// release) and an unread or empty set are `error`: the
+/// derivation is unjudgeable, discovery admits nothing for
+/// the release, and on the maintained bound public Leap
+/// work is skipped fail-closed — the public part of a
+/// package carrying an embargoed listing beside it
+/// included; only the embargoed hold lands (unless a
+/// noted auth rejection breaks the sweep first, in which
+/// case it lands on the next clean cycle). Embargoed
+/// packages are counted, never named.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeapShadowScope {
+pub struct LeapMaintainedScope {
     pub target: Target,
     pub sweep_packages: usize,
-    pub project_packages: Option<usize>,
-    pub sweep_in_project: usize,
-    pub sweep_not_in_project: Vec<String>,
-    pub sweep_not_in_project_redacted: usize,
+    /// Unique maintained package names, `None` when the set
+    /// could not be read.
+    pub maintained_packages: Option<usize>,
+    /// Component projects the set was read from.
+    pub components: usize,
+    pub sweep_in_maintained: usize,
+    pub sweep_not_maintained: Vec<String>,
+    pub sweep_not_maintained_redacted: usize,
     pub leap_cve_packages: usize,
-    pub leap_cve_packages_in_project: usize,
+    pub leap_cve_packages_in_maintained: usize,
     pub error: Option<String>,
 }
 
-impl LeapShadowScope {
-    /// The one-line shadow report for the discovery log.
+impl LeapMaintainedScope {
+    /// The one-line maintained-scope report for the
+    /// discovery log.
     pub fn log_line(&self) -> String {
         match &self.error {
             Some(error) => format!(
-                "leap shadow scope {}: derivation unjudgeable ({error}); maintained-only read not proven, explicit list of {} package(s) bounds the sweep",
-                self.target, self.sweep_packages
+                "leap maintained scope {}: derivation unjudgeable ({error}); discovery admits nothing for this release",
+                self.target
             ),
             None => {
                 let mut line = format!(
-                    "leap shadow scope {}: project lists {} package(s); derivation admits {} of {} explicit sweep package(s), {} of {} leap_cves package(s) in project; maintained-only read not proven, explicit list bounds the sweep",
+                    "leap maintained scope {}: {} maintained package(s) in {} component(s); {} of {} sweep package(s) maintained, {} of {} leap_cves package(s) maintained",
                     self.target,
-                    self.project_packages.unwrap_or_default(),
-                    self.sweep_in_project,
+                    self.maintained_packages.unwrap_or_default(),
+                    self.components,
+                    self.sweep_in_maintained,
                     self.sweep_packages,
-                    self.leap_cve_packages_in_project,
+                    self.leap_cve_packages_in_maintained,
                     self.leap_cve_packages,
                 );
-                if !self.sweep_not_in_project.is_empty() {
+                if !self.sweep_not_maintained.is_empty() {
+                    // Capped naming: on the maintained bound
+                    // the sweep is the resolved Factory
+                    // scope, so the full not-maintained list
+                    // would run to hundreds of names per
+                    // Leap target in one log line. The count
+                    // plus the first five names carry it.
+                    let named = self.sweep_not_maintained.len().min(5);
                     line.push_str(&format!(
-                        "; explicit package(s) absent from project: {}",
-                        self.sweep_not_in_project.join(", ")
+                        "; {} sweep package(s) not maintained for this release: {}",
+                        self.sweep_not_maintained.len(),
+                        self.sweep_not_maintained[..named].join(", ")
                     ));
+                    if self.sweep_not_maintained.len() > named {
+                        line.push_str(&format!(
+                            ", and {} more",
+                            self.sweep_not_maintained.len() - named
+                        ));
+                    }
                 }
-                if self.sweep_not_in_project_redacted > 0 {
+                if self.sweep_not_maintained_redacted > 0 {
                     line.push_str(&format!(
-                        "; {} embargoed package(s) absent from project (redacted)",
-                        self.sweep_not_in_project_redacted
+                        "; {} embargoed package(s) not maintained for this release (redacted)",
+                        self.sweep_not_maintained_redacted
                     ));
                 }
                 line
             }
         }
+    }
+}
+
+/// What bounds the Leap sweep beside the maintained set.
+///
+/// The maintained set scopes CSAF discovery admission on
+/// every bound. The bound decides the rest:
+///
+/// - `SweepList` (the default for a directly built
+///   watcher): the sweep list the caller resolved bounds
+///   discovery admission and the Leap checks, as before
+///   the maintained read existed.
+/// - `Explicit`: the operator's `packages:` list is the
+///   narrowing override — discovery admits only inside it
+///   and the sweep, listed Leap work stands on the
+///   operator list even when the maintained read fails.
+/// - `Maintained`: no explicit list; the maintained set
+///   bounds the Leap sweep. Listed and discovered packages
+///   inside the set are checked even when the resolved
+///   sweep list (the Factory maintainer scope) does not
+///   name them, listed public packages outside the set
+///   are not checked, and an unread set skips public Leap
+///   work fail-closed. `exclusions` still win over
+///   discovery and listed public work, the public part of
+///   a package carrying an embargoed listing beside it
+///   included; only the embargoed hold lands (unless a
+///   noted auth rejection breaks the sweep first, in which
+///   case it lands on the next clean cycle).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LeapScopeBound {
+    #[default]
+    SweepList,
+    Explicit(Vec<String>),
+    Maintained {
+        exclusions: Vec<String>,
+    },
+}
+
+/// The Leap scope bound for a configured package list: a
+/// non-empty `packages:` list is the narrowing override,
+/// an empty one leaves the maintained set bounding the
+/// Leap sweep with the config exclusions still winning.
+/// Production wiring (daemon, one-shot) shares this one
+/// derivation so the two paths cannot drift.
+pub fn leap_scope_bound(packages: &[String], exclusions: &[String]) -> LeapScopeBound {
+    if packages.is_empty() {
+        LeapScopeBound::Maintained {
+            exclusions: exclusions.to_vec(),
+        }
+    } else {
+        LeapScopeBound::Explicit(packages.to_vec())
     }
 }
 
@@ -546,11 +630,18 @@ pub struct Watcher<'a> {
     forge_tokens: ForgeTokens,
     testing_mode: bool,
     csaf_discovery: Option<CsafDiscoveryWiring>,
+    leap_scope_bound: LeapScopeBound,
+    leap_gitea: Option<geectl::gitea::GiteaClient<'a>>,
 }
 
 /// Discovered CSAF listings admitted for one sweep, per
 /// Leap target.
 type DiscoveredListings = Vec<(Target, Vec<LeapCve>)>;
+
+/// The maintained package set per Leap target for one
+/// sweep: the unique maintained names, or why the set is
+/// unjudgeable for that release.
+type MaintainedSets = Vec<(Target, Result<std::collections::BTreeSet<String>, String>)>;
 
 /// Where CSAF discovery persists its watermark/cache, and
 /// the store namespace that path belongs to. The namespace
@@ -582,6 +673,8 @@ impl<'a> Watcher<'a> {
             forge_tokens: ForgeTokens::None,
             testing_mode: false,
             csaf_discovery: None,
+            leap_scope_bound: LeapScopeBound::SweepList,
+            leap_gitea: None,
         }
     }
 
@@ -637,14 +730,39 @@ impl<'a> Watcher<'a> {
         self
     }
 
-    /// Run the sweep in testing mode: the maintained-scope
-    /// shadow derivation runs per Leap target (see
-    /// [`LeapShadowScope`]). A Leap target runs in testing
-    /// mode only (`Config::validate_targets`), so production
-    /// wiring passes the resolved testing mode here; without
-    /// it no shadow listing is spent.
+    /// Run the sweep in testing mode: the maintained Leap
+    /// scope is read per Leap target (see
+    /// [`LeapMaintainedScope`]) and CSAF discovery may run.
+    /// A Leap target runs in testing mode only
+    /// (`Config::validate_targets`), so production wiring
+    /// passes the resolved testing mode here; without it no
+    /// maintained read is spent on the sweep-list or
+    /// explicit bounds.
     pub fn with_testing_mode(mut self, testing_mode: bool) -> Self {
         self.testing_mode = testing_mode;
+        self
+    }
+
+    /// Set what bounds the Leap sweep beside the maintained
+    /// set (see [`LeapScopeBound`]): production wiring
+    /// passes the explicit `packages:` list as the narrowing
+    /// override, or the maintained bound with the config
+    /// exclusions when no explicit list is configured.
+    pub fn with_leap_scope_bound(mut self, bound: LeapScopeBound) -> Self {
+        self.leap_scope_bound = bound;
+        self
+    }
+
+    /// Wire the Gitea client the maintained-Leap-set read
+    /// reads component repo trees through (geectl's
+    /// `maintained_packages` leaf needs both arms).
+    /// Production wiring selects the maintenance Gitea
+    /// instance; without a client the maintained set is
+    /// unavailable and every bound fails closed on it —
+    /// discovery admits nothing, and on the maintained
+    /// bound public Leap work is skipped.
+    pub fn with_leap_gitea_client(mut self, gitea: Option<geectl::gitea::GiteaClient<'a>>) -> Self {
+        self.leap_gitea = gitea;
         self
     }
 
@@ -654,11 +772,12 @@ impl<'a> Watcher<'a> {
     /// it no discovery scan is spent; with it, a testing-mode
     /// sweep carrying a Leap 16.x target runs one bounded
     /// scan before the package checks and admits exact
-    /// `known_affected` hits for explicit sweep packages as
-    /// discovered listings for that target (the Leap
-    /// changelog still decides queueing). A gate that no
-    /// longer matches the namespace refuses the scan loud
-    /// instead of writing the wrong fork's state.
+    /// `known_affected` hits inside the maintained set and
+    /// the scope bound as discovered listings for that
+    /// target (the Leap changelog still decides queueing).
+    /// A gate that no longer matches the namespace refuses
+    /// the scan loud instead of writing the wrong fork's
+    /// state.
     pub fn with_csaf_discovery_state(
         mut self,
         path: std::path::PathBuf,
@@ -672,19 +791,26 @@ impl<'a> Watcher<'a> {
     }
 
     /// Run the bounded CSAF discovery scan for this sweep
-    /// and judge admission: a hit admits only for an
-    /// explicit sweep package, on a swept Leap release,
-    /// whose package carries no embargoed listing (counted
+    /// and judge admission: a hit admits only for a package
+    /// in the maintained set of its Leap release, inside
+    /// the scope bound (the sweep list, the explicit
+    /// narrowing list, or — on the maintained bound — the
+    /// maintained set itself minus the exclusions), whose
+    /// package carries no embargoed listing (counted
     /// redacted, never named) and which the operator did
-    /// not already list publicly. Returns the report (hits
-    /// replaced by the admitted hits) and the discovered
-    /// listings per target. `None` when discovery does not
-    /// run this sweep: outside testing mode, no Leap 16.x
-    /// target swept, no state wired, an empty sweep, or a
-    /// noted auth rejection.
+    /// not already list publicly. An unread maintained set
+    /// admits nothing for its release: discovery never
+    /// widens on an unjudgeable scope. Returns the report
+    /// (hits replaced by the admitted hits) and the
+    /// discovered listings per target. `None` when
+    /// discovery does not run this sweep: outside testing
+    /// mode, no Leap 16.x target swept, no state wired, an
+    /// empty sweep off the maintained bound, or a noted
+    /// auth rejection.
     fn run_csaf_discovery(
         &self,
         packages: &[&str],
+        maintained: &MaintainedSets,
     ) -> Option<(CsafDiscoveryReport, DiscoveredListings)> {
         let wiring = self.csaf_discovery.as_ref()?;
         let leap_versions: Vec<&str> = self
@@ -695,7 +821,8 @@ impl<'a> Watcher<'a> {
             .filter(|version| matches!(*version, "16.0" | "16.1"))
             .collect();
         if !self.testing_mode
-            || packages.is_empty()
+            || (packages.is_empty()
+                && !matches!(self.leap_scope_bound, LeapScopeBound::Maintained { .. }))
             || leap_versions.is_empty()
             || crate::error::auth_rejection_noted()
         {
@@ -727,12 +854,12 @@ impl<'a> Watcher<'a> {
             .map(|entry| entry.cve.clone())
             .collect();
         let mut report = csaf_discover(self.http, &wiring.path, &embargoed_cves);
-        let explicit: std::collections::BTreeSet<&str> = packages.iter().copied().collect();
+        let sweep: std::collections::BTreeSet<&str> = packages.iter().copied().collect();
         let mut admitted = Vec::new();
         let mut discovered: DiscoveredListings = Vec::new();
         for hit in std::mem::take(&mut report.hits) {
-            if !explicit.contains(hit.package.as_str())
-                || !leap_versions.contains(&hit.leap_version.as_str())
+            if !leap_versions.contains(&hit.leap_version.as_str())
+                || !self.discovery_admits(&hit.package, &hit.leap_version, &sweep, maintained)
             {
                 continue;
             }
@@ -773,61 +900,119 @@ impl<'a> Watcher<'a> {
         Some((report, discovered))
     }
 
-    /// Derive the maintained-scope shadow for one Leap
-    /// target: list the Leap project and judge the explicit
-    /// sweep list against it. Shadow only — the result never
-    /// admits a package to the sweep, and an unread or empty
-    /// listing records the derivation unjudgeable instead of
-    /// widening or narrowing the explicit list.
-    fn derive_shadow_scope(&self, target: &Target, packages: &[&str]) -> LeapShadowScope {
+    /// Whether a CSAF discovery hit for `package` on Leap
+    /// `version` is inside the maintained set and the scope
+    /// bound. The maintained set is required on every
+    /// bound: an unread set, or a package outside it,
+    /// admits nothing.
+    fn discovery_admits(
+        &self,
+        package: &str,
+        version: &str,
+        sweep: &std::collections::BTreeSet<&str>,
+        maintained: &MaintainedSets,
+    ) -> bool {
+        let Some(set) = maintained
+            .iter()
+            .find(|(target, _)| target.leap_version() == Some(version))
+            .and_then(|(_, set)| set.as_ref().ok())
+        else {
+            return false;
+        };
+        if !set.contains(package) {
+            return false;
+        }
+        match &self.leap_scope_bound {
+            LeapScopeBound::SweepList => sweep.contains(package),
+            LeapScopeBound::Explicit(list) => {
+                sweep.contains(package) && list.iter().any(|name| name == package)
+            }
+            LeapScopeBound::Maintained { exclusions } => {
+                !exclusions.iter().any(|name| name == package)
+            }
+        }
+    }
+
+    /// Read the maintained set for one Leap target and judge
+    /// the sweep and listed packages against it. A release
+    /// with no proven maintained set (not git-maintained:
+    /// 15.6) records the derivation unjudgeable without
+    /// spending a read geectl would refuse; a git-maintained
+    /// release reads through the leaf, and no Gitea client,
+    /// an unread composition, or an empty set is likewise
+    /// unjudgeable, never a partial scope.
+    fn derive_maintained_scope(
+        &self,
+        target: &Target,
+        packages: &[&str],
+    ) -> (
+        LeapMaintainedScope,
+        Result<std::collections::BTreeSet<String>, String>,
+    ) {
         let sweep: std::collections::BTreeSet<&str> = packages.iter().copied().collect();
         let leap_cve_packages: std::collections::BTreeSet<&str> = self
             .leap_cves
             .iter()
             .map(|entry| entry.package.as_str())
             .collect();
-        let mut shadow = LeapShadowScope {
+        let mut scope = LeapMaintainedScope {
             target: target.clone(),
             sweep_packages: sweep.len(),
-            project_packages: None,
-            sweep_in_project: 0,
-            sweep_not_in_project: Vec::new(),
-            sweep_not_in_project_redacted: 0,
+            maintained_packages: None,
+            components: 0,
+            sweep_in_maintained: 0,
+            sweep_not_maintained: Vec::new(),
+            sweep_not_maintained_redacted: 0,
             leap_cve_packages: leap_cve_packages.len(),
-            leap_cve_packages_in_project: 0,
+            leap_cve_packages_in_maintained: 0,
             error: None,
         };
-        let project = target.obs_project();
-        let listed = match self.factory.list_packages_from(&project) {
-            Ok(listed) if !listed.is_empty() => listed,
-            Ok(_) => {
-                shadow.error = Some(format!("{project} listing is empty"));
-                return shadow;
+        let version = target.leap_version().unwrap_or_default();
+        let read = if !target.is_git_maintained() {
+            Err(format!(
+                "no maintained set is proven for Leap {version} (an OBS-incident release); the explicit package list bounds the sweep"
+            ))
+        } else if let Some(gitea) = &self.leap_gitea {
+            match self.factory.maintained_leap_packages(gitea, version) {
+                Ok(set) if !set.packages.is_empty() => Ok(set),
+                Ok(_) => Err(format!("maintained set for Leap {version} is empty")),
+                Err(error) => Err(format!(
+                    "cannot read the maintained set for Leap {version}: {error}"
+                )),
             }
+        } else {
+            Err(
+                "no Gitea client is configured, so the maintained Leap set cannot be read"
+                    .to_string(),
+            )
+        };
+        let set = match read {
+            Ok(set) => set,
             Err(error) => {
-                shadow.error = Some(format!("cannot list {project} packages: {error}"));
-                return shadow;
+                scope.error = Some(error.clone());
+                return (scope, Err(error));
             }
         };
-        let in_project: std::collections::HashSet<&str> =
-            listed.iter().map(String::as_str).collect();
-        shadow.project_packages = Some(in_project.len());
+        scope.components = set.components.len();
+        let maintained: std::collections::BTreeSet<String> =
+            set.packages.into_iter().map(|row| row.package).collect();
+        scope.maintained_packages = Some(maintained.len());
         for package in &sweep {
-            if in_project.contains(package) {
-                shadow.sweep_in_project += 1;
+            if maintained.contains(*package) {
+                scope.sweep_in_maintained += 1;
             } else if self.embargoed_listing(package) {
                 // Counted, never named: which package carries
                 // an undisclosed CVE is embargoed detail.
-                shadow.sweep_not_in_project_redacted += 1;
+                scope.sweep_not_maintained_redacted += 1;
             } else {
-                shadow.sweep_not_in_project.push((*package).to_string());
+                scope.sweep_not_maintained.push((*package).to_string());
             }
         }
-        shadow.leap_cve_packages_in_project = leap_cve_packages
+        scope.leap_cve_packages_in_maintained = leap_cve_packages
             .iter()
-            .filter(|package| in_project.contains(**package))
+            .filter(|package| maintained.contains(**package))
             .count();
-        shadow
+        (scope, Ok(maintained))
     }
 
     /// True when the operator marked a CVE for this package
@@ -925,6 +1110,7 @@ impl<'a> Watcher<'a> {
             None,
             &CredentialSettle::new(),
             &[],
+            None,
         )?;
         // The single-package check has no sweep filter after it, so
         // the queue decision is final here: report it now. The sweep
@@ -937,6 +1123,7 @@ impl<'a> Watcher<'a> {
         Ok(check)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_in_sweep(
         &self,
         target: &Target,
@@ -945,6 +1132,15 @@ impl<'a> Watcher<'a> {
         package_override: Option<&PackageOverride>,
         settle: &CredentialSettle,
         discovered: &[LeapCve],
+        // The maintained-bound refusal for this package's
+        // public Leap work, when the sweep gate refused it
+        // but an embargoed listing still checks so its hold
+        // lands: the public listings (operator and
+        // discovered) are suppressed under the refusal, and
+        // the reason rides a note. `None` on every other
+        // path — a refused package with no embargoed
+        // listing never reaches the check at all.
+        public_refusal: Option<&str>,
     ) -> Result<PackageCheck, WatchError> {
         // An unmaintained Leap release fails loudly before any
         // network I/O, so no rate-limited collector requests are
@@ -1005,7 +1201,7 @@ impl<'a> Watcher<'a> {
                 let cve = CveId::parse(&entry.cve).map_err(|_| WatchError::InvalidLeapCve)?;
                 if entry.embargoed {
                     listed_embargoed_cves.push(cve);
-                } else {
+                } else if public_refusal.is_none() {
                     listed_cves.push(cve);
                 }
             }
@@ -1015,10 +1211,12 @@ impl<'a> Watcher<'a> {
             // sweep package, judged by the same changelog
             // rule. Admission already excluded embargoed
             // packages and operator-listed duplicates.
-            for entry in discovered.iter().filter(|e| e.package == package) {
-                let cve = CveId::parse(&entry.cve).map_err(|_| WatchError::InvalidLeapCve)?;
-                if !listed_cves.contains(&cve) {
-                    listed_cves.push(cve);
+            if public_refusal.is_none() {
+                for entry in discovered.iter().filter(|e| e.package == package) {
+                    let cve = CveId::parse(&entry.cve).map_err(|_| WatchError::InvalidLeapCve)?;
+                    if !listed_cves.contains(&cve) {
+                        listed_cves.push(cve);
+                    }
                 }
             }
             if listed_cves.is_empty() && listed_embargoed_cves.is_empty() {
@@ -1085,6 +1283,20 @@ impl<'a> Watcher<'a> {
         } else {
             None
         };
+        // The maintained-bound refusal note for the
+        // suppressed public part, when one stands. The
+        // dry-run line is redacted: the package carries an
+        // embargoed listing, so no log surface names it.
+        let refusal_note = public_refusal.map(|reason| {
+            self.dry_run.note(
+                "would-skip: public Leap work suppressed under the maintained bound (redacted)",
+            );
+            WatcherNote {
+                package: package.to_string(),
+                override_applied: OverrideKind::Leap,
+                reason: reason.to_string(),
+            }
+        });
         // An embargoed CVE the changelog does not name holds
         // the package's whole Leap work, public CVEs included:
         // it is not disclosed, every filing surface (OBS
@@ -1111,8 +1323,30 @@ impl<'a> Watcher<'a> {
                 reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
             };
             self.dry_run.note(&would_queue_note(&entry));
+            let mut notes = vec![note];
+            notes.extend(refusal_note);
             return Ok(PackageCheck {
                 entry: Some(entry),
+                outcomes: Vec::new(),
+                probed: false,
+                confirm_error: None,
+                confirm_auth_rejected: false,
+                notes,
+                held_notes: Vec::new(),
+                authoritative_lost: false,
+                authoritative_no_stable: false,
+                csaf: Vec::new(),
+            });
+        }
+        // Under a maintained-bound refusal with the
+        // embargoed CVE already named in the changelog, no
+        // hold fires and the public part stays suppressed:
+        // nothing queues and no collector probes a public
+        // source for a package outside the maintained
+        // scope.
+        if let Some(note) = refusal_note {
+            return Ok(PackageCheck {
+                entry: None,
                 outcomes: Vec::new(),
                 probed: false,
                 confirm_error: None,
@@ -1875,29 +2109,84 @@ impl<'a> Watcher<'a> {
         // repository. Fresh per sweep, so a rotated token
         // or reset quota lands next cycle.
         let settle = CredentialSettle::new();
-        // The maintained-scope shadow derivation, testing
-        // mode only, once per Leap target before the sweep:
-        // it judges the explicit list against the Leap
-        // project listing and widens nothing. A noted auth
-        // rejection spends no listing read.
-        let shadow_scope: Vec<LeapShadowScope> =
-            if self.testing_mode && !packages.is_empty() && !crate::error::auth_rejection_noted() {
+        // The maintained Leap scope, once per Leap target
+        // before the sweep: testing mode (discovery
+        // admission is scoped by it) or the maintained bound
+        // (the set bounds the Leap sweep itself). A noted
+        // auth rejection spends no read.
+        let maintained_bound = matches!(self.leap_scope_bound, LeapScopeBound::Maintained { .. });
+        let (maintained_scope, maintained): (Vec<LeapMaintainedScope>, MaintainedSets) =
+            if (self.testing_mode || maintained_bound) && !crate::error::auth_rejection_noted() {
                 self.targets
                     .iter()
                     .filter(|target| target.is_leap() && target.is_implemented())
-                    .map(|target| self.derive_shadow_scope(target, packages))
-                    .collect()
+                    .map(|target| {
+                        let (scope, set) = self.derive_maintained_scope(target, packages);
+                        (scope, (target.clone(), set))
+                    })
+                    .unzip()
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
         // One bounded CSAF discovery scan per sweep (testing
         // mode, Leap 16.x target, state wired): admitted
         // hits join the operator list per target below.
-        let (csaf_discovery, discovered) = match self.run_csaf_discovery(packages) {
+        let (csaf_discovery, discovered) = match self.run_csaf_discovery(packages, &maintained) {
             Some((report, discovered)) => (Some(report), discovered),
             None => (None, Vec::new()),
         };
-        for package in packages {
+        // The effective sweep: the resolved packages on every
+        // target, plus — on the maintained bound only — the
+        // listed and discovered Leap packages the resolved
+        // list does not name, on their Leap targets only, so
+        // the maintained scope never widens the Factory
+        // sweep. An embargoed listed package augments the
+        // same way: its hold lands even when no derived
+        // scope names it.
+        let mut effective: Vec<(std::borrow::Cow<'p, str>, Option<Vec<Target>>)> = packages
+            .iter()
+            .map(|package| (std::borrow::Cow::Borrowed(*package), None))
+            .collect();
+        if maintained_bound {
+            let in_sweep: std::collections::BTreeSet<&str> = packages.iter().copied().collect();
+            let leap_targets: Vec<Target> = self
+                .targets
+                .iter()
+                .filter(|target| target.is_leap())
+                .cloned()
+                .collect();
+            let mut augmented: Vec<(String, Vec<Target>)> = Vec::new();
+            let mut augment = |package: &str, targets: &[Target]| {
+                if in_sweep.contains(package) {
+                    return;
+                }
+                match augmented.iter_mut().find(|(name, _)| name == package) {
+                    Some((_, known)) => {
+                        for target in targets {
+                            if !known.contains(target) {
+                                known.push(target.clone());
+                            }
+                        }
+                    }
+                    None => augmented.push((package.to_string(), targets.to_vec())),
+                }
+            };
+            for entry in &self.leap_cves {
+                augment(&entry.package, &leap_targets);
+            }
+            for (target, listings) in &discovered {
+                for entry in listings {
+                    augment(&entry.package, std::slice::from_ref(target));
+                }
+            }
+            effective.extend(
+                augmented
+                    .into_iter()
+                    .map(|(package, targets)| (std::borrow::Cow::Owned(package), Some(targets))),
+            );
+        }
+        for (package_cow, only_targets) in &effective {
+            let package: &str = package_cow;
             // A noted auth rejection stops the sweep: every
             // remaining package would present the same
             // rejected credential to Factory.
@@ -1927,12 +2216,79 @@ impl<'a> Watcher<'a> {
                 notes.push(note);
                 continue;
             }
-            for target in &self.targets {
+            let targets: Vec<&Target> = match only_targets {
+                Some(only) => only.iter().collect(),
+                None => self.targets.iter().collect(),
+            };
+            for target in targets {
                 let target_discovered: &[LeapCve] = discovered
                     .iter()
                     .find(|(known, _)| known == target)
                     .map(|(_, listings)| listings.as_slice())
                     .unwrap_or(&[]);
+                // The maintained bound bounds the Leap sweep:
+                // a listed or discovered public package
+                // outside the maintained set — or under an
+                // unjudgeable set — is not checked, and the
+                // note says so. An embargoed listing still
+                // checks so its hold lands whatever the set
+                // says, but it does not carry the package's
+                // public part past the refusal: the refusal
+                // rides into the check and suppresses the
+                // public listings there. An unlisted package
+                // is not Leap work either way and skips
+                // silently here instead of noting per sweep
+                // package.
+                let mut public_refusal: Option<String> = None;
+                if maintained_bound && target.is_leap() {
+                    let listed = self
+                        .leap_cves
+                        .iter()
+                        .any(|entry| entry.package == package && !entry.embargoed)
+                        || target_discovered
+                            .iter()
+                            .any(|entry| entry.package == package);
+                    let exclusions = match &self.leap_scope_bound {
+                        LeapScopeBound::Maintained { exclusions } => exclusions,
+                        _ => unreachable!("maintained_bound checked"),
+                    };
+                    let version = target.leap_version().unwrap_or_default();
+                    let refusal = if exclusions.iter().any(|name| name == package) {
+                        Some(format!(
+                            "{package} is excluded; not checked for Leap {version} security updates"
+                        ))
+                    } else {
+                        match maintained
+                            .iter()
+                            .find(|(known, _)| known == target)
+                            .map(|(_, set)| set)
+                        {
+                            Some(Ok(set)) if set.contains(package) => None,
+                            Some(Ok(_)) => Some(format!(
+                                "{package} is not maintained for Leap {version}; not checked for Leap {version} security updates"
+                            )),
+                            _ => Some(format!(
+                                "the maintained Leap {version} scope is unjudgeable; {package} not checked for Leap {version} security updates"
+                            )),
+                        }
+                    };
+                    if let Some(reason) = refusal {
+                        if self.embargoed_listing(package) {
+                            public_refusal = Some(reason);
+                        } else {
+                            if listed {
+                                self.dry_run
+                                    .note(&format!("would-skip {package}: {reason}"));
+                                notes.push(WatcherNote {
+                                    package: package.to_string(),
+                                    override_applied: OverrideKind::Leap,
+                                    reason,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
                 match self.check_in_sweep(
                     target,
                     package,
@@ -1940,6 +2296,7 @@ impl<'a> Watcher<'a> {
                     override_for(overrides, package),
                     &settle,
                     target_discovered,
+                    public_refusal.as_deref(),
                 ) {
                     Ok(check) => {
                         if let Some(entry) = check.entry {
@@ -2087,7 +2444,9 @@ impl<'a> Watcher<'a> {
                     }
                 }
                 if crate::error::auth_rejection_noted() {
-                    rejected = Some(*package);
+                    if let std::borrow::Cow::Borrowed(sweep_package) = package_cow {
+                        rejected = Some(*sweep_package);
+                    }
                     break;
                 }
             }
@@ -2220,7 +2579,7 @@ impl<'a> Watcher<'a> {
                 verdict,
                 notes,
                 csaf,
-                shadow_scope,
+                maintained_scope,
                 csaf_discovery,
             },
             rejected,
@@ -3607,119 +3966,232 @@ mod tests {
         );
     }
 
+    /// The maintained-set fixture for Leap 16.0, in the
+    /// live shape in miniature: the Leap project meta names
+    /// its scmsync repo and one Backports component in the
+    /// `standard` paths, each component repo tree holds one
+    /// submodule entry per maintained package.
+    fn with_maintained_set(
+        http: FakeHttpClient,
+        leap_packages: &[&str],
+        component_packages: &[&str],
+    ) -> FakeHttpClient {
+        const HEAD: &str = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let tree = |packages: &[&str]| {
+            let entries: Vec<String> = packages
+                .iter()
+                .map(|package| {
+                    format!(
+                        r#"{{"path": "{package}", "mode": "160000", "type": "commit", "size": 0, "sha": "{HEAD}"}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"sha": "{HEAD}", "tree": [{}], "truncated": false, "total_count": {}}}"#,
+                entries.join(","),
+                entries.len()
+            )
+        };
+        let branch = |name: &str| {
+            format!(
+                r#"{{"name": "{name}", "commit": {{"id": "{HEAD}", "message": "head"}}, "protected": true}}"#
+            )
+        };
+        http.with(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/_meta",
+            "<project name=\"openSUSE:Leap:16.0\">\
+             <scmsync>https://src.opensuse.org/openSUSE/Leap#leap-16.0</scmsync>\
+             <repository name=\"standard\"><arch>x86_64</arch>\
+             <path project=\"openSUSE:Backports:SLE-16.0\" repository=\"standard\"/>\
+             </repository></project>",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/_meta",
+            "<project name=\"openSUSE:Backports:SLE-16.0\">\
+             <scmsync>https://src.opensuse.org/products/PackageHub#leap-16.0</scmsync>\
+             </project>",
+        )
+        .with(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/branches/leap-16.0",
+            &branch("leap-16.0"),
+        )
+        .with(
+            "https://src.opensuse.org/api/v1/repos/products/PackageHub/branches/leap-16.0",
+            &branch("leap-16.0"),
+        )
+        .with(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{HEAD}"),
+            &tree(leap_packages),
+        )
+        .with(
+            &format!("https://src.opensuse.org/api/v1/repos/products/PackageHub/git/trees/{HEAD}"),
+            &tree(component_packages),
+        )
+    }
+
+    /// The Gitea client the maintained-set read reads trees
+    /// through, over the same fake HTTP layer.
+    fn leap_gitea(http: &'static FakeHttpClient) -> geectl::gitea::GiteaClient<'static> {
+        geectl::gitea::GiteaClient::new(
+            http,
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string().into(),
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn leap_shadow_scope_testing_only_and_explicit_bounds() {
-        // Testing mode: the shadow derivation lists the Leap
-        // project and judges the explicit sweep list against
-        // it. The project package outside the list (extra)
-        // is never swept; the explicit package absent from
-        // the project (missing) is named in the shadow.
-        let http = leap_http(Some("- Update to 1.9.\n")).with(
-            "https://api.opensuse.org/source/openSUSE:Leap:16.0",
-            "<directory><entry name=\"foo\"/><entry name=\"bar\"/><entry name=\"extra\"/></directory>",
+    fn leap_maintained_scope_testing_only_and_sweep_bounds() {
+        // Testing mode: the maintained set is read through
+        // the leaf and judged against the sweep. The
+        // maintained package outside the sweep (extra) is
+        // never checked on the sweep-list bound; the sweep
+        // package outside the set (missing) is named.
+        let http = with_maintained_set(
+            leap_http(Some("- Update to 1.9.\n")),
+            &["foo"],
+            &["bar", "extra"],
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let watcher = leap_watcher(http).with_testing_mode(true);
+        let watcher = leap_watcher(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
         let (entries, coverage) = watcher.check_packages(&["foo", "missing"], &[]);
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].package, "foo");
         assert!(
-            http.gets().iter().all(|url| !url.contains("extra")),
+            http.gets().iter().all(|url| !url.contains("extra/")),
             "{:?}",
             http.gets()
         );
         assert_eq!(
-            coverage.shadow_scope.len(),
+            coverage.maintained_scope.len(),
             1,
             "{:?}",
-            coverage.shadow_scope
+            coverage.maintained_scope
         );
-        let shadow = &coverage.shadow_scope[0];
-        assert_eq!(shadow.project_packages, Some(3));
-        assert_eq!(shadow.sweep_packages, 2);
-        assert_eq!(shadow.sweep_in_project, 1);
-        assert_eq!(shadow.sweep_not_in_project, vec!["missing".to_string()]);
-        assert_eq!(shadow.leap_cve_packages, 1);
-        assert_eq!(shadow.leap_cve_packages_in_project, 1);
-        assert_eq!(shadow.error, None);
+        let scope = &coverage.maintained_scope[0];
+        assert_eq!(scope.maintained_packages, Some(3));
+        assert_eq!(scope.components, 2);
+        assert_eq!(scope.sweep_packages, 2);
+        assert_eq!(scope.sweep_in_maintained, 1);
+        assert_eq!(scope.sweep_not_maintained, vec!["missing".to_string()]);
+        assert_eq!(scope.leap_cve_packages, 1);
+        assert_eq!(scope.leap_cve_packages_in_maintained, 1);
+        assert_eq!(scope.error, None);
         // The CSAF evidence rides the coverage too.
         assert_eq!(coverage.csaf.len(), 1, "{:?}", coverage.csaf);
     }
 
     #[test]
-    fn leap_shadow_scope_absent_outside_testing() {
-        // Without testing mode no shadow listing is spent.
+    fn leap_maintained_scope_absent_outside_testing() {
+        // Without testing mode (and off the maintained
+        // bound) no maintained read is spent.
         let http: &'static FakeHttpClient =
             Box::leak(Box::new(leap_http(Some("- Update to 1.9.\n"))));
         let (_entries, coverage) = leap_watcher(http).check_packages(&["foo"], &[]);
-        assert!(coverage.shadow_scope.is_empty());
+        assert!(coverage.maintained_scope.is_empty());
         assert!(
-            http.gets()
-                .iter()
-                .all(|url| url != "https://api.opensuse.org/source/openSUSE:Leap:16.0"),
+            http.gets().iter().all(|url| !url.ends_with("/_meta")),
             "{:?}",
             http.gets()
         );
     }
 
     #[test]
-    fn leap_shadow_scope_skips_empty_and_unmaintained() {
-        // No shadow listing for an empty sweep or an
-        // unmaintained Leap release: no derivation can admit
-        // anything there.
-        let http: &'static FakeHttpClient =
-            Box::leak(Box::new(leap_http(Some("- Update to 1.9.\n"))));
-        let watcher = leap_watcher(http).with_testing_mode(true);
+    fn leap_maintained_scope_empty_sweep_and_unmaintained_release() {
+        // An empty sweep still reads the maintained set in
+        // testing mode: the maintained bound augments from
+        // it. An unmaintained release spends no read.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["foo"], &["bar"]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = leap_watcher(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
         let (_entries, coverage) = watcher.check_packages(&[], &[]);
-        assert!(coverage.shadow_scope.is_empty());
+        assert_eq!(coverage.maintained_scope.len(), 1);
+        assert_eq!(coverage.maintained_scope[0].maintained_packages, Some(2));
         let watcher = watcher_with_http(http, live())
             .with_target(Target::Leap {
                 version: "15.5".to_string(),
             })
             .with_testing_mode(true);
         let (_entries, coverage) = watcher.check_packages(&["foo"], &[]);
-        assert!(coverage.shadow_scope.is_empty());
+        assert!(coverage.maintained_scope.is_empty());
+    }
+
+    #[test]
+    fn leap_maintained_scope_unavailable_fails_closed() {
+        // No Gitea client: the maintained set is unavailable,
+        // the derivation is unjudgeable, and on the
+        // sweep-list bound the operator list stands — the
+        // entry queues, nothing widens.
+        let http: &'static FakeHttpClient =
+            Box::leak(Box::new(leap_http(Some("- Update to 1.9.\n"))));
+        let watcher = leap_watcher(http).with_testing_mode(true);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(coverage.maintained_scope.len(), 1);
+        assert!(coverage.maintained_scope[0].error.is_some());
+        assert_eq!(coverage.maintained_scope[0].maintained_packages, None);
+    }
+
+    #[test]
+    fn leap_maintained_scope_156_unjudgeable_explicit_stands() {
+        // Leap 15.6 has no proven maintained set: the scope
+        // records that without spending a leaf read, and the
+        // explicit operator list still queues its work.
+        let http = leap_http(Some("- Update to 1.9.\n"))
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.spec",
+                "Name: foo\nVersion: 1.8\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.changes",
+                "- Update to 1.8.\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "15.6".to_string(),
+            })
+            .with_leap_cves(vec![crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
+            }])
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(coverage.maintained_scope.len(), 1);
+        let error = coverage.maintained_scope[0].error.as_deref().unwrap();
+        assert!(error.contains("15.6"), "{error}");
         assert!(
-            http.gets()
-                .iter()
-                .all(|url| !url.starts_with("https://api.opensuse.org/source/openSUSE:Leap:")),
+            http.gets().iter().all(|url| !url.ends_with("/_meta")),
             "{:?}",
             http.gets()
         );
     }
 
     #[test]
-    fn leap_shadow_scope_unread_listing_fails_closed() {
-        // An unread Leap project listing leaves the
-        // derivation unjudgeable and the explicit sweep
-        // standing: the entry queues, nothing widens.
-        let http: &'static FakeHttpClient =
-            Box::leak(Box::new(leap_http(Some("- Update to 1.9.\n"))));
-        let watcher = leap_watcher(http).with_testing_mode(true);
-        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
-        assert_eq!(entries.len(), 1, "{entries:?}");
-        assert_eq!(coverage.shadow_scope.len(), 1);
-        assert!(coverage.shadow_scope[0].error.is_some());
-        assert_eq!(coverage.shadow_scope[0].project_packages, None);
-    }
-
-    #[test]
-    fn leap_shadow_scope_embargoed_absent_is_redacted() {
-        // An embargoed package absent from the project
-        // listing is counted, never named, in the shadow.
-        let http = leap_http(Some("- Update to 1.9.\n")).with(
-            "https://api.opensuse.org/source/openSUSE:Leap:16.0",
-            "<directory><entry name=\"bar\"/></directory>",
-        );
+    fn leap_maintained_scope_embargoed_absent_is_redacted() {
+        // An embargoed package absent from the maintained
+        // set is counted, never named, in the scope report,
+        // and its hold still lands.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["bar"], &["baz"]);
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let watcher = leap_watcher_embargoed(http).with_testing_mode(true);
+        let watcher = leap_watcher_embargoed(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
         let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert!(entries[0].embargoed);
-        let shadow = &coverage.shadow_scope[0];
-        assert!(shadow.sweep_not_in_project.is_empty(), "{shadow:?}");
-        assert_eq!(shadow.sweep_not_in_project_redacted, 1);
-        assert!(!shadow.log_line().contains("foo"), "{}", shadow.log_line());
+        let scope = &coverage.maintained_scope[0];
+        assert!(scope.sweep_not_maintained.is_empty(), "{scope:?}");
+        assert_eq!(scope.sweep_not_maintained_redacted, 1);
+        assert!(!scope.log_line().contains("foo"), "{}", scope.log_line());
         // The embargoed hold fetched no CSAF document.
         assert!(coverage.csaf.is_empty());
         assert!(
@@ -3727,6 +4199,310 @@ mod tests {
             "{:?}",
             http.gets()
         );
+    }
+
+    #[test]
+    fn leap_maintained_bound_augments_listed_package() {
+        // On the maintained bound a listed package inside
+        // the maintained set is checked even when the
+        // resolved sweep list does not name it — on its Leap
+        // target only, never widening the Factory sweep.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["foo"], &["bar"]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_targets(vec![
+                Target::Factory,
+                Target::Leap {
+                    version: "16.0".to_string(),
+                },
+            ])
+            .with_leap_cves(vec![crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
+            }])
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] })
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, _coverage) = watcher.check_packages(&[], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].package, "foo");
+        assert_eq!(
+            entries[0].target,
+            Target::Leap {
+                version: "16.0".to_string()
+            }
+        );
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| !url.contains("openSUSE:Factory/foo")),
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn leap_maintained_bound_skips_unmaintained_listed_package() {
+        // A listed public package outside the maintained set
+        // is not checked on the maintained bound, and the
+        // note says so; no Leap spec is fetched for it.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["bar"], &["baz"]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = leap_watcher(http)
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] })
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.reason.contains("not maintained for Leap 16.0")),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| !url.contains("openSUSE:Leap:16.0/foo")),
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn leap_maintained_bound_unavailable_skips_public_holds_embargoed() {
+        // Leaf unavailable on the maintained bound: public
+        // Leap work is skipped fail-closed with a note, and
+        // the embargoed hold still lands with no public
+        // fetch.
+        let http = leap_http(Some("- Update to 1.9.\n"))
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/baz/baz.spec",
+                "Name: baz\nVersion: 1.0\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/baz/baz.changes",
+                "- Update to 1.0.\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "baz".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: true,
+                },
+            ])
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] });
+        let (entries, coverage) = watcher.check_packages(&[], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].package, "baz");
+        assert!(entries[0].embargoed);
+        assert!(entries[0].cves.is_empty());
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.reason.contains("unjudgeable")),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(
+            http.gets().iter().all(|url| !url.contains("ftp.suse.com")),
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn leap_maintained_bound_public_embargoed_same_package_refusal_suppresses_public() {
+        // A package carrying both a public and an embargoed
+        // listing does not bypass the maintained-bound
+        // refusal through the embargoed listing: when the
+        // embargoed CVE is already named in the changelog
+        // (no hold fires) and the package is unmaintained,
+        // unjudgeable, or excluded, the public part is
+        // suppressed under the refusal — no public entry,
+        // no CSAF fetch, no collector probe.
+        let listings = || {
+            vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: true,
+                },
+            ]
+        };
+        let changes = Some("- Fix CVE-2026-99999.\n");
+        // Unmaintained: the maintained set names other
+        // packages only.
+        let http = with_maintained_set(leap_http(changes), &["bar"], &["baz"]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(listings())
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] })
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.reason.contains("not maintained for Leap 16.0")),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| !url.contains("ftp.suse.com") && !url.contains("repology.org")),
+            "{:?}",
+            http.gets()
+        );
+        // Unjudgeable: no Gitea client, no maintained set.
+        let http: &'static FakeHttpClient = Box::leak(Box::new(leap_http(changes)));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(listings())
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] });
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.reason.contains("unjudgeable")),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| !url.contains("ftp.suse.com") && !url.contains("repology.org")),
+            "{:?}",
+            http.gets()
+        );
+        // Excluded: maintained, but the exclusion wins over
+        // the public part; the fixed embargoed part queues
+        // nothing either.
+        let http = with_maintained_set(leap_http(changes), &["foo"], &["bar"]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(listings())
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained {
+                exclusions: vec!["foo".to_string()],
+            })
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.reason.contains("is excluded")),
+            "{:?}",
+            coverage.notes
+        );
+    }
+
+    #[test]
+    fn leap_maintained_bound_public_embargoed_same_package_hold_still_lands() {
+        // The same package shape with the embargoed CVE
+        // absent from the changelog under an unjudgeable
+        // maintained set: the hold still lands whole, the
+        // public part queues nothing beside it, and no
+        // public source is fetched.
+        let http: &'static FakeHttpClient =
+            Box::leak(Box::new(leap_http(Some("- Update to 1.9.\n"))));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: true,
+                },
+            ])
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] });
+        let (entries, _coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].package, "foo");
+        assert!(entries[0].embargoed);
+        assert!(entries[0].cves.is_empty());
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| !url.contains("ftp.suse.com") && !url.contains("repology.org")),
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn leap_maintained_scope_log_line_caps_not_maintained_names() {
+        // The sweep on the maintained bound is the resolved
+        // Factory scope, so the not-maintained naming in the
+        // discovery log line is capped: the count plus the
+        // first five names, never the whole list.
+        let scope = LeapMaintainedScope {
+            target: Target::Leap {
+                version: "16.0".to_string(),
+            },
+            sweep_packages: 8,
+            maintained_packages: Some(2),
+            components: 2,
+            sweep_in_maintained: 0,
+            sweep_not_maintained: (0..8).map(|index| format!("pkg{index}")).collect(),
+            sweep_not_maintained_redacted: 0,
+            leap_cve_packages: 0,
+            leap_cve_packages_in_maintained: 0,
+            error: None,
+        };
+        let line = scope.log_line();
+        assert!(
+            line.contains(
+                "8 sweep package(s) not maintained for this release: \
+                 pkg0, pkg1, pkg2, pkg3, pkg4, and 3 more"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("pkg5"), "{line}");
     }
 
     fn csaf_discovery_http() -> FakeHttpClient {
@@ -3747,18 +4523,21 @@ mod tests {
 
     #[test]
     fn leap_csaf_discovery_admits_explicit_package_hit() {
-        // A discovered exact known_affected hit for an
-        // explicit sweep package joins the operator list:
+        // A discovered exact known_affected hit for a
+        // maintained sweep package joins the operator list:
         // the changelog does not name it, so the security
-        // entry carries it. A hit outside the explicit list
-        // (bar) admits nothing and widens nothing.
-        let http: &'static FakeHttpClient = Box::leak(Box::new(csaf_discovery_http()));
+        // entry carries it. A maintained hit outside the
+        // sweep list (bar) admits nothing on the sweep-list
+        // bound and widens nothing.
+        let http = with_maintained_set(csaf_discovery_http(), &["foo"], &["bar"]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let dir = crate::test_support::test_tempdir().unwrap();
         let watcher = watcher_with_http(http, live())
             .with_target(Target::Leap {
                 version: "16.0".to_string(),
             })
             .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)))
             .with_csaf_discovery_state(dir.path().join("csaf.json"), false);
         let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
         assert_eq!(entries.len(), 1, "{entries:?}");
@@ -3791,10 +4570,12 @@ mod tests {
         // A public hit for an embargoed package admits
         // nothing and is counted redacted, never named; the
         // held entry stands.
-        let http: &'static FakeHttpClient = Box::leak(Box::new(csaf_discovery_http()));
+        let http = with_maintained_set(csaf_discovery_http(), &["foo"], &["bar"]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let dir = crate::test_support::test_tempdir().unwrap();
         let watcher = leap_watcher_embargoed(http)
             .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)))
             .with_csaf_discovery_state(dir.path().join("csaf.json"), false);
         let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
         assert_eq!(entries.len(), 1, "{entries:?}");
@@ -3808,6 +4589,96 @@ mod tests {
             "{}",
             discovery.log_line()
         );
+    }
+
+    #[test]
+    fn leap_csaf_discovery_outside_maintained_set_admits_nothing() {
+        // A hit for a sweep package outside the maintained
+        // set admits nothing: discovery is scoped to the
+        // maintained set on every bound.
+        let http = with_maintained_set(csaf_discovery_http(), &["bar"], &["baz"]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)))
+            .with_csaf_discovery_state(dir.path().join("csaf.json"), false);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        let discovery = coverage.csaf_discovery.expect("discovery report");
+        assert!(discovery.hits.is_empty(), "{discovery:?}");
+    }
+
+    #[test]
+    fn leap_csaf_discovery_leaf_unavailable_admits_nothing() {
+        // No Gitea client, no maintained set: discovery
+        // admits nothing rather than widening on an
+        // unjudgeable scope.
+        let http: &'static FakeHttpClient = Box::leak(Box::new(csaf_discovery_http()));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_testing_mode(true)
+            .with_csaf_discovery_state(dir.path().join("csaf.json"), false);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        let discovery = coverage.csaf_discovery.expect("discovery report");
+        assert!(discovery.hits.is_empty(), "{discovery:?}");
+        assert_eq!(coverage.maintained_scope.len(), 1);
+        assert!(coverage.maintained_scope[0].error.is_some());
+    }
+
+    #[test]
+    fn leap_csaf_discovery_maintained_bound_augments() {
+        // On the maintained bound a discovered hit inside
+        // the maintained set is checked even when the sweep
+        // list is empty; an excluded maintained package
+        // admits nothing.
+        let http = with_maintained_set(
+            csaf_discovery_http()
+                .with(
+                    "https://repology.org/api/v1/project/bar",
+                    r#"[{"repo": "fedora_41", "version": "1.0", "status": "newest"}]"#,
+                )
+                .with(
+                    "https://release-monitoring.org/api/v2/projects/?name=bar&items_per_page=250",
+                    r#"{"items": []}"#,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0/bar/bar.spec",
+                    "Name: bar\nVersion: 1.0\n",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0/bar/bar.changes",
+                    "- Update to 1.0.\n",
+                ),
+            &["foo"],
+            &["bar"],
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained {
+                exclusions: vec!["bar".to_string()],
+            })
+            .with_leap_gitea_client(Some(leap_gitea(http)))
+            .with_csaf_discovery_state(dir.path().join("csaf.json"), false);
+        let (entries, coverage) = watcher.check_packages(&[], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].package, "foo");
+        assert_eq!(entries[0].cves, vec!["CVE-2026-22222".to_string()]);
+        let discovery = coverage.csaf_discovery.expect("discovery report");
+        assert_eq!(discovery.hits.len(), 1, "{discovery:?}");
+        assert_eq!(discovery.hits[0].package, "foo");
     }
 
     fn leap_watcher_embargoed(http: &'static FakeHttpClient) -> Watcher<'static> {
@@ -4207,7 +5078,7 @@ mod tests {
             verdict,
             notes: vec![],
             csaf: vec![],
-            shadow_scope: vec![],
+            maintained_scope: vec![],
             csaf_discovery: None,
         }
     }
