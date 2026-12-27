@@ -15751,6 +15751,191 @@ mod tests {
         );
     }
 
+    #[test]
+    fn factory_held_under_other_name_accepted_leg_judges_other_names_only() {
+        // The accepted leg collects only other-name targets: an
+        // accepted forward to the judged name itself is not held
+        // evidence under another name, even when that name's
+        // mapping confirms the devel pair, and an other-name
+        // forward counts only when its mapping still answers
+        // back this devel pair.
+        let accepted_to = |target: &str| {
+            parse_request(&format!(
+                r#"<request id="1001" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="foo" />
+    <target project="openSUSE:Factory" package="{target}" />
+  </action>
+  <state name="accepted" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward foo</description>
+</request>"#
+            ))
+            .expect("parse request")
+        };
+        let mut gateway = FakeObsGateway::new();
+        // The reverse mapping names only the judged name, so any
+        // held verdict must come from the accepted leg.
+        gateway.factory_packages_for_devel = Ok(vec!["foo".to_string()]);
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo".to_string(),
+        )));
+        assert!(
+            factory_held_under_other_name(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                &[accepted_to("bar")],
+                "foo",
+            )
+            .expect("held read"),
+            "a confirmed other-name forward is held evidence"
+        );
+        assert!(
+            !factory_held_under_other_name(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                &[accepted_to("foo")],
+                "foo",
+            )
+            .expect("held read"),
+            "the judged name itself is never another name"
+        );
+        // An other-name target whose mapping no longer answers
+        // back this devel pair is stale rename history.
+        gateway.devel_project = Ok(None);
+        assert!(
+            !factory_held_under_other_name(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                &[accepted_to("bar")],
+                "foo",
+            )
+            .expect("held read"),
+            "an unconfirmed other-name forward is not held evidence"
+        );
+    }
+
+    #[test]
+    fn search_requests_keeps_only_this_packages_devel_forwards() {
+        // Both legs narrow together: the same package from a
+        // foreign devel project and another package from this
+        // devel project are both filtered out, so neither can
+        // poison this package's forward verdicts.
+        let request = |id: &str, source_project: &str, source_package: &str| {
+            parse_request(&format!(
+                r#"<request id="{id}" creator="alice">
+  <action type="submit">
+    <source project="{source_project}" package="{source_package}" />
+    <target project="openSUSE:Factory" package="{source_package}" />
+  </action>
+  <state name="accepted" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward {source_package}</description>
+</request>"#
+            ))
+            .expect("parse request")
+        };
+        let mut gateway = FakeObsGateway::new();
+        gateway.search_requests = Ok(vec![
+            request("1001", "devel:languages:python", "foo"),
+            request("1002", "devel:languages:python", "bar"),
+            request("1003", "devel:languages:ruby", "foo"),
+        ]);
+        let (found, truncated) = search_requests(
+            &gateway,
+            "devel:languages:python",
+            "foo",
+            &[RequestState::Accepted],
+        )
+        .expect("search read");
+        assert_eq!(
+            found.iter().map(|request| request.id).collect::<Vec<_>>(),
+            vec![1001],
+            "only this package's forward from this devel project stands"
+        );
+        assert!(!truncated, "a short page is not truncated");
+    }
+
+    #[test]
+    fn exact_forward_request_refuses_scheduled_or_superseded_lookalikes() {
+        // A scheduled acceptance or a superseding request is a
+        // lookalike on its own: the payload files neither, so
+        // neither may be adopted as this filing even when every
+        // other leg is exact.
+        let description = "Forwarded request #1001 from alice\n\nUpdate foo to 2.0";
+        let exact = |request: &Request| {
+            super::exact_forward_request(
+                request,
+                "devel:languages:python",
+                "foo",
+                "foo",
+                description,
+                "alice",
+                &[RequestState::New],
+                "0123456789abcdef0123456789abcdef",
+            )
+        };
+        let request = forward_request_xml("1005", "new", "alice", description);
+        assert!(exact(&request), "the unvaried forward is exact");
+        let mut scheduled = request.clone();
+        scheduled.accept_at = Some("2026-12-22T00:00:00".to_string());
+        assert!(!exact(&scheduled), "a scheduled acceptance is not exact");
+        let mut superseded = request.clone();
+        superseded.state.superseded_by = Some(1006);
+        assert!(!exact(&superseded), "a superseded forward is not exact");
+    }
+
+    #[test]
+    fn forward_expected_pin_classifies_pinned_read_failures() {
+        // The pinned re-read's failure kind decides the verdict:
+        // a gone revision is deterministic and escalates, any
+        // other read failure defers, and a listing carrying a
+        // non-digest srcmd5 never supplies the pin.
+        let candidate = refusal_candidate();
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files_at_rev_err_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "1".to_string(),
+            ),
+            GeectlError::new(ErrorKind::NotFound, "no such revision"),
+        );
+        assert!(
+            matches!(
+                forward_expected_pin(&gateway, &candidate),
+                Err(ForwardPinError::Unprovable(_))
+            ),
+            "a gone pinned revision is unprovable, never a deferral"
+        );
+        gateway.source_files_at_rev_err_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "1".to_string(),
+            ),
+            GeectlError::new(ErrorKind::ServerError, "boom"),
+        );
+        assert!(
+            matches!(
+                forward_expected_pin(&gateway, &candidate),
+                Err(ForwardPinError::Read(err)) if err.kind() == ErrorKind::ServerError
+            ),
+            "a failed pinned read defers, never escalates as gone"
+        );
+        gateway.source_files_at_rev_err_by_key.clear();
+        gateway.source_srcmd5 = Some("not-a-digest".to_string());
+        assert!(
+            matches!(
+                forward_expected_pin(&gateway, &candidate),
+                Err(ForwardPinError::Read(err)) if err.kind() == ErrorKind::InvalidInput
+            ),
+            "a non-digest srcmd5 carries no expanded pin yet"
+        );
+    }
+
     fn forward_to_factory_request_xml() -> &'static str {
         r#"<request id="1001" creator="alice">
   <action type="submit">
