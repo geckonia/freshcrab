@@ -1304,7 +1304,7 @@ pub fn render_muse_brief(
 /// concrete item, up front, in one place so the two briefs
 /// cannot drift on what the worker is told.
 fn assignment_block(plan: &UpdatePlan, resolved_alias: &str, run_id: &str) -> String {
-    format!(
+    let mut block = format!(
         "## Assignment\n\n- Package: {} (instance {})\n- Factory version: {} → upstream {}\n- Devel project: {}\n- Branch project: {}\n- Target: {}\n- Run id: {}\n\n",
         plan.package,
         resolved_alias,
@@ -1314,7 +1314,12 @@ fn assignment_block(plan: &UpdatePlan, resolved_alias: &str, run_id: &str) -> St
         plan.branch_project.as_deref().unwrap_or("<unresolved>"),
         plan.target,
         run_id,
-    )
+    );
+    if let Some(batch) = &plan.batch {
+        block.push_str(&batch.brief_section(&plan.package));
+        block.push('\n');
+    }
+    block
 }
 
 /// Render the external-watcher's brief from the repo brief: the

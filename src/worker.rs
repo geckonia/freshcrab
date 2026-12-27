@@ -191,6 +191,35 @@ pub struct UpdatePlan {
     /// plans built without a dispatch stamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::live_gate::LiveGate>,
+    /// The coordinated-release batch this member plan belongs
+    /// to, when the plan drives one member of a batch: the
+    /// shared branch subproject is `branch_project`, and the
+    /// brief carries the batch section. None for a solo plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<crate::batch::BatchPlanContext>,
+}
+
+/// The batch plan: the shared branch project, devel project
+/// and release key, plus one member plan per package in
+/// dependency order. Each member plan is the solo plan shape
+/// with the batch branch project and batch context stamped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchPlan {
+    pub batch_id: String,
+    pub devel_project: String,
+    pub branch_project: Option<String>,
+    pub factory_version: String,
+    pub upstream_version: String,
+    pub members: Vec<UpdatePlan>,
+}
+
+/// What one batch member drive needs beside the entry: the
+/// resolved shared branch subproject and the batch context
+/// the member plan carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchDrive {
+    pub branch_project: String,
+    pub context: crate::batch::BatchPlanContext,
 }
 
 /// The filing payload a plan carries: a submit request for Factory,
@@ -4454,7 +4483,39 @@ impl<'a> Worker<'a> {
                 Some(completion),
             );
         }
-        let factory = match self.resolve_factory_plan(entry) {
+        // A batch member collects against the batch's shared
+        // branch subproject, resolved once at batch dispatch
+        // and stored on the record: re-resolving solo would
+        // name a per-submission subproject the member never
+        // branched into.
+        let batch_drive = entry.batch_id.as_ref().and_then(|batch_id| {
+            queue
+                .batches()
+                .iter()
+                .find(|batch| &batch.id == batch_id)
+                .and_then(|batch| {
+                    batch
+                        .branch_project
+                        .as_ref()
+                        .map(|branch_project| BatchDrive {
+                            branch_project: branch_project.clone(),
+                            context: crate::batch::BatchPlanContext::from_batch(
+                                batch,
+                                branch_project,
+                                &batch.members,
+                            ),
+                        })
+                })
+        });
+        if entry.batch_id.is_some() && batch_drive.is_none() {
+            return self.escalate(
+                entry,
+                "collect",
+                "batch member collect has no stored batch branch project".to_string(),
+                Some(completion.branch_project.as_str()),
+            );
+        }
+        let factory = match self.resolve_factory_plan(entry, batch_drive.as_ref()) {
             Ok(factory) => factory,
             Err(outcome) => return outcome,
         };
@@ -4484,7 +4545,11 @@ impl<'a> Worker<'a> {
     /// project, build the plan. An early return is the outcome
     /// `run` would have returned at that step.
     #[allow(clippy::result_large_err)]
-    fn resolve_factory_plan(&self, entry: &QueueEntry) -> Result<FactoryPlan, WorkerOutcome> {
+    fn resolve_factory_plan(
+        &self,
+        entry: &QueueEntry,
+        batch: Option<&BatchDrive>,
+    ) -> Result<FactoryPlan, WorkerOutcome> {
         // 1. Resolve the devel project (public API read) against
         // Factory, the target the lookup reads.
         let gateway = self.gateway_for(entry)?;
@@ -4549,11 +4614,38 @@ impl<'a> Worker<'a> {
                 ));
             }
         }
+        // A batch member must still resolve to the batch's
+        // devel project: a member whose devel moved since
+        // grouping no longer belongs to the coordinated
+        // release, and driving it would file it into the wrong
+        // project under the batch description.
+        if let Some(batch) = batch
+            && !batch
+                .context
+                .release_key
+                .starts_with(&format!("{devel_project} "))
+        {
+            return Err(self.escalate(
+                entry,
+                "devel",
+                format!(
+                    "batch member {} resolves to devel project {devel_project}, not the batch release {}",
+                    entry.package, batch.context.release_key
+                ),
+                Some(batch.branch_project.as_str()),
+            ));
+        }
         // 4. Resolve the branch project (may be None; see the field docs).
         // A failed resolution escalates, like a failed devel lookup
         // above: the branch project must be known-good before the
-        // plan is built.
-        let branch_project = match self.resolve_branch_project(gateway, entry, &devel_package) {
+        // plan is built. A batch member branches into the batch's
+        // shared subproject, occupancy-resolved once for the
+        // whole batch at dispatch.
+        let branch_project = match batch {
+            Some(batch) => Ok(Some(batch.branch_project.clone())),
+            None => self.resolve_branch_project(gateway, entry, &devel_package),
+        };
+        let branch_project = match branch_project {
             Ok(project) => project,
             Err(e) => {
                 return Err(self.escalate_failure(
@@ -4568,7 +4660,7 @@ impl<'a> Worker<'a> {
         };
         // 5. Build the plan (validates the CVE changelog rule for
         // security entries).
-        let plan = match self.build_plan(
+        let mut plan = match self.build_plan(
             entry,
             Some(&devel_project),
             Some(&devel_package),
@@ -4579,6 +4671,9 @@ impl<'a> Worker<'a> {
                 return Err(self.escalate(entry, "plan", e.0, branch_project.as_deref()));
             }
         };
+        if let Some(batch) = batch {
+            plan.batch = Some(batch.context.clone());
+        }
         Ok(FactoryPlan {
             devel_project,
             devel_package,
@@ -5359,6 +5454,51 @@ impl<'a> Worker<'a> {
     }
 
     pub fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+        // A batch member never runs solo: the batch dispatches
+        // as one unit through `run_batch_member`.
+        if let Some(batch_id) = &entry.batch_id {
+            return self.escalate(
+                entry,
+                "dispatch",
+                format!(
+                    "entry is held in batch {batch_id}; it dispatches with its batch, not solo"
+                ),
+                None,
+            );
+        }
+        self.run_inner(entry, queue, None)
+    }
+
+    /// Drive one member of a batched coordinated release: the
+    /// solo Factory route with the batch's shared branch
+    /// subproject and batch context stamped on the plan. The
+    /// member's own build verdict, validator pass and gate
+    /// stamp are produced exactly as solo; only the branch
+    /// project and the filing handoff differ (the dispatcher
+    /// accumulates the member filing on the batch).
+    pub fn run_batch_member(
+        &self,
+        entry: &QueueEntry,
+        queue: &mut Queue,
+        batch: &BatchDrive,
+    ) -> WorkerOutcome {
+        if entry.target.is_leap() || entry.kind != UpdateKind::Routine {
+            return self.escalate(
+                entry,
+                "dispatch",
+                "only routine Factory entries batch".to_string(),
+                Some(batch.branch_project.as_str()),
+            );
+        }
+        self.run_inner(entry, queue, Some(batch))
+    }
+
+    fn run_inner(
+        &self,
+        entry: &QueueEntry,
+        queue: &mut Queue,
+        batch: Option<&BatchDrive>,
+    ) -> WorkerOutcome {
         // Leap entries file maintenance updates, not submit
         // requests: a different lookup, payload, and filing path.
         // The queue is the single store the maintenance arm reads
@@ -5371,7 +5511,7 @@ impl<'a> Worker<'a> {
             devel_project,
             devel_package,
             plan,
-        } = match self.resolve_factory_plan(entry) {
+        } = match self.resolve_factory_plan(entry, batch) {
             Ok(factory) => factory,
             Err(outcome) => return outcome,
         };
@@ -7902,18 +8042,190 @@ impl<'a> Worker<'a> {
         project: &str,
         branch_package: &str,
     ) -> Result<SubprojectOccupancy, GeectlError> {
+        self.subproject_occupancy_for(gateway, project, &[branch_package.to_string()])
+    }
+
+    /// The occupancy of a candidate subproject for a set of
+    /// branch packages: absent, empty, or holding only a subset
+    /// of the set (a resumed run; flavor packages of a member
+    /// count as the member) is ours; holding any package
+    /// outside the set is foreign.
+    fn subproject_occupancy_for(
+        &self,
+        gateway: &dyn ObsGateway,
+        project: &str,
+        branch_packages: &[String],
+    ) -> Result<SubprojectOccupancy, GeectlError> {
         let packages = gateway.branch_subproject_packages(project)?;
         Ok(match packages {
             None => SubprojectOccupancy::Ours,
             Some(packages)
-                if packages.is_empty()
-                    || packages.iter().all(|p| {
-                        p == branch_package || p.starts_with(&format!("{branch_package}:"))
-                    }) =>
+                if packages.iter().all(|p| {
+                    branch_packages
+                        .iter()
+                        .any(|member| p == member || p.starts_with(&format!("{member}:")))
+                }) =>
             {
                 SubprojectOccupancy::Ours
             }
             Some(_) => SubprojectOccupancy::Foreign,
+        })
+    }
+
+    /// Resolve the one branch subproject holding a whole batch:
+    /// `home:<login>:branches:<release segment>`, reused when
+    /// absent or holding only a subset of the batch, with the
+    /// deterministic hash-suffixed fallback (suffix from the
+    /// batch identity) when foreign, and a refusal when both
+    /// names are foreign. Occupancy keys on branch package
+    /// names (the devel names), so a renamed member reuses its
+    /// place. The conditioned rpmcrab stanza and the
+    /// repositories are ensured once for the subproject by the
+    /// member runs (the brief's batch section): the first
+    /// member ensures, siblings verify present.
+    pub fn resolve_batch_branch_project(
+        &self,
+        gateway: &dyn ObsGateway,
+        batch: &crate::batch::BatchRecord,
+        branch_packages: &[String],
+    ) -> Result<Option<String>, GeectlError> {
+        let base = match own_home_project(&self.home_project, gateway.acting_login().as_deref()) {
+            Ok(Some(base)) => base,
+            Ok(None) => return Ok(None),
+            Err(reason) => {
+                return Err(GeectlError::new(ErrorKind::InvalidInput, reason));
+            }
+        };
+        let segment = crate::batch::release_segment(&batch.devel_project, &batch.upstream_version);
+        let candidate = format!("{base}:branches:{segment}");
+        match self.subproject_occupancy_for(gateway, &candidate, branch_packages)? {
+            SubprojectOccupancy::Ours => Ok(Some(candidate)),
+            SubprojectOccupancy::Foreign => {
+                let suffix = batch
+                    .id
+                    .strip_prefix("batch-")
+                    .unwrap_or(&batch.id)
+                    .chars()
+                    .take(8)
+                    .collect::<String>();
+                let mut fallback_segment = segment.clone();
+                const FALLBACK_SUFFIX_LEN: usize = 9;
+                if fallback_segment.len() + FALLBACK_SUFFIX_LEN > 64 {
+                    fallback_segment = fallback_segment
+                        .chars()
+                        .take(64 - FALLBACK_SUFFIX_LEN)
+                        .collect();
+                    fallback_segment = fallback_segment
+                        .trim_end_matches(['-', '.', '_', '+'])
+                        .to_string();
+                }
+                let fallback = format!("{base}:branches:{fallback_segment}-{suffix}");
+                match self.subproject_occupancy_for(gateway, &fallback, branch_packages)? {
+                    SubprojectOccupancy::Ours => Ok(Some(fallback)),
+                    SubprojectOccupancy::Foreign => Err(GeectlError::new(
+                        ErrorKind::AlreadyExists,
+                        format!(
+                            "batch branch subproject {candidate} and its fallback {fallback} both already hold a package outside the batch: refusing to share a subproject"
+                        ),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// The batch members' build-dependency graph, member ->
+    /// members it build-requires, read from the devel
+    /// project's solver graph. `None` when the graph cannot be
+    /// read: ordering falls back to sorted and a split decision
+    /// holds all, never splits on an unproven graph.
+    pub fn batch_dependency_graph(
+        &self,
+        gateway: &dyn ObsGateway,
+        batch: &crate::batch::BatchRecord,
+    ) -> Option<BTreeMap<String, BTreeSet<String>>> {
+        let repositories = gateway.list_repositories(&batch.devel_project).ok()?;
+        let repository = repositories
+            .iter()
+            .find(|repo| repo.arch.iter().any(|arch| arch == "x86_64"))
+            .or_else(|| repositories.first())?;
+        let arch = if repository.arch.iter().any(|a| a == "x86_64") {
+            "x86_64"
+        } else {
+            repository.arch.first()?
+        };
+        let graph = gateway
+            .build_dependencies(&batch.devel_project, &repository.name, arch, None)
+            .ok()?;
+        // Map every name the graph knows (package, source,
+        // subpackages) to the batch member it belongs to.
+        let members: BTreeSet<&str> = batch.members.iter().map(String::as_str).collect();
+        let mut owner: BTreeMap<String, String> = BTreeMap::new();
+        for entry in &graph {
+            let member = [Some(entry.name.as_str()), entry.source.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|name| members.contains(name))
+                .map(str::to_string);
+            if let Some(member) = member {
+                owner.insert(entry.name.clone(), member.clone());
+                for sub in &entry.subpackages {
+                    owner.insert(sub.clone(), member.clone());
+                }
+            }
+        }
+        let mut deps: BTreeMap<String, BTreeSet<String>> = batch
+            .members
+            .iter()
+            .map(|member| (member.clone(), BTreeSet::new()))
+            .collect();
+        for entry in &graph {
+            let Some(member) = owner.get(&entry.name) else {
+                continue;
+            };
+            for dep in &entry.dependencies {
+                if let Some(dep_member) = owner.get(dep)
+                    && dep_member != member
+                {
+                    deps.entry(member.clone())
+                        .or_default()
+                        .insert(dep_member.clone());
+                }
+            }
+        }
+        Some(deps)
+    }
+
+    /// Build the batch plan: one member plan per entry, in the
+    /// given (dependency) order, sharing the batch branch
+    /// subproject and batch context.
+    pub fn build_batch_plan(
+        &self,
+        batch: &crate::batch::BatchRecord,
+        entries: &[QueueEntry],
+        branch_project: Option<String>,
+    ) -> Result<BatchPlan, WorkerError> {
+        let ordered: Vec<String> = entries.iter().map(|e| e.package.clone()).collect();
+        let context = branch_project
+            .as_ref()
+            .map(|branch| crate::batch::BatchPlanContext::from_batch(batch, branch, &ordered));
+        let mut members = Vec::new();
+        for entry in entries {
+            let mut plan = self.build_plan(
+                entry,
+                Some(&batch.devel_project),
+                Some(&entry.package),
+                branch_project.clone(),
+            )?;
+            plan.batch = context.clone();
+            members.push(plan);
+        }
+        Ok(BatchPlan {
+            batch_id: batch.id.clone(),
+            devel_project: batch.devel_project.clone(),
+            branch_project,
+            factory_version: batch.factory_version.clone(),
+            upstream_version: batch.upstream_version.clone(),
+            members,
         })
     }
 
@@ -8009,6 +8321,7 @@ impl<'a> Worker<'a> {
             // matching intent, primary intent only without
             // a spawn (see `QueueEntry::stamped_mode`).
             mode: entry.stamped_mode(),
+            batch: None,
         })
     }
 }
@@ -15067,6 +15380,92 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(err.to_string().contains("foo-2.0"), "{err}");
+    }
+
+    #[test]
+    fn resolve_batch_branch_project_subset_foreign_and_refusal() {
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
+        let batch = crate::batch::BatchRecord {
+            id: "batch-abcdef1234567890".to_string(),
+            devel_project: "KDE:Gear".to_string(),
+            factory_version: "24.08".to_string(),
+            upstream_version: "24.12".to_string(),
+            target: Target::Factory,
+            members: vec!["pkg-a".to_string(), "pkg-b".to_string()],
+            release_identity: None,
+            status: "pending".to_string(),
+            lock: None,
+            attempts: 0,
+            action_intent: None,
+            pending_filing: None,
+            member_filings: Vec::new(),
+            member_outcomes: Vec::new(),
+            sr_id: None,
+            filed_at: None,
+            branch_project: None,
+            handoff: None,
+            spawn_record: None,
+            ocr_verdict: None,
+            batch_stamp: None,
+            testing: false,
+            escalation_reason: None,
+            blocking_member: None,
+            partial_approved: false,
+            created_at: "100".to_string(),
+            updated_at: "100".to_string(),
+        };
+        let packages = vec!["pkg-a".to_string(), "pkg-b".to_string()];
+        let executor = DryRunExecutor;
+        // Absent: the release-segment name.
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        assert_eq!(
+            worker
+                .resolve_batch_branch_project(&gateway, &batch, &packages)
+                .unwrap()
+                .as_deref(),
+            Some("home:scarabeus_iv:branches:kde-gear-24.12")
+        );
+        // Holding only a subset of the batch (plus a flavor):
+        // reused, a resumed run.
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:kde-gear-24.12".to_string(),
+            Some(vec!["pkg-a".to_string(), "pkg-b:flavor".to_string()]),
+        );
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        assert_eq!(
+            worker
+                .resolve_batch_branch_project(&gateway, &batch, &packages)
+                .unwrap()
+                .as_deref(),
+            Some("home:scarabeus_iv:branches:kde-gear-24.12")
+        );
+        // Foreign package: deterministic hash fallback from the
+        // batch identity.
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:kde-gear-24.12".to_string(),
+            Some(vec!["foreign".to_string()]),
+        );
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        assert_eq!(
+            worker
+                .resolve_batch_branch_project(&gateway, &batch, &packages)
+                .unwrap()
+                .as_deref(),
+            Some("home:scarabeus_iv:branches:kde-gear-24.12-abcdef12")
+        );
+        // Both foreign: refuse.
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:kde-gear-24.12-abcdef12".to_string(),
+            Some(vec!["foreign".to_string()]),
+        );
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let err = worker
+            .resolve_batch_branch_project(&gateway, &batch, &packages)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains("kde-gear-24.12"), "{err}");
     }
 
     #[test]

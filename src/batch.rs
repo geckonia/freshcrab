@@ -1,5 +1,6 @@
-//! Batched (coordinated-release) updates: the grouping pass and
-//! the batch record (see `docs/batched-updates.md`).
+//! Batched (coordinated-release) updates: the grouping pass, the
+//! batch record, and the batch operation shapes (see
+//! `docs/batched-updates.md`).
 //!
 //! A set of pending entries becomes a batch only when every hard
 //! signal holds: routine kind, Factory target, one devel project,
@@ -23,11 +24,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The minimum batch size a coordinated release is expected to
-/// configure (`batch_min_size`): below it, solo submissions are
-/// cheaper than batch machinery and a shared version pair is not
-/// yet evidence. The config default is 0 (grouping disabled)
-/// until batch dispatch lands; a lab proving the route lowers
-/// the minimum in its own config.
+/// configure (`batch_min_size`) and the config default: below
+/// it, solo submissions are cheaper than batch machinery and a
+/// shared version pair is not yet evidence. 0 disables grouping;
+/// a lab proving the route lowers the minimum in its own
+/// config.
 pub const RECOMMENDED_MIN_SIZE: u32 = 8;
 
 /// One batched coordinated release: the operation-level record
@@ -112,6 +113,37 @@ pub struct BatchRecord {
     /// the verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_stamp: Option<String>,
+    /// Proven member filings accumulated while the batch drives:
+    /// one per member whose own gate stamp and verdict proved
+    /// its tree. The batch pending filing is built from these
+    /// when every member is proven (or a human approved filing
+    /// the proven subset); members carry no pending filing of
+    /// their own while batched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_filings: Vec<BatchMemberFiling>,
+    /// Per-package outcome list of the latest batch run: which
+    /// members are proven, which failed, and at what step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_outcomes: Vec<BatchMemberOutcome>,
+    /// Testing-mode hold mark for the batch filing, like the
+    /// entry mark: a batch recorded in a testing run stays held
+    /// for human review even when the daemon later runs live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub testing: bool,
+    /// Why the batch escalated to a human, naming the release,
+    /// the member count and the blocking member. None while the
+    /// batch drives or waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_reason: Option<String>,
+    /// The member blocking the batch, when one member is the
+    /// reason it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_member: Option<String>,
+    /// A human approved filing the proven subset while a member
+    /// blocks (the partial-filing decide action). Never set
+    /// automatically.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial_approved: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -130,8 +162,277 @@ impl BatchRecord {
     /// batch: pending and unlocked. A dispatched batch is
     /// operation state, never regrouped under its run.
     pub fn regroupable(&self) -> bool {
-        self.status == "pending" && self.lock.is_none()
+        self.status == "pending"
+            && self.lock.is_none()
+            && self.pending_filing.is_none()
+            && self.member_filings.is_empty()
+            && self.escalation_reason.is_none()
     }
+
+    /// Whether `package` already proved its tree in this batch.
+    pub fn member_proven(&self, package: &str) -> bool {
+        self.member_filings.iter().any(|f| f.package == package)
+    }
+
+    /// The escalation line for this batch: release key, member
+    /// count, and the blocking member where there is one, so
+    /// triage never has to reconstruct the set.
+    pub fn escalation_line(&self, cause: &str, blocking: Option<&str>) -> String {
+        match blocking {
+            Some(member) => format!(
+                "batch {} ({} members) blocked by {member}: {cause}",
+                self.release_key(),
+                self.members.len()
+            ),
+            None => format!(
+                "batch {} ({} members): {cause}",
+                self.release_key(),
+                self.members.len()
+            ),
+        }
+    }
+}
+
+/// One proven member's filing parts, held on the batch until
+/// the one batch filing is built from every member's parts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchMemberFiling {
+    /// The member package (the queue entry name).
+    pub package: String,
+    /// The member's own filing: its branch package as the one
+    /// source package, its gate-stamp tree and checked pin.
+    pub filing: PendingFiling,
+}
+
+/// One member's outcome in a batch run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchMemberOutcome {
+    pub package: String,
+    /// `proven`, `started`, `failed`, `blocked` or `pending`.
+    pub state: String,
+    /// The step the member reached or failed at.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// The batch stamp: a hash of the member gate-stamp trees, in
+/// member order. The combined OCR verdict binds to it; a tree
+/// move in any member changes it, so the verdict and the batch
+/// filing built on it no longer prove the batch.
+pub fn batch_stamp(member_trees: &[(String, String)]) -> String {
+    let mut sorted: Vec<&(String, String)> = member_trees.iter().collect();
+    sorted.sort();
+    let mut hasher = Sha256::new();
+    for (package, tree) in sorted {
+        hasher.update(package.as_bytes());
+        hasher.update([0]);
+        hasher.update(tree.as_bytes());
+        hasher.update([0]);
+    }
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The release segment of the batch branch subproject
+/// (`home:<login>:branches:<segment>`): the sanitised release
+/// key, capped like the per-submission segment. The devel
+/// project tail names the release (`KDE:Gear` -> `gear`), so
+/// the segment reads as the release, not the project path.
+pub fn release_segment(devel_project: &str, upstream_version: &str) -> String {
+    let raw = format!("{devel_project}-{upstream_version}").to_lowercase();
+    let mut segment: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    segment = segment
+        .trim_matches(['-', '.', '_', '+'])
+        .chars()
+        .take(64)
+        .collect();
+    segment = segment.trim_end_matches(['-', '.', '_', '+']).to_string();
+    if segment.is_empty() {
+        segment = "release".to_string();
+    }
+    segment
+}
+
+/// Members in dependency order — libraries before their
+/// consumers — from the build-dependency graph (`deps` maps a
+/// member to the members it build-requires). Members in a
+/// dependency cycle keep sorted order after the acyclic prefix:
+/// a coordinated release with a build cycle still drives, in a
+/// deterministic order, instead of refusing.
+pub fn dependency_order(
+    members: &[String],
+    deps: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let member_set: BTreeSet<&str> = members.iter().map(String::as_str).collect();
+    let mut remaining: BTreeSet<String> = members.iter().cloned().collect();
+    let mut ordered: Vec<String> = Vec::new();
+    loop {
+        let ready: Vec<String> = remaining
+            .iter()
+            .filter(|member| {
+                deps.get(*member).is_none_or(|requires| {
+                    requires.iter().all(|dep| {
+                        !member_set.contains(dep.as_str())
+                            || dep == *member
+                            || ordered.contains(dep)
+                    })
+                })
+            })
+            .cloned()
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        for member in ready {
+            remaining.remove(&member);
+            ordered.push(member);
+        }
+    }
+    ordered.extend(remaining);
+    ordered
+}
+
+/// The members that build-require `blocking`, from the same
+/// graph `dependency_order` reads.
+pub fn dependents_of(blocking: &str, deps: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+    deps.iter()
+        .filter(|(member, requires)| member.as_str() != blocking && requires.contains(blocking))
+        .map(|(member, _)| member.clone())
+        .collect()
+}
+
+/// Why a batch member stopped, by the handling it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchFailureClass {
+    /// Infrastructure, network or an LLM-kind handoff: the
+    /// batch retries as one item, proven members keeping their
+    /// stamps.
+    Transient,
+    /// The member itself is broken: safe split when nothing
+    /// depends on it, else hold-all escalation.
+    Deterministic,
+    /// The OCR verdict refused: the fix round re-runs only the
+    /// named members.
+    OcrNoGo,
+}
+
+/// What a deterministically broken member does to the batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitDecision {
+    /// No member depends on the broken one: it leaves the batch
+    /// and the rest file together.
+    SafeSplit,
+    /// Members depend on it (named): hold-all, human decides.
+    HoldAll { dependents: Vec<String> },
+    /// The dependency graph could not be read: hold-all, never
+    /// split on an unproven graph.
+    HoldAllUnknown,
+}
+
+pub fn split_decision(
+    blocking: &str,
+    deps: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> SplitDecision {
+    match deps {
+        None => SplitDecision::HoldAllUnknown,
+        Some(deps) => {
+            let dependents = dependents_of(blocking, deps);
+            if dependents.is_empty() {
+                SplitDecision::SafeSplit
+            } else {
+                SplitDecision::HoldAll { dependents }
+            }
+        }
+    }
+}
+
+/// The batch context one member plan carries: the release it
+/// belongs to, the shared branch subproject, and every member
+/// in dependency order. The brief renderers splice the batch
+/// section from this, so a spawned member run is told it is
+/// one member of a coordinated release, never a solo update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchPlanContext {
+    pub batch_id: String,
+    pub release_key: String,
+    pub branch_project: String,
+    pub factory_version: String,
+    pub upstream_version: String,
+    /// Every member, in dependency order.
+    pub members: Vec<String>,
+}
+
+impl BatchPlanContext {
+    pub fn from_batch(batch: &BatchRecord, branch_project: &str, ordered: &[String]) -> Self {
+        BatchPlanContext {
+            batch_id: batch.id.clone(),
+            release_key: batch.release_key(),
+            branch_project: branch_project.to_string(),
+            factory_version: batch.factory_version.clone(),
+            upstream_version: batch.upstream_version.clone(),
+            members: ordered.to_vec(),
+        }
+    }
+
+    /// The brief section for the member run of `current`.
+    pub fn brief_section(&self, current: &str) -> String {
+        let mut out = format!(
+            "## Batched coordinated release\n\n             This package is one member of a coordinated release: {} ({} members)              updating together in the shared branch subproject `{}`.              Sibling members in that subproject are the release itself and are              meant to build against each other; any other package there is              foreign \u{2014} escalate instead of sharing. The conditioned rpmcrab              stanza and the repositories are ensured once for the subproject:              verify they are present, do not re-add what a sibling member              already ensured. Only this member ({current}) is yours in this              run; do not edit, branch or commit a sibling. The batch files as              one submission once every member is proven \u{2014} never file this              member alone.\n\nMembers in dependency order:\n",
+            self.release_key,
+            self.members.len(),
+            self.branch_project
+        );
+        for member in &self.members {
+            let mark = if member == current { " (this run)" } else { "" };
+            out.push_str(&format!(
+                "- {member} {} -> {}{mark}\n",
+                self.factory_version, self.upstream_version
+            ));
+        }
+        out.push_str(
+            "\nPer-package checklist for this member: branch into the shared              subproject, bump, clean, build against the subproject's updated              siblings, validate.\n",
+        );
+        out
+    }
+}
+
+/// The batch brief section for one member run: the coordinated
+/// release it belongs to, every member with its version move in
+/// dependency order, and the shared-subproject rules. The
+/// member's own solo brief still governs its steps.
+pub fn batch_brief_section(
+    batch: &BatchRecord,
+    branch_project: &str,
+    ordered_members: &[String],
+    current: &str,
+) -> String {
+    let mut out = format!(
+        "## Batched coordinated release\n\n         This package is one member of a coordinated release: {} ({} members)          updating together in the shared branch subproject `{branch_project}`.          Sibling members in that subproject are the release itself and are          meant to build against each other; any other package there is          foreign — escalate instead of sharing. The conditioned rpmcrab          stanza and the repositories are ensured once for the subproject:          verify they are present, do not re-add what a sibling member          already ensured. Only this member ({current}) is yours in this          run; do not edit, branch or commit a sibling. The batch files as          one submission once every member is proven — never file this          member alone.\n\nMembers in dependency order:\n",
+        batch.release_key(),
+        batch.members.len()
+    );
+    for member in ordered_members {
+        let mark = if member == current { " (this run)" } else { "" };
+        out.push_str(&format!(
+            "- {member} {} -> {}{mark}\n",
+            batch.factory_version, batch.upstream_version
+        ));
+    }
+    out.push_str(
+        "\nPer-package checklist for this member: branch into the shared          subproject, bump, clean, build against the subproject's updated          siblings, validate.\n",
+    );
+    out
 }
 
 /// What one regroup pass did, for the cycle log and the save
@@ -320,6 +621,12 @@ pub fn group_batches(
                     spawn_record: None,
                     ocr_verdict: None,
                     batch_stamp: None,
+                    member_filings: Vec::new(),
+                    member_outcomes: Vec::new(),
+                    testing: false,
+                    escalation_reason: None,
+                    blocking_member: None,
+                    partial_approved: false,
                     created_at: now.to_string(),
                     updated_at: now.to_string(),
                 }
@@ -376,6 +683,14 @@ pub(crate) fn repair_batches(
         members.sort();
         members.dedup();
         batch.members = members;
+    }
+    for batch in &mut kept {
+        batch
+            .member_filings
+            .retain(|f| batch.members.contains(&f.package));
+        batch
+            .member_outcomes
+            .retain(|o| batch.members.contains(&o.package));
     }
     kept.retain(|batch| !batch.members.is_empty());
     kept
@@ -1014,5 +1329,90 @@ mod tests {
         );
         drop(queue);
         drop(dir);
+    }
+
+    #[test]
+    fn release_segment_matches_design_example_and_caps() {
+        assert_eq!(release_segment("KDE:Gear", "24.12"), "kde-gear-24.12");
+        assert_eq!(
+            release_segment("devel:languages:python", "3.13"),
+            "devel-languages-python-3.13"
+        );
+        let long = release_segment(&"a".repeat(80), "1.0");
+        assert!(long.len() <= 64, "{long}");
+        assert!(!long.ends_with(['-', '.', '_', '+']), "{long}");
+    }
+
+    #[test]
+    fn batch_stamp_binds_every_member_tree() {
+        let a = vec![
+            ("pkg-a".to_string(), "tree-a".to_string()),
+            ("pkg-b".to_string(), "tree-b".to_string()),
+        ];
+        let mut reordered = a.clone();
+        reordered.reverse();
+        assert_eq!(batch_stamp(&a), batch_stamp(&reordered));
+        let mut moved = a.clone();
+        moved[1].1 = "tree-b2".to_string();
+        assert_ne!(batch_stamp(&a), batch_stamp(&moved));
+        assert_ne!(batch_stamp(&a), batch_stamp(&a[..1]));
+    }
+
+    #[test]
+    fn dependency_order_and_split_decision() {
+        let members = vec!["app".to_string(), "lib".to_string(), "tool".to_string()];
+        let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        deps.insert("app".to_string(), ["lib".to_string()].into_iter().collect());
+        deps.insert("lib".to_string(), BTreeSet::new());
+        deps.insert("tool".to_string(), BTreeSet::new());
+        assert_eq!(
+            dependency_order(&members, &deps),
+            vec!["lib", "tool", "app"]
+        );
+        // lib has a dependent: hold all, naming it.
+        assert_eq!(
+            split_decision("lib", Some(&deps)),
+            SplitDecision::HoldAll {
+                dependents: vec!["app".to_string()]
+            }
+        );
+        // tool has none: safe split.
+        assert_eq!(
+            split_decision("tool", Some(&deps)),
+            SplitDecision::SafeSplit
+        );
+        // Unread graph: never split.
+        assert_eq!(split_decision("tool", None), SplitDecision::HoldAllUnknown);
+        // A cycle still orders deterministically.
+        let mut cyclic = deps.clone();
+        cyclic.insert("lib".to_string(), ["app".to_string()].into_iter().collect());
+        assert_eq!(dependency_order(&members, &cyclic).len(), 3);
+    }
+
+    #[test]
+    fn escalation_line_names_release_count_and_blocker() {
+        let batches = group_batches(
+            &entries(3),
+            2,
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+            "100",
+        );
+        assert_eq!(batches.len(), 1);
+        let line = batches[0].escalation_line("build failed", Some("pkg1"));
+        assert!(line.contains("KDE:Gear 24.08 -> 24.12"), "{line}");
+        assert!(line.contains("3 members"), "{line}");
+        assert!(line.contains("blocked by pkg1"), "{line}");
+        let section = BatchPlanContext::from_batch(
+            &batches[0],
+            "home:alice:branches:kde-gear-24.12",
+            &batches[0].members,
+        )
+        .brief_section("pkg0");
+        assert!(section.contains("shared branch subproject"), "{section}");
+        assert!(section.contains("never file this"), "{section}");
+        assert!(
+            section.contains("pkg0 24.08 -> 24.12 (this run)"),
+            "{section}"
+        );
     }
 }
