@@ -922,6 +922,23 @@ pub trait ObsGateway {
         package: &str,
         target_project: &str,
     ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError>;
+    /// The candidate-only installcheck snapshot for one
+    /// submission: per judged cell, the candidate binaries
+    /// and the target snapshot identity, read through
+    /// geectl's candidate-only leaf without reading target
+    /// repodata. The returned cells carry an empty target:
+    /// they judge only against a cached snapshot index
+    /// naming that identity
+    /// ([`crate::installcheck::installcheck_outcome_if_cached`]),
+    /// and a cache miss falls back to `merged_repo_cells`,
+    /// which reads the target whole. No succeeded candidate
+    /// cell is an empty list; a failed read is an error.
+    fn candidate_repo_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -2976,6 +2993,31 @@ fn repo_cell(
     }
 }
 
+/// One geectl candidate-only cell as the judge's cell: the
+/// candidate binaries beside the target snapshot identity,
+/// with no target binaries supplied. `complete` carries the
+/// candidate leaf's guarantee — the candidate side fully
+/// read and the identity whole — and the judge still
+/// refuses the cell unless a cached index names that
+/// identity, so completeness here never passes an unread
+/// target.
+fn candidate_repo_cell(
+    cell: geectl::obs::CandidateRepoCell,
+    source_package: &str,
+) -> crate::installcheck::RepoCell {
+    crate::installcheck::RepoCell {
+        project: cell.target_project,
+        source_package: source_package.to_string(),
+        repository: cell.repository,
+        arch: cell.arch,
+        complete: true,
+        judged: cell.judged,
+        target_identity: Some(snapshot_identity(cell.target_identity)),
+        candidate: cell.candidate.into_iter().map(binary_package).collect(),
+        target: Vec::new(),
+    }
+}
+
 /// One geectl snapshot identity as the judge's cache key:
 /// project, repository, arch and every serving source
 /// with its repomd revision and verified primary/filelists
@@ -3829,6 +3871,22 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 .merged_repo_cells(candidate_project, package, target_project)?
                 .into_iter()
                 .map(|cell| repo_cell(cell, package))
+                .collect())
+        })
+    }
+
+    fn candidate_repo_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            Ok(self
+                .obs
+                .candidate_repo_cells(candidate_project, package, target_project)?
+                .into_iter()
+                .map(|cell| candidate_repo_cell(cell, package))
                 .collect())
         })
     }
