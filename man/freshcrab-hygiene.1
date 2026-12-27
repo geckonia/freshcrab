@@ -4,7 +4,7 @@
 .SH NAME
 freshcrab\-hygiene \- run both project\-hygiene sweeps over the resolved projects and print the findings as JSON; report\-only unless \-\-enforce
 .SH SYNOPSIS
-\fBfreshcrab hygiene\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-project\fR] [\fB\-\-enforce\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBfreshcrab hygiene\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-project\fR] [\fB\-\-packages\-file\fR] [\fB\-\-rebuild\-plan\fR] [\fB\-\-enforce\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 run both project\-hygiene sweeps over the resolved projects and print the findings as JSON; report\-only unless \-\-enforce
 .SH OPTIONS
@@ -18,11 +18,14 @@ check only these packages (overrides the config list). Repeatable; each use take
 \fB\-\-project\fR \fI<project>\fR
 sweep this OBS project (repeatable; overrides the auto\-populated project list)
 .TP
-\fB\-\-enforce\fR
-run the enforcement sweep instead of the report\-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open\-requests guard, grace, delivery\-gated notifications). Dry\-run by default: first\-seen and last\-run state records in the shadow preview and deletions are would\-do; pass \-\-live before hygiene for live enforcement and deletions (\-\-live is a top\-level flag, not a hygiene flag)
-.TP
 \fB\-\-packages\-file\fR \fI<path>\fR
 check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-rebuild\-plan\fR
+print the dry\-run leaf rebuild plan instead of the hygiene findings: stale succeeded leaf packages (dirty cell, no dependents in the cell), capped per project, as JSON. Plans only, never triggers a rebuild; cannot combine with \-\-enforce
+.TP
+\fB\-\-enforce\fR
+run the enforcement sweep instead of the report\-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open\-requests guard, grace, delivery\-gated notifications). Dry\-run by default: first\-seen and last\-run state records in the shadow preview and deletions are would\-do; pass \-\-live before hygiene for live enforcement and deletions (\-\-live is a top\-level flag, not a hygiene flag)
 .TP
 \fB\-\-maintainer\fR \fI<login>\fR
 check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too

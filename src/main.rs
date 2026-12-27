@@ -1285,6 +1285,7 @@ fn main() -> ExitCode {
     if let Some(freshcrab::cli::Commands::Hygiene {
         config,
         project,
+        rebuild_plan,
         enforce,
     }) = cli.command
     {
@@ -1365,6 +1366,15 @@ fn main() -> ExitCode {
             }
         }
         let config_path = config.unwrap_or(cli.config);
+        if rebuild_plan && enforce {
+            eprintln!(
+                "hygiene --rebuild-plan is a dry-run planner and cannot combine with --enforce"
+            );
+            return ExitCode::from(1);
+        }
+        if rebuild_plan {
+            return run_hygiene_rebuild_plan_cli(config_path, project);
+        }
         if enforce {
             // The dry-run mode resolves like the one-shot path:
             // CLI flag > env var > config.
@@ -3626,6 +3636,79 @@ fn run_hygiene_enforce_cli(
     } else {
         ExitCode::from(1)
     }
+}
+
+/// The `hygiene --rebuild-plan` surface: the dry-run leaf
+/// rebuild plan per resolved project as JSON. Read-only: the
+/// planner reads the results matrix and dependent evidence
+/// and triggers nothing. The kill switch pauses it like the
+/// sweeps, printing an empty plan list so callers always get
+/// JSON.
+fn run_hygiene_rebuild_plan_cli(config_path: String, projects: Vec<String>) -> ExitCode {
+    let config = match load_config(&config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    if config.kill_switch {
+        eprintln!("kill switch is on: hygiene rebuild plan paused, nothing planned.");
+        println!("[]");
+        return ExitCode::from(0);
+    }
+    let geectl_http = match geectl::http::UreqClient::new(geectl::http::Timeout::default()) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("cannot build the OBS HTTP client: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let (obs_url, credentials) = match obs_credentials_for_default() {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            eprintln!("invalid OBS credentials ({OBS_CREDENTIAL_SOURCES}): {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let obs = match obs_client(&geectl_http, &obs_url, &credentials) {
+        Ok(obs) => obs,
+        Err(e) => {
+            eprintln!("cannot build the OBS client: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let projects =
+        match freshcrab::hygiene::resolve_hygiene_projects_for_obs(&config, &projects, &obs) {
+            Ok(projects) => projects,
+            Err(e) => {
+                report_resolution_error(&e);
+                return ExitCode::from(1);
+            }
+        };
+    eprintln!(
+        "hygiene --rebuild-plan (dry-run, triggers nothing): planning {} project(s): {}",
+        projects.len(),
+        projects.join(", ")
+    );
+    let mut plans = Vec::new();
+    for project in &projects {
+        match freshcrab::rebuild_plan::sweep_leaf_rebuild_plan(&obs, project) {
+            Ok(plan) => plans.push(plan),
+            Err(e) => {
+                eprintln!("hygiene rebuild plan failed for {project}: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    match serde_json::to_string_pretty(&plans) {
+        Ok(json) => println!("{json}"),
+        Err(e) => {
+            eprintln!("cannot serialize hygiene rebuild plan: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::from(0)
 }
 
 /// The `freshcrab hygiene` subcommand: run both project-hygiene

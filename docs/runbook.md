@@ -1811,6 +1811,13 @@ nothing becomes due, so nothing is enforced.
 cargo run -- hygiene --project devel:languages:python
 ```
 
+`freshcrab hygiene --rebuild-plan` prints the dry-run leaf rebuild
+plan instead of the findings: stale succeeded leaf packages (dirty
+result cell, no dependents in the cell) per project as JSON, capped
+at 32 listed and 128 dependent checks per project, with truncated,
+non-leaf, and unproven counts. It plans only and never triggers a
+rebuild, and it cannot combine with `--enforce`.
+
 With no `--project` flag the projects come from the authenticated
 user's project-level maintainerships on OBS, listed once per run
 through geectl's membership list, minus the `hygiene_projects`

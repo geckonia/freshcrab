@@ -198,6 +198,10 @@ pub enum Commands {
         #[arg(long, value_name = "project")]
         project: Vec<String>,
 
+        /// print the dry-run leaf rebuild plan instead of the hygiene findings: stale succeeded leaf packages (dirty cell, no dependents in the cell), capped per project, as JSON. Plans only, never triggers a rebuild; cannot combine with --enforce
+        #[arg(long)]
+        rebuild_plan: bool,
+
         /// run the enforcement sweep instead of the report-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default: first-seen and last-run state records in the shadow preview and deletions are would-do; pass --live before hygiene for live enforcement and deletions (--live is a top-level flag, not a hygiene flag).
         #[arg(long)]
         enforce: bool,
@@ -1728,8 +1732,10 @@ mod tests {
             Some(Commands::Hygiene {
                 config,
                 project,
+                rebuild_plan,
                 enforce,
             }) => {
+                assert!(!rebuild_plan);
                 assert_eq!(config, None);
                 assert!(project.is_empty());
                 assert!(!enforce);
@@ -1745,14 +1751,34 @@ mod tests {
             Some(Commands::Hygiene {
                 config,
                 project,
+                rebuild_plan,
                 enforce,
             }) => {
+                assert!(!rebuild_plan);
                 assert_eq!(config, None);
                 assert!(project.is_empty());
                 assert!(enforce);
             }
             _ => panic!("expected the hygiene subcommand"),
         }
+    }
+
+    #[test]
+    fn hygiene_rebuild_plan_parses() {
+        let cli = Cli::try_parse_from(["freshcrab", "hygiene", "--rebuild-plan"]).unwrap();
+        match cli.command {
+            Some(Commands::Hygiene {
+                rebuild_plan,
+                enforce,
+                ..
+            }) => {
+                assert!(rebuild_plan);
+                assert!(!enforce);
+            }
+            _ => panic!("expected the hygiene subcommand"),
+        }
+        let err = Cli::try_parse_from(["freshcrab", "hygiene", "--help"]).unwrap_err();
+        assert!(err.to_string().contains("--rebuild-plan"));
     }
 
     #[test]
@@ -1807,8 +1833,10 @@ mod tests {
             Some(Commands::Hygiene {
                 config,
                 project,
+                rebuild_plan,
                 enforce,
             }) => {
+                assert!(!rebuild_plan);
                 assert_eq!(config.as_deref(), Some("c.yaml"));
                 assert_eq!(project, ["a", "b"]);
                 assert!(!enforce);
