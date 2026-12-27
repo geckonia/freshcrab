@@ -412,7 +412,9 @@ pub struct SnapshotDto {
     pub entries: Vec<QueueEntry>,
     pub reviews: Vec<ReviewRecord>,
     /// The batched coordinated-release records, identity- and
-    /// evidence-scrubbed daemon-side (`served_batch`): the
+    /// evidence-scrubbed daemon-side (`served_batch`, the
+    /// escalation/handoff/outcome text scrubbed like an
+    /// entry's): the
     /// dashboard held/escalated/in-progress sections read the
     /// batch beside the entries, or they read false none
     /// mid-batch. Defaulted so a state from a daemon that

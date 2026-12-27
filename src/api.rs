@@ -7016,7 +7016,14 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
 /// identity scrubbed like an entry's, handoff evidence
 /// withheld, and the combined verdict and member filings left
 /// off the wire (the status JSON is the evidence surface;
-/// the dashboard sections never render them).
+/// the dashboard sections never render them). The
+/// worker-written text a batch escalation carries — the
+/// escalation reason, the handoff unknown/tried/options/
+/// fingerprint and each member outcome detail — scrubs
+/// through the same helper `safe_record` applies to an
+/// entry, so an OCR NO-GO excerpt collapses to the entry
+/// surface's spelling instead of crossing `/api/state` on
+/// the batch beside the withheld solo equivalent.
 pub(crate) fn served_batch(batch: &crate::batch::BatchRecord) -> crate::batch::BatchRecord {
     let mut served = batch.clone();
     if let Some(spawn) = &mut served.spawn_record {
@@ -7025,6 +7032,18 @@ pub(crate) fn served_batch(batch: &crate::batch::BatchRecord) -> crate::batch::B
     if let Some(handoff) = &mut served.handoff {
         handoff.crash_log_run_id = None;
         handoff.evidence = "[withheld]".into();
+        handoff.tried = handoff.tried.iter().map(|t| ocr::scrubbed(t)).collect();
+        handoff.unknown = ocr::scrubbed(&handoff.unknown);
+        handoff.fingerprint = ocr::scrubbed(&handoff.fingerprint);
+        handoff.options = handoff
+            .options
+            .iter()
+            .map(|option| ocr::scrubbed(option))
+            .collect();
+    }
+    served.escalation_reason = served.escalation_reason.as_deref().map(ocr::scrubbed);
+    for outcome in &mut served.member_outcomes {
+        outcome.detail = ocr::scrubbed(&outcome.detail);
     }
     served.ocr_verdict = None;
     served.member_filings.clear();
@@ -19302,6 +19321,99 @@ mod tests {
         assert!(!body.contains("/secret/"));
         assert!(!body.contains("intent-cid"));
         assert!(!body.contains("orphan-cid"));
+    }
+
+    #[test]
+    fn served_batch_scrubs_escalation_and_handoff_text_like_an_entry() {
+        // Entry parity: `safe_record` collapses any worker text
+        // carrying an OCR NO-GO excerpt before it crosses
+        // `/api/state`. A batch escalated from a worker outcome
+        // carries the same worker-written text on its escalation
+        // reason, handoff and member outcomes, so the served
+        // batch scrubs those fields through the same helper
+        // instead of rendering the excerpt in the dashboard
+        // escalated tab while the solo equivalent is withheld.
+        let batch: crate::batch::BatchRecord = serde_json::from_value(serde_json::json!({
+            "id": "batch-escalated",
+            "devel_project": "KDE:Gear",
+            "factory_version": "1.0",
+            "upstream_version": "2.0",
+            "members": ["foo", "bar"],
+            "status": "escalated",
+            "escalation_reason": "OCR NO-GO SECRET-REASON",
+            "handoff": {
+                "step": "validate",
+                "tried": ["OCR NO-GO SECRET-TRIED"],
+                "unknown": "OCR NO-GO SECRET-UNKNOWN",
+                "options": ["OCR NO-GO SECRET-OPTION", "retry the build"],
+                "evidence": "OCR NO-GO SECRET-EVIDENCE",
+                "crash_log_run_id": "SECRET-CRASH-RUN",
+                "fingerprint": "OCR NO-GO SECRET-FINGERPRINT",
+                "attempt": 1,
+                "worker": "worker-1",
+                "at": "100"
+            },
+            "spawn_record": {
+                "run_id": "run-1",
+                "started_at": "100",
+                "workdir": "/secret/workdir",
+                "container_id": "SECRET-CONTAINER",
+                "handover_path": "/secret/handover.json"
+            },
+            "member_outcomes": [{
+                "package": "bar",
+                "state": "failed",
+                "step": "validate",
+                "detail": "OCR NO-GO SECRET-DETAIL"
+            }],
+            "created_at": "100",
+            "updated_at": "100"
+        }))
+        .unwrap();
+        let served = served_batch(&batch);
+        let body = Response::pretty_json(&served);
+        for marker in [
+            "SECRET-REASON",
+            "SECRET-TRIED",
+            "SECRET-UNKNOWN",
+            "SECRET-OPTION",
+            "SECRET-FINGERPRINT",
+            "SECRET-DETAIL",
+            "SECRET-EVIDENCE",
+            "SECRET-CRASH-RUN",
+            "SECRET-CONTAINER",
+            "/secret/",
+        ] {
+            assert!(!body.contains(marker), "{marker} crossed the wire: {body}");
+        }
+        // The collapsed reason is the entry surface's spelling,
+        // so the dashboard escalated tab still names the hold.
+        assert_eq!(
+            served.escalation_reason.as_deref(),
+            Some("OCR NO-GO (see OCR findings)")
+        );
+        let handoff = served.handoff.as_ref().unwrap();
+        assert_eq!(handoff.unknown, "OCR NO-GO (see OCR findings)");
+        assert_eq!(handoff.tried, ["OCR NO-GO (see OCR findings)"]);
+        assert_eq!(
+            handoff.options,
+            ["OCR NO-GO (see OCR findings)", "retry the build"]
+        );
+        assert_eq!(handoff.fingerprint, "OCR NO-GO (see OCR findings)");
+        assert_eq!(handoff.evidence, "[withheld]");
+        assert_eq!(handoff.crash_log_run_id, None);
+        assert_eq!(
+            served.member_outcomes[0].detail,
+            "OCR NO-GO (see OCR findings)"
+        );
+        // An ordinary escalation reason crosses verbatim, like an
+        // entry's: only the OCR excerpt collapses.
+        let mut ordinary = batch;
+        ordinary.escalation_reason = Some("batch blocked by bar: build failed".to_string());
+        assert_eq!(
+            served_batch(&ordinary).escalation_reason.as_deref(),
+            Some("batch blocked by bar: build failed")
+        );
     }
 
     #[test]
