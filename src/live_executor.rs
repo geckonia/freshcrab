@@ -823,6 +823,41 @@ fn podman_command_from(
     command
 }
 
+/// Whether a `podman` binary resolves on `PATH`: the spawn
+/// prerequisite the daemon startup check reads, so a live
+/// container-backend deployment without podman (the quadlet
+/// image ships none and provides no runtime endpoint) refuses
+/// at startup naming the prerequisite instead of failing
+/// every dispatch at spawn time. A `PATH` lookup only — the
+/// binary is never executed by the check, and a present
+/// binary with a dead runtime endpoint still fails at spawn,
+/// named there.
+pub fn podman_binary_available() -> bool {
+    podman_binary_available_from(std::env::var_os("PATH").as_deref())
+}
+
+fn podman_binary_available_from(path: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    std::env::split_paths(path).any(|dir| {
+        let candidate = dir.join("podman");
+        std::fs::metadata(&candidate).is_ok_and(|meta| {
+            meta.is_file() && {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            }
+        })
+    })
+}
+
 /// Whether a podman failure means the container is gone,
 /// rather than podman itself failing. Podman reports a missing
 /// container as `no such container` (`podman kill`) or `no such

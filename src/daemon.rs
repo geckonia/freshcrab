@@ -53,7 +53,7 @@ use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
 use crate::ident::identity_reference;
-use crate::live_executor::PodmanInspector;
+use crate::live_executor::{PodmanInspector, podman_binary_available};
 use crate::live_gate::MayAct;
 use crate::metrics::{
     Metrics, STAGE_CLEANUP, STAGE_CYCLE, STAGE_PIPELINE, STAGE_POLL, STAGE_RECLAIM, STAGE_SAVE,
@@ -4141,6 +4141,44 @@ fn daemon_startup_budget_check(
     observer.require_finite_for_live(live)
 }
 
+/// The daemon startup podman check: a live run whose agent
+/// section can spawn containers (a container-bearing backend,
+/// or a handover backend with the opencode fallback/grader
+/// configured) refuses startup when no `podman` binary
+/// resolves, naming the prerequisite. The quadlet deployment
+/// is the shape this refuses: its image ships no Podman
+/// binary and its units provide no runtime endpoint, and
+/// mounting the host runtime socket into the daemon would
+/// hand a daemon compromise host container control, so live
+/// opencode workers are explicitly unsupported there — a
+/// handover backend, report-only/dry-run, or a daemon where
+/// Podman is available to the daemon process are the
+/// supported shapes. Kill switch, dry-run and report-only
+/// never spawn and are exempt, like the budget check;
+/// testing spawns and is live here. Extracted from
+/// `run_daemon` so the mode/backend split is testable
+/// without starting the daemon.
+fn daemon_startup_podman_check(
+    config: &Config,
+    dry_run: &DryRun,
+    testing: &Testing,
+    podman_available: bool,
+) -> Result<(), String> {
+    if podman_available || !MayAct::resolve(config, dry_run, testing.enabled()).live_run() {
+        return Ok(());
+    }
+    let Some(agent) = &config.agent else {
+        return Ok(());
+    };
+    if !(agent.backend.container_bearing() || agent.opencode_configured()) {
+        return Ok(());
+    }
+    Err(format!(
+        "agent backend {} spawns worker containers with podman, but no podman binary resolves on PATH: live opencode workers are unsupported in this deployment (the quadlet image ships no Podman binary and no runtime endpoint, and the host runtime socket is not mounted into the daemon); use a handover backend (muse/external), report-only or dry-run, or run the daemon where Podman is available to the daemon process",
+        agent.backend.as_str()
+    ))
+}
+
 /// The outcome of one Repology dump prefetch attempt and
 /// how long the thread sleeps before the next one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4317,6 +4355,12 @@ pub fn run_daemon(
         eprintln!(
             "freshcrab-daemon: API mutations accept loopback peers without a presented token, or the configured bearer token"
         );
+    }
+    if let Err(e) =
+        daemon_startup_podman_check(&config, dry_run, testing, podman_binary_available())
+    {
+        eprintln!("{e}");
+        return ExitCode::from(1);
     }
     eprintln!(
         "freshcrab daemon starting: poll interval {}s",
@@ -5349,6 +5393,54 @@ mod tests {
             daemon_startup_budget_check(&unlimited, &live_dry, &Testing::new(true), &observer)
                 .unwrap_err();
         assert!(err.to_string().contains("unlimited"), "{err}");
+    }
+
+    #[test]
+    fn daemon_startup_podman_check_refuses_only_live_container_backends() {
+        let live_dry = DryRun::new(false);
+        let testing = Testing::new(false);
+        let agent_config = |backend: &str, fallback: bool| {
+            let fallback_fields = if fallback {
+                "  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
+            } else {
+                ""
+            };
+            load_config_text(&format!(
+                "report_only: false\nobserver:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: {backend}\n{fallback_fields}"
+            ))
+            .unwrap()
+        };
+        // Live opencode without podman refuses, naming it.
+        let opencode = agent_config("opencode", true);
+        let err = daemon_startup_podman_check(&opencode, &live_dry, &testing, false).unwrap_err();
+        assert!(err.contains("no podman binary"), "{err}");
+        assert!(err.contains("quadlet"), "{err}");
+        // Podman present, dry-run, and report-only all pass.
+        assert!(daemon_startup_podman_check(&opencode, &live_dry, &testing, true).is_ok());
+        assert!(
+            daemon_startup_podman_check(&opencode, &DryRun::new(true), &testing, false).is_ok()
+        );
+        let reported = Config {
+            report_only: true,
+            ..opencode.clone()
+        };
+        assert!(daemon_startup_podman_check(&reported, &live_dry, &testing, false).is_ok());
+        // Testing spawns: live for this check.
+        assert!(
+            daemon_startup_podman_check(&opencode, &live_dry, &Testing::new(true), false).is_err()
+        );
+        // A handover-only section never spawns; the same
+        // backend with the opencode fallback configured can.
+        let handover = agent_config("muse", false);
+        assert!(daemon_startup_podman_check(&handover, &live_dry, &testing, false).is_ok());
+        let fallback = agent_config("muse", true);
+        assert!(daemon_startup_podman_check(&fallback, &live_dry, &testing, false).is_err());
+        // No agent section: live mode already refuses dispatch.
+        let none = Config {
+            report_only: false,
+            ..Config::default()
+        };
+        assert!(daemon_startup_podman_check(&none, &live_dry, &testing, false).is_ok());
     }
 
     #[test]

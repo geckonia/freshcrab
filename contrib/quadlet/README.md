@@ -203,17 +203,26 @@ exists but is not enabled by install ("enable it after one watched
 run"), the daemon is meant to run unattended, so the nightly
 update runs from the start.
 
-Live workers have a runtime prerequisite this deployment does
-not meet: the opencode backend spawns each worker container
+Live opencode workers are explicitly unsupported in this
+deployment. The opencode backend spawns each worker container
 itself, with `podman run`, and supervises it with `podman
 inspect`/`kill`, but the image ships no Podman binary and the
-units provide no runtime endpoint (no host socket mount, no
-`CONTAINER_HOST`), so live opencode workers cannot spawn here.
-Report-only and dry-run deployments never spawn and are
-unaffected; a live deployment uses a handover backend (`muse`
-or `external`) whose watcher runs outside, or a daemon
-deployment where Podman and its runtime endpoint are available
-to the daemon process.
+units provide no runtime endpoint. That is a decision, not an
+oversight: mounting the host runtime socket (or pointing
+`CONTAINER_HOST` at it) would hand a daemon compromise host
+container control — arbitrary containers with host mounts —
+which is exactly the escape the worker isolation exists to
+prevent, and the daemon holds the OBS credential. So a live
+daemon whose agent section can spawn containers (the
+`opencode`/`auto` backends, or a handover backend with the
+opencode fallback configured) refuses startup naming the
+missing podman prerequisite, instead of starting and failing
+every dispatch at spawn time. Report-only and dry-run
+deployments never spawn and are unaffected; a live deployment
+here uses a handover backend (`muse` or `external`, without
+the opencode fallback fields) whose watcher runs outside, or
+a daemon deployment where Podman and its runtime endpoint are
+available to the daemon process.
 
 Daemon-side working-copy writes work in this deployment: the
 image ships `git` with `ssh` (plus the CA bundle the https
