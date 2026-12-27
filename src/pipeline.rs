@@ -5919,7 +5919,15 @@ pub fn run_pipeline_once_with_state(
                 }
                 if let Some(resolved) = batch_devel_resolutions.get(&entry.package) {
                     return match resolved {
-                        Some((project, _)) => DevelResolution::Resolved(project.clone()),
+                        // The devel package name rides along:
+                        // grouping records it in the batch
+                        // residue, so a renamed member's branch
+                        // package is known to occupancy even
+                        // while it blocks unproven.
+                        Some((project, package)) => DevelResolution::ResolvedNamed {
+                            project: project.clone(),
+                            package: package.clone(),
+                        },
                         None => DevelResolution::KnownNone,
                     };
                 }
@@ -5934,7 +5942,9 @@ pub fn run_pipeline_once_with_state(
                     FACTORY_PROJECT,
                     &entry.package,
                 ) {
-                    Ok(Some((project, _))) => DevelResolution::Resolved(project),
+                    Ok(Some((project, package))) => {
+                        DevelResolution::ResolvedNamed { project, package }
+                    }
                     Ok(None) => DevelResolution::KnownNone,
                     Err(e) => {
                         eprintln!(

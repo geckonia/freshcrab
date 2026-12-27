@@ -197,13 +197,18 @@ pub trait WorkerRunner {
 
     /// The batch members' build-dependency graph, or `None`
     /// when it cannot be read (ordering falls back to sorted,
-    /// a split decision holds all).
+    /// a split decision holds all), plus the members'
+    /// resolved devel (branch) package names either way, for
+    /// the batch residue occupancy reads.
     fn batch_dependency_graph(
         &self,
         _batch: &crate::batch::BatchRecord,
         _member: &QueueEntry,
-    ) -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
-        None
+    ) -> (
+        Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+        Vec<String>,
+    ) {
+        (None, Vec::new())
     }
     /// Stop the possible worker container for a spawn or
     /// intent that never landed. Returns whether it is
@@ -296,8 +301,13 @@ impl WorkerRunner for Worker<'_> {
         &self,
         batch: &crate::batch::BatchRecord,
         member: &QueueEntry,
-    ) -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
-        let gateway = self.gateway_for(member).ok()?;
+    ) -> (
+        Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+        Vec<String>,
+    ) {
+        let Some(gateway) = self.gateway_for(member).ok() else {
+            return (None, Vec::new());
+        };
         Worker::batch_dependency_graph(self, gateway, batch)
     }
 
@@ -1472,9 +1482,11 @@ impl<'a> CollectRouter<'a> {
                     WorkerOutcome::Escalated { reason, handoff } => (reason, handoff, false),
                     _ => unreachable!("remaining outcomes handled above"),
                 };
-                let graph = self
+                let (graph, devel_names) = self
                     .worker
-                    .and_then(|worker| worker.batch_dependency_graph(&batch, entry));
+                    .map(|worker| worker.batch_dependency_graph(&batch, entry))
+                    .unwrap_or_default();
+                queue.note_batch_branch_residue(&batch_id, &devel_names, self.dry_run);
                 route_batch_failure(
                     queue,
                     self.config,
@@ -2431,10 +2443,11 @@ impl<'a> Dispatcher<'a> {
                     .next()
                     .expect("members checked")
                     .clone();
-                let mut branch_packages = batch.members.clone();
-                for filing in &batch.member_filings {
-                    branch_packages.push(filing.filing.source_packages[0].clone());
-                }
+                // Occupancy knows every name the batch has
+                // branched: members, retained residue of
+                // split/landed/proof-cleared members and
+                // renamed devel branch names, proven sources.
+                let branch_packages = batch.known_branch_packages();
                 match self
                     .worker
                     .batch_branch_project(&batch, &branch_packages, &member)
@@ -2502,7 +2515,12 @@ impl<'a> Dispatcher<'a> {
             .next()
             .expect("members checked")
             .clone();
-        let graph = self.worker.batch_dependency_graph(&batch, &first_member);
+        let (graph, devel_names) = self.worker.batch_dependency_graph(&batch, &first_member);
+        // The resolved devel (branch) names join the batch
+        // residue before any member runs: a renamed member
+        // that then blocks unproven, splits out or lands
+        // keeps its branch package known to occupancy.
+        queue.note_batch_branch_residue(&batch_id, &devel_names, self.dry_run);
         let ordered = match &graph {
             Some(deps) => crate::batch::dependency_order(&batch.members, deps),
             None => batch.members.clone(),
@@ -3114,10 +3132,16 @@ fn route_batch_failure(
     graph: Option<&std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     report: &mut DispatchReport,
 ) -> Result<(), QueueError> {
-    // The failure budget counts routed failures only.
-    queue.record_batch_failure(batch_id, dry_run);
-    let batch = queue.batch(batch_id).expect("batch").clone();
+    // Classify before counting: the failure budget counts
+    // routed failures only, and an already-landed member is
+    // not a failure. Counting it burned one attempt per
+    // landed member, so a landed member followed by one
+    // transient failure escalated with zero retries left.
     let class = crate::batch::classify_failure(handoff.as_ref(), reason, stuck);
+    if class != crate::batch::BatchFailureClass::AlreadyLanded {
+        queue.record_batch_failure(batch_id, dry_run);
+    }
+    let batch = queue.batch(batch_id).expect("batch").clone();
     queue.record_batch_member_outcome(
         batch_id,
         crate::batch::BatchMemberOutcome {
@@ -17786,9 +17810,11 @@ pub(crate) mod tests {
             &self,
             _batch: &crate::batch::BatchRecord,
             _member: &QueueEntry,
-        ) -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>
-        {
-            self.graph.clone()
+        ) -> (
+            Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+            Vec<String>,
+        ) {
+            (self.graph.clone(), Vec::new())
         }
         fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
             true
@@ -17938,6 +17964,11 @@ pub(crate) mod tests {
         let landed = queue.find("pkg1").unwrap();
         assert_eq!(landed.status, "done", "landed member done, not escalated");
         assert!(landed.batch_id.is_none());
+        assert_eq!(
+            queue.batches()[0].attempts,
+            0,
+            "an already-landed member is not a failure and burns no attempt"
+        );
         // Next cycle the rest prove and file together.
         let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
             .dispatch(&mut queue, None)
@@ -17945,6 +17976,43 @@ pub(crate) mod tests {
         let batch = &queue.batches()[0];
         assert_eq!(batch.members, vec!["pkg0", "pkg2"]);
         assert!(batch.pending_filing.is_some());
+    }
+
+    #[test]
+    fn batch_landed_member_then_transient_failure_keeps_retry_budget() {
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let worker = BatchStubWorker::new();
+        worker.skip.lock().unwrap().insert("pkg0".to_string());
+        worker
+            .fail
+            .lock()
+            .unwrap()
+            .insert("pkg1".to_string(), "network transport error".to_string());
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        // pkg0 already landed: leaves done, no attempt burned.
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(queue.find("pkg0").unwrap().status, "done");
+        assert_eq!(queue.batches()[0].attempts, 0);
+        // pkg1 fails transiently: the one respawn budget is
+        // still whole, so the batch retries instead of
+        // escalating with zero retries.
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        let batch = &queue.batches()[0];
+        assert_eq!(batch.attempts, 1);
+        assert_eq!(batch.status, "pending", "transient retry stands");
+        assert!(batch.escalation_reason.is_none());
+        // The retry proves the rest and files together.
+        worker.fail.lock().unwrap().clear();
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert!(queue.batches()[0].pending_filing.is_some());
     }
 
     #[test]

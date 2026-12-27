@@ -8103,6 +8103,19 @@ impl<'a> Worker<'a> {
         };
         let segment = crate::batch::release_segment(&batch.devel_project, &batch.upstream_version);
         let candidate = format!("{base}:branches:{segment}");
+        // The batch's own known names (members, retained
+        // residue of split/landed/proof-cleared members,
+        // renamed devel branch names, proven sources) are
+        // ours whatever subset the caller named: a resumed
+        // resolution past a branched split-out member reuses
+        // the subproject instead of reading it foreign.
+        let mut known_packages: Vec<String> = branch_packages.to_vec();
+        for name in batch.known_branch_packages() {
+            if !known_packages.contains(&name) {
+                known_packages.push(name);
+            }
+        }
+        let branch_packages = &known_packages;
         match self.subproject_occupancy_for(gateway, &candidate, branch_packages)? {
             SubprojectOccupancy::Ours => Ok(Some(candidate)),
             SubprojectOccupancy::Foreign => {
@@ -8150,26 +8163,38 @@ impl<'a> Worker<'a> {
     /// knows. Anything absent, arch-excluded, renamed away
     /// or newly introduced reads as unknown (`None`):
     /// ordering falls back to sorted and a split holds all,
-    /// never splits on an unproven graph.
+    /// never splits on an unproven graph. The members'
+    /// resolved devel (branch) package names ride along
+    /// either way — even an incomplete graph resolved some
+    /// of them — so the caller records them in the batch
+    /// residue occupancy reads, including for a batch formed
+    /// before the residue was recorded at grouping.
     pub fn batch_dependency_graph(
         &self,
         gateway: &dyn ObsGateway,
         batch: &crate::batch::BatchRecord,
-    ) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    ) -> (Option<BTreeMap<String, BTreeSet<String>>>, Vec<String>) {
         // Resolve each member's devel package name.
         let mut devel_names: BTreeMap<String, String> = BTreeMap::new();
         for member in &batch.members {
-            let (project, package) = gateway
+            let Some((project, package)) = gateway
                 .devel_project(geectl::obs::FACTORY_PROJECT, member)
-                .ok()??;
+                .ok()
+                .flatten()
+            else {
+                return (None, devel_names.into_values().collect());
+            };
             if project != batch.devel_project {
-                return None;
+                return (None, devel_names.into_values().collect());
             }
             devel_names.insert(member.clone(), package);
         }
-        let repositories = gateway.list_repositories(&batch.devel_project).ok()?;
+        let names: Vec<String> = devel_names.values().cloned().collect();
+        let Some(repositories) = gateway.list_repositories(&batch.devel_project).ok() else {
+            return (None, names);
+        };
         if repositories.is_empty() {
-            return None;
+            return (None, names);
         }
         let mut deps: BTreeMap<String, BTreeSet<String>> = batch
             .members
@@ -8179,13 +8204,16 @@ impl<'a> Worker<'a> {
         let mut cells = 0usize;
         for repository in &repositories {
             if repository.arch.is_empty() {
-                return None;
+                return (None, names);
             }
             for arch in &repository.arch {
                 cells += 1;
-                let graph = gateway
+                let Some(graph) = gateway
                     .build_dependencies(&batch.devel_project, &repository.name, arch, None)
-                    .ok()?;
+                    .ok()
+                else {
+                    return (None, names);
+                };
                 // Map every name the graph knows (package,
                 // source, subpackages) to the batch member it
                 // belongs to, by devel name.
@@ -8213,7 +8241,7 @@ impl<'a> Worker<'a> {
                     .iter()
                     .any(|m| !owner.values().any(|o| o == m))
                 {
-                    return None;
+                    return (None, names);
                 }
                 let known: BTreeSet<&str> = graph
                     .iter()
@@ -8231,7 +8259,7 @@ impl<'a> Worker<'a> {
                             // A dependency the graph does not
                             // know (newly introduced, renamed
                             // away): the graph is incomplete.
-                            return None;
+                            return (None, names);
                         }
                         if let Some(dep_member) = owner.get(dep)
                             && dep_member != member
@@ -8245,9 +8273,9 @@ impl<'a> Worker<'a> {
             }
         }
         if cells == 0 {
-            return None;
+            return (None, names);
         }
-        Some(deps)
+        (Some(deps), names)
     }
 
     /// Build the batch plan: one member plan per entry, in the
@@ -15461,14 +15489,19 @@ mod tests {
             testing_approved_stamp: None,
             nits_waived_stamp: None,
             budget_charged: Vec::new(),
+            branch_residue: Vec::new(),
+            decision_seq: 0,
             created_at: "100".to_string(),
             updated_at: "100".to_string(),
         };
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:alice", &dry);
-        let graph = worker
-            .batch_dependency_graph(&gateway, &batch)
-            .expect("complete graph across both cells");
+        let (graph, devel_names) = worker.batch_dependency_graph(&gateway, &batch);
+        let graph = graph.expect("complete graph across both cells");
+        assert!(
+            devel_names.contains(&"pkg-a-devel".to_string()),
+            "renamed devel name rides along for the batch residue: {devel_names:?}"
+        );
         assert!(graph["pkg-b"].contains("pkg-a"), "renamed devel dep maps");
         // A member absent from one cell: incomplete, unknown.
         gateway.build_dependencies_by_key.insert(
@@ -15481,7 +15514,12 @@ mod tests {
             Ok(vec![deps("pkg-b", &[])]),
         );
         let worker = Worker::new(&gateway, &executor, "home:alice", &dry);
-        assert!(worker.batch_dependency_graph(&gateway, &batch).is_none());
+        let (graph, devel_names) = worker.batch_dependency_graph(&gateway, &batch);
+        assert!(graph.is_none());
+        assert!(
+            devel_names.contains(&"pkg-a-devel".to_string()),
+            "an incomplete graph still returns the names it resolved"
+        );
         // A dependency the graph does not know: incomplete.
         gateway.build_dependencies_by_key.insert(
             (
@@ -15496,7 +15534,12 @@ mod tests {
             ]),
         );
         let worker = Worker::new(&gateway, &executor, "home:alice", &dry);
-        assert!(worker.batch_dependency_graph(&gateway, &batch).is_none());
+        let (graph, devel_names) = worker.batch_dependency_graph(&gateway, &batch);
+        assert!(graph.is_none());
+        assert!(
+            devel_names.contains(&"pkg-a-devel".to_string()),
+            "an incomplete graph still returns the names it resolved"
+        );
     }
 
     #[test]
@@ -15584,9 +15627,15 @@ mod tests {
             testing_approved_stamp: None,
             nits_waived_stamp: None,
             budget_charged: Vec::new(),
+            branch_residue: Vec::new(),
+            decision_seq: 0,
             created_at: "100".to_string(),
             updated_at: "100".to_string(),
         };
+        let mut batch = batch;
+        // pkg-a branched under its renamed devel name before
+        // splitting out: the residue keeps it known.
+        batch.branch_residue = vec!["pkg-a-devel".to_string()];
         let packages = vec!["pkg-a".to_string(), "pkg-b".to_string()];
         let executor = DryRunExecutor;
         // Absent: the release-segment name.
@@ -15603,6 +15652,24 @@ mod tests {
         gateway.branch_subproject_packages_by_key.insert(
             "home:scarabeus_iv:branches:kde-gear-24.12".to_string(),
             Some(vec!["pkg-a".to_string(), "pkg-b:flavor".to_string()]),
+        );
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        assert_eq!(
+            worker
+                .resolve_batch_branch_project(&gateway, &batch, &packages)
+                .unwrap()
+                .as_deref(),
+            Some("home:scarabeus_iv:branches:kde-gear-24.12")
+        );
+        // Holding only the split-out member's renamed branch
+        // package (plus its flavor): residue, reused.
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:kde-gear-24.12".to_string(),
+            Some(vec![
+                "pkg-a-devel".to_string(),
+                "pkg-a-devel:flavor".to_string(),
+                "pkg-b".to_string(),
+            ]),
         );
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert_eq!(

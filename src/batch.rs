@@ -172,6 +172,25 @@ pub struct BatchRecord {
     /// cycle per remaining member.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub budget_charged: Vec<String>,
+    /// Every branch/source package name this batch is known
+    /// to have branched into the shared subproject: member
+    /// Factory names, renamed devel branch names and proven
+    /// source packages. Retained when a member splits out,
+    /// lands, or has its proof cleared, so subproject
+    /// occupancy at filing (and at branch resolution) reads
+    /// that residue — flavors included, by `name:` prefix —
+    /// as the batch's own, never foreign. Only a name never
+    /// recorded here is foreign.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_residue: Vec<String>,
+    /// How many human decisions this batch has recorded: the
+    /// disk-merge adoption key. A repeat decision by the
+    /// same decider (retry after a re-escalation) carries
+    /// the same `decision`/`decided_by` pair, so the pair
+    /// alone cannot tell a fresh CLI write from the standing
+    /// state; the sequence can.
+    #[serde(default)]
+    pub decision_seq: u64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -200,6 +219,49 @@ impl BatchRecord {
     /// Whether `package` already proved its tree in this batch.
     pub fn member_proven(&self, package: &str) -> bool {
         self.member_filings.iter().any(|f| f.package == package)
+    }
+
+    /// Record branch/source package names as this batch's
+    /// own residue in the shared subproject (see
+    /// `branch_residue`): deduplicated, first-seen order.
+    pub fn note_branch_residue<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        for name in names {
+            if !name.is_empty() && !self.branch_residue.iter().any(|n| n == name) {
+                self.branch_residue.push(name.to_string());
+            }
+        }
+    }
+
+    /// Every package name subproject occupancy reads as this
+    /// batch's own: current members, retained residue
+    /// (split-out, landed and proof-cleared members, renamed
+    /// devel branch names), proven member source packages
+    /// and the standing filing's sources. A flavor of any of
+    /// these (`name:flavor`) is the same package.
+    pub fn known_branch_packages(&self) -> Vec<String> {
+        let mut known: Vec<String> = Vec::new();
+        let mut push = |name: &str| {
+            if !name.is_empty() && !known.iter().any(|n| n == name) {
+                known.push(name.to_string());
+            }
+        };
+        for member in &self.members {
+            push(member);
+        }
+        for name in &self.branch_residue {
+            push(name);
+        }
+        for filing in &self.member_filings {
+            for source in &filing.filing.source_packages {
+                push(source);
+            }
+        }
+        if let Some(filing) = &self.pending_filing {
+            for source in &filing.source_packages {
+                push(source);
+            }
+        }
+        known
     }
 
     /// The escalation line for this batch: release key, member
@@ -615,7 +677,21 @@ pub struct BatchRegroupReport {
 /// dispatch on a read that did not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevelResolution {
+    /// The devel project; the devel package name is not
+    /// carried (a standing batch resolving from its own
+    /// record, whose residue already names its branch
+    /// packages).
     Resolved(String),
+    /// The devel project and the devel package name: the
+    /// branch package a member run creates, which differs
+    /// from the Factory name for a renamed member. Grouping
+    /// records it in the batch residue so occupancy knows
+    /// the renamed branch package even while that member
+    /// blocks unproven.
+    ResolvedNamed {
+        project: String,
+        package: String,
+    },
     KnownNone,
     Unknown,
 }
@@ -627,7 +703,26 @@ impl DevelResolution {
         match self {
             DevelResolution::Unknown => true,
             DevelResolution::Resolved(project) => project.is_empty(),
+            DevelResolution::ResolvedNamed { project, .. } => project.is_empty(),
             DevelResolution::KnownNone => false,
+        }
+    }
+
+    /// The resolved devel project, when there is one.
+    pub fn project(&self) -> Option<&str> {
+        match self {
+            DevelResolution::Resolved(project) => Some(project),
+            DevelResolution::ResolvedNamed { project, .. } => Some(project),
+            DevelResolution::KnownNone | DevelResolution::Unknown => None,
+        }
+    }
+
+    /// The resolved devel package (branch package) name,
+    /// when the resolution carried it.
+    pub fn package(&self) -> Option<&str> {
+        match self {
+            DevelResolution::ResolvedNamed { package, .. } => Some(package),
+            _ => None,
         }
     }
 }
@@ -729,9 +824,14 @@ pub fn group_batches(
     if min_size < 2 {
         return Vec::new();
     }
-    let mut groups: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
+    // Members per release key, with each member's devel
+    // (branch) package name where the resolution carried
+    // it: the residue seed occupancy reads at filing.
+    let mut groups: BTreeMap<(String, String, String), BTreeMap<String, Option<String>>> =
+        BTreeMap::new();
     for entry in entries.iter().filter(|e| eligible(e)) {
-        let DevelResolution::Resolved(devel_project) = devel_of(entry) else {
+        let resolution = devel_of(entry);
+        let Some(devel_project) = resolution.project() else {
             continue;
         };
         if devel_project.is_empty() {
@@ -739,19 +839,30 @@ pub fn group_batches(
         }
         groups
             .entry((
-                devel_project,
+                devel_project.to_string(),
                 entry.factory_version.clone(),
                 entry.upstream_version.clone(),
             ))
             .or_default()
-            .insert(entry.package.clone());
+            .insert(
+                entry.package.clone(),
+                resolution.package().map(str::to_string),
+            );
     }
     groups
         .into_iter()
         .filter(|(_, members)| members.len() >= min_size)
         .map(
-            |((devel_project, factory_version, upstream_version), members)| {
-                let members: Vec<String> = members.into_iter().collect();
+            |((devel_project, factory_version, upstream_version), named_members)| {
+                let members: Vec<String> = named_members.keys().cloned().collect();
+                let mut branch_residue: Vec<String> = Vec::new();
+                for (member, devel_package) in &named_members {
+                    for name in std::iter::once(member).chain(devel_package.iter()) {
+                        if !branch_residue.contains(name) {
+                            branch_residue.push(name.clone());
+                        }
+                    }
+                }
                 BatchRecord {
                     id: batch_id(
                         &devel_project,
@@ -788,6 +899,8 @@ pub fn group_batches(
                     testing_approved_stamp: None,
                     nits_waived_stamp: None,
                     budget_charged: Vec::new(),
+                    branch_residue,
+                    decision_seq: 0,
                     created_at: now.to_string(),
                     updated_at: now.to_string(),
                 }
@@ -836,6 +949,20 @@ pub(crate) fn repair_batches(
         }
     }
     for batch in &mut kept {
+        // Residue first: a member or filing the repair prunes
+        // (its stamp departed, a split the record had not
+        // caught up with) may already stand branched in the
+        // shared subproject under its Factory or devel name;
+        // occupancy must keep reading it as the batch's own.
+        let mut residue: Vec<String> = batch.members.clone();
+        for filing in &batch.member_filings {
+            residue.push(filing.package.clone());
+            residue.extend(filing.filing.source_packages.iter().cloned());
+        }
+        if let Some(filing) = &batch.pending_filing {
+            residue.extend(filing.source_packages.iter().cloned());
+        }
+        batch.note_branch_residue(residue.iter().map(String::as_str));
         let mut members: Vec<String> = entries
             .iter()
             .filter(|e| e.batch_id.as_deref() == Some(batch.id.as_str()))
@@ -1071,6 +1198,17 @@ mod tests {
         });
         assert_eq!(report.members, 8);
         assert_ne!(queue.batches()[0].id, old_id);
+        // The departed member's name carries into the
+        // re-formed batch's residue: it may stand branched
+        // in the shared subproject, and occupancy must not
+        // read it foreign at filing.
+        assert!(
+            queue.batches()[0]
+                .known_branch_packages()
+                .contains(&"pkg0".to_string()),
+            "{:?}",
+            queue.batches()[0].branch_residue
+        );
         assert!(
             queue
                 .entries()
@@ -1964,6 +2102,10 @@ mod tests {
         assert!(!batch.member_proven("pkg1"));
         assert!(batch.member_proven("pkg0"));
         assert!(batch.pending_filing.is_none());
+        assert!(
+            batch.nits_waived_stamp.is_none(),
+            "the fix round clears the waiver with the proof"
+        );
         assert_eq!(batch.attempts, 0, "human retry resets the budget");
     }
 
@@ -2074,6 +2216,286 @@ mod tests {
         let brief = context.brief_section("pkg0");
         assert!(brief.contains("Retry context"), "{brief}");
         assert!(brief.contains("sibling library not yet built"), "{brief}");
+    }
+
+    #[test]
+    fn grouping_records_renamed_devel_branch_names_in_residue() {
+        let batches = group_batches(
+            &entries(3),
+            3,
+            |e| {
+                if e.package == "pkg1" {
+                    DevelResolution::ResolvedNamed {
+                        project: "KDE:Gear".into(),
+                        package: "pkg1-devel".into(),
+                    }
+                } else {
+                    DevelResolution::ResolvedNamed {
+                        project: "KDE:Gear".into(),
+                        package: e.package.clone(),
+                    }
+                }
+            },
+            "100",
+        );
+        assert_eq!(batches.len(), 1);
+        let known = batches[0].known_branch_packages();
+        for name in ["pkg0", "pkg1", "pkg1-devel", "pkg2"] {
+            assert!(known.contains(&name.to_string()), "{name} in {known:?}");
+        }
+    }
+
+    #[test]
+    fn split_and_proof_clear_retain_branch_residue() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        // pkg2 proves under its renamed devel branch name.
+        let mut renamed = member_filing("pkg2");
+        renamed.source_packages = vec!["pkg2-devel".to_string()];
+        queue
+            .record_batch_member_filing(&batch_id, "pkg2", renamed, &live())
+            .unwrap();
+        // Split out: members and filings drop it, the residue
+        // keeps both names for occupancy.
+        assert!(!queue.split_batch_member(&batch_id, "pkg2", &live()));
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(!batch.members.contains(&"pkg2".to_string()));
+        let known = batch.known_branch_packages();
+        for name in ["pkg2", "pkg2-devel"] {
+            assert!(known.contains(&name.to_string()), "{name} in {known:?}");
+        }
+        // Proof clear likewise, and it clears a standing
+        // partial approval with the subset it approved.
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg2"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &live())
+            .unwrap();
+        assert!(queue.batch(&batch_id).unwrap().partial_approved);
+        queue.clear_batch_member_proof(&batch_id, "pkg1", &live());
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(
+            !batch.partial_approved,
+            "the approved subset no longer stands"
+        );
+        assert!(
+            batch.known_branch_packages().contains(&"pkg1".to_string()),
+            "cleared member stays known residue"
+        );
+    }
+
+    #[test]
+    fn retry_and_hold_supersede_partial_approval() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        queue.clear_batch_member_proof(&batch_id, "pkg2", &live());
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg2"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &live())
+            .unwrap();
+        assert!(queue.batch(&batch_id).unwrap().partial_approved);
+        // The subset filing re-escalates (nits, a refusal);
+        // the human retry is the fix round re-driving the
+        // whole batch, never the early partial filing past
+        // the cleared member.
+        queue.escalate_batch(&batch_id, "nits hold", Some("pkg1"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "retry", "tom", &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(!batch.partial_approved, "retry clears the partial approval");
+        assert_eq!(batch.status, "pending");
+        // Hold likewise: a held release keeps no standing
+        // partial approval for a later waive/testing decide
+        // to file past.
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg2"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &live())
+            .unwrap();
+        queue.escalate_batch(&batch_id, "blocked again", Some("pkg2"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "hold", "tom", &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(!batch.partial_approved, "hold clears the partial approval");
+        assert_eq!(batch.status, "escalated");
+    }
+
+    /// Record one batch decision the way the CLI does: a
+    /// coordinated disk action beside the daemon's in-memory
+    /// queue, landing on disk for the daemon save merge.
+    fn cli_batch_decide(path: &str, batch_id: &str, decision: &str) {
+        let batch_id = batch_id.to_string();
+        let decision = decision.to_string();
+        crate::queue::coordinated_disk_action(
+            path,
+            &live(),
+            crate::notify::Notifier::disabled(),
+            |store| {
+                store
+                    .record_batch_decision(&batch_id, &decision, "tom", &live())
+                    .map(|()| ((), true))
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn disk_merge_adopts_cli_nits_retry_proof_clear_and_repeat_retry() {
+        let (mut queue, dir, batch_id) = proven_batch_queue();
+        // pkg1 proves GO-with-nits; the batch filing stands
+        // escalated on the nits hold.
+        let tree = member_tree("pkg1");
+        queue
+            .record_ocr_verdict(
+                "pkg1",
+                "",
+                crate::worker::OcrVerdict::go_with_nits(
+                    tree.clone(),
+                    "grader".to_string(),
+                    None,
+                    "100".to_string(),
+                    vec![crate::worker::OcrFinding {
+                        file: "pkg1.spec".to_string(),
+                        line: 3,
+                        evidence: "nit".to_string(),
+                        grade: crate::worker::OcrGrade::Nit,
+                    }],
+                )
+                .unwrap(),
+                &tree,
+                &live(),
+            )
+            .unwrap();
+        queue
+            .record_batch_pending_filing(&batch_id, false, &live())
+            .unwrap();
+        queue.escalate_batch(&batch_id, "nits hold", Some("pkg1"), None, &live());
+        queue.save(&live()).unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        // CLI retry (fix round) clears pkg1's proof on disk;
+        // the daemon merge adopts the full effect, not only
+        // the decision fields, or the submitter re-escalates
+        // on the stale proof.
+        cli_batch_decide(path, &batch_id, "retry");
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.decision.as_deref(), Some("retry"));
+        assert_eq!(batch.decision_seq, 1);
+        assert_eq!(batch.status, "pending");
+        assert!(!batch.member_proven("pkg1"), "proof clear adopted");
+        assert!(batch.member_proven("pkg0"), "sibling proof stands");
+        assert!(batch.pending_filing.is_none(), "filing clear adopted");
+        assert!(batch.batch_stamp.is_none(), "stamp clear adopted");
+        assert!(batch.ocr_verdict.is_none(), "verdict clear adopted");
+        let pkg1 = queue.find("pkg1").unwrap();
+        assert!(pkg1.gate_stamp.is_none(), "entry stamp clear adopted");
+        assert!(pkg1.ocr_verdict.is_none(), "entry verdict clear adopted");
+        // The daemon save after adopting refreshes the
+        // snapshot the next merge judges against.
+        queue.save(&live()).unwrap();
+        // The batch re-escalates with attempts spent; the
+        // same decider retries again. Same decision/decider
+        // pair: only the sequence tells the merge this is a
+        // fresh write.
+        queue.record_batch_failure(&batch_id, &live());
+        queue.record_batch_failure(&batch_id, &live());
+        queue.escalate_batch(&batch_id, "blocked again", Some("pkg1"), None, &live());
+        queue.save(&live()).unwrap();
+        cli_batch_decide(path, &batch_id, "retry");
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.decision_seq, 2, "repeat retry adopted");
+        assert_eq!(batch.status, "pending");
+        assert_eq!(batch.attempts, 0, "repeat retry resets the budget");
+        assert!(batch.escalation_reason.is_none());
+    }
+
+    #[test]
+    fn disk_merge_adopts_repeat_waive_nits_and_approve_testing() {
+        // Repeat waive-nits by the same decider.
+        let (mut queue, dir, batch_id) = proven_batch_queue();
+        let tree = member_tree("pkg1");
+        queue
+            .record_ocr_verdict(
+                "pkg1",
+                "",
+                crate::worker::OcrVerdict::go_with_nits(
+                    tree.clone(),
+                    "grader".to_string(),
+                    None,
+                    "100".to_string(),
+                    vec![crate::worker::OcrFinding {
+                        file: "pkg1.spec".to_string(),
+                        line: 3,
+                        evidence: "nit".to_string(),
+                        grade: crate::worker::OcrGrade::Nit,
+                    }],
+                )
+                .unwrap(),
+                &tree,
+                &live(),
+            )
+            .unwrap();
+        queue
+            .record_batch_pending_filing(&batch_id, false, &live())
+            .unwrap();
+        queue.escalate_batch(&batch_id, "nits hold", Some("pkg1"), None, &live());
+        queue.save(&live()).unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        cli_batch_decide(path, &batch_id, "waive-nits");
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.status, "pending");
+        assert_eq!(
+            batch.nits_waived_stamp.as_deref(),
+            batch.batch_stamp.as_deref()
+        );
+        queue.save(&live()).unwrap();
+        queue.escalate_batch(&batch_id, "nits hold again", Some("pkg1"), None, &live());
+        queue.save(&live()).unwrap();
+        cli_batch_decide(path, &batch_id, "waive-nits");
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.decision_seq, 2, "repeat waive adopted");
+        assert_eq!(batch.status, "pending");
+        assert!(batch.escalation_reason.is_none());
+        drop(queue);
+        drop(dir);
+        // Repeat approve-testing by the same decider, after
+        // the approval cleared with a rebuilt filing.
+        let (mut queue, dir, batch_id) = proven_batch_queue();
+        queue
+            .record_batch_pending_filing(&batch_id, true, &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        cli_batch_decide(path, &batch_id, "approve-testing");
+        queue.merge_disk_changes().unwrap();
+        let stamp = queue.batch(&batch_id).unwrap().batch_stamp.clone();
+        assert_eq!(
+            queue.batch(&batch_id).unwrap().testing_approved_stamp,
+            stamp
+        );
+        queue.save(&live()).unwrap();
+        queue.clear_batch_pending_filing(&batch_id, &live());
+        queue
+            .record_batch_pending_filing(&batch_id, true, &live())
+            .unwrap();
+        assert!(
+            queue
+                .batch(&batch_id)
+                .unwrap()
+                .testing_approved_stamp
+                .is_none()
+        );
+        queue.save(&live()).unwrap();
+        cli_batch_decide(path, &batch_id, "approve-testing");
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.decision_seq, 2, "repeat approve-testing adopted");
+        assert_eq!(batch.testing_approved_stamp, stamp);
     }
 
     #[test]
