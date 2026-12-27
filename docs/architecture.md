@@ -1615,14 +1615,22 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   (`/bin`, `/sbin`, `/lib`, `/lib64` against their
   `/usr` spellings) are one path. The exemption corpus
   and the Factory snapshot candidate replay that measure
-  the false-positive / false-negative / unproven rates
-  live beside the judge (`replay_candidate_set` and the
-  on-demand `factory_snapshot_candidate_replay` test,
-  fed a pinned primary+filelists dump). The widened
-  replay (439 whole-source cases against the pinned
-  52,997-binary snapshot) reads no false positives and
-  an unproven rate just under half, dominated by rich
-  boolean dependencies the judge does not solve;
+  the false-positive / false-negative / snapshot-broken
+  / unproven rates live beside the judge
+  (`replay_candidate_set` and the on-demand
+  `factory_snapshot_candidate_replay` test, fed a pinned
+  primary+filelists dump). An expected-Pass replay case
+  the judge Fails on breakage the snapshot already
+  carries - a requirement recorded in the snapshot that
+  nothing in it satisfies, or a candidate set verbatim
+  in the snapshot - counts snapshot-broken apart from
+  false positives, so the false-positive rate gates
+  judge regressions only; the judge outcome is
+  unchanged. The widened replay (439 whole-source cases
+  against the pinned 52,997-binary snapshot) reads no
+  false positives and an unproven rate just under half,
+  dominated by rich boolean dependencies the judge does
+  not solve;
   capability names parse in the recorded distro shapes
   (`locale(pkg:lang)`, `font(:lang=aa)`,
   `mimehandler(image/jpeg)`, `application()`, nested
