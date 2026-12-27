@@ -1238,9 +1238,9 @@ fn subcommand_config_beats_top_level_config() {
 /// A partition with one due stale package and one due obsolete
 /// repository, both first seen exactly a grace period ago.
 fn due_partition() -> HygienePartition {
-    let report = HygieneReport {
-        generated_unix: 1000,
-        projects: vec![ProjectHygiene {
+    let report = HygieneReport::new(
+        1000,
+        vec![ProjectHygiene {
             project: "home:alice".to_string(),
             obsolete_repositories: vec![ObsoleteRepository {
                 project: "home:alice".to_string(),
@@ -1261,7 +1261,7 @@ fn due_partition() -> HygienePartition {
                 }],
             }],
         }],
-    };
+    );
     let plan = plan_cleanup(&report, &[]);
     let now = 1_700_000_000;
     // The records carry the reasons the entries were notified

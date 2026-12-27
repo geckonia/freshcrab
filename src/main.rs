@@ -3623,10 +3623,7 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
     // callers always get JSON.
     if config.kill_switch {
         eprintln!("kill switch is on: hygiene run paused, nothing swept.");
-        let report = freshcrab::hygiene::HygieneReport {
-            generated_unix: now_unix,
-            projects: Vec::new(),
-        };
+        let report = freshcrab::hygiene::HygieneReport::new(now_unix, Vec::new());
         match serde_json::to_string_pretty(&report) {
             Ok(json) => println!("{json}"),
             Err(e) => {
