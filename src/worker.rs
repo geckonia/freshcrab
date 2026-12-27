@@ -8705,11 +8705,10 @@ fn read_byte_evidence(
         }
         // The remaining aggregate budget bounds this read:
         // nothing left is no evidence without a read, and
-        // the OBS cap never exceeds what could still be
-        // held. The Gitea blob read takes no cap in the
-        // pinned geectl release; its bytes are judged
-        // against the same budget below before anything
-        // is retained.
+        // neither arm's cap exceeds what could still be
+        // held — the Gitea blob read is capped at the same
+        // remaining budget at read time, never fetched
+        // whole past it and discarded.
         let remaining = MAX_BYTE_EVIDENCE_BYTES.saturating_sub(total);
         if remaining == 0 {
             return Ok(None);
@@ -8721,7 +8720,9 @@ fn read_byte_evidence(
                 name,
                 MAX_BYTE_FILE_BYTES.min(remaining),
             ),
-            ByteEvidenceArm::Gitea { owner, repo } => gateway.gitea_blob_bytes(owner, repo, listed),
+            ByteEvidenceArm::Gitea { owner, repo } => {
+                gateway.gitea_blob_bytes(owner, repo, listed, MAX_BYTE_FILE_BYTES.min(remaining))
+            }
         };
         let content = match read {
             Ok(content) => content,
@@ -8933,7 +8934,9 @@ fn signing_state_from_target_listing(
             SigningArm::Obs { project, package } => {
                 gateway.source_file_bytes(project, package, name, remaining)
             }
-            SigningArm::Gitea { owner, repo, .. } => gateway.gitea_blob_bytes(owner, repo, listed),
+            SigningArm::Gitea { owner, repo, .. } => {
+                gateway.gitea_blob_bytes(owner, repo, listed, remaining)
+            }
         };
         let content = match read {
             Ok(content) => content,
@@ -9797,6 +9800,88 @@ mod tests {
             read_target_signing_state(&gateway, arm()).expect("no auth failure"),
             None,
             "absent blob is unknown"
+        );
+    }
+
+    #[test]
+    fn gitea_blob_reads_capped_at_remaining_budget() {
+        // The Gitea arm's cap is the remaining aggregate
+        // budget at read time, on both byte-evidence and
+        // target-keyring reads: a second 60 MiB blob after a
+        // first is read under a 40 MiB cap and refused over
+        // it, never fetched whole past the budget and
+        // discarded after decoding.
+        let big = vec![b'x'; 60 * 1024 * 1024];
+        let sha = gitea_blob_sha_bytes(&big);
+        let other = vec![b'y'; 60 * 1024 * 1024];
+        let other_sha = gitea_blob_sha_bytes(&other);
+
+        // Target keyrings.
+        let listing = BTreeMap::from([
+            ("a.keyring".to_string(), sha.clone()),
+            ("b.keyring".to_string(), other_sha.clone()),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        gateway.gitea_branch_files_by_key.insert(
+            ("pool".to_string(), "foo".to_string(), "factory".to_string()),
+            listing,
+        );
+        gateway.gitea_blob_bytes_by_key.insert(
+            ("pool".to_string(), "foo".to_string(), sha.clone()),
+            big.clone(),
+        );
+        gateway.gitea_blob_bytes_by_key.insert(
+            ("pool".to_string(), "foo".to_string(), other_sha.clone()),
+            other.clone(),
+        );
+        assert_eq!(
+            read_target_signing_state(
+                &gateway,
+                SigningArm::Gitea {
+                    owner: "pool",
+                    repo: "foo",
+                    branch: "factory",
+                },
+            )
+            .expect("no auth failure"),
+            None,
+            "second keyring past the remaining budget is no state"
+        );
+        assert_eq!(
+            *gateway.gitea_blob_caps.borrow(),
+            vec![100 * 1024 * 1024, 40 * 1024 * 1024],
+            "keyring caps are the remaining budget"
+        );
+
+        // Byte evidence, the sibling Gitea read.
+        let listing = BTreeMap::from([
+            ("a.patch".to_string(), sha.clone()),
+            ("b.patch".to_string(), other_sha.clone()),
+        ]);
+        let mut gateway = FakeObsGateway::default();
+        gateway
+            .gitea_blob_bytes_by_key
+            .insert(("alice".to_string(), "foo".to_string(), sha), big);
+        gateway
+            .gitea_blob_bytes_by_key
+            .insert(("alice".to_string(), "foo".to_string(), other_sha), other);
+        assert!(
+            read_byte_evidence(
+                &gateway,
+                &listing,
+                ByteEvidenceArm::Gitea {
+                    owner: "alice",
+                    repo: "foo",
+                },
+            )
+            .expect("no auth failure")
+            .is_none(),
+            "second patch past the remaining budget is no evidence"
+        );
+        assert_eq!(
+            *gateway.gitea_blob_caps.borrow(),
+            vec![100 * 1024 * 1024, 40 * 1024 * 1024],
+            "byte-evidence caps are the remaining budget"
         );
     }
 

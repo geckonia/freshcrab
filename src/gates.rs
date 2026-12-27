@@ -2114,27 +2114,29 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .listing
             .keys()
             .any(|name| listing_metadata(name) == Some(ListingMetadata::Link));
-    let current_signing = SigningState::from_names(
-        evidence
-            .listing
-            .keys()
-            .filter(|name| {
-                !matches!(
-                    listing_metadata(name),
-                    Some(ListingMetadata::Link | ListingMetadata::Aggregate)
-                )
-            })
-            .map(|name| generated_plain_name(name).unwrap_or(name.as_str())),
-        |name| {
+    // Constructed lazily: a linked candidate's state is
+    // discarded unread, so its keyring bytes are never
+    // cloned just to be thrown away.
+    let current_signing = (!candidate_linked).then(|| {
+        SigningState::from_names(
             evidence
-                .byte_files
-                .and_then(|bytes| bytes.get(name).cloned())
-        },
-    );
-    let signing_delta = judge_signing_delta(
-        evidence.target_signing,
-        (!candidate_linked).then_some(&current_signing),
-    );
+                .listing
+                .keys()
+                .filter(|name| {
+                    !matches!(
+                        listing_metadata(name),
+                        Some(ListingMetadata::Link | ListingMetadata::Aggregate)
+                    )
+                })
+                .map(|name| generated_plain_name(name).unwrap_or(name.as_str())),
+            |name| {
+                evidence
+                    .byte_files
+                    .and_then(|bytes| bytes.get(name).cloned())
+            },
+        )
+    });
+    let signing_delta = judge_signing_delta(evidence.target_signing, current_signing.as_ref());
     for (rule, message) in &signing_delta.findings {
         eprintln!("source validator: error: {rule}: {message}");
     }

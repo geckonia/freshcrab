@@ -123,6 +123,38 @@ pub struct SigningDelta {
     pub unknowns: Vec<String>,
 }
 
+/// One diagnostic message, length-bounded as
+/// `source_policy` bounds its verdict messages: a single
+/// submitter-controlled name must not mint a message as
+/// large as the listing it came from. The truncation is
+/// named, never silent.
+fn bounded_message(message: String) -> String {
+    const MAX_MESSAGE_CHARS: usize = 512;
+    if message.chars().count() <= MAX_MESSAGE_CHARS {
+        return message;
+    }
+    let mut bounded: String = message.chars().take(MAX_MESSAGE_CHARS).collect();
+    bounded.push_str("... (truncated)");
+    bounded
+}
+
+/// A name list for one diagnostic, sampled as
+/// `source_policy` samples: the first names plus the count
+/// of the remainder, so a listing naming thousands of
+/// signing files cannot mint a message per name.
+fn sampled_join<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    const SAMPLE: usize = 8;
+    let names: Vec<&str> = names.into_iter().collect();
+    if names.len() <= SAMPLE {
+        return names.join(", ");
+    }
+    format!(
+        "{}, and {} more",
+        names[..SAMPLE].join(", "),
+        names.len() - SAMPLE
+    )
+}
+
 /// Judge the candidate signing state against the previous
 /// package's. A `None` side is a signing state that was not
 /// read — an unread previous package, or a candidate read
@@ -161,43 +193,28 @@ pub fn judge_signing_delta(
     if !previous.keyring_names.is_empty() && current.keyring_names.is_empty() {
         delta.findings.push((
             "signing-keyring-dropped",
-            format!(
+            bounded_message(format!(
                 "the previous package carries keyring {} but the candidate carries none: \
                  upstream signing discontinuation must be analysed by a human",
-                previous
-                    .keyring_names
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+                sampled_join(previous.keyring_names.iter().map(String::as_str))
+            )),
         ));
     }
     if current.signatures.len() < previous.signatures.len() {
         delta.findings.push((
             "signing-signature-dropped",
-            format!(
+            bounded_message(format!(
                 "the previous package carries {} signature file(s) ({}) but the candidate \
                  carries {} ({}): dropped signing must be analysed by a human",
                 previous.signatures.len(),
-                previous
-                    .signatures
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                sampled_join(previous.signatures.iter().map(String::as_str)),
                 current.signatures.len(),
                 if current.signatures.is_empty() {
                     "none".to_string()
                 } else {
-                    current
-                        .signatures
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    sampled_join(current.signatures.iter().map(String::as_str))
                 },
-            ),
+            )),
         ));
     }
     if !previous.keyring_names.is_empty() && !current.keyring_names.is_empty() {
@@ -207,23 +224,13 @@ pub fn judge_signing_delta(
             if previous_material != current_material {
                 delta.findings.push((
                     "signing-keyring-changed",
-                    format!(
+                    bounded_message(format!(
                         "the candidate keyring material ({}) differs from the previous \
                          package's ({}): a key identity change or re-export must be \
                          analysed by a human before trust re-roots in it",
-                        current
-                            .keyring_names
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        previous
-                            .keyring_names
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    ),
+                        sampled_join(current.keyring_names.iter().map(String::as_str)),
+                        sampled_join(previous.keyring_names.iter().map(String::as_str)),
+                    )),
                 ));
             }
         } else {
@@ -235,21 +242,21 @@ pub fn judge_signing_delta(
             if !previous_missing.is_empty() {
                 missing.push(format!(
                     "the previous package's ({})",
-                    previous_missing.join(", ")
+                    sampled_join(previous_missing.iter().copied())
                 ));
             }
             let current_missing = current.missing_keyring_bytes();
             if !current_missing.is_empty() {
                 missing.push(format!(
                     "the candidate package's ({})",
-                    current_missing.join(", ")
+                    sampled_join(current_missing.iter().copied())
                 ));
             }
-            delta.unknowns.push(format!(
+            delta.unknowns.push(bounded_message(format!(
                 "keyring bytes are missing on at least one side — {} — so the keyring \
                  identity comparison did not run",
                 missing.join(" and ")
-            ));
+            )));
         }
     }
     delta
@@ -332,6 +339,43 @@ mod tests {
         assert_eq!(
             judge_signing_delta(Some(&SigningState::empty()), Some(&SigningState::empty())),
             SigningDelta::default()
+        );
+    }
+
+    #[test]
+    fn diagnostics_sample_names_and_bound_message() {
+        // Many dropped signatures/keyrings: the diagnostic
+        // samples names with an omitted count and the final
+        // message stays bounded, however long the names are.
+        let long = "x".repeat(200);
+        let previous_sigs: Vec<String> =
+            (0..40).map(|i| format!("{long}-{i}.tar.gz.asc")).collect();
+        let previous = SigningState::from_names(previous_sigs.iter().map(String::as_str), |_| None);
+        let delta = judge_signing_delta(Some(&previous), Some(&SigningState::empty()));
+        assert_eq!(delta.findings.len(), 1);
+        let message = &delta.findings[0].1;
+        assert!(
+            message.chars().count() <= 512 + "... (truncated)".len(),
+            "bounded: {} chars",
+            message.chars().count()
+        );
+        // Short names: sampled with the omitted count named.
+        let sigs: Vec<String> = (0..20).map(|i| format!("f{i}.tar.gz.asc")).collect();
+        let previous = SigningState::from_names(sigs.iter().map(String::as_str), |_| None);
+        let delta = judge_signing_delta(Some(&previous), Some(&SigningState::empty()));
+        let message = &delta.findings[0].1;
+        assert!(message.contains("and 12 more"), "sampled: {message}");
+        assert!(!message.contains("f19"), "tail omitted: {message}");
+        // Missing-byte unknown samples too.
+        let keyrings: Vec<String> = (0..20).map(|i| format!("k{i}.keyring")).collect();
+        let previous = SigningState::from_names(keyrings.iter().map(String::as_str), |_| None);
+        let current = SigningState::from_names(keyrings.iter().map(String::as_str), |_| None);
+        let delta = judge_signing_delta(Some(&previous), Some(&current));
+        assert_eq!(delta.unknowns.len(), 1);
+        assert!(
+            delta.unknowns[0].contains("and 12 more"),
+            "sampled unknown: {}",
+            delta.unknowns[0]
         );
     }
 

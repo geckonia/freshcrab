@@ -1037,11 +1037,21 @@ pub trait ObsGateway {
         file: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, GeectlError>;
-    /// One Gitea git blob's raw bytes by its listing SHA:
-    /// the Gitea arm's byte-judged evidence read, pinned to
-    /// the exact tree the listing stamped. Needs the Gitea
-    /// arm; without one it fails closed.
-    fn gitea_blob_bytes(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError>;
+    /// One Gitea git blob's raw bytes by its listing SHA,
+    /// capped at `max_bytes` decoded bytes: the Gitea arm's
+    /// byte-judged evidence read, pinned to the exact tree
+    /// the listing stamped. The cap is the caller's
+    /// remaining aggregate budget, enforced at read time —
+    /// over the cap is an error, never bytes fetched whole
+    /// and discarded. Needs the Gitea arm; without one it
+    /// fails closed.
+    fn gitea_blob_bytes(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError>;
     /// The files of a package, by name, with their source md5s
     /// (a file the listing carries no md5 for reads `"-"`, like
     /// the gate stamp's missing-file mark). The worker reads the
@@ -3945,12 +3955,18 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 .cat_bytes_capped(project, package, file, None, max_bytes)
         })
     }
-    fn gitea_blob_bytes(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+    fn gitea_blob_bytes(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
         crate::error::guarded_geectl(|| {
             let Some(gitea) = self.gitea else {
                 return Err(missing_gitea_arm());
             };
-            gitea.repo_blob(owner, repo, sha)
+            gitea.repo_blob_capped(owner, repo, sha, max_bytes)
         })
     }
     fn display_listing(

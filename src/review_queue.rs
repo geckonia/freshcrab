@@ -2860,6 +2860,26 @@ fn signing_state_of(view: &EffectivePackage) -> SigningState {
     })
 }
 
+/// Record a signing delta's unjudged comparisons in the
+/// signal's skipped lines, beside the policy skips: an
+/// error verdict dominates the status, and
+/// `from_findings_and_unknowns` keeps unknowns only in the
+/// reason of a non-error verdict, so without this mirror a
+/// proven refusal would silently drop the unjudged signing
+/// evidence beside it. Shared by the spec-less and spec
+/// paths so neither loses it.
+fn record_signing_unknowns(
+    skipped: &mut Vec<String>,
+    signing_delta: &crate::signing_delta::SigningDelta,
+) {
+    skipped.extend(
+        signing_delta
+            .unknowns
+            .iter()
+            .map(|unknown| format!("skipped: signing-delta: {unknown}")),
+    );
+}
+
 /// The validator signal for a single-submit OBS request: the
 /// registry run over the submission's file sets, read from OBS
 /// at the reviewed rev (source) and current rev (target). The
@@ -3082,6 +3102,7 @@ fn read_validator_signal(
                 .map(|unknown| format!("skipped: source-policy: {unknown}")),
         );
         skipped.extend(byte_skipped);
+        record_signing_unknowns(&mut skipped, &signing_delta);
         let mut unknowns = policy.unknowns.clone();
         unknowns.extend(signing_delta.unknowns.iter().cloned());
         unknowns.extend(
@@ -3334,6 +3355,7 @@ fn read_validator_signal(
             .iter()
             .map(|(rule, message)| geectl::validators::Finding::error(rule, message.clone())),
     );
+    record_signing_unknowns(&mut skipped, &signing_delta);
     let mut policy_unknowns = policy.unknowns.clone();
     policy_unknowns.extend(signing_delta.unknowns.iter().cloned());
     policy_unknowns.extend(
@@ -40976,6 +40998,139 @@ mod tests {
                 .any(|rule| rule == "signing-keyring-changed"),
             "rules: {:?}",
             snapshot.validator.rules
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_error_verdict_retains_signing_unknown() {
+        // A proven signing refusal beside an unjudged keyring
+        // identity comparison: the error verdict stands and
+        // the unjudged comparison is retained in the recorded
+        // skips, on the spec-less and the spec path alike —
+        // never lost because an error dominated.
+        // Spec-less: signature dropped, previous keyring
+        // bytes unread (names-only previous state).
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("config.kiwi", &"e".repeat(32)),
+                    ("foo-1.1.tar.gz", &"t".repeat(32)),
+                    ("foo.keyring", &"k".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo-1.1.tar.gz", &"t".repeat(32)),
+                    ("foo-1.1.tar.gz.asc", &"s".repeat(32)),
+                    ("foo.keyring", &"k".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo.keyring",
+            Some(&"a".repeat(32)),
+            b"keyring material".to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "errors",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "signing-signature-dropped"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+        assert!(
+            snapshot
+                .validator
+                .skipped
+                .iter()
+                .any(|skip| skip.contains("signing-delta")
+                    && skip.contains("identity comparison did not run")),
+            "spec-less skipped retains signing unknown: {:?}",
+            snapshot.validator.skipped
+        );
+
+        // Spec path: signature dropped, target keyring bytes
+        // unjudged (differing duplicate copies dropped).
+        let source = validator_both_sides_files(
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_history("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+                ("foo-1.1.tar.gz.asc", &"s".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
+                ("_service:generate:foo.keyring", &"k".repeat(32)),
+            ],
+        )
+        .with_source_file_bytes(
+            "home:alice",
+            "foo",
+            "foo.keyring",
+            Some(&"a".repeat(32)),
+            b"keyring material".to_vec(),
+        )
+        .with_source_file_bytes(
+            "devel:foo",
+            "foo",
+            "foo.keyring",
+            Some(&"d".repeat(32)),
+            b"keyring material".to_vec(),
+        )
+        .with_source_file_bytes(
+            "devel:foo",
+            "foo",
+            "_service:generate:foo.keyring",
+            Some(&"d".repeat(32)),
+            b"other material".to_vec(),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "errors",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .rules
+                .iter()
+                .any(|rule| rule == "signing-signature-dropped"),
+            "rules: {:?}",
+            snapshot.validator.rules
+        );
+        assert!(
+            snapshot
+                .validator
+                .skipped
+                .iter()
+                .any(|skip| skip.contains("signing-delta")
+                    && skip.contains("identity comparison did not run")),
+            "spec skipped retains signing unknown: {:?}",
+            snapshot.validator.skipped
         );
     }
 

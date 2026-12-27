@@ -2671,6 +2671,7 @@ pub struct FakeObsGateway {
     /// The cap each `source_file_bytes` read was given, in
     /// call order.
     pub source_file_bytes_caps: std::cell::RefCell<Vec<usize>>,
+    pub gitea_blob_caps: std::cell::RefCell<Vec<usize>>,
     /// Raw blob bytes by (owner, repo, sha) for the Gitea
     /// byte-judged evidence read.
     pub gitea_blob_bytes_by_key: BTreeMap<(String, String, String), Vec<u8>>,
@@ -2946,6 +2947,7 @@ impl FakeObsGateway {
             source_file_by_key: BTreeMap::new(),
             source_file_bytes_by_key: BTreeMap::new(),
             source_file_bytes_caps: std::cell::RefCell::new(Vec::new()),
+            gitea_blob_caps: std::cell::RefCell::new(Vec::new()),
             gitea_blob_bytes_by_key: BTreeMap::new(),
             gitea_blob_err_by_key: BTreeMap::new(),
             source_file_err_by_key: BTreeMap::new(),
@@ -3970,17 +3972,32 @@ impl ObsGateway for FakeObsGateway {
         Ok(bytes)
     }
 
-    fn gitea_blob_bytes(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+    fn gitea_blob_bytes(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        self.gitea_blob_caps.borrow_mut().push(max_bytes);
         if let Some(err) =
             self.gitea_blob_err_by_key
                 .get(&(owner.to_string(), repo.to_string(), sha.to_string()))
         {
             return Err(err.clone());
         }
-        self.gitea_blob_bytes_by_key
+        let bytes = self
+            .gitea_blob_bytes_by_key
             .get(&(owner.to_string(), repo.to_string(), sha.to_string()))
             .cloned()
-            .ok_or_else(|| GeectlError::new(ErrorKind::NotFound, "no canned blob"))
+            .ok_or_else(|| GeectlError::new(ErrorKind::NotFound, "no canned blob"))?;
+        if bytes.len() > max_bytes {
+            return Err(GeectlError::new(
+                ErrorKind::ContentTooLarge,
+                "blob read over cap",
+            ));
+        }
+        Ok(bytes)
     }
 
     fn sle_membership_kind(
