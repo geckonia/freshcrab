@@ -401,6 +401,18 @@ pub(crate) fn run_submitter_with_state(
         &mut decisions,
     )
     .and_then(|()| {
+        run_batch_filings(
+            queue,
+            gateway,
+            config,
+            filing_instance,
+            dry_run,
+            may_act,
+            broker_state,
+            &mut report,
+        )
+    })
+    .and_then(|()| {
         run_forward_evaluations(
             queue,
             gateway,
@@ -868,6 +880,988 @@ fn boundary_flip(
     }
 }
 
+/// Per-member outcome recorder for one batch filing: one
+/// outcome row per filed member, the operation counted once.
+type BatchOutcomes<'a> = &'a dyn Fn(&mut SubmitterReport, &[String], &str, &str, Option<String>);
+
+/// File the batched coordinated releases: one pending filing
+/// on the batch, re-checked whole before the one multi-action
+/// POST — the batch stamp recomputed from the member trees,
+/// every member's stamp proof, SLE/SLFO routing, stranded/
+/// landed and parity legs, the branch subproject holding
+/// only filed members, and no open SR on any filed target.
+/// The SR id and filed_at mirror onto every filed member in
+/// one store write; the batch spends exactly one daily-cap
+/// slot. A member proof that no longer stands clears only
+/// that member and the batch re-drives; partial filing is a
+/// human decide action, never automatic here.
+#[allow(clippy::too_many_arguments)]
+fn run_batch_filings(
+    queue: &mut Queue,
+    gateway: &dyn ObsGateway,
+    config: &Config,
+    filing_instance: Option<&str>,
+    dry_run: &DryRun,
+    may_act: crate::live_gate::MayAct,
+    broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
+    report: &mut SubmitterReport,
+) -> Result<(), GeectlError> {
+    let batch_ids: Vec<String> = queue
+        .batches()
+        .iter()
+        .filter(|b| b.status == "pending" && b.pending_filing.is_some())
+        .map(|b| b.id.clone())
+        .collect();
+    for batch_id in batch_ids {
+        if crate::error::auth_rejection_noted()
+            || broker_state.is_some_and(|state| state.auth_latched())
+        {
+            break;
+        }
+        let testing =
+            effective_gate(may_act, broker_state).holds_filing() || may_act.effective_testing();
+        file_batch_filing(
+            queue,
+            gateway,
+            config,
+            filing_instance,
+            dry_run,
+            testing,
+            &batch_id,
+            report,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn file_batch_filing(
+    queue: &mut Queue,
+    gateway: &dyn ObsGateway,
+    config: &Config,
+    filing_instance: Option<&str>,
+    dry_run: &DryRun,
+    testing: bool,
+    batch_id: &str,
+    report: &mut SubmitterReport,
+) -> Result<(), GeectlError> {
+    let Some(batch) = queue.batch(batch_id).cloned() else {
+        return Ok(());
+    };
+    let Some(filing) = batch.pending_filing.clone() else {
+        return Ok(());
+    };
+    let outcomes = |report: &mut SubmitterReport,
+                    members: &[String],
+                    outcome: &str,
+                    reason: &str,
+                    sr_id: Option<String>| {
+        for member in members {
+            report.outcomes.push(SubmitterEntryOutcome {
+                package: member.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: String::new(),
+                outcome: outcome.to_string(),
+                reason: reason.to_string(),
+                sr_id: sr_id.clone(),
+                forward: false,
+            });
+        }
+    };
+    let Some(filed) = queue.batch_filing_members(&batch) else {
+        let cause = "batch pending filing stands without every required member proven";
+        queue.escalate_batch(batch_id, cause, None, None, dry_run);
+        report.escalated += 1;
+        outcomes(report, &batch.members, "escalated", cause, None);
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save batch escalation: {e}")))?;
+        return Ok(());
+    };
+    // A member pending filing beside the batch filing is
+    // inconsistent: the member must never file solo.
+    let member_entries: Vec<QueueEntry> = filed
+        .iter()
+        .filter_map(|member| {
+            queue
+                .entries()
+                .iter()
+                .find(|e| &e.package == member && e.batch_id.as_deref() == Some(batch_id))
+                .cloned()
+        })
+        .collect();
+    if member_entries.len() != filed.len()
+        || member_entries.iter().any(|e| e.pending_filing.is_some())
+    {
+        let cause = "batch member state is inconsistent with the batch filing";
+        queue.escalate_batch(batch_id, cause, None, None, dry_run);
+        report.escalated += 1;
+        outcomes(report, &filed, "escalated", cause, None);
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save batch escalation: {e}")))?;
+        return Ok(());
+    }
+    if crate::queue::still_waiting(filing.retry_after.as_deref(), now_unix()) {
+        queue.release_sr_slot_batch(batch_id);
+        report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+        outcomes(
+            report,
+            &filed,
+            "skipped",
+            "retry backoff on the batch filing",
+            None,
+        );
+        return Ok(());
+    }
+    // Testing hold: the whole batch holds unless a human
+    // approved this exact batch stamp, or every filed member
+    // graduated with no explicit decline. A held batch spends
+    // no cap slot.
+    let approved = batch.testing_approved_stamp.as_deref() == Some(filing.tree.as_str());
+    let graduated = member_entries
+        .iter()
+        .all(|e| e.testing_graduated && !e.testing_review_declined());
+    if dry_run.live() && (testing || batch.testing) && !approved && !graduated {
+        queue.set_batch_testing(batch_id, true, dry_run);
+        queue.release_sr_slot_batch(batch_id);
+        report.direct_held += 1;
+        outcomes(
+            report,
+            &filed,
+            "held",
+            "testing mode: coordinated release held for human review",
+            None,
+        );
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save batch testing hold: {e}")))?;
+        return Ok(());
+    }
+    queue.release_sr_slot_batch(batch_id);
+    if queue.no_sr_slot_left(config.daily_sr_cap) {
+        report.count_direct_cap_stopped(ForgeKind::Obs.as_str(), "");
+        outcomes(
+            report,
+            &filed,
+            "cap-stopped",
+            crate::queue::DAILY_SR_CAP_REASON,
+            None,
+        );
+        return Ok(());
+    }
+    if let Err(err) = queue.lock_batch(batch_id, SUBMITTER_LOCK_OWNER, now_unix(), dry_run) {
+        report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+        outcomes(report, &filed, "skipped", &err.to_string(), None);
+        return Ok(());
+    }
+    // From here the batch lock stands; every exit unlocks
+    // except a filed batch (mark_batch_filed clears it) and
+    // an unresolved intent (the lock releases, the intent
+    // stands for exact reconciliation).
+    let result = file_batch_locked(
+        queue,
+        gateway,
+        config,
+        filing_instance,
+        dry_run,
+        &batch,
+        &filing,
+        &filed,
+        &member_entries,
+        report,
+        &outcomes,
+    );
+    if queue.batch(batch_id).is_some_and(|b| b.status != "done") {
+        queue.unlock_batch(batch_id, dry_run);
+    }
+    queue
+        .save(dry_run)
+        .map_err(|e| store_error(&format!("cannot save batch filing outcome: {e}")))?;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn file_batch_locked(
+    queue: &mut Queue,
+    gateway: &dyn ObsGateway,
+    config: &Config,
+    filing_instance: Option<&str>,
+    dry_run: &DryRun,
+    batch: &crate::batch::BatchRecord,
+    filing: &PendingFiling,
+    filed: &[String],
+    member_entries: &[QueueEntry],
+    report: &mut SubmitterReport,
+    outcomes: BatchOutcomes<'_>,
+) -> Result<(), GeectlError> {
+    let batch_id = &batch.id;
+    // The batch stamp re-check: recomputed from the member
+    // filing trees, bound to the filing tree and the combined
+    // verdict. Any member tree move invalidates the filing.
+    let member_trees: Vec<(String, String)> = filed
+        .iter()
+        .map(|member| {
+            let tree = batch
+                .member_filings
+                .iter()
+                .find(|f| &f.package == member)
+                .map(|f| f.filing.tree.clone())
+                .unwrap_or_default();
+            (member.clone(), tree)
+        })
+        .collect();
+    let stamp = crate::batch::batch_stamp(&member_trees);
+    let verdict_ok = batch.ocr_verdict.as_ref().is_some_and(|v| {
+        v.tree() == stamp
+            && v.kind() == crate::worker::OcrVerdictKind::Go
+            && v.findings().is_empty()
+    });
+    if stamp != filing.tree || batch.batch_stamp.as_deref() != Some(stamp.as_str()) || !verdict_ok {
+        queue.clear_batch_pending_filing(batch_id, dry_run);
+        report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+        outcomes(
+            report,
+            filed,
+            "skipped",
+            "the batch stamp no longer proves the member trees; the batch re-drives",
+            None,
+        );
+        return Ok(());
+    }
+    // A residue intent: a previous POST may have landed.
+    // Reconcile exactly before any re-POST; anything but one
+    // exact multi-action request escalates unresolved.
+    if dry_run.live() && batch.action_intent.is_some() {
+        return match exact_open_batch_request(gateway, batch, filing, filed) {
+            Ok(ExactOpenSr::Adopted(id)) => record_batch_filed(
+                queue,
+                filing_instance,
+                batch,
+                filed,
+                &id,
+                report,
+                outcomes,
+                dry_run,
+            ),
+            Ok(ExactOpenSr::Ambiguous(ids)) => {
+                let cause = format!(
+                    "multiple exact open coordinated-release requests: {}; escalating instead of adopting one",
+                    ids.join(", ")
+                );
+                queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+                report.escalated += 1;
+                outcomes(report, filed, "escalated", &cause, None);
+                Ok(())
+            }
+            Ok(ExactOpenSr::None) => {
+                let cause = "unreconciled batch filing intent: no exact open coordinated-release request stands, and a landed-then-declined request is invisible to the open search; escalating instead of re-filing blind";
+                queue.escalate_batch(batch_id, cause, None, None, dry_run);
+                report.escalated += 1;
+                outcomes(report, filed, "escalated", cause, None);
+                Ok(())
+            }
+            Err(err) if is_auth_error(&err) => Err(auth_error("OBS")),
+            Err(err) => {
+                defer_batch_filing(queue, batch_id, filing, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("cannot reconcile the batch filing intent: {err}"),
+                    None,
+                );
+                Ok(())
+            }
+        };
+    }
+    // Per-member re-checks, the solo legs member by member.
+    for (member, entry) in filed.iter().zip(member_entries) {
+        let member_filing = batch
+            .member_filings
+            .iter()
+            .find(|f| &f.package == member)
+            .expect("filed member carries a filing")
+            .filing
+            .clone();
+        match sle_routing_refusal(gateway, entry) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                queue.escalate_batch(batch_id, &reason, Some(member), None, dry_run);
+                report.escalated += 1;
+                outcomes(report, filed, "escalated", &reason, None);
+                return Ok(());
+            }
+            Err(err) if is_auth_error(&err) => return Err(auth_error("OBS")),
+            Err(err) => {
+                defer_batch_filing(queue, batch_id, filing, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("cannot judge SLE/SLFO membership for batch member {member}: {err}"),
+                    None,
+                );
+                return Ok(());
+            }
+        }
+        match stamp_proves_tree(gateway, entry, &member_filing) {
+            Ok(StampProof::Proved) => {}
+            Ok(StampProof::WaitNits(reason)) | Ok(StampProof::NoGo(reason)) => {
+                // Scoped to the named member: only its proof
+                // clears and only it re-runs.
+                queue.clear_batch_member_proof(batch_id, member, dry_run);
+                report.direct_waiting_nits += 1;
+                outcomes(
+                    report,
+                    filed,
+                    "stuck",
+                    &format!("OCR verdict scoped to batch member {member}: {reason}"),
+                    None,
+                );
+                return Ok(());
+            }
+            Ok(StampProof::Unproved(reason)) => {
+                queue.clear_batch_member_proof(batch_id, member, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("batch member {member} stamp no longer proves its tree: {reason}"),
+                    None,
+                );
+                return Ok(());
+            }
+            Ok(StampProof::AttestedGo { reason, .. }) => {
+                if dry_run.live() {
+                    queue.escalate_batch(batch_id, &reason, Some(member), None, dry_run);
+                    report.escalated += 1;
+                    outcomes(report, filed, "escalated", &reason, None);
+                    return Ok(());
+                }
+            }
+            Err(err) if is_auth_error(&err) => return Err(auth_error("OBS")),
+            Err(err) => {
+                defer_batch_filing(queue, batch_id, filing, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("cannot re-read batch member {member} tree: {err}"),
+                    None,
+                );
+                return Ok(());
+            }
+        }
+        match stranded_or_landed(
+            queue,
+            gateway,
+            &config.downgrade_overrides,
+            entry,
+            filing_instance,
+        ) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                queue.clear_batch_member_proof(batch_id, member, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("batch member {member}: {reason}"),
+                    None,
+                );
+                return Ok(());
+            }
+            Err(err) if is_auth_error(&err) => return Err(auth_error("OBS")),
+            Err(err) => {
+                defer_batch_filing(queue, batch_id, filing, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("cannot re-check stranded/landed for batch member {member}: {err}"),
+                    None,
+                );
+                return Ok(());
+            }
+        }
+        match candidate_parity(gateway, entry, &member_filing) {
+            Ok(CandidateParity::Pass) => {}
+            Ok(CandidateParity::Defer(reason)) => {
+                defer_batch_filing(queue, batch_id, filing, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("batch member {member} parity: {reason}"),
+                    None,
+                );
+                return Ok(());
+            }
+            Ok(CandidateParity::Escalate(reason)) => {
+                queue.escalate_batch(batch_id, &reason, Some(member), None, dry_run);
+                report.escalated += 1;
+                outcomes(report, filed, "escalated", &reason, None);
+                return Ok(());
+            }
+            Err(err) if is_auth_error(&err) => return Err(auth_error("OBS")),
+            Err(err) => {
+                defer_batch_filing(queue, batch_id, filing, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("cannot judge parity for batch member {member}: {err}"),
+                    None,
+                );
+                return Ok(());
+            }
+        }
+        match checked_pin_live_files(gateway, entry, &member_filing) {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => {
+                queue.clear_batch_member_proof(batch_id, member, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("batch member {member}: {reason}"),
+                    None,
+                );
+                return Ok(());
+            }
+            Err(err) if is_auth_error(&err) => return Err(auth_error("OBS")),
+            Err(err) => {
+                defer_batch_filing(queue, batch_id, filing, dry_run);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                outcomes(
+                    report,
+                    filed,
+                    "skipped",
+                    &format!("cannot re-judge the pin for batch member {member}: {err}"),
+                    None,
+                );
+                return Ok(());
+            }
+        }
+    }
+    // The shared subproject holds only filed members (plus
+    // their flavors) at filing time.
+    match gateway.branch_subproject_packages(&filing.source_project) {
+        Ok(packages) => {
+            let foreign: Vec<String> = packages
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| {
+                    !filing
+                        .source_packages
+                        .iter()
+                        .any(|member| p == member || p.starts_with(&format!("{member}:")))
+                })
+                .collect();
+            if !foreign.is_empty() {
+                let cause = format!(
+                    "batch branch subproject {} holds foreign package(s) {}: refusing to file",
+                    filing.source_project,
+                    foreign.join(", ")
+                );
+                queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+                report.escalated += 1;
+                outcomes(report, filed, "escalated", &cause, None);
+                return Ok(());
+            }
+        }
+        Err(err) if is_auth_error(&err) => return Err(auth_error("OBS")),
+        Err(err) => {
+            defer_batch_filing(queue, batch_id, filing, dry_run);
+            report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+            outcomes(
+                report,
+                filed,
+                "skipped",
+                &format!("cannot read the batch branch subproject occupancy: {err}"),
+                None,
+            );
+            return Ok(());
+        }
+    }
+    // Build one payload per member under the one batch
+    // description, each pinned to its checked revision.
+    let own_home = match own_home_project(&config.home_project, gateway.acting_login().as_deref()) {
+        Ok(own_home) => own_home,
+        Err(reason) => {
+            queue.escalate_batch(batch_id, &reason, None, None, dry_run);
+            report.escalated += 1;
+            outcomes(report, filed, "escalated", &reason, None);
+            return Ok(());
+        }
+    };
+    let mut actions = Vec::new();
+    for member in filed {
+        let mut member_filing = batch
+            .member_filings
+            .iter()
+            .find(|f| &f.package == member)
+            .expect("filed member carries a filing")
+            .filing
+            .clone();
+        member_filing.description = filing.description.clone();
+        match build_submit_payload(&member_filing, own_home.as_deref()) {
+            Ok(payload) => actions.push(geectl::obs::CreateRequestAction::submit(payload)),
+            Err(reason) => {
+                queue.escalate_batch(batch_id, &reason, Some(member), None, dry_run);
+                report.escalated += 1;
+                outcomes(report, filed, "escalated", &reason, None);
+                return Ok(());
+            }
+        }
+    }
+    let payload = match geectl::obs::CreateRequestPayload::new(&filing.description, actions) {
+        Ok(payload) => payload,
+        Err(err) => {
+            let cause = format!("cannot build the coordinated-release payload: {err}");
+            queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+            report.escalated += 1;
+            outcomes(report, filed, "escalated", &cause, None);
+            return Ok(());
+        }
+    };
+    // No open SR on any filed target; an exact standing
+    // coordinated-release request adopts as filed.
+    if dry_run.live() {
+        for (member, source_package) in filed.iter().zip(&filing.source_packages) {
+            match gateway.has_open_sr(source_package) {
+                Ok(true) => match exact_open_batch_request(gateway, batch, filing, filed) {
+                    Ok(ExactOpenSr::Adopted(id)) => {
+                        return record_batch_filed(
+                            queue,
+                            filing_instance,
+                            batch,
+                            filed,
+                            &id,
+                            report,
+                            outcomes,
+                            dry_run,
+                        );
+                    }
+                    Ok(ExactOpenSr::Ambiguous(ids)) => {
+                        let cause = format!(
+                            "multiple exact open coordinated-release requests: {}; escalating instead of adopting one",
+                            ids.join(", ")
+                        );
+                        queue.escalate_batch(batch_id, &cause, Some(member), None, dry_run);
+                        report.escalated += 1;
+                        outcomes(report, filed, "escalated", &cause, None);
+                        return Ok(());
+                    }
+                    Ok(ExactOpenSr::None) => {
+                        let cause =
+                            format!("submit request already open for batch member {member}");
+                        queue.escalate_batch(batch_id, &cause, Some(member), None, dry_run);
+                        report.escalated += 1;
+                        outcomes(report, filed, "escalated", &cause, None);
+                        return Ok(());
+                    }
+                    Err(err) if is_auth_error(&err) => return Err(auth_error("OBS")),
+                    Err(err) => {
+                        defer_batch_filing(queue, batch_id, filing, dry_run);
+                        report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                        outcomes(
+                            report,
+                            filed,
+                            "skipped",
+                            &format!("cannot check for an exact open SR: {err}"),
+                            None,
+                        );
+                        return Ok(());
+                    }
+                },
+                Ok(false) => {}
+                Err(err) if is_auth_error(&err) => return Err(auth_error("OBS")),
+                Err(err) => {
+                    defer_batch_filing(queue, batch_id, filing, dry_run);
+                    report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                    outcomes(
+                        report,
+                        filed,
+                        "skipped",
+                        &format!("cannot check for an open SR for batch member {member}: {err}"),
+                        None,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // One action intent on the batch, persisted before the
+    // POST; members carry none.
+    queue.set_batch_action_intent(
+        batch_id,
+        &format!(
+            "file coordinated release {} ({} packages)",
+            batch.release_key(),
+            filed.len()
+        ),
+        dry_run,
+    );
+    if let Err(err) = queue.save(dry_run) {
+        queue.clear_batch_action_intent(batch_id, dry_run);
+        defer_batch_filing(queue, batch_id, filing, dry_run);
+        report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+        outcomes(
+            report,
+            filed,
+            "skipped",
+            &format!("cannot persist the batch filing intent: {err}"),
+            None,
+        );
+        return Ok(());
+    }
+    match post_error::post_once(|| gateway.file_create_request(&payload, dry_run)) {
+        Ok(Some(filed_request)) => record_batch_filed(
+            queue,
+            filing_instance,
+            batch,
+            filed,
+            &filed_request.id,
+            report,
+            outcomes,
+            dry_run,
+        ),
+        Ok(None) => {
+            queue.clear_batch_action_intent(batch_id, dry_run);
+            report.direct_planned += 1;
+            outcomes(
+                report,
+                filed,
+                "planned",
+                "dry-run: coordinated release plan logged, nothing filed",
+                None,
+            );
+            Ok(())
+        }
+        Err(err) => {
+            let filing_error = err.error();
+            if is_auth_error(&filing_error.error) {
+                // The intent stands unresolved: the POST may
+                // have landed before the auth failure surfaced.
+                return Err(auth_error("OBS"));
+            }
+            if dry_run.live() && is_filed_foreign_duplicate(&filing_error.error) {
+                match exact_open_batch_request(gateway, batch, filing, filed) {
+                    Ok(ExactOpenSr::Adopted(id)) => {
+                        let cause = format!(
+                            "coordinated release filed as {id} beside a foreign open duplicate; a human declines one"
+                        );
+                        queue
+                            .mark_batch_filed(batch_id, &id, filing_instance.unwrap_or(""), dry_run)
+                            .map_err(|e| {
+                                store_error(&format!("cannot record batch filing: {e}"))
+                            })?;
+                        queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+                        report.direct_filed += 1;
+                        report.escalated += 1;
+                        outcomes(report, filed, "escalated", &cause, Some(id));
+                        return Ok(());
+                    }
+                    _ => {
+                        let cause = format!(
+                            "coordinated release may have filed beside a foreign open duplicate: {}",
+                            filing_error.error
+                        );
+                        queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+                        report.escalated += 1;
+                        outcomes(report, filed, "escalated", &cause, None);
+                        return Ok(());
+                    }
+                }
+            }
+            if dry_run.live() && is_open_submit_duplicate(&filing_error.error) {
+                match exact_open_batch_request(gateway, batch, filing, filed) {
+                    Ok(ExactOpenSr::Adopted(id)) => {
+                        return record_batch_filed(
+                            queue,
+                            filing_instance,
+                            batch,
+                            filed,
+                            &id,
+                            report,
+                            outcomes,
+                            dry_run,
+                        );
+                    }
+                    Ok(ExactOpenSr::Ambiguous(ids)) => {
+                        let cause = format!(
+                            "multiple exact open coordinated-release requests: {}; escalating instead of adopting one",
+                            ids.join(", ")
+                        );
+                        queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+                        report.escalated += 1;
+                        outcomes(report, filed, "escalated", &cause, None);
+                        return Ok(());
+                    }
+                    Ok(ExactOpenSr::None) => {
+                        let cause = "submit request already open for a batch member".to_string();
+                        queue.clear_batch_action_intent(batch_id, dry_run);
+                        queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+                        report.escalated += 1;
+                        outcomes(report, filed, "escalated", &cause, None);
+                        return Ok(());
+                    }
+                    Err(lookup_err) if is_auth_error(&lookup_err) => {
+                        return Err(auth_error("OBS"));
+                    }
+                    Err(lookup_err) => {
+                        defer_batch_filing(queue, batch_id, filing, dry_run);
+                        report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                        outcomes(
+                            report,
+                            filed,
+                            "skipped",
+                            &format!("cannot check for an exact open SR: {lookup_err}"),
+                            None,
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            // A proven refusal clears the intent and backs
+            // off; a validator refusal streaks on the batch
+            // filing and escalates at the bound. An ambiguous
+            // failure keeps the intent for exact
+            // reconciliation: the validator-refusal shape is
+            // the proven pre-create refusal.
+            let rule = filing_error.validator_refusal_rule().map(str::to_string);
+            match rule {
+                Some(rule) => {
+                    queue.clear_batch_action_intent(batch_id, dry_run);
+                    let count = if filing.validator_refusal_rule.as_deref() == Some(rule.as_str()) {
+                        filing.validator_refusal_count.saturating_add(1)
+                    } else {
+                        1
+                    };
+                    if count >= VALIDATOR_REFUSAL_ESCALATE_AFTER {
+                        let cause = format!(
+                            "validator refusal for the coordinated release: rule {rule} refused the filing {count} cycles in a row; escalating for a human"
+                        );
+                        queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+                        report.escalated += 1;
+                        outcomes(report, filed, "escalated", &cause, None);
+                    } else {
+                        let mut retry = filing.clone();
+                        retry.validator_refusal_rule = Some(rule);
+                        retry.validator_refusal_count = count;
+                        retry.retry_after = Some((now_unix() + RETRY_DELAY_SECS).to_string());
+                        queue.record_batch_filing_retry(batch_id, retry, dry_run);
+                        report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                        outcomes(
+                            report,
+                            filed,
+                            "skipped",
+                            &format!(
+                                "validator refusal, retrying after backoff: {}",
+                                filing_error.error
+                            ),
+                            None,
+                        );
+                    }
+                    Ok(())
+                }
+                None => {
+                    // Ambiguous: the POST may have landed. The
+                    // intent stands; the next cycle reconciles
+                    // exactly before any re-POST.
+                    defer_batch_filing(queue, batch_id, filing, dry_run);
+                    report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+                    outcomes(
+                        report,
+                        filed,
+                        "skipped",
+                        &format!(
+                            "coordinated-release filing failed ambiguously; intent retained for exact reconciliation: {}",
+                            filing_error.error
+                        ),
+                        None,
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// Defer the batch filing an hour (the retry backoff rides
+/// the batch pending filing, like a solo filing).
+fn defer_batch_filing(queue: &mut Queue, batch_id: &str, filing: &PendingFiling, dry_run: &DryRun) {
+    let mut retry = filing.clone();
+    retry.retry_after = Some((now_unix() + RETRY_DELAY_SECS).to_string());
+    queue.record_batch_filing_retry(batch_id, retry, dry_run);
+}
+
+/// Record a filed batch SR: mirror onto batch and members in
+/// one mutation, one filed decision for the cap, per-member
+/// filed outcomes with the shared SR id, saved immediately.
+#[allow(clippy::too_many_arguments)]
+fn record_batch_filed(
+    queue: &mut Queue,
+    filing_instance: Option<&str>,
+    batch: &crate::batch::BatchRecord,
+    filed: &[String],
+    id: &str,
+    report: &mut SubmitterReport,
+    outcomes: BatchOutcomes<'_>,
+    dry_run: &DryRun,
+) -> Result<(), GeectlError> {
+    queue
+        .mark_batch_filed(&batch.id, id, filing_instance.unwrap_or(""), dry_run)
+        .map_err(|e| store_error(&format!("cannot record batch filing {id}: {e}")))?;
+    queue.record_decision(
+        DecisionRecord {
+            package: filed.first().cloned().unwrap_or_default(),
+            decision: "filed".to_string(),
+            landed_id: Some(id.to_string()),
+            at: now_iso(),
+            instance: String::new(),
+        },
+        dry_run,
+    );
+    report.direct_filed += 1;
+    outcomes(report, filed, "filed", id, Some(id.to_string()));
+    queue
+        .save(dry_run)
+        .map_err(|e| store_error(&format!("cannot save after filing the batch as {id}: {e}")))?;
+    Ok(())
+}
+
+/// The open request that is exactly this batch filing, if
+/// one stands: creator, description, state, and every submit
+/// action matching a filed member (source, target, cleanup,
+/// pinned checked revision carrying the current tree).
+fn exact_open_batch_request(
+    gateway: &dyn ObsGateway,
+    batch: &crate::batch::BatchRecord,
+    filing: &PendingFiling,
+    filed: &[String],
+) -> Result<ExactOpenSr, GeectlError> {
+    let acting_login = require_acting_login(gateway, "an exact open coordinated-release request")?;
+    let Some(first) = filing.source_packages.first() else {
+        return Ok(ExactOpenSr::None);
+    };
+    let ids = gateway.open_requests_for_package(&filing.source_project, first)?;
+    if ids.len() > 50 {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "too many open requests for {}/{first} to judge an exact match",
+                filing.source_project
+            ),
+        ));
+    }
+    let mut exact: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let request = gateway.show_request(id)?;
+        if !exact_batch_request(&request, batch, filing, filed, &acting_login) {
+            continue;
+        }
+        let mut carries = true;
+        for source_package in &filing.source_packages {
+            let pin = filing.identity.source_revs.get(source_package);
+            if !gateway.source_revision_carries_current(
+                &filing.source_project,
+                source_package,
+                pin.map(String::as_str),
+            )? {
+                carries = false;
+                break;
+            }
+        }
+        if carries {
+            let exact_id = request.id.to_string();
+            if !exact.contains(&exact_id) {
+                exact.push(exact_id);
+            }
+        }
+    }
+    Ok(match exact.len() {
+        0 => ExactOpenSr::None,
+        1 => ExactOpenSr::Adopted(exact.remove(0)),
+        _ => ExactOpenSr::Ambiguous(exact),
+    })
+}
+
+fn exact_batch_request(
+    request: &Request,
+    batch: &crate::batch::BatchRecord,
+    filing: &PendingFiling,
+    filed: &[String],
+    acting_login: &str,
+) -> bool {
+    if request.title.is_some()
+        || request.priority.is_some()
+        || request.accept_at.is_some()
+        || request.description != filing.description
+        || request.creator != acting_login
+        || !matches!(request.state.name, RequestState::New | RequestState::Review)
+        || request.state.superseded_by.is_some()
+        || request.actions.len() != filed.len()
+    {
+        return false;
+    }
+    let mut matched: Vec<String> = Vec::new();
+    for action in &request.actions {
+        let RequestAction::Submit {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            sourceupdate,
+            updatelink,
+            makeoriginolder,
+            acceptinfo,
+        } = action
+        else {
+            return false;
+        };
+        if source_project != &filing.source_project
+            || target_project.as_deref() != Some(batch.devel_project.as_str())
+            || target_package.as_deref() != Some(source_package.as_str())
+            || *sourceupdate != Some(SourceUpdate::Cleanup)
+            || *updatelink
+            || *makeoriginolder
+            || acceptinfo.is_some()
+            || !filing.source_packages.contains(source_package)
+            || matched.contains(source_package)
+        {
+            return false;
+        }
+        let Some(pin) = filing.identity.source_revs.get(source_package) else {
+            return false;
+        };
+        if !source_rev
+            .as_deref()
+            .is_some_and(|rev| rev.eq_ignore_ascii_case(pin))
+        {
+            return false;
+        }
+        matched.push(source_package.clone());
+    }
+    matched.len() == filed.len()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_direct_filings(
     queue: &mut Queue,
@@ -897,7 +1891,9 @@ fn run_direct_filings(
     let pending: Vec<(crate::target::Target, String, String, PendingFiling)> = queue
         .entries()
         .iter()
-        .filter(|entry| entry.status == "pending" && !entry.cancelling())
+        .filter(|entry| {
+            entry.status == "pending" && !entry.cancelling() && entry.batch_id.is_none()
+        })
         .filter_map(|entry| {
             entry.pending_filing.clone().map(|filing| {
                 (

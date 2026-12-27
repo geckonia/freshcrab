@@ -2789,6 +2789,16 @@ pub struct FakeObsGateway {
     /// the end-to-end forward tests assert the submitted source
     /// and target off these instead of the canned filed id.
     pub file_forward_payloads: std::cell::RefCell<Vec<SrPayload>>,
+    /// The canned `file_create_request` answer (the batched
+    /// coordinated release's one multi-action submission).
+    pub file_create_request: Result<Option<(String, Vec<String>)>, GeectlError>,
+    /// The validator refusal rule a canned
+    /// `file_create_request` error carries, if any.
+    pub file_create_request_refusal_rule: Option<String>,
+    /// Payloads `file_create_request` was called with, in
+    /// call order: the batch tests assert every action off
+    /// these instead of the canned filed id.
+    pub file_create_request_payloads: std::cell::RefCell<Vec<geectl::obs::CreateRequestPayload>>,
     pub file_maintenance_update: Result<Option<Submitted>, GeectlError>,
     pub maintenance_pool: Result<PoolResolution, GeectlError>,
     pub gitea_login: Result<String, GeectlError>,
@@ -3000,6 +3010,9 @@ impl FakeObsGateway {
             factory_packages_hook: std::cell::RefCell::new(None),
             file_forward: Ok(None),
             file_forward_payloads: std::cell::RefCell::new(Vec::new()),
+            file_create_request: Ok(None),
+            file_create_request_refusal_rule: None,
+            file_create_request_payloads: std::cell::RefCell::new(Vec::new()),
             file_forward_refusal_rule: None,
             file_forward_filing_error: None,
             file_forward_hook: std::cell::RefCell::new(None),
@@ -4127,6 +4140,20 @@ impl ObsGateway for FakeObsGateway {
             return Err(error.clone());
         }
         Self::canned_filed(&self.file_forward, self.file_forward_refusal_rule.clone())
+    }
+
+    fn file_create_request(
+        &self,
+        payload: &geectl::obs::CreateRequestPayload,
+        _dry_run: &DryRun,
+    ) -> Result<Option<FiledRequest>, crate::obs_gateway::FilingError> {
+        self.file_create_request_payloads
+            .borrow_mut()
+            .push(payload.clone());
+        Self::canned_filed(
+            &self.file_create_request,
+            self.file_create_request_refusal_rule.clone(),
+        )
     }
 
     fn source_revision_carries_current(
