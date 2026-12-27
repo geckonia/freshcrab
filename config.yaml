@@ -15,9 +15,15 @@ targets:
   - factory
 
 # The CVEs the Leap watcher checks, `package:CVE-YYYY-NNNN` per
-# entry: a listed CVE the Leap package changelog does not name,
-# with a newer upstream release, queues a security entry. Only
-# read with a Leap target; the factory target refuses the list.
+# entry: a listed public CVE the Leap package changelog does not
+# name queues a security entry, at a newer upstream version when
+# one is confirmed and at the shipped version otherwise (a
+# Leap-only CVE needs no Factory presence). Suffix an entry with
+# `:embargoed` for an undisclosed CVE: it queues held, carries
+# no CVE id on any surface, and files nothing until the marking
+# is removed after disclosure (a restart; reload holds this
+# list). Only read with a Leap target; the factory target
+# refuses the list.
 #leap_cves:
 #  - curl:CVE-2026-12345
 

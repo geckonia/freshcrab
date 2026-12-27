@@ -204,16 +204,27 @@ pub struct PriorityOverride {
 }
 
 /// One configured Leap CVE (the `leap_cves:` list in
-/// config.yaml, entries spelled `package:CVE-YYYY-NNNN`): the
+/// config.yaml, entries spelled `package:CVE-YYYY-NNNN`, or
+/// `package:CVE-YYYY-NNNN:embargoed` for an embargoed CVE): the
 /// CVE the Leap watcher checks `package`'s Leap changelog for.
-/// The operator list is the CVE input until the SUSE CVE
-/// data-source integration lands; a listed CVE absent from the
-/// changelog queues a security entry for the Leap target.
+/// The operator list is the CVE input: a Leap-only CVE needs no
+/// Factory presence and no public CVE source, and an embargoed
+/// CVE is operator input only, never discovered from a public
+/// source. A listed public CVE absent from the changelog queues
+/// a security entry for the Leap target; a listed embargoed CVE
+/// absent from the changelog queues a held entry that files
+/// nothing until the operator removes the marking after
+/// disclosure (see docs/leap-and-cve.md).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeapCve {
     pub package: String,
     /// Normalized `CVE-YYYY-NNNN` (geectl `CveId` spelling).
     pub cve: String,
+    /// True when the operator marked this CVE embargoed
+    /// (`:embargoed` suffix): not yet disclosed, so no public
+    /// surface may name it and no filing may carry it.
+    #[serde(default)]
+    pub embargoed: bool,
 }
 
 /// One intentional-downgrade override (the
@@ -1264,6 +1275,21 @@ impl From<OperatingMode> for crate::live_gate::LiveGate {
 }
 
 impl Config {
+    /// Packages carrying an embargoed listing: held whole,
+    /// every target, whether or not a held queue entry has
+    /// landed yet. Sibling holds key on this as well as on
+    /// the queue entry, so an admission path that drops the
+    /// held entry (a failed Leap check, a lockstep drop, a
+    /// skip override) never leaves a pre-queued sibling
+    /// dispatchable while the marking stands.
+    pub fn embargoed_packages(&self) -> std::collections::BTreeSet<&str> {
+        self.leap_cves
+            .iter()
+            .filter(|entry| entry.embargoed)
+            .map(|entry| entry.package.as_str())
+            .collect()
+    }
+
     /// The effective operating mode, for the API config view
     /// and operator surfaces: the [`crate::live_gate::LiveGate`]
     /// resolution (kill switch, then dry-run, then
@@ -1368,17 +1394,31 @@ impl Config {
             );
         }
         for entry in &self.leap_cves {
+            // An embargoed listing names no package in the
+            // error: config errors reach logs, and which
+            // package carries an undisclosed CVE is embargoed
+            // detail.
             if !self.packages.iter().any(|p| p == &entry.package) {
-                return Err(format!(
-                    "leap_cves: package {} is not in the packages list",
-                    entry.package
-                ));
+                return Err(if entry.embargoed {
+                    "leap_cves: an embargoed package is not in the packages list (redacted)"
+                        .to_string()
+                } else {
+                    format!(
+                        "leap_cves: package {} is not in the packages list",
+                        entry.package
+                    )
+                });
             }
             if self.exclusions.iter().any(|p| p == &entry.package) {
-                return Err(format!(
-                    "leap_cves: package {} is excluded; its Leap entry would never queue",
-                    entry.package
-                ));
+                return Err(if entry.embargoed {
+                    "leap_cves: an embargoed package is excluded; its Leap entry would never queue (redacted)"
+                        .to_string()
+                } else {
+                    format!(
+                        "leap_cves: package {} is excluded; its Leap entry would never queue",
+                        entry.package
+                    )
+                });
             }
         }
         Ok(self.targets.clone())
@@ -2942,36 +2982,62 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
 }
 
 /// Validate the `leap_cves` value at config load: every entry
-/// is `package:CVE-YYYY-NNNN`, the package a valid OBS name,
-/// the CVE parsed through geectl's `CveId` and stored in its
-/// normalized spelling. Duplicates collapse: one entry per
-/// (package, CVE).
+/// is `package:CVE-YYYY-NNNN` (public) or
+/// `package:CVE-YYYY-NNNN:embargoed` (embargoed, not yet
+/// disclosed), the package a valid OBS name, the CVE parsed
+/// through geectl's `CveId` and stored in its normalized
+/// spelling. Duplicates collapse: one entry per (package, CVE).
+/// The same (package, CVE) listed with both markings refuses:
+/// the embargo state is unjudgeable and never defaults to
+/// public. An unknown suffix refuses the same way. Error text
+/// never echoes the entry: a malformed embargoed entry is
+/// still embargoed detail, and logs must not name it.
 fn validate_leap_cves(entries: Vec<String>) -> Result<Vec<LeapCve>, ConfigError> {
     let mut out: Vec<LeapCve> = Vec::new();
     for entry in &entries {
-        let Some((package, cve)) = entry.split_once(':') else {
-            return Err(ConfigError(format!(
-                "invalid leap_cves entry {shown:?}: expected 'package:CVE-YYYY-NNNN'",
-                shown = redact_label_for_error(entry)
-            )));
+        let Some((package, rest)) = entry.split_once(':') else {
+            return Err(ConfigError(
+                "invalid leap_cves entry: expected 'package:CVE-YYYY-NNNN' or \
+                 'package:CVE-YYYY-NNNN:embargoed'"
+                    .to_string(),
+            ));
         };
         if !valid_bare_package_name(package) {
-            return Err(ConfigError(format!(
-                "invalid leap_cves entry {shown:?}: the package must be a valid OBS package name",
-                shown = redact_label_for_error(entry)
-            )));
+            return Err(ConfigError(
+                "invalid leap_cves entry: the package must be a valid OBS package name".to_string(),
+            ));
         }
+        let (cve, embargoed) = match rest.split_once(':') {
+            None => (rest, false),
+            Some((cve, "embargoed")) => (cve, true),
+            Some(_) => {
+                return Err(ConfigError(
+                    "invalid leap_cves entry: the only suffix is ':embargoed'; \
+                     an unread embargo marking refuses, never defaults to public"
+                        .to_string(),
+                ));
+            }
+        };
         let cve = crate::cve::CveId::parse(cve).map_err(|_| {
-            ConfigError(format!(
-                "invalid leap_cves entry {shown:?}: expected a CVE id (CVE-YYYY-NNNN)",
-                shown = redact_label_for_error(entry)
-            ))
+            ConfigError("invalid leap_cves entry: expected a CVE id (CVE-YYYY-NNNN)".to_string())
         })?;
         let leap_cve = LeapCve {
             package: package.to_string(),
             cve: cve.as_str().to_string(),
+            embargoed,
         };
-        if !out.contains(&leap_cve) {
+        if let Some(existing) = out
+            .iter()
+            .find(|e| e.package == leap_cve.package && e.cve == leap_cve.cve)
+        {
+            if existing.embargoed != leap_cve.embargoed {
+                return Err(ConfigError(
+                    "leap_cves: one listed CVE carries both public and embargoed \
+                     markings; refusing to guess its disclosure state"
+                        .to_string(),
+                ));
+            }
+        } else {
             out.push(leap_cve);
         }
     }
@@ -5966,6 +6032,7 @@ mod tests {
         let leap_cve = LeapCve {
             package: "foo".to_string(),
             cve: "CVE-2026-12345".to_string(),
+            embargoed: false,
         };
         let startup = Config {
             testing: true,
@@ -6006,6 +6073,7 @@ mod tests {
             leap_cves: vec![LeapCve {
                 package: "foo".to_string(),
                 cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
             }],
             ..Config::default()
         };
@@ -6449,11 +6517,13 @@ mod tests {
             vec![
                 LeapCve {
                     package: "foo".to_string(),
-                    cve: "CVE-2026-12345".to_string()
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
                 },
                 LeapCve {
                     package: "foo".to_string(),
-                    cve: "CVE-2026-99999".to_string()
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: false,
                 },
             ]
         );
@@ -6462,6 +6532,31 @@ mod tests {
         // target refuses.
         let err = cfg.validate_targets(false).unwrap_err();
         assert!(err.contains("testing mode only"), "{err}");
+    }
+
+    #[test]
+    fn leap_cves_embargoed_marking() {
+        let cfg = load_config_text(
+            "targets:\n  - leap-16.0\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345:embargoed\n  - foo:CVE-2026-99999\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.leap_cves.len(), 2);
+        assert!(cfg.leap_cves[0].embargoed);
+        assert!(!cfg.leap_cves[1].embargoed);
+        // The same CVE with both markings is unjudgeable: it
+        // refuses, never defaults to public, and the error names
+        // neither the package nor the CVE.
+        let err = load_config_text(
+            "leap_cves:\n  - foo:CVE-2026-12345\n  - foo:CVE-2026-12345:embargoed\n",
+        )
+        .unwrap_err();
+        assert!(!err.0.contains("CVE-2026-12345"), "{err}");
+        assert!(!err.0.contains("foo"), "{err}");
+        // An unknown suffix (a mistyped marking) refuses the
+        // same way, redacted.
+        let err = load_config_text("leap_cves:\n  - foo:CVE-2026-12345:embargod\n").unwrap_err();
+        assert!(!err.0.contains("CVE-2026-12345"), "{err}");
+        assert!(!err.0.contains("foo"), "{err}");
     }
 
     #[test]

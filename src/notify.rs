@@ -3198,6 +3198,7 @@ pub(crate) mod tests {
             filed_filing: None,
             declined_filing: None,
             cves: Vec::new(),
+            embargoed: false,
             escalation_reason: Some("no devel project".to_string()),
             escalated_at: None,
             handoff: None,

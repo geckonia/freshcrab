@@ -565,7 +565,7 @@ fn exit_testing_hold(
     let facts = ForwardMembershipFacts::prepare(config, &scope, membership);
     let mut resolved = Vec::new();
     let mut mapping_held = false;
-    for mut candidate in all_forward_candidates(queue) {
+    for mut candidate in all_forward_candidates(queue, &config.embargoed_packages()) {
         // A forward the leg judged ineligible — resolved to
         // an excluded destination, or unresolved with no
         // eligible name — was already skipped outside scope;
@@ -723,6 +723,11 @@ enum FileOutcome {
     /// the filing, the lock, or any backoff — the owner rebuilds
     /// the filing when its worker hands one over.
     Skipped { reason: String },
+    /// Held until disclosure (embargo): file nothing, keep
+    /// the filing and the entry exactly as they stand, no
+    /// escalation — a post-disclosure cycle files it. The
+    /// reason is redacted and names no package.
+    Held { reason: String },
     /// Authentication failed: stop the whole run. `unresolved`
     /// marks an auth failure during the exact lookup after a
     /// known filing (filed-foreign): the filing landed, so the
@@ -1006,6 +1011,33 @@ fn file_batch_filing(
         queue
             .save(dry_run)
             .map_err(|e| store_error(&format!("cannot save batch escalation: {e}")))?;
+        return Ok(());
+    }
+    // An embargoed entry for a member package holds the
+    // whole batch filing: every filing surface is public,
+    // and the filing text may name embargoed detail. Held,
+    // not escalated: a post-disclosure cycle files it.
+    if queue
+        .entries()
+        .iter()
+        .any(|e| e.embargoed && filed.contains(&e.package))
+        || filed
+            .iter()
+            .any(|m| config.embargoed_packages().contains(m.as_str()))
+        || embargo_alias_hold(queue, config, gateway, &filing, None)
+    {
+        queue.release_sr_slot_batch(batch_id);
+        report.direct_held += 1;
+        outcomes(
+            report,
+            &filed,
+            "held",
+            crate::queue::EMBARGO_HOLD_REASON,
+            None,
+        );
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save batch embargo hold: {e}")))?;
         return Ok(());
     }
     if crate::queue::still_waiting(filing.retry_after.as_deref(), now_unix()) {
@@ -1319,6 +1351,7 @@ fn file_batch_locked(
             &config.downgrade_overrides,
             entry,
             filing_instance,
+            &config.embargoed_packages(),
         ) {
             Ok(None) => {}
             Ok(Some(reason)) => {
@@ -2323,6 +2356,21 @@ fn run_direct_filings(
                     forward: false,
                 });
             }
+            FileOutcome::Held { reason } => {
+                // Redacted: no package name beside the embargo
+                // hold reason on stderr.
+                eprintln!("submitter: filing held: {reason}");
+                report.direct_held += 1;
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: instance.clone(),
+                    outcome: "held".to_string(),
+                    reason,
+                    sr_id: None,
+                    forward: false,
+                });
+            }
             FileOutcome::Skipped { reason } => {
                 // A lock held by another executor means a
                 // concurrent run owns the item: skip without
@@ -2537,7 +2585,7 @@ fn run_direct_filings(
                     let mut reviews = ReviewIndex::prepare(queue);
                     let scope = config.prepare_scope(ForgeKind::Obs);
                     let facts = ForwardMembershipFacts::prepare(config, &scope, membership);
-                    for candidate in all_forward_candidates(queue) {
+                    for candidate in all_forward_candidates(queue, &config.embargoed_packages()) {
                         if let Some(record) =
                             reviews.get_mut(queue, &candidate.instance, &candidate.reference)
                         {
@@ -2707,6 +2755,68 @@ fn sle_routing_refusal(
     Ok(sle_routing(&kind).refusal_reason(&entry.target, &entry.package))
 }
 
+/// Shared-devel alias embargo hold for one submit filing:
+/// two Factory aliases of one devel package share one
+/// source tree, so a filing under the unmarked alias
+/// (`source_packages` naming the devel package, target the
+/// devel project) carries the embargoed tree publicly.
+/// Expand each source package to every Factory alias and
+/// hold on intersection with the marked/held names; an
+/// unreadable alias mapping fails closed (held). No
+/// marking standing, or a non-submit filing, never holds
+/// here. A maintenance filing expands the entry
+/// package's devel identity the same way.
+fn embargo_alias_hold(
+    queue: &Queue,
+    config: &Config,
+    gateway: &dyn ObsGateway,
+    filing: &PendingFiling,
+    entry_package: Option<&str>,
+) -> bool {
+    let mut embargoed: Vec<&str> = config.embargoed_packages().into_iter().collect();
+    embargoed.extend(
+        queue
+            .entries()
+            .iter()
+            .filter(|entry| entry.embargoed)
+            .map(|entry| entry.package.as_str()),
+    );
+    if embargoed.is_empty() {
+        return false;
+    }
+    if filing.kind != "submit" {
+        // Maintenance filing: the source names carry the
+        // release suffix, so expand the entry package's
+        // devel identity instead. Unreadable fails closed.
+        let Some(package) = entry_package else {
+            return false;
+        };
+        let Ok(Some((devel_project, devel_package))) =
+            gateway.devel_project(crate::factory::FACTORY_PROJECT, package)
+        else {
+            return true;
+        };
+        if embargoed.contains(&devel_package.as_str()) {
+            return true;
+        }
+        return match gateway.factory_packages_for_devel(&devel_project, &devel_package) {
+            Ok(aliases) => aliases
+                .iter()
+                .any(|alias| embargoed.contains(&alias.as_str())),
+            Err(_) => true,
+        };
+    }
+    filing.source_packages.iter().any(|source| {
+        embargoed.contains(&source.as_str())
+            || match gateway.factory_packages_for_devel(&filing.target_project, source) {
+                Ok(aliases) => aliases
+                    .iter()
+                    .any(|alias| embargoed.contains(&alias.as_str())),
+                Err(_) => true,
+            }
+    })
+}
+
 fn file_pending_filing(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -2716,6 +2826,24 @@ fn file_pending_filing(
     filing_instance: Option<&str>,
     dry_run: &DryRun,
 ) -> FileOutcome {
+    // An embargoed entry files nothing, whatever filing it
+    // carries: every filing surface is public. Held, not
+    // escalated (like the batch filing hold): the filing
+    // stands for the post-disclosure cycle, and the filing
+    // text, which may name embargoed detail, never reaches
+    // a forge.
+    if entry.embargoed
+        || config.embargoed_packages().contains(entry.package.as_str())
+        || queue
+            .entries()
+            .iter()
+            .any(|other| other.embargoed && other.package == entry.package)
+        || embargo_alias_hold(queue, config, gateway, filing, Some(&entry.package))
+    {
+        return FileOutcome::Held {
+            reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+        };
+    }
     // The shape check comes first: a malformed filing is Fatal
     // (escalate), never Stale — the stamp check below returns
     // `Ok(false)` for the same conditions, which would drop the
@@ -2926,6 +3054,7 @@ fn file_pending_filing(
         &config.downgrade_overrides,
         entry,
         filing_instance,
+        &config.embargoed_packages(),
     ) {
         Ok(None) => {}
         Ok(Some(reason)) => {
@@ -5075,11 +5204,15 @@ fn forward_waits_ready(record: &ReviewRecord, now: u64) -> bool {
 /// first-seen review order: the forward evaluation judges every
 /// instance's candidates, each through its own gateway, instead
 /// of only the filing instance's.
-fn forward_candidate_instances(queue: &Queue, now: u64) -> Vec<String> {
+fn forward_candidate_instances(
+    queue: &Queue,
+    now: u64,
+    config_embargoed: &std::collections::BTreeSet<&str>,
+) -> Vec<String> {
     let mut instances = Vec::new();
     for record in queue.reviews() {
         if !instances.contains(&record.instance)
-            && !forward_candidates(queue, &record.instance, now).is_empty()
+            && !forward_candidates(queue, &record.instance, now, config_embargoed).is_empty()
         {
             instances.push(record.instance.clone());
         }
@@ -5106,11 +5239,30 @@ pub(crate) fn forward_source_any_status(record: &ReviewRecord) -> Option<(&str, 
     split_repository(ForgeKind::Obs, &record.binding.as_ref()?.target_repository)
 }
 
-fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCandidate> {
+fn forward_candidates(
+    queue: &Queue,
+    instance: &str,
+    now: u64,
+    config_embargoed: &std::collections::BTreeSet<&str>,
+) -> Vec<ForwardCandidate> {
     queue
         .reviews()
         .iter()
         .filter(|record| record.instance == instance)
+        // A package with an embargoed entry — or an embargoed
+        // config marking with no held entry landed yet —
+        // never forwards to Factory: the forward is a public
+        // filing and could carry the embargoed fix or its
+        // changelog text.
+        .filter(|record| {
+            forward_source(record).is_none_or(|(_, package)| {
+                !config_embargoed.contains(package)
+                    && !queue
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.embargoed && entry.package == package)
+            })
+        })
         .filter_map(|record| {
             let (devel_project, devel_package) = forward_source(record)?;
             if !forward_waits_ready(record, now) {
@@ -5498,6 +5650,7 @@ fn stranded_or_landed(
     downgrade_overrides: &[DowngradeOverride],
     entry: &QueueEntry,
     filing_instance: Option<&str>,
+    config_embargoed: &std::collections::BTreeSet<&str>,
 ) -> Result<Option<String>, GeectlError> {
     // Landed: devel already at or past the entry's upstream
     // version (EVR >=, the shared landed predicate). A 404 is
@@ -5530,7 +5683,7 @@ fn stranded_or_landed(
     };
     let acting_login = require_acting_login(gateway, "the stranded-forward leg")?;
     let now = now_unix();
-    let candidates = forward_candidates(queue, instance, now);
+    let candidates = forward_candidates(queue, instance, now, config_embargoed);
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -5638,11 +5791,14 @@ fn forward_released_by_graduation(
     graduation_releases(entry.testing_graduated, record.testing_review_declined())
 }
 
-fn all_forward_candidates(queue: &Queue) -> Vec<ForwardCandidate> {
+fn all_forward_candidates(
+    queue: &Queue,
+    config_embargoed: &std::collections::BTreeSet<&str>,
+) -> Vec<ForwardCandidate> {
     let now = now_unix();
-    forward_candidate_instances(queue, now)
+    forward_candidate_instances(queue, now, config_embargoed)
         .into_iter()
-        .flat_map(|instance| forward_candidates(queue, &instance, now))
+        .flat_map(|instance| forward_candidates(queue, &instance, now, config_embargoed))
         .collect()
 }
 
@@ -5902,7 +6058,7 @@ fn run_forward_evaluations(
     // through its own gateway in the loop below, and the filing
     // instance is only the fallback for a candidate with no
     // instance label.
-    let candidates = all_forward_candidates(queue);
+    let candidates = all_forward_candidates(queue, &config.embargoed_packages());
     // Indexes and scope prepared once: the candidate loops
     // ask per candidate, never re-scanning records, entries,
     // or the configured lists per candidate.
@@ -6051,6 +6207,20 @@ fn run_forward_evaluations(
             {
                 scoped.push(candidate);
                 continue;
+            }
+            // A renamed forward resolves to the Factory name
+            // the embargo marking carries: recheck the
+            // resolved name, candidate construction only saw
+            // the devel alias.
+            Ok(ForwardMapping::Resolved)
+                if config
+                    .embargoed_packages()
+                    .contains(candidate.factory_package.as_str())
+                    || queue.entries().iter().any(|entry| {
+                        entry.embargoed && entry.package == candidate.factory_package
+                    }) =>
+            {
+                crate::queue::EMBARGO_HOLD_REASON.to_string()
             }
             Ok(ForwardMapping::Resolved) if eligible(&candidate.factory_package) => {
                 scoped.push(candidate);
@@ -6397,6 +6567,52 @@ fn evaluate_forward_for_record(
     candidate: &ForwardCandidate,
     dry_run: &DryRun,
 ) -> Result<ForwardOutcome, GeectlError> {
+    // Embargo backstop on both names: a renamed forward
+    // devel alias misses the candidate-construction hold,
+    // the resolved Factory name is the marked one. Held
+    // until disclosure, nothing evaluated or filed.
+    if config
+        .embargoed_packages()
+        .contains(candidate.factory_package.as_str())
+        || config
+            .embargoed_packages()
+            .contains(candidate.package.as_str())
+        || queue.entries().iter().any(|entry| {
+            entry.embargoed
+                && (entry.package == candidate.factory_package
+                    || entry.package == candidate.package)
+        })
+    {
+        return Ok(ForwardOutcome::Done);
+    }
+    // Shared-devel alias expansion: the candidate may name
+    // the unmarked alias of the embargoed package's devel
+    // tree. Expand the devel identity to every Factory
+    // alias and hold on intersection; unreadable fails
+    // closed.
+    {
+        let mut embargoed: Vec<&str> = config.embargoed_packages().into_iter().collect();
+        embargoed.extend(
+            queue
+                .entries()
+                .iter()
+                .filter(|entry| entry.embargoed)
+                .map(|entry| entry.package.as_str()),
+        );
+        if !embargoed.is_empty() {
+            match gateway.factory_packages_for_devel(&candidate.devel_project, &candidate.package) {
+                Ok(aliases) => {
+                    if aliases
+                        .iter()
+                        .any(|alias| embargoed.contains(&alias.as_str()))
+                    {
+                        return Ok(ForwardOutcome::Done);
+                    }
+                }
+                Err(_) => return Ok(ForwardOutcome::Done),
+            }
+        }
+    }
     // The acting login for the self-check is the candidate's own
     // gateway view only: the check proves the forward landed on
     // the instance it was filed on, as that instance's user. A
@@ -9321,6 +9537,119 @@ mod tests {
             let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
             assert!(err.contains("cleanup"), "{source}: {err}");
         }
+    }
+
+    #[test]
+    fn embargoed_entry_filing_refuses_redacted() {
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "1.9",
+            "leap-cves",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            crate::queue::UpdateKind::Security,
+        )
+        .with_embargoed(true);
+        entry.pending_filing = Some(submit_filing("tree".to_string()));
+        queue.add(entry.clone(), DedupChecks::none(), &dry).unwrap();
+        let gateway = FakeObsGateway::new();
+        let filing = entry.pending_filing.clone().unwrap();
+        match file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        ) {
+            FileOutcome::Held { reason } => {
+                assert_eq!(reason, crate::queue::EMBARGO_HOLD_REASON);
+                assert!(!reason.contains("CVE"));
+            }
+            _ => panic!("expected Held"),
+        }
+    }
+
+    #[test]
+    fn renamed_forward_to_embargoed_factory_name_holds() {
+        // Candidate construction keys on the devel alias; the
+        // resolved Factory name carries the embargo marking.
+        // Evaluation must hold on the resolved name.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut candidate = refusal_candidate();
+        candidate.package = "foo-devel".to_string();
+        candidate.factory_package = "foo".to_string();
+        let mut cfg = config(Some(10));
+        cfg.leap_cves = vec![crate::config::LeapCve {
+            package: "foo".to_string(),
+            cve: "CVE-2026-12345".to_string(),
+            embargoed: true,
+        }];
+        let gateway = FakeObsGateway::new();
+        let outcome = evaluate_forward_for_record(&mut queue, &gateway, &cfg, &candidate, &dry)
+            .expect("forward evaluation");
+        assert!(matches!(outcome, ForwardOutcome::Done));
+    }
+
+    #[test]
+    fn shared_devel_alias_forward_and_filing_hold() {
+        // `foo` embargo-marked; `foo2` is the other Factory
+        // alias of `devel:bar/bar`. A forward naming foo2 and
+        // a submit filing sourcing `bar` both carry the
+        // embargoed tree: both hold.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut candidate = refusal_candidate();
+        candidate.package = "bar".to_string();
+        candidate.factory_package = "foo2".to_string();
+        candidate.devel_project = "devel:bar".to_string();
+        let mut cfg = config(Some(10));
+        cfg.leap_cves = vec![crate::config::LeapCve {
+            package: "foo".to_string(),
+            cve: "CVE-2026-12345".to_string(),
+            embargoed: true,
+        }];
+        let mut gateway = FakeObsGateway::new();
+        gateway.factory_packages_for_devel = Ok(vec!["foo".to_string(), "foo2".to_string()]);
+        let outcome = evaluate_forward_for_record(&mut queue, &gateway, &cfg, &candidate, &dry)
+            .expect("forward evaluation");
+        assert!(matches!(outcome, ForwardOutcome::Done));
+        let mut filing = submit_filing_for("bar", "tree".to_string());
+        filing.target_project = "devel:bar".to_string();
+        assert!(embargo_alias_hold(
+            &queue,
+            &cfg,
+            &gateway,
+            &filing,
+            Some("foo2")
+        ));
+        // No marking standing: no hold.
+        assert!(!embargo_alias_hold(
+            &queue,
+            &config(Some(10)),
+            &gateway,
+            &filing,
+            Some("foo2")
+        ));
+        // Maintenance filing under the unmarked alias holds
+        // through the entry package's devel identity.
+        let mut maint = filing.clone();
+        maint.kind = "maintenance-obs".to_string();
+        let mut gateway = gateway;
+        gateway.devel_project = Ok(Some(("devel:bar".to_string(), "bar".to_string())));
+        assert!(embargo_alias_hold(
+            &queue,
+            &cfg,
+            &gateway,
+            &maint,
+            Some("foo2")
+        ));
     }
 
     #[test]
@@ -12955,7 +13284,15 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NotFound, "404"));
         assert_eq!(
-            stranded_or_landed(&queue, &gateway, &[], &entry, None).expect("404 is a fact"),
+            stranded_or_landed(
+                &queue,
+                &gateway,
+                &[],
+                &entry,
+                None,
+                &std::collections::BTreeSet::new()
+            )
+            .expect("404 is a fact"),
             None
         );
     }
@@ -25887,7 +26224,7 @@ Update foo to 2.0</description>
             queue.add(entry, DedupChecks::none(), &dry).expect("add");
             record_go_verdict(&mut queue, &package, &tree, &dry);
         }
-        queue.regroup_batches(3, &dry, |_| {
+        queue.regroup_batches(3, &dry, &std::collections::BTreeSet::new(), |_| {
             crate::batch::DevelResolution::Resolved("KDE:Gear".into())
         });
         let batch_id = queue.batches()[0].id.clone();

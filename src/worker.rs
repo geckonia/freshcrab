@@ -3869,6 +3869,12 @@ pub struct Worker<'a> {
     /// (`build_cycle_allowlist:` in config.yaml). Empty by
     /// default: no cycle is pre-approved.
     build_cycle_allowlist: Vec<Vec<String>>,
+    /// The config embargo-marked package names
+    /// (`leap_cves:` `:embargoed` entries), attached by the
+    /// pipeline: the alias hold unions these with held
+    /// entries, so a marking holds entry or no entry.
+    /// Empty when the caller attached none.
+    embargoed_packages: Vec<String>,
     /// The loaded config's watch scope, for the gate's
     /// tracked leg: the daemon re-reads the exclusion at
     /// filing time. `None` until the pipeline attaches it
@@ -3991,6 +3997,7 @@ impl<'a> Worker<'a> {
             #[cfg(not(any(test, feature = "test-support")))]
             rpmcrab: &crate::gates::SYSTEM_RPMCRAB,
             build_cycle_allowlist: Vec::new(),
+            embargoed_packages: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             grader: &crate::test_support::CLEAN_GRADER,
             #[cfg(not(any(test, feature = "test-support")))]
@@ -4045,6 +4052,60 @@ impl<'a> Worker<'a> {
     pub fn with_build_cycle_allowlist(mut self, allowlist: Vec<Vec<String>>) -> Self {
         self.build_cycle_allowlist = allowlist;
         self
+    }
+
+    /// Attach the config embargo-marked package names: a
+    /// builder, so the existing `Worker::new` call sites
+    /// don't change. Without it only held entries key the
+    /// alias hold.
+    pub fn with_embargoed_packages(mut self, packages: Vec<String>) -> Self {
+        self.embargoed_packages = packages;
+        self
+    }
+
+    /// Every embargoed name standing: config markings plus
+    /// held entries. A marking holds entry or no entry.
+    fn embargoed_names<'b>(&'b self, queue: &'b Queue) -> Vec<&'b str> {
+        let mut names: Vec<&str> = self.embargoed_packages.iter().map(String::as_str).collect();
+        names.extend(
+            queue
+                .entries()
+                .iter()
+                .filter(|other| other.embargoed)
+                .map(|other| other.package.as_str()),
+        );
+        names
+    }
+
+    /// Shared-devel alias hold for one entry whose devel
+    /// identity is not yet resolved (the Leap maintenance
+    /// path): expand the entry package's devel identity to
+    /// every Factory alias and hold on intersection with
+    /// the embargoed names. An unreadable identity or
+    /// alias mapping fails closed. No marking standing
+    /// never holds.
+    fn embargo_alias_hold(&self, entry: &QueueEntry, queue: &Queue) -> bool {
+        let embargoed = self.embargoed_names(queue);
+        if embargoed.is_empty() {
+            return false;
+        }
+        let Ok(gateway) = self.gateway_for(entry) else {
+            return true;
+        };
+        let Ok(Some((devel_project, devel_package))) =
+            gateway.devel_project(geectl::obs::FACTORY_PROJECT, &entry.package)
+        else {
+            return true;
+        };
+        if embargoed.contains(&devel_package.as_str()) {
+            return true;
+        }
+        match gateway.factory_packages_for_devel(&devel_project, &devel_package) {
+            Ok(aliases) => aliases
+                .iter()
+                .any(|alias| embargoed.contains(&alias.as_str())),
+            Err(_) => true,
+        }
     }
 
     /// Attach the operator's recorded intentional-downgrade
@@ -4451,6 +4512,11 @@ impl<'a> Worker<'a> {
             return outcome;
         }
         if entry.target.is_leap() {
+            if self.embargo_alias_hold(entry, queue) {
+                return WorkerOutcome::Skipped {
+                    reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+                };
+            }
             let maint = match self.resolve_maintenance_plan(entry) {
                 Ok(maint) => maint,
                 Err(outcome) => return outcome,
@@ -4515,7 +4581,7 @@ impl<'a> Worker<'a> {
                 Some(completion.branch_project.as_str()),
             );
         }
-        let factory = match self.resolve_factory_plan(entry, batch_drive.as_ref()) {
+        let factory = match self.resolve_factory_plan(entry, queue, batch_drive.as_ref()) {
             Ok(factory) => factory,
             Err(outcome) => return outcome,
         };
@@ -4548,6 +4614,7 @@ impl<'a> Worker<'a> {
     fn resolve_factory_plan(
         &self,
         entry: &QueueEntry,
+        queue: &Queue,
         batch: Option<&BatchDrive>,
     ) -> Result<FactoryPlan, WorkerOutcome> {
         // 1. Resolve the devel project (public API read) against
@@ -4568,6 +4635,35 @@ impl<'a> Worker<'a> {
                     ));
                 }
             };
+        // Shared-devel alias hold: two Factory aliases of one
+        // devel package (`foo` and `foo2` both devel-link to
+        // `devel:bar/bar`) share one source tree, so a bump of
+        // the unmarked alias carries the embargoed tree to a
+        // public surface under the devel name. When any
+        // embargo marking stands, expand this entry's devel
+        // identity to every Factory alias and hold on
+        // intersection; an unreadable alias mapping fails
+        // closed. The reason is the redacted hold text.
+        let embargoed_names = self.embargoed_names(queue);
+        if !embargoed_names.is_empty() {
+            let aliases = match gateway.factory_packages_for_devel(&devel_project, &devel_package) {
+                Ok(aliases) => aliases,
+                Err(_) => {
+                    return Err(WorkerOutcome::Skipped {
+                        reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+                    });
+                }
+            };
+            if embargoed_names.contains(&devel_package.as_str())
+                || aliases
+                    .iter()
+                    .any(|alias| embargoed_names.contains(&alias.as_str()))
+            {
+                return Err(WorkerOutcome::Skipped {
+                    reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+                });
+            }
+        }
         // 2. Dedup re-check: the devel project may already have the new
         // version (the queue entry may be stale). A failed check
         // escalates (fail-closed): filing on an unchecked dedup would
@@ -5499,19 +5595,53 @@ impl<'a> Worker<'a> {
         queue: &mut Queue,
         batch: Option<&BatchDrive>,
     ) -> WorkerOutcome {
+        // An embargoed entry never runs: every branch, brief,
+        // and filing surface here is public, and no private
+        // surface is proven. The dispatcher excludes it from
+        // dispatch; this guard covers an entry marked embargoed
+        // while in progress and any direct call. The reason is
+        // the redacted hold text, naming no embargoed detail.
+        if entry.embargoed {
+            return self.escalate(
+                entry,
+                "embargo",
+                crate::queue::EMBARGO_HOLD_REASON.to_string(),
+                None,
+            );
+        }
+        // A sibling entry for a package with an embargoed entry
+        // holds too: a Factory bump could carry the embargoed
+        // fix to a public surface.
+        if queue
+            .entries()
+            .iter()
+            .any(|other| other.embargoed && other.package == entry.package)
+        {
+            return WorkerOutcome::Skipped {
+                reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+            };
+        }
         // Leap entries file maintenance updates, not submit
         // requests: a different lookup, payload, and filing path.
         // The queue is the single store the maintenance arm reads
         // its pool-stamp proof from (and binds it into); the
         // Factory path never touches it.
         if entry.target.is_leap() {
+            // Shared-devel alias hold: a Leap entry under the
+            // unmarked alias branches and files the embargoed
+            // tree publicly.
+            if self.embargo_alias_hold(entry, queue) {
+                return WorkerOutcome::Skipped {
+                    reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+                };
+            }
             return self.run_maintenance(entry, queue);
         }
         let FactoryPlan {
             devel_project,
             devel_package,
             plan,
-        } = match self.resolve_factory_plan(entry, batch) {
+        } = match self.resolve_factory_plan(entry, queue, batch) {
             Ok(factory) => factory,
             Err(outcome) => return outcome,
         };
@@ -8325,6 +8455,9 @@ impl<'a> Worker<'a> {
         devel_package: Option<&str>,
         branch_project: Option<String>,
     ) -> Result<UpdatePlan, WorkerError> {
+        if entry.embargoed {
+            return Err(WorkerError(crate::queue::EMBARGO_HOLD_REASON.to_string()));
+        }
         let cves: Vec<CveId> = entry
             .cves
             .iter()
@@ -9683,6 +9816,9 @@ fn description_for(
     let mut text = match target {
         Target::Factory => format!(
             "Update {package} to {upstream_version}\n\nUpstream {upstream_version} is available (confirmed by {source}); Factory ships {factory_version}. Bumps Version and the tarball, one .changes entry."
+        ),
+        Target::Leap { version } if upstream_version == factory_version => format!(
+            "Backport the fix for {package} to Leap {version} (Release bump, no version change)\n\nLeap {version} ships {factory_version}; the fix backports to that version, with no newer upstream release required."
         ),
         Target::Leap { version } => format!(
             "Backport the fix for {package} to Leap {version} (Release bump, no version change)\n\nUpstream {upstream_version} is available (confirmed by {source}); Leap {version} ships {factory_version}."
@@ -17471,6 +17607,114 @@ mod tests {
                 .contains("Backport the fix for CVE-2026-12345")
         );
         assert!(!plan.changes_entry.contains("Update to version"));
+    }
+
+    #[test]
+    fn embargoed_entry_never_plans_or_runs() {
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut entry = leap_entry("foo");
+        entry.embargoed = true;
+        entry.cves = Vec::new();
+        let err = worker.build_plan(&entry, None, None, None).unwrap_err();
+        assert_eq!(err.0, crate::queue::EMBARGO_HOLD_REASON);
+        assert!(!err.0.contains("CVE-2026-12345"));
+        match worker.run(&entry, &mut test_queue()) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert_eq!(reason, crate::queue::EMBARGO_HOLD_REASON);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_devel_alias_of_embargoed_package_holds() {
+        // `foo` embargoed; `foo2` is the other Factory alias
+        // of the same devel tree `devel:bar/bar`. A routine
+        // foo2 bump would carry the embargoed tree publicly
+        // under the devel name: the worker holds it.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.devel_project = Ok(Some(("devel:bar".to_string(), "bar".to_string())));
+        gateway.factory_packages_for_devel = Ok(vec!["foo".to_string(), "foo2".to_string()]);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut queue = test_queue();
+        let mut held = leap_entry("foo");
+        held.embargoed = true;
+        held.cves = Vec::new();
+        queue
+            .add(held, crate::queue::DedupChecks::none(), &DryRun::new(false))
+            .unwrap();
+        let entry = QueueEntry::new(
+            "foo2",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Skipped { reason } => {
+                assert_eq!(reason, crate::queue::EMBARGO_HOLD_REASON);
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shared_devel_alias_config_marking_and_leap_hold() {
+        // Config marking only, no held entry landed: the
+        // Factory alias and the Leap alias both hold.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.devel_project = Ok(Some(("devel:bar".to_string(), "bar".to_string())));
+        gateway.factory_packages_for_devel = Ok(vec!["foo".to_string(), "foo2".to_string()]);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+            .with_embargoed_packages(vec!["foo".to_string()]);
+        let entry = QueueEntry::new(
+            "foo2",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        match worker.run(&entry, &mut test_queue()) {
+            WorkerOutcome::Skipped { reason } => {
+                assert_eq!(reason, crate::queue::EMBARGO_HOLD_REASON);
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+        match worker.run(&leap_entry("foo2"), &mut test_queue()) {
+            WorkerOutcome::Skipped { reason } => {
+                assert_eq!(reason, crate::queue::EMBARGO_HOLD_REASON);
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_plan_leap_only_same_version_claims_no_upstream() {
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut entry = leap_entry("foo");
+        entry.upstream_version = "1.9".to_string();
+        entry.source = "leap-cves".to_string();
+        let plan = worker.build_plan(&entry, None, None, None).unwrap();
+        assert!(
+            plan.description
+                .contains("no newer upstream release required"),
+            "{}",
+            plan.description
+        );
+        assert!(!plan.description.contains("is available"));
+        assert!(plan.changes_entry.contains("CVE-2026-12345"));
     }
 
     #[test]
