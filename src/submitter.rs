@@ -91,7 +91,7 @@ use crate::queue::{
 use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_forward_intent};
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
-use crate::target::{MaintenanceRoute, sle_routing};
+use crate::target::{MaintenanceRoute, sle_refusal_reason, sle_routing};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
 use crate::worker::{
@@ -1255,7 +1255,7 @@ fn file_batch_locked(
                     report,
                     filed,
                     "skipped",
-                    &format!("cannot judge SLE/SLFO membership for batch member {member}: {err}"),
+                    &format!("cannot judge SLE/SLFO routing for batch member {member}: {err}"),
                     None,
                 );
                 return Ok(());
@@ -2745,14 +2745,21 @@ fn record_filing_intent(
 /// when the community route stands: membership is read for
 /// the entry's target project (Factory for a submit, the Leap
 /// release for a maintenance filing) and decided by
-/// `crate::target::sle_routing`. A read failure is an error:
-/// the caller defers fail-closed, never files unjudged.
+/// `crate::target::sle_routing`, with the SLE incident target
+/// judged by the server-recorded `OBS:UpdateProject` proof
+/// (`crate::target::sle_refusal_reason`): only a recorded
+/// value exactly matching the derived sibling names a target,
+/// and a proven target alone files nothing. A membership or
+/// proof read failure is an error: the caller defers
+/// fail-closed, never files unjudged.
 fn sle_routing_refusal(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
 ) -> Result<Option<String>, GeectlError> {
     let kind = gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)?;
-    Ok(sle_routing(&kind).refusal_reason(&entry.target, &entry.package))
+    sle_refusal_reason(&sle_routing(&kind), &entry.target, &entry.package, |project| {
+        gateway.project_update_project(project)
+    })
 }
 
 /// Shared-devel alias embargo hold for one submit filing:
@@ -2969,7 +2976,7 @@ fn file_pending_filing(
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason: format!(
-                    "cannot judge the SLE/SLFO membership for {} on {}: {err}; refusing to file unjudged",
+                    "cannot judge the SLE/SLFO routing for {} on {}: {err}; refusing to file unjudged",
                     entry.package, entry.target
                 ),
                 validator_refusal_rule: None,
@@ -9670,7 +9677,10 @@ mod tests {
             sle_routing_refusal(&gateway, &entry_for(Target::Factory)).unwrap(),
             None
         );
-        // SLE-base on Leap 15.6: refused, SLE update named.
+        // SLE-base on Leap 15.6 with no recorded
+        // OBS:UpdateProject (the live SLE GA shape): refused,
+        // no guessed SLE update target named, proof read spent
+        // on the SLE project.
         let mut gateway = crate::test_support::FakeObsGateway::new();
         gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
             sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
@@ -9683,10 +9693,55 @@ mod tests {
         )
         .unwrap()
         .expect("SLE-base filing refuses");
-        assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+        assert!(reason.contains("records no OBS:UpdateProject"), "{reason}");
+        assert!(!reason.contains("maintenance incident to"), "{reason}");
         assert_eq!(
             gateway.sle_membership_calls(),
             vec![("openSUSE:Leap:15.6".to_string(), "bash".to_string())]
+        );
+        assert_eq!(
+            gateway.project_update_project_calls(),
+            vec!["SUSE:SLE-15-SP6:GA".to_string()]
+        );
+        // Proven target: recorded value matches the derived
+        // sibling, so the refusal names it and still files
+        // nothing.
+        let mut gateway = crate::test_support::FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
+        let reason = sle_routing_refusal(
+            &gateway,
+            &entry_for(Target::Leap {
+                version: "15.6".to_string(),
+            }),
+        )
+        .unwrap()
+        .expect("SLE-base filing refuses");
+        assert!(
+            reason.contains("maintenance incident to SUSE:SLE-15-SP6:Update"),
+            "{reason}"
+        );
+        assert!(reason.contains("files nothing"), "{reason}");
+        // A failed proof read is an error, never a refusal
+        // judged on the name alone.
+        let mut gateway = crate::test_support::FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.project_update_project = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "malformed attribute",
+        ));
+        assert!(
+            sle_routing_refusal(
+                &gateway,
+                &entry_for(Target::Leap {
+                    version: "15.6".to_string(),
+                }),
+            )
+            .is_err()
         );
         // SLFO on Leap 16.0: refused, feature request named.
         let mut gateway = crate::test_support::FakeObsGateway::new();
@@ -9776,7 +9831,10 @@ mod tests {
         let (outcome, attempts) = setup(gateway);
         match outcome {
             FileOutcome::Fatal { reason } => {
-                assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+                // No recorded OBS:UpdateProject: no guessed
+                // incident target is named.
+                assert!(reason.contains("records no OBS:UpdateProject"), "{reason}");
+                assert!(!reason.contains("maintenance incident to"), "{reason}");
                 assert!(reason.contains("SLE workflow"), "{reason}");
             }
             _ => panic!("expected Fatal for an SLE-base verdict"),
@@ -9802,7 +9860,7 @@ mod tests {
                 assert!(!reached_post, "the re-check runs before the POST");
                 assert!(!unresolved, "a pre-POST failure is never unresolved");
                 assert!(
-                    reason.contains("cannot judge the SLE/SLFO membership for foo"),
+                    reason.contains("cannot judge the SLE/SLFO routing for foo"),
                     "{reason}"
                 );
             }

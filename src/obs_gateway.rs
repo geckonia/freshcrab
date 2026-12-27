@@ -1127,6 +1127,14 @@ pub trait ObsGateway {
         target_project: &str,
         package: &str,
     ) -> Result<SleMembershipKind, GeectlError>;
+    /// The server-recorded `OBS:UpdateProject` of `project`
+    /// (geectl's `project_update_project` proof leaf): `Some`
+    /// names what the server itself records, `None` proves no
+    /// update project is recorded. A failed or malformed read
+    /// is an error, never `None`: the SLE incident target
+    /// proof fails closed instead of judging on the project
+    /// name alone.
+    fn project_update_project(&self, project: &str) -> Result<Option<String>, GeectlError>;
     /// Whether Factory devel membership allows a filing from
     /// `source_project` with no recorded devel: a known
     /// Factory devel project (the `devel-whitelist` or a
@@ -4134,6 +4142,10 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: &str,
     ) -> Result<SleMembershipKind, GeectlError> {
         Ok(self.obs.sle_membership(target_project, package)?.kind)
+    }
+
+    fn project_update_project(&self, project: &str) -> Result<Option<String>, GeectlError> {
+        self.obs.project_update_project(project)
     }
 
     fn factory_devel_membership_allows(&self, source_project: &str) -> Result<bool, GeectlError> {

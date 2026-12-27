@@ -2816,6 +2816,16 @@ pub struct FakeObsGateway {
     /// was called with, in call order (test pin: the guard
     /// consults the entry target, before any listing lookup).
     pub sle_membership_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// The canned server-recorded `OBS:UpdateProject` answer.
+    /// Default: `Ok(None)` — no recorded update project, the
+    /// live SLE GA shape — so an unpinned SLE refusal names no
+    /// guessed incident target; a test that judges the proof
+    /// pins the recorded value (or the read failure) here.
+    pub project_update_project: Result<Option<String>, GeectlError>,
+    /// Projects `project_update_project` was called for, in
+    /// call order (test pin: the proof read runs only for an
+    /// SLE-base routing with a derived sibling).
+    pub project_update_project_calls: std::cell::RefCell<Vec<String>>,
     /// The canned strict Factory devel-project membership
     /// verdict. Default: `true`, so a no-recorded-devel
     /// forward takes the route it took before the strict
@@ -3029,6 +3039,8 @@ impl FakeObsGateway {
             workflow_reviewers_calls: std::cell::RefCell::new(Vec::new()),
             sle_membership: Ok(SleMembershipKind::NotSle),
             sle_membership_calls: std::cell::RefCell::new(Vec::new()),
+            project_update_project: Ok(None),
+            project_update_project_calls: std::cell::RefCell::new(Vec::new()),
             factory_devel_membership: Ok(true),
             factory_devel_membership_calls: std::cell::RefCell::new(Vec::new()),
             maintained_instances_calls: std::cell::RefCell::new(Vec::new()),
@@ -3099,6 +3111,12 @@ impl FakeObsGateway {
     /// was called with, in call order.
     pub fn sle_membership_calls(&self) -> Vec<(String, String)> {
         self.sle_membership_calls.borrow().clone()
+    }
+
+    /// Projects `project_update_project` was called for, in
+    /// call order.
+    pub fn project_update_project_calls(&self) -> Vec<String> {
+        self.project_update_project_calls.borrow().clone()
     }
 
     /// Packages `maintained_instances` was called for, in call order.
@@ -4083,6 +4101,13 @@ impl ObsGateway for FakeObsGateway {
             .borrow_mut()
             .push((target_project.to_string(), package.to_string()));
         self.sle_membership.clone()
+    }
+
+    fn project_update_project(&self, project: &str) -> Result<Option<String>, GeectlError> {
+        self.project_update_project_calls
+            .borrow_mut()
+            .push(project.to_string());
+        self.project_update_project.clone()
     }
 
     fn factory_devel_membership_allows(&self, source_project: &str) -> Result<bool, GeectlError> {

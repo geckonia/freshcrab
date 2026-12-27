@@ -449,6 +449,12 @@ impl<'a> SshObsClient<'a> {
     ) -> Result<geectl::obs::SleMembership, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.sle_membership(target_project, package))
     }
+    pub fn project_update_project(
+        &self,
+        project: &str,
+    ) -> Result<Option<String>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.project_update_project(project))
+    }
     pub fn maintained_instances(
         &self,
         package: &str,

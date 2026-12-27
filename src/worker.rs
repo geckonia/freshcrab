@@ -96,7 +96,7 @@ use crate::scope::{
     RepositoryArm, ValidationContext, repository_arm, repository_identity, specified_repository,
 };
 use crate::signing_delta::SigningState;
-use crate::target::{MaintenanceRoute, Target, sle_routing};
+use crate::target::{MaintenanceRoute, Target, sle_refusal_reason, sle_routing};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, JudgedCellDisposition, judged_main_cells};
 use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
@@ -4818,20 +4818,19 @@ impl<'a> Worker<'a> {
         }
         // SLE/SLFO membership before the listing, the pool, or
         // any branch: an SLE-base package belongs to the SLE
-        // workflow (maintenance incident to the SLE update
-        // project) and an SLFO package to a Leap feature
+        // workflow and an SLFO package to a Leap feature
         // request, so neither files through the community Leap
-        // route. A membership read that fails escalates
-        // fail-closed — unjudgeable is never NotSle and never
-        // defaults to community filing.
-        match gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package) {
-            Ok(kind) => {
-                if let Some(reason) =
-                    sle_routing(&kind).refusal_reason(&entry.target, &entry.package)
-                {
-                    return Err(WorkerOutcome::NotMaintained { reason });
-                }
-            }
+        // route. The SLE refusal judges the incident target by
+        // the server-recorded OBS:UpdateProject proof
+        // (`sle_refusal_reason`): only a recorded value exactly
+        // matching the derived sibling names a target, and a
+        // proven target alone files nothing. A membership or
+        // proof read that fails escalates fail-closed —
+        // unjudgeable is never NotSle and never defaults to
+        // community filing.
+        let routing = match gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)
+        {
+            Ok(kind) => sle_routing(&kind),
             Err(e) => {
                 return Err(self.escalate_failure(
                     entry,
@@ -4839,6 +4838,25 @@ impl<'a> Worker<'a> {
                     &format!("SLE/SLFO membership lookup failed for {}", entry.package),
                     AuthForge::Obs,
                     "sle-membership",
+                    None,
+                ));
+            }
+        };
+        match sle_refusal_reason(&routing, &entry.target, &entry.package, |project| {
+            gateway.project_update_project(project)
+        }) {
+            Ok(Some(reason)) => return Err(WorkerOutcome::NotMaintained { reason }),
+            Ok(None) => {}
+            Err(e) => {
+                return Err(self.escalate_failure(
+                    entry,
+                    &e,
+                    &format!(
+                        "SLE update-project proof lookup failed for {}",
+                        entry.package
+                    ),
+                    AuthForge::Obs,
+                    "sle-update-project",
                     None,
                 ));
             }
@@ -20329,9 +20347,10 @@ mod tests {
     #[test]
     fn run_maintenance_sle_base_refuses_before_listing() {
         // Leap 15.6 bash is SLE-base (live: SUSE:SLE-15-SP6:GA):
-        // the community incident route refuses naming the SLE
-        // update project, before any maintained-instances
-        // listing is spent on it.
+        // the community incident route refuses before any
+        // maintained-instances listing is spent on it, and with
+        // no server-recorded OBS:UpdateProject the refusal names
+        // no guessed SLE incident target.
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
         gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
@@ -20342,7 +20361,11 @@ mod tests {
         match worker.run(&leap_entry("bash"), &mut test_queue()) {
             WorkerOutcome::NotMaintained { reason } => {
                 assert!(reason.contains("SLE-base"), "{reason}");
-                assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+                assert!(reason.contains("records no OBS:UpdateProject"), "{reason}");
+                assert!(
+                    !reason.contains("maintenance incident to SUSE:SLE-15-SP6:Update"),
+                    "{reason}"
+                );
             }
             other => panic!("expected NotMaintained, got {other:?}"),
         }
@@ -20350,6 +20373,63 @@ mod tests {
             gateway.sle_membership_calls(),
             vec![("openSUSE:Leap:15.6".to_string(), "bash".to_string())]
         );
+        // The proof read consulted the SLE project itself.
+        assert_eq!(
+            gateway.project_update_project_calls(),
+            vec!["SUSE:SLE-15-SP6:GA".to_string()]
+        );
+        assert!(gateway.maintained_instances_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_sle_proven_target_still_files_nothing() {
+        // A server-recorded OBS:UpdateProject matching the
+        // derived sibling proves the target, so the refusal
+        // may name it — and still files nothing: discovery and
+        // the incident shape are unproven live.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_entry("bash"), &mut test_queue()) {
+            WorkerOutcome::NotMaintained { reason } => {
+                assert!(
+                    reason.contains("maintenance incident to SUSE:SLE-15-SP6:Update"),
+                    "{reason}"
+                );
+                assert!(reason.contains("files nothing"), "{reason}");
+            }
+            other => panic!("expected NotMaintained, got {other:?}"),
+        }
+        assert!(gateway.maintained_instances_calls().is_empty());
+        assert!(gateway.file_maintenance_update_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_sle_proof_read_failure_escalates() {
+        // A failed proof read is fail-closed: escalate, never
+        // refuse-or-file judged on the project name alone.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.project_update_project = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "malformed attribute",
+        ));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_entry("bash"), &mut test_queue()) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("SLE update-project proof"), "{reason}");
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
         assert!(gateway.maintained_instances_calls().is_empty());
     }
 

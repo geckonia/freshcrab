@@ -167,11 +167,13 @@ pub enum SleRouting {
     /// Neither decline applies: the community route stands.
     Community,
     /// The package exists in the SLE project: the SLE workflow
-    /// owns it. `update_project` is the SLE update project the
-    /// maintenance incident belongs in, when the SLE project
-    /// name proves it (`SUSE:SLE-15-SP6:GA` ->
-    /// `SUSE:SLE-15-SP6:Update`); any other shape names no
-    /// update project rather than guessing one.
+    /// owns it. `update_project` is the name-derived SLE update
+    /// sibling (`SUSE:SLE-15-SP6:GA` ->
+    /// `SUSE:SLE-15-SP6:Update`), a redirect hint only: it is a
+    /// proven incident target only when the server records it
+    /// as the SLE project's `OBS:UpdateProject`
+    /// ([`sle_refusal_reason`]); any other project shape names
+    /// no sibling rather than guessing one.
     SleWorkflow {
         sle_project: String,
         update_project: Option<String>,
@@ -265,23 +267,57 @@ pub fn sle_incident_target(routing: &SleRouting, recorded: Option<&str>) -> Resu
     }
 }
 
+/// The SLE/SLFO refusal for one filing, with the SLE incident
+/// target judged by its live proof: `recorded` reads the
+/// server-recorded `OBS:UpdateProject` of the SLE project
+/// (geectl's `project_update_project` leaf) and runs only for
+/// an SLE-base routing whose project shape derives an update
+/// sibling — Community, SLFO, and an unproven SLE shape fetch
+/// nothing. Only a recorded value exactly matching the derived
+/// sibling proves the target, and a proven target alone still
+/// files nothing: maintained-instance discovery and the SLE
+/// incident shape are unproven live, so the refusal names the
+/// proven target and files no incident. A missing or
+/// mismatching recorded value refuses naming the SLE project
+/// and the failed proof, never the derived name as a target. A
+/// failed recorded-value read is an error: the caller defers
+/// fail-closed instead of judging on the name alone.
+pub fn sle_refusal_reason<E>(
+    routing: &SleRouting,
+    target: &Target,
+    package: &str,
+    recorded: impl FnOnce(&str) -> Result<Option<String>, E>,
+) -> Result<Option<String>, E> {
+    let SleRouting::SleWorkflow {
+        sle_project,
+        update_project: Some(_),
+    } = routing
+    else {
+        return Ok(routing.refusal_reason(target, package));
+    };
+    let recorded = recorded(sle_project)?;
+    Ok(Some(match sle_incident_target(routing, recorded.as_deref()) {
+        Ok(proven) => format!(
+            "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow, as a maintenance incident to {proven}, instead; the target is proven by the server-recorded OBS:UpdateProject, but a proven target alone files nothing while SLE maintained-instance discovery and the incident shape are unproven live"
+        ),
+        Err(proof) => format!(
+            "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; submit it to {sle_project} through the SLE workflow instead; {proof}"
+        ),
+    }))
+}
+
 impl SleRouting {
     /// Why this routing refuses a community filing for
     /// `package` on `target`, naming the redirect, or `None`
-    /// when the community route stands.
+    /// when the community route stands. The proof-less form:
+    /// an SLE-base refusal names the SLE project only, never
+    /// the name-derived update sibling as a target — naming a
+    /// proven target takes [`sle_refusal_reason`] with the
+    /// server-recorded `OBS:UpdateProject` read.
     pub fn refusal_reason(&self, target: &Target, package: &str) -> Option<String> {
         match self {
             SleRouting::Community => None,
-            SleRouting::SleWorkflow {
-                sle_project,
-                update_project: Some(update_project),
-            } => Some(format!(
-                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow, as a maintenance incident to {update_project}, instead"
-            )),
-            SleRouting::SleWorkflow {
-                sle_project,
-                update_project: None,
-            } => Some(format!(
+            SleRouting::SleWorkflow { sle_project, .. } => Some(format!(
                 "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; submit it to {sle_project} through the SLE workflow instead"
             )),
             SleRouting::SlfoFeatureRequest {
@@ -569,6 +605,82 @@ mod tests {
     }
 
     #[test]
+    fn sle_refusal_reason_judges_the_recorded_proof() {
+        let leap = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        let sle = sle_routing(&SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        // Proven: the recorded value matches the derived
+        // sibling exactly, so the refusal may name it — and
+        // still files nothing.
+        let mut fetched = Vec::new();
+        let reason = sle_refusal_reason(&sle, &leap, "bash", |project| {
+            fetched.push(project.to_string());
+            Ok::<_, String>(Some("SUSE:SLE-15-SP6:Update".to_string()))
+        })
+        .unwrap()
+        .expect("SLE-base refuses");
+        assert_eq!(fetched, vec!["SUSE:SLE-15-SP6:GA".to_string()]);
+        assert!(
+            reason.contains("maintenance incident to SUSE:SLE-15-SP6:Update"),
+            "{reason}"
+        );
+        assert!(reason.contains("files nothing"), "{reason}");
+        // Missing recorded value (the live SLE GA shape): no
+        // guessed target is named.
+        let reason = sle_refusal_reason(&sle, &leap, "bash", |_| Ok::<_, String>(None))
+            .unwrap()
+            .expect("SLE-base refuses");
+        assert!(reason.contains("records no OBS:UpdateProject"), "{reason}");
+        assert!(
+            !reason.contains("maintenance incident to"),
+            "{reason}"
+        );
+        // Mismatching recorded value: unjudgeable, neither name
+        // is resolved toward.
+        let reason = sle_refusal_reason(&sle, &leap, "bash", |_| {
+            Ok::<_, String>(Some("SUSE:SLE-15-SP7:Update".to_string()))
+        })
+        .unwrap()
+        .expect("SLE-base refuses");
+        assert!(reason.contains("unjudgeable"), "{reason}");
+        assert!(
+            !reason.contains("maintenance incident to"),
+            "{reason}"
+        );
+        // A failed proof read is an error, never a refusal
+        // judged on the name alone.
+        assert!(
+            sle_refusal_reason(&sle, &leap, "bash", |_| Err::<Option<String>, _>(
+                "read failed".to_string()
+            ))
+            .is_err()
+        );
+        // Non-SLE routings and an unproven SLE shape fetch
+        // nothing: no proof read is spent where no target can
+        // be proven.
+        for routing in [
+            SleRouting::Community,
+            sle_routing(&SleMembershipKind::Slfo {
+                pseudometa_project: "openSUSE:Leap:16.0:Staging".to_string(),
+                pseudometa_package: "dashboard".to_string(),
+                packagelist_file: "SLFO_Packagelist.group".to_string(),
+            }),
+            sle_routing(&SleMembershipKind::SleBase {
+                sle_project: "SUSE:Something:GA".to_string(),
+            }),
+        ] {
+            let reason = sle_refusal_reason(&routing, &leap, "bash", |_| -> Result<Option<String>, String> {
+                panic!("no proof fetch for a non-provable routing")
+            })
+            .unwrap();
+            assert_eq!(reason, routing.refusal_reason(&leap, "bash"));
+        }
+    }
+
+    #[test]
     fn sle_routing_decides_from_membership_kind() {
         assert_eq!(
             sle_routing(&SleMembershipKind::NotSle),
@@ -595,7 +707,11 @@ mod tests {
                 "bash",
             )
             .expect("SLE-base refuses the community route");
-        assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+        // The proof-less refusal names the SLE project only:
+        // the derived update sibling is no target until the
+        // server records it (see `sle_refusal_reason`).
+        assert!(!reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+        assert!(reason.contains("SUSE:SLE-15-SP6:GA"), "{reason}");
         assert!(reason.contains("SLE workflow"), "{reason}");
         // An SLE project shape with no proven update sibling
         // names no update project: the refusal redirects to
