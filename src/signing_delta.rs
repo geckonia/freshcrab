@@ -39,6 +39,7 @@
 //! geectl does not export, so the byte change itself is
 //! the escalation signal.
 
+use crate::diagnostic::{bounded_message, sampled_join};
 use std::collections::{BTreeMap, BTreeSet};
 
 use opensuse_source_validator::validators::signed_file_name;
@@ -121,38 +122,6 @@ pub struct SigningDelta {
     pub findings: Vec<(&'static str, String)>,
     /// Comparisons the evidence cannot judge.
     pub unknowns: Vec<String>,
-}
-
-/// One diagnostic message, length-bounded as
-/// `source_policy` bounds its verdict messages: a single
-/// submitter-controlled name must not mint a message as
-/// large as the listing it came from. The truncation is
-/// named, never silent.
-fn bounded_message(message: String) -> String {
-    const MAX_MESSAGE_CHARS: usize = 512;
-    if message.chars().count() <= MAX_MESSAGE_CHARS {
-        return message;
-    }
-    let mut bounded: String = message.chars().take(MAX_MESSAGE_CHARS).collect();
-    bounded.push_str("... (truncated)");
-    bounded
-}
-
-/// A name list for one diagnostic, sampled as
-/// `source_policy` samples: the first names plus the count
-/// of the remainder, so a listing naming thousands of
-/// signing files cannot mint a message per name.
-fn sampled_join<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
-    const SAMPLE: usize = 8;
-    let names: Vec<&str> = names.into_iter().collect();
-    if names.len() <= SAMPLE {
-        return names.join(", ");
-    }
-    format!(
-        "{}, and {} more",
-        names[..SAMPLE].join(", "),
-        names.len() - SAMPLE
-    )
 }
 
 /// Judge the candidate signing state against the previous
