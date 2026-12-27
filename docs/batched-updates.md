@@ -185,7 +185,14 @@ occupancy rules generalise from the solo shape:
   the release itself and are meant to build against each other.
 
 Occupancy is keyed on branch package names (the devel names), so a
-renamed member reuses its place. The conditioned rpmcrab stanza is
+renamed member reuses its place. The batch record retains every
+branch/source name it is known to have branched — member Factory
+names, renamed devel branch names recorded at grouping and at
+dispatch graph resolution, proven source packages — as residue that
+survives a member splitting out, landing, or losing its proof, and
+both occupancy checks (branch resolution and filing) read that
+residue, flavors included, as the batch's own. Only a name the
+batch never recorded is foreign. The conditioned rpmcrab stanza is
 injected once into the batch subproject's prjconf, under the same
 per-release condition as the solo route. Repositories are added once
 for the subproject, not once per package.
@@ -299,17 +306,26 @@ decision, never an automatic fallback. By failure class:
   file together; it is not a failure and never split-escalates.
 - Failure classification reads the outcome kind and reason, never
   the handoff kind alone (the worker attaches LLM handoffs to
-  deterministic failures too). Batch `attempts` count routed failures
-  only — lock takes, member spawns, budget holds and submitter locks
-  never bump them — and a human `retry` resets the budget.
+  deterministic failures too), and classification runs before the
+  attempt count: an already-landed member burns no attempt, so a
+  landed member followed by a transient failure still has its retry
+  budget. Batch `attempts` count routed failures only — lock takes,
+  member spawns, budget holds and submitter locks never bump them —
+  and a human `retry` resets the budget.
 - A safe split reads only a complete proven dependency graph: every
   member resolved to its devel name, every repository/arch cell read,
   every member present in every cell, every dependency known.
   Anything less holds all.
 - A partial filing files the proven subset without re-driving the
-  blocker; the blocker's branch package in the shared subproject is
-  known batch residue, not foreign. Unfiled members leave the filed
-  batch escalated to solo handling.
+  blocker; the blocker's branch package in the shared subproject —
+  under its renamed devel name where it has one — is known batch
+  residue, not foreign, as is a split-out or landed member's. Unfiled
+  members leave the filed batch escalated to solo handling. A human
+  `retry` (the fix round) or `hold` supersedes a standing partial
+  approval, and clearing a member's proof clears it with the subset
+  it approved: the batch re-drives whole until a human decides
+  again. `waive-nits` and `approve-testing` approve the standing
+  stamp, subset or whole, and leave the partial scope beside them.
 - A crashed submitter's stale batch lock reclaims like an entry
   lock, with the pending filing and action intent standing for exact
   reconciliation.
@@ -317,7 +333,12 @@ decision, never an automatic fallback. By failure class:
   stamp-bound `approve-testing`, even after the mode flips live.
 - Human batch decisions recorded through the CLI/API while the
   daemon runs are adopted on the daemon's save merge, never
-  overwritten by the in-memory copy.
+  overwritten by the in-memory copy. Each decision bumps a sequence
+  on the batch record, so a repeat decision by the same decider
+  after a re-escalation adopts like the first, and adoption carries
+  the decision's full state effects — a nits-`retry` proof clear
+  drops the member filing, batch filing, stamp and verdict in the
+  daemon copy too, not only the decision fields.
 
 Every escalation and decide action on a batch names the release key,
 the member count, and the blocking member where there is one, so triage

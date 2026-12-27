@@ -1410,20 +1410,17 @@ fn file_batch_locked(
             }
         }
     }
-    // The shared subproject holds only known batch-member
-    // packages (plus their flavors) at filing time: a
-    // partial filing's blocker or a split-out member branched
-    // in the shared subproject is known batch residue, not
-    // foreign — refusing on it stranded every partial filing
-    // past a branched blocker.
+    // The shared subproject holds only known batch packages
+    // (plus their flavors) at filing time: current members,
+    // proven sources, and the retained residue — a partial
+    // filing's blocker branched under its renamed devel
+    // name, a split-out or landed member, a proof-cleared
+    // member. Refusing on that residue stranded every
+    // partial filing past a branched blocker and every
+    // filing past a split; only a name the batch never
+    // recorded is foreign.
     let mut known_packages: Vec<String> = filing.source_packages.clone();
-    known_packages.extend(batch.members.iter().cloned());
-    known_packages.extend(
-        batch
-            .member_filings
-            .iter()
-            .map(|f| f.filing.source_packages[0].clone()),
-    );
+    known_packages.extend(batch.known_branch_packages());
     match gateway.branch_subproject_packages(&filing.source_project) {
         Ok(packages) => {
             let foreign: Vec<String> = packages
@@ -26135,6 +26132,90 @@ Update foo to 2.0</description>
         let report =
             run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
         assert_eq!(report.direct_filed, 1);
+    }
+
+    #[test]
+    fn batch_files_past_split_out_renamed_member_residue() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        // pkg2 proved under its renamed devel branch name,
+        // then split out: its branch package (and flavor)
+        // stands in the shared subproject as residue, and
+        // the rest file together past it.
+        let mut renamed = queue
+            .batch(&batch_id)
+            .unwrap()
+            .member_filings
+            .iter()
+            .find(|f| f.package == "pkg2")
+            .unwrap()
+            .filing
+            .clone();
+        renamed.source_packages = vec!["pkg2-devel".to_string()];
+        queue
+            .record_batch_member_filing(&batch_id, "pkg2", renamed, &dry)
+            .unwrap();
+        assert!(!queue.split_batch_member(&batch_id, "pkg2", &dry));
+        queue
+            .record_batch_pending_filing(&batch_id, false, &dry)
+            .unwrap();
+        let mut gateway = batch_gateway();
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:alice:branches:kde-gear-24.12".to_string(),
+            Some(vec![
+                "pkg0".to_string(),
+                "pkg1".to_string(),
+                "pkg2-devel".to_string(),
+                "pkg2-devel:flavor".to_string(),
+            ]),
+        );
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        let payloads = gateway.file_create_request_payloads.borrow();
+        assert_eq!(payloads[0].actions().len(), 2, "the rest file together");
+    }
+
+    #[test]
+    fn batch_partial_filing_past_renamed_blocker_branch_package() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        // The blocker branched under its renamed devel name
+        // (recorded in the residue at grouping/graph
+        // resolution) and never proved: known by the devel
+        // name only, never the Factory name.
+        queue.note_batch_branch_residue(&batch_id, &["pkg2-devel".to_string()], &dry);
+        queue.clear_batch_member_proof(&batch_id, "pkg2", &dry);
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg2"), None, &dry);
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &dry)
+            .unwrap();
+        queue
+            .record_batch_pending_filing(&batch_id, false, &dry)
+            .unwrap();
+        let mut gateway = batch_gateway();
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:alice:branches:kde-gear-24.12".to_string(),
+            Some(vec![
+                "pkg0".to_string(),
+                "pkg1".to_string(),
+                "pkg2-devel".to_string(),
+                "pkg2-devel:flavor".to_string(),
+            ]),
+        );
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        let payloads = gateway.file_create_request_payloads.borrow();
+        assert_eq!(payloads[0].actions().len(), 2, "proven subset only");
+        drop(payloads);
+        let blocker = queue.find("pkg2").unwrap();
+        assert!(blocker.batch_id.is_none());
+        assert_eq!(blocker.status, "escalated");
     }
 
     #[test]

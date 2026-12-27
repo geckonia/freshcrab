@@ -8335,43 +8335,186 @@ impl Queue {
             }
             // Human batch decisions are CLI/API writes the
             // daemon never makes: adopt the disk decision
-            // state (retry / file-partial / approve-testing /
-            // waive-nits) over the in-memory copy, like entry
-            // decision fields, or the daemon save overwrites
-            // the decision. The state effects ride only while
-            // the batch is not terminal in memory, so a filed
+            // state (hold / retry / file-partial /
+            // approve-testing / waive-nits) over the in-memory
+            // copy, like entry decision fields, or the daemon
+            // save overwrites the decision. Detection keys on
+            // `decision_seq`, not the decision/decider pair: a
+            // repeat decision by the same decider after a
+            // re-escalation (retry, waive-nits,
+            // approve-testing) carries the same pair, and the
+            // pair alone read it as already adopted and lost
+            // it. Adoption is three-way against the load
+            // snapshot — every field the disk decision changed
+            // adopts, fields only memory moved keep memory —
+            // and it covers the decision's full state effects:
+            // a nits-retry proof clear drops the member
+            // filing, the batch filing, stamp and verdict on
+            // disk, and adopting only the decision fields left
+            // the daemon re-escalating on the stale proof.
+            // The status-family effects ride only while the
+            // batch is not terminal on either side, so a filed
             // batch never resurrects.
             for batch in batches.iter_mut() {
                 let Some(disk_batch) = disk.batches.iter().find(|b| b.id == batch.id) else {
                     continue;
                 };
-                // Only a disk decision changed since the
+                let snapshot = self.loaded_batches.get(&batch.id);
+                // Only a disk decision recorded since the
                 // snapshot is a CLI write; an unchanged disk
                 // copy is stale beside an in-memory decision
-                // this process recorded.
-                let snapshot = self.loaded_batches.get(&batch.id);
-                if snapshot.is_some_and(|snap| {
-                    snap.decision == disk_batch.decision && snap.decided_by == disk_batch.decided_by
-                }) {
+                // this process recorded. Without a snapshot
+                // (the batch formed in memory) the sequence
+                // and pair against memory decide.
+                let disk_decision_new = match snapshot {
+                    Some(snap) => {
+                        disk_batch.decision_seq != snap.decision_seq
+                            || disk_batch.decision != snap.decision
+                            || disk_batch.decided_by != snap.decided_by
+                    }
+                    None => {
+                        disk_batch.decision_seq > batch.decision_seq
+                            || (disk_batch.decision_seq == batch.decision_seq
+                                && (disk_batch.decision != batch.decision
+                                    || disk_batch.decided_by != batch.decided_by))
+                    }
+                };
+                if !disk_decision_new || disk_batch.decision_seq < batch.decision_seq {
                     continue;
                 }
-                if disk_batch.decision == batch.decision
-                    && disk_batch.decided_by == batch.decided_by
+                // Adopt one field the disk side changed since
+                // the snapshot (every field, with no snapshot).
+                fn adopt<T: PartialEq + Clone>(target: &mut T, disk: &T, snapshot: Option<&T>) {
+                    if snapshot.is_none_or(|snap| snap != disk) {
+                        *target = disk.clone();
+                    }
+                }
+                adopt(
+                    &mut batch.decision,
+                    &disk_batch.decision,
+                    snapshot.map(|snap| &snap.decision),
+                );
+                adopt(
+                    &mut batch.decided_by,
+                    &disk_batch.decided_by,
+                    snapshot.map(|snap| &snap.decided_by),
+                );
+                adopt(
+                    &mut batch.decision_seq,
+                    &disk_batch.decision_seq,
+                    snapshot.map(|snap| &snap.decision_seq),
+                );
+                adopt(
+                    &mut batch.partial_approved,
+                    &disk_batch.partial_approved,
+                    snapshot.map(|snap| &snap.partial_approved),
+                );
+                adopt(
+                    &mut batch.testing_approved_stamp,
+                    &disk_batch.testing_approved_stamp,
+                    snapshot.map(|snap| &snap.testing_approved_stamp),
+                );
+                adopt(
+                    &mut batch.nits_waived_stamp,
+                    &disk_batch.nits_waived_stamp,
+                    snapshot.map(|snap| &snap.nits_waived_stamp),
+                );
+                adopt(
+                    &mut batch.pending_filing,
+                    &disk_batch.pending_filing,
+                    snapshot.map(|snap| &snap.pending_filing),
+                );
+                adopt(
+                    &mut batch.batch_stamp,
+                    &disk_batch.batch_stamp,
+                    snapshot.map(|snap| &snap.batch_stamp),
+                );
+                adopt(
+                    &mut batch.ocr_verdict,
+                    &disk_batch.ocr_verdict,
+                    snapshot.map(|snap| &snap.ocr_verdict),
+                );
+                // Member filings merge per member: a proof
+                // the disk decision cleared (present in the
+                // snapshot, gone on disk) drops; a proof the
+                // disk side recorded or replaced adopts; a
+                // proof only memory recorded since the
+                // snapshot stands.
                 {
-                    continue;
+                    let snap_filings: &[crate::batch::BatchMemberFiling] = snapshot
+                        .map(|snap| snap.member_filings.as_slice())
+                        .unwrap_or(&[]);
+                    let mut merged: Vec<crate::batch::BatchMemberFiling> = Vec::new();
+                    for filing in &batch.member_filings {
+                        let in_snapshot = snap_filings.iter().any(|f| f.package == filing.package);
+                        let disk_filing = disk_batch
+                            .member_filings
+                            .iter()
+                            .find(|f| f.package == filing.package);
+                        match disk_filing {
+                            Some(disk_filing) => {
+                                let snap_filing =
+                                    snap_filings.iter().find(|f| f.package == filing.package);
+                                if snap_filing.is_none_or(|snap| snap != disk_filing) {
+                                    merged.push(disk_filing.clone());
+                                } else {
+                                    merged.push(filing.clone());
+                                }
+                            }
+                            None if in_snapshot => {
+                                // Cleared by the disk decision.
+                            }
+                            None => merged.push(filing.clone()),
+                        }
+                    }
+                    for disk_filing in &disk_batch.member_filings {
+                        if !merged.iter().any(|f| f.package == disk_filing.package)
+                            && !batch
+                                .member_filings
+                                .iter()
+                                .any(|f| f.package == disk_filing.package)
+                        {
+                            merged.push(disk_filing.clone());
+                        }
+                    }
+                    batch.member_filings = merged;
                 }
-                batch.decision = disk_batch.decision.clone();
-                batch.decided_by = disk_batch.decided_by.clone();
-                batch.partial_approved = disk_batch.partial_approved;
-                batch.testing_approved_stamp = disk_batch.testing_approved_stamp.clone();
-                batch.nits_waived_stamp = disk_batch.nits_waived_stamp.clone();
+                // Residue only ever grows: union the disk
+                // names (a proof clear notes the cleared
+                // member's branch names there).
+                let disk_residue = disk_batch.branch_residue.clone();
+                batch.note_branch_residue(disk_residue.iter().map(String::as_str));
                 if batch.status != "done" && disk_batch.status != "done" {
-                    batch.status = disk_batch.status.clone();
-                    batch.escalation_reason = disk_batch.escalation_reason.clone();
-                    batch.blocking_member = disk_batch.blocking_member.clone();
-                    batch.handoff = disk_batch.handoff.clone();
-                    batch.attempts = disk_batch.attempts;
-                    if disk_batch.status == "pending" {
+                    let was_in_progress = batch.status == "in_progress";
+                    adopt(
+                        &mut batch.status,
+                        &disk_batch.status,
+                        snapshot.map(|snap| &snap.status),
+                    );
+                    adopt(
+                        &mut batch.escalation_reason,
+                        &disk_batch.escalation_reason,
+                        snapshot.map(|snap| &snap.escalation_reason),
+                    );
+                    adopt(
+                        &mut batch.blocking_member,
+                        &disk_batch.blocking_member,
+                        snapshot.map(|snap| &snap.blocking_member),
+                    );
+                    adopt(
+                        &mut batch.handoff,
+                        &disk_batch.handoff,
+                        snapshot.map(|snap| &snap.handoff),
+                    );
+                    adopt(
+                        &mut batch.attempts,
+                        &disk_batch.attempts,
+                        snapshot.map(|snap| &snap.attempts),
+                    );
+                    // A decision returning the batch to
+                    // pending drops a stale lock, never a live
+                    // in-progress run's.
+                    if batch.status == "pending" && !was_in_progress {
                         batch.lock = None;
                     }
                 }
@@ -11556,6 +11699,11 @@ impl Queue {
                 let unknown = unknown_member || unknown_joiner;
                 if unknown && !standing.is_empty() {
                     let mut kept = batch.clone();
+                    // Departed members may stand branched in
+                    // the shared subproject: their names stay
+                    // in the residue occupancy reads.
+                    let departed: Vec<String> = batch.members.clone();
+                    kept.note_branch_residue(departed.iter().map(String::as_str));
                     let mut members: Vec<String> =
                         standing.iter().map(|(_, e)| e.package.clone()).collect();
                     members.sort();
@@ -11603,12 +11751,33 @@ impl Queue {
         // a fresh one, so a steady batch is a no-op regroup.
         let desired: Vec<BatchRecord> = desired
             .into_iter()
-            .map(|batch| {
-                old_batches
+            .map(|mut batch| {
+                if let Some(old) = old_batches
                     .iter()
                     .find(|old| old.regroupable() && old.id == batch.id)
-                    .cloned()
-                    .unwrap_or(batch)
+                {
+                    return old.clone();
+                }
+                // A re-formed set (a member joined or left)
+                // is a new record for the same release: the
+                // branch residue an overlapping regroupable
+                // batch recorded — a departed or renamed
+                // member already branched in the shared
+                // subproject — carries over, or occupancy
+                // would read it foreign at filing.
+                let residue: Vec<String> = old_batches
+                    .iter()
+                    .filter(|old| {
+                        old.regroupable()
+                            && old.devel_project == batch.devel_project
+                            && old.factory_version == batch.factory_version
+                            && old.upstream_version == batch.upstream_version
+                            && old.members.iter().any(|m| batch.members.contains(m))
+                    })
+                    .flat_map(|old| old.known_branch_packages())
+                    .collect();
+                batch.note_branch_residue(residue.iter().map(String::as_str));
+                batch
             })
             .collect();
         let old_ids: std::collections::HashSet<&str> = old_batches
@@ -11860,6 +12029,26 @@ impl Queue {
         }
     }
 
+    /// Record branch/source package names in the batch
+    /// residue (the devel names a dispatch resolved, a
+    /// proven source): occupancy reads them as the batch's
+    /// own even after the member splits, lands or loses its
+    /// proof.
+    pub fn note_batch_branch_residue(
+        &mut self,
+        batch_id: &str,
+        names: &[String],
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(dry_run, &format!("note batch branch residue {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            batch.note_branch_residue(names.iter().map(String::as_str));
+            batch.updated_at = now_iso();
+        }
+    }
+
     /// Record one member's handover outcome on the batch: the
     /// batch handover surface (member, state, step, detail)
     /// beside the batch handoff record.
@@ -11919,6 +12108,12 @@ impl Queue {
             )));
         }
         let batch = self.batch_mut(batch_id).expect("batch checked above");
+        // The proven source name (the devel name when
+        // renamed) is batch residue from here on, retained
+        // if the proof later clears or the member splits.
+        let mut residue = vec![package.to_string()];
+        residue.extend(filing.source_packages.iter().cloned());
+        batch.note_branch_residue(residue.iter().map(String::as_str));
         let moved = batch
             .member_filings
             .iter()
@@ -11942,18 +12137,29 @@ impl Queue {
 
     /// Drop one member's proof (an OCR NO-GO scoped to that
     /// member): its filing and the batch filing/stamp/verdict
-    /// clear; sibling proofs stand.
+    /// clear; sibling proofs stand. The member's branch
+    /// names stay in the residue (it may stand branched,
+    /// renamed, in the shared subproject), and a standing
+    /// partial approval clears with the proof: it approved
+    /// filing a proven subset that no longer stands, so the
+    /// batch re-drives whole until a human decides again.
     pub fn clear_batch_member_proof(&mut self, batch_id: &str, package: &str, dry_run: &DryRun) {
         if !self.state_allowed(dry_run, &format!("clear batch member proof {package}")) {
             return;
         }
         if let Some(batch) = self.batch_mut(batch_id) {
+            let mut residue = vec![package.to_string()];
+            for filing in batch.member_filings.iter().filter(|f| f.package == package) {
+                residue.extend(filing.filing.source_packages.iter().cloned());
+            }
+            batch.note_branch_residue(residue.iter().map(String::as_str));
             batch.member_filings.retain(|f| f.package != package);
             batch.pending_filing = None;
             batch.batch_stamp = None;
             batch.ocr_verdict = None;
             batch.testing_approved_stamp = None;
             batch.nits_waived_stamp = None;
+            batch.partial_approved = false;
             batch.updated_at = now_iso();
         }
         if let Some(entry) = self
@@ -12114,6 +12320,9 @@ impl Queue {
             validator_refusal_count: 0,
         };
         let batch = self.batch_mut(batch_id).expect("batch checked above");
+        let mut residue: Vec<String> = filed.clone();
+        residue.extend(filing.source_packages.iter().cloned());
+        batch.note_branch_residue(residue.iter().map(String::as_str));
         batch.batch_stamp = Some(stamp);
         batch.ocr_verdict = Some(combined);
         batch.pending_filing = Some(filing);
@@ -12167,6 +12376,16 @@ impl Queue {
         let Some(batch) = self.batch_mut(batch_id) else {
             return false;
         };
+        // The split-out (or landed) member may stand
+        // branched in the shared subproject under its
+        // Factory or renamed devel name: both stay in the
+        // residue, or its branch package reads foreign at
+        // the rest of the batch's filing and refuses it.
+        let mut residue = vec![package.to_string()];
+        for filing in batch.member_filings.iter().filter(|f| f.package == package) {
+            residue.extend(filing.filing.source_packages.iter().cloned());
+        }
+        batch.note_branch_residue(residue.iter().map(String::as_str));
         batch.members.retain(|m| m != package);
         batch.member_filings.retain(|f| f.package != package);
         batch.member_outcomes.retain(|o| o.package != package);
@@ -12202,8 +12421,22 @@ impl Queue {
     /// unproven members (proven proofs stand); `file-partial`
     /// approves filing the proven subset — human decide only,
     /// never automatic; `approve-testing` approves the
-    /// standing batch stamp in testing mode. Unknown decisions
-    /// refuse.
+    /// standing batch stamp in testing mode; `waive-nits`
+    /// waives the GO-with-nits findings on the standing
+    /// stamp. Unknown decisions refuse.
+    ///
+    /// `hold` and `retry` supersede a standing partial
+    /// approval: hold stops the release, retry re-drives it
+    /// whole (the fix round), and neither may leave the
+    /// dispatcher filing the proven subset past the member
+    /// the human just sent back. `waive-nits` and
+    /// `approve-testing` are stamp-bound approvals of the
+    /// standing filing — subset or whole, whichever stamp
+    /// stands — so they leave the partial scope approval
+    /// they were decided beside; a tree move re-stamps and
+    /// both approvals go inert by their binding. Every
+    /// recorded decision bumps `decision_seq`, the disk-merge
+    /// adoption key for a repeat decision by one decider.
     pub fn record_batch_decision(
         &mut self,
         batch_id: &str,
@@ -12257,6 +12490,7 @@ impl Queue {
                         "batch {batch_id} is not escalated; nothing to hold"
                     )));
                 }
+                batch.partial_approved = false;
             }
             "retry" | "fix" => {
                 if batch.status != "escalated" {
@@ -12268,6 +12502,11 @@ impl Queue {
                 batch.escalation_reason = None;
                 batch.blocking_member = None;
                 batch.handoff = None;
+                // The fix round re-drives the whole batch:
+                // a partial approval from before the
+                // re-escalation must not file the proven
+                // subset past the cleared member.
+                batch.partial_approved = false;
                 // A human retry resets the failure budget:
                 // the spent budget is what escalated it.
                 batch.attempts = 0;
@@ -12331,6 +12570,7 @@ impl Queue {
         }
         batch.decision = Some(decision.to_string());
         batch.decided_by = Some(decided_by.to_string());
+        batch.decision_seq = batch.decision_seq.saturating_add(1);
         batch.updated_at = now_iso();
         Ok(())
     }
@@ -12408,6 +12648,10 @@ impl Queue {
             return;
         }
         if let Some(batch) = self.batch_mut(batch_id) {
+            if let Some(filing) = &batch.pending_filing {
+                let sources = filing.source_packages.clone();
+                batch.note_branch_residue(sources.iter().map(String::as_str));
+            }
             batch.pending_filing = None;
             batch.batch_stamp = None;
             batch.ocr_verdict = None;
@@ -12569,6 +12813,13 @@ impl Queue {
             )?;
         }
         let batch = self.batch_mut(batch_id).expect("batch checked above");
+        // Filed sources and the unfiled members' names stay
+        // in the residue: the done record still names every
+        // package the batch branched into the subproject.
+        let mut residue: Vec<String> = unfiled.clone();
+        residue.extend(filed.iter().map(|(package, _)| package.clone()));
+        residue.extend(filed.iter().map(|(_, source)| source.clone()));
+        batch.note_branch_residue(residue.iter().map(String::as_str));
         batch.members = filed_packages;
         batch
             .member_filings
